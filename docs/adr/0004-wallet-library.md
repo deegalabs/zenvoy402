@@ -1,7 +1,9 @@
 # ADR-0004: Wallet library — librustzcash client crates
 
-- **Status:** Proposed (pending Phase 0 spike)
+- **Status:** Accepted (Phase 0 passed — see [phase0 results](../research/2026-11-10-phase0-results.md))
 - **Date:** 2026-11-10
+
+**Phase 0 outcome (2026-11-10):** `zcash_client_backend` 0.25.0 / `zcash_client_sqlite` 0.23.0 completed Ironwood→Ironwood spends with memos on testnet post-NU7 (5 mined txids), recipient-side memo decryption works, proving ≈ 4.0 s median on an i7-8750H. Spending keys are passed in at spend time (`SpendingKeys::from_unified_spending_key`), not stored in the wallet DB — compatible with ADR-0003 (the DB holds viewing keys only).
 
 ## Context
 

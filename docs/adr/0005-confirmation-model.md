@@ -7,6 +7,8 @@
 
 Zcash blocks average ~75 s; HTTP clients time out around 60 s. Waiting for a mined block inside a request is not viable. Double-spend risk from accepting mempool (0-conf) payments falls on the merchant, not the payer. CipherPay code requires ≥1 confirmation; Kage defaults to 1 with 0-conf optional.
 
+**Update 2026-11-10:** NU7 (mainnet 2026-11-06, block 3,543,405) cut the target block time to 25 s (early observed average ~39 s). One confirmation may now fit inside common HTTP timeouts on average but not reliably (block-time variance). The decision below is unchanged; the pending/settlement path stays required, and 1-conf merchants become far more practical.
+
 ## Decision
 
 The payer follows the merchant's stated requirement (`min_confirmations`, or the equivalent field once the upstream scheme defines one). Zenvoy402 returns the response once the merchant accepts; for confirmation-requiring merchants it surfaces a pending/settlement state to the agent instead of blocking past timeouts. The POC mock merchant uses 0-conf with a low value cap.

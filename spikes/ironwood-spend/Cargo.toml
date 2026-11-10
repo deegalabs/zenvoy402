@@ -1,0 +1,30 @@
+[package]
+name = "ironwood-spend-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Phase 0 throwaway spike: prove Ironwood spends on testnet with librustzcash. Not production code."
+license = "MIT OR Apache-2.0"
+
+# Standalone: not part of any future workspace.
+[workspace]
+
+[dependencies]
+zcash_client_backend = { version = "=0.25.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync"] }
+zcash_client_sqlite = { version = "=0.23.0", features = ["orchard"] }
+zcash_keys = { version = "=0.17.0", features = ["orchard", "sapling"] }
+zcash_protocol = "=0.11.0"
+zcash_proofs = { version = "=0.31.0", features = ["bundled-prover"] }
+zcash_primitives = "=0.31.0"
+
+tonic = { version = "0.14", features = ["tls-webpki-roots"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+async-trait = "0.1"
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+bip0039 = { version = "0.14", features = ["std"] }
+secrecy = "0.8"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rusqlite = "0.37"  # must match zcash_client_sqlite's version (only used to name the connection type)

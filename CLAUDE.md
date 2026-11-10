@@ -10,7 +10,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-10):** pre-code. Next step is Phase 0 (Ironwood spend spike) in [docs/roadmap.md](docs/roadmap.md). The Cargo workspace does not exist yet.
+**Status (2026-11-10):** Phase 0 passed (Ironwood spends proven on testnet; see [docs/research/2026-11-10-phase0-results.md](docs/research/2026-11-10-phase0-results.md)). Next: Phase 1 in [docs/roadmap.md](docs/roadmap.md). The product Cargo workspace does not exist yet; [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+
+Measured baseline to design against (i7-8750H): prove+sign ≈ 4.0 s per payment, broadcast → mined ≈ 36 s, full-tx memo decryption 73 ms, constant 9,166-byte v6 transactions.
 
 ## Non-negotiable project rules
 
@@ -50,6 +52,12 @@ These are design goals until each has a test in the adversarial suite — then t
 
 Toolchain is pinned via [rust-toolchain.toml](rust-toolchain.toml) (rustup installs it on first use; the machine had no default toolchain at setup).
 
+On the maintainer's Windows machine, build and run inside **WSL2 Ubuntu** (native Windows lacks MSVC Build Tools; Linux is the reference platform per ADR-0007). From Git Bash, prefix with `MSYS_NO_PATHCONV=1` or paths get mangled:
+
+```sh
+MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/daygo/Projects/zenvoy402 && cargo build --workspace'
+```
+
 ```sh
 cargo build --workspace
 cargo test --workspace                                   # all tests
@@ -88,7 +96,8 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 ## Verified ecosystem facts (as of 2026-11-10 — re-verify if stale)
 
 - **NU6.3 "Ironwood"** activated 2026-07-28 at block 3,428,143 (ZIP 258). Orchard is exit-only; new shielded outputs go to the Ironwood pool (same Orchard protocol/Halo 2, separate tree/nullifiers; note plaintext lead byte 0x03, ZIP 2005).
-- librustzcash `zcash_client_backend` 0.24 / `zcash_client_sqlite` 0.22 (2026-08-19) scan Ironwood; open issues (#2617, #2630) show Ironwood spend paths not fully covered by tests → Phase 0 spike.
+- **NU7** activated on mainnet 2026-11-06 at block 3,543,405 (testnet: 4,465,026 per `zcash_protocol` 0.11). Target block time is now **25 s** (was 75 s); v4 transactions (and thus Sprout) disabled; 60% of fees go to a reserve. Ironwood remains the shielded pool for new notes.
+- librustzcash current releases (crates.io, 2026-11-10): `zcash_client_backend` 0.25, `zcash_client_sqlite` 0.23, `zcash_protocol` 0.11, `zcash_primitives`/`zcash_proofs` 0.31, `orchard` 0.16; MSRV 1.89. Ironwood is wired through proposals, input selection, fees and scanning (no `ironwood` feature flag; it rides on `orchard`). `create_proposed_transactions` still takes Sapling provers, so Sapling params are needed. Open issues (#2617, #2630) → Phase 0 spike.
 - De facto Zcash x402 format: CipherPay `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"`, amount in zatoshis, payload `{txid}`, x402 v2 headers. Upstream PR x402-foundation/x402#1634 is open/unreviewed. It has **no request binding** (our memo-nonce extension fills this).
 - Use **lightwalletd** endpoints; Zaino not yet reliable for wallet serving. lightwalletd exposes `GetMempoolTx` / `GetMempoolStream`.
 - Details and sources: [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md).

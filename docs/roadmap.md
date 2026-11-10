@@ -2,7 +2,9 @@
 
 Each phase ends with **evidence**, not a feeling of done. Testnet only until Phase 5.
 
-## Phase 0 — Ironwood spend spike (de-risk first)
+## Phase 0 — Ironwood spend spike (de-risk first) — ✅ DONE 2026-11-10
+
+Result: PASS — [phase0 results](research/2026-11-10-phase0-results.md). Key numbers: prove+sign ≈ 4.0 s median, broadcast → mined ≈ 36 s, memo recovered by recipient in 73 ms.
 
 Goal: prove the chosen wallet library can receive and **spend** from the Ironwood pool on testnet.
 
