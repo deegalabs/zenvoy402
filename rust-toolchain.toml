@@ -1,0 +1,4 @@
+[toolchain]
+# Pin to an exact version once Phase 0 confirms librustzcash's MSRV.
+channel = "stable"
+components = ["rustfmt", "clippy"]

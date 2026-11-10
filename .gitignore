@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Wallet state, keys and secrets — never commit
+*.sqlite
+*.sqlite-*
+*.db
+*.seed
+*.key
+*.age
+seed*.txt
+.env
+.env.*
+wallets/
+data/
+
+# Zcash proving parameters (large, downloaded)
+*.params
+
+# Local Claude Code overrides
+.claude/settings.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

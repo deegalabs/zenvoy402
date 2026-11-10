@@ -1,0 +1,50 @@
+# Roadmap
+
+Each phase ends with **evidence**, not a feeling of done. Testnet only until Phase 5.
+
+## Phase 0 — Ironwood spend spike (de-risk first)
+
+Goal: prove the chosen wallet library can receive and **spend** from the Ironwood pool on testnet.
+
+- Throwaway binary using `zcash_client_backend` / `zcash_client_sqlite` (latest Ironwood-capable releases).
+- Create wallet → receive testnet ZEC → send Ironwood→Ironwood with a 512-byte memo → confirm.
+- Measure: sync time, proof generation time per action, end-to-end broadcast latency (state hardware).
+
+Exit: testnet txid(s) recorded, numbers recorded, ADR-0004 moved from Proposed to Accepted (or alternative chosen).
+
+## Phase 1 — Daemon and wallet core
+
+- Cargo workspace, CI matrix (Linux, macOS, Windows), `cargo deny`, clippy `-D warnings`.
+- `zenvoyd`: background sync worker, encrypted key store with human unlock at start, zeroization.
+- Note management: split balance into N spendable notes so payments do not block on change confirmation.
+
+Exit: `zenvoyd` stays synced on testnet; key never appears in env, args, logs (tested); concurrent-spend capacity measured.
+
+## Phase 2 — Guard (policy + ledger)
+
+- Policy: per-call cap, per-resource price cap, daily budget, domain allowlist, per-domain `payTo` pinning.
+- Append-only, tamper-evident ledger; fail closed on missing/corrupt state.
+- Adversarial unit/property tests for every rule.
+
+Exit: guard test suite green, including deletion/corruption/replay cases.
+
+## Phase 3 — x402 client and local API
+
+- x402 v2 client compatible with CipherPay `exact` / `zcash:testnet`.
+- Memo-binding extension: spec in `docs/spec/`, optional, backward compatible (falls back to plain txid).
+- Local IPC API (`pay_and_fetch`, `status`) + thin SDK (Python/TypeScript) holding no secrets.
+
+Exit: pays a real CipherPay-style testnet endpoint and the mock merchant.
+
+## Phase 4 — Isolation proof and demo
+
+- Packaging: daemon as separate OS user / container; agent as unprivileged user / container.
+- Attack scenarios executed against Zenvoy402: read key, raise limit, reset ledger, rogue `payTo`, replayed txid, payment loop.
+- Mock merchant verifying via UIVK + memo nonce.
+- Published benchmarks and demo video.
+
+Exit: every attack scenario fails with a logged guard/OS denial; video recorded.
+
+## Phase 5 — Post-POC
+
+Tor (Arti) on agent and lightwalletd paths, MCP thin adapter, mainnet hardening, prepaid-session model, installers, external audit, forum thread, ZCG application.
