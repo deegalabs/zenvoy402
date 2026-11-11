@@ -73,6 +73,8 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 |---|---|---|---|
 | I-070 | The agent's OS user cannot read or modify anything in the daemon's data dir, nor read the daemon's environment, memory or file descriptors. | A1, A2, A3 | `demo/run-demo.sh` checks (live transcript in results/) |
 | I-071 | The only object shared with the agent is the 0660 socket in a setgid group directory; world-accessible socket modes are refused. | A11 | `ipc::serve` mode check; live transcript |
+| I-072 | Under the systemd unit, the passphrase reaches the daemon only through a one-shot root-only socket wired to its stdin (never Environment=, argv, credential or file); without a human unlock the unit cannot run, and a crashed daemon stays down. | A1 | `zenvoyd::unlock_service_refuses_a_shared_socket_directory`; live: `results/20261111T1903Z-systemd-unit-transcript.txt` (17 PASS: no-unlock start refused, wrong passphrase refused, passphrase absent from environ/argv, unlock socket removed, crash stays down) |
+| I-073 | The systemd unit runs with no capabilities, NoNewPrivileges, no core dumps, MemoryDenyWriteExecute and a syscall filter, and every file it creates is owner-only; the agent can use the socket but cannot read the data dir, the daemon's /proc, or signal it. | A1, A2, A3 | live: `results/20261111T1903Z-systemd-unit-transcript.txt` (`systemd-analyze security` exposure 1.2 "OK") |
 
 ## Wallet
 

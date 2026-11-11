@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-11):** Phases 0–4 done (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet and the OS-isolation attack demo pass (results/*phase4-demo-transcript.txt). Phase 5 in progress: SDKs, MCP adapter, hardening tests, ledger cross-check (#8), mainnet opt-in and Tor (`--tor`, ADR-0013) are done; next are systemd (#15) and the Tor default-on decision. Forum post and ZCG grant wait for the maintainer. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-11):** Phases 0–4 done (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet and the OS-isolation attack demo pass (results/*phase4-demo-transcript.txt). Phase 5 in progress: SDKs, MCP adapter, hardening tests, ledger cross-check (#8), mainnet opt-in and Tor (`--tor`, ADR-0013) are done; the hardened systemd unit (#15, ADR-0014) is done too; next are the Tor default-on benchmark (#19) and Docker (#14). Forum post and ZCG grant wait for the maintainer. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
@@ -89,6 +89,7 @@ zenvoyd policy-check                      # validate policy.toml (deny-all by de
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
 zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside (wallet-observed spends of the last 24 h still count, #8)
 zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
+sudo zenvoyd --dir /var/lib/zenvoy/testnet unlock-service   # start deploy/systemd/zenvoyd.service and hand it the passphrase once (ADR-0014)
 zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json
 zenvoyd agent status | check --url … --pay-to … --zats … | fetch <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
@@ -121,6 +122,7 @@ Target architecture:
 Demo (DEMO ONLY code, never product):
 - [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
 - [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root in WSL/Linux with `SRC_TARGET=/root/zenvoy-target/ws/release` and `PASSFILE=…`. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both.
+- systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
 Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks domain pin, price caps, daily budget, ledger → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.

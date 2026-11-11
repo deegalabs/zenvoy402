@@ -1,0 +1,51 @@
+# ADR-0014: systemd service with a one-shot human unlock over a root-only socket
+
+- **Status:** Accepted
+- **Date:** 2026-11-11
+
+## Context
+
+ADR-0012 defined the isolated deployment: a `zenvoy` service user, an `agent` user, and a shared 0660 socket. The demo starts the daemon with `runuser` and a passphrase piped from a file. Issue #15 asks for a production-style systemd unit with hardening, plus a documented way to give the passphrase at start that never uses `Environment=`. ADR-0008 requires a human to unlock the keystore at daemon start. Passphrases never come from environment variables, arguments, or files readable by the agent.
+
+What we checked on systemd 259 (Ubuntu 26.04, WSL2), 2026-11-11, with probe units:
+
+- `systemd-ask-password --system`, run as an unprivileged `User=`, fails with `Permission denied`: it writes to `/run/systemd/ask-password`, which is owned by root. Adding `ReadWritePaths=` does not change that.
+- The `io.systemd.AskPassword` varlink API (socket mode 0666) answers unprivileged callers with `io.systemd.InteractiveAuthenticationRequired`, because it is polkit-gated. This is good for the system, since it stops users from spoofing password prompts, but it closes that route for us.
+- `StandardInput=file:<AF_UNIX socket>` works for an unprivileged, sandboxed unit. The service manager connects to a root-only socket (0600, in a 0700 root directory), and the process receives the stream as stdin. The unit itself cannot even list the socket's directory.
+- `StandardInput=` also applies to `ExecStartPre=`. Any pre-start command would consume the connection meant for the daemon.
+
+## Decision
+
+- **`deploy/systemd/zenvoyd.service`**
+  - Runs as `User=zenvoy` with `Group=zenvoy-agents`, so the agent socket gets its group, and `UMask=0077`.
+  - `StandardInput=file:/run/zenvoy-unlock/socket`; `Restart=no`; no `ExecStartPre=`, and no `[Install]` section, so it never starts at boot.
+  - `RuntimeDirectory=zenvoy` with mode 0750; `ReadWritePaths=/var/lib/zenvoy`; `LimitCORE=0`.
+  - Hardening: `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`, kernel and cgroup protections, `NoNewPrivileges`, an empty `CapabilityBoundingSet`, `MemoryDenyWriteExecute`, `RestrictNamespaces`, `RestrictSUIDSGID`, `SystemCallFilter=@system-service ~@privileged @resources`, and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`.
+- **`zenvoyd unlock-service`**, run by the operator as root on a TTY:
+  1. Reads the passphrase and checks it against the keystore, which catches typos before anything starts.
+  2. Creates `/run/zenvoy-unlock/`, refusing it unless the directory is 0700 and owned by the caller. It binds a 0600 socket there.
+  3. Runs `systemctl start --no-block <unit>`.
+  4. Accepts exactly one connection (90 s timeout), writes the passphrase and a newline from the zeroizing type without an intermediate copy, and removes the socket.
+- **Kill switch:** `systemctl kill --kill-whom=main --signal=SIGUSR1 zenvoyd`. Only root can send it; the agent cannot signal the daemon.
+
+## Alternatives rejected
+
+- **`Environment=` or `EnvironmentFile=`:** forbidden by invariant 1. The value is visible to anything that can read the unit or the process environment.
+- **`LoadCredentialEncrypted=` (TPM2 or host key):** an unattended unlock. Anyone who can restart the service, or the machine, gets a running wallet without a human. This could be a future opt-in for operators who accept it, recorded in a new ADR. It is not the default.
+- **`LoadCredential=` from a socket:** works, but it leaves the passphrase in a ramfs file for the life of the service. The stdin hand-off leaves it only in the process.
+- **`systemd-ask-password` or varlink with a polkit rule for `zenvoy`:** adds polkit configuration and lets the service user raise password prompts on the operator's console. The stdin hand-off needs neither.
+- **`ExecStart=+` (root) with a wrapper that asks and then drops privileges:** the `+` prefix disables the sandbox for the whole command line.
+- **`TTYPath=` / `StandardInput=tty`:** needs a human at a physical console. That is impractical on servers and containers.
+
+## Security and privacy trade-offs
+
+- The passphrase exists only in the operator's terminal, the `unlock-service` process (zeroized on drop), a kernel socket buffer for milliseconds, and the daemon. Root can intercept it, as root can anywhere (out of scope, ADR-0003).
+- Primary group `zenvoy-agents` means files the daemon creates carry that group. `UMask=0077` keeps them owner-only, and the live check confirms it for every entry in the data dir. The group grants exactly the socket.
+- `Restart=no` trades availability for "a human unlocks every start". A crash stops payments, which is fail-closed.
+- `MemoryDenyWriteExecute` and the syscall filter held for the full daemon start: account creation, sync, proving-key warm-up and the agent API.
+
+## Consequences
+
+- Evidence: `results/20261111T1903Z-systemd-unit-transcript.txt` (17 PASS, `systemd-analyze security` exposure 1.2 "OK"), plus the offline test `unlock_service_refuses_a_shared_socket_directory`.
+- The demo scripts (`demo/run-demo.sh`) still use `runuser` with a passphrase file, because they need unattended runs. They are demo-only, and that does not change.
+- Docker (#14) and macOS/Windows (#16) need their own unlock designs. This ADR covers Linux with systemd only.

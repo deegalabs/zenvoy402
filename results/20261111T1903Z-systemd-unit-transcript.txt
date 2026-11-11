@@ -1,0 +1,60 @@
+# systemd unit live check (ADR-0014, issue #15)
+
+Date: 2026-11-11 (UTC), systemd 259 on Ubuntu 26.04 (WSL2), i7-8750H
+Code: 96eee69 (debug build), unit deploy/systemd/zenvoyd.service installed as
+zenvoyd-systest.service with its binary path and data dir rewritten (sed) so the Phase 4
+demo install was left alone. Throwaway testnet wallet, created and deleted by the script.
+
+What this shows:
+- Without `zenvoyd unlock-service` the unit cannot run: the stdin socket does not exist
+  (exec status 208/STDIN).
+- A wrong passphrase is refused before anything starts.
+- With unlock-service the daemon starts as `zenvoy`, the one-shot unlock socket is gone
+  afterwards, and the passphrase is in neither the daemon's environment nor its argv.
+- Core dumps are off, NoNewPrivs is set, no effective capabilities, and every file the daemon
+  created is owner-only.
+- MemoryDenyWriteExecute and the syscall filter held through account creation, sync and
+  proving-key warm-up.
+- The agent user can call the API but cannot list the data dir, read the daemon's /proc
+  environ, or signal it.
+- Root's `systemctl kill -s SIGUSR1` engages the kill switch.
+- A SIGKILLed daemon stays down.
+- `systemd-analyze security` exposure: 1.2 "OK".
+
+What this does not show:
+- A paid payment under the unit (the throwaway wallet has no funds; the payment code path is
+  the same as in the Phase 4 transcript).
+- Behavior on other systemd versions or distributions.
+- Resistance to root (out of scope, ADR-0003).
+
+--- transcript ---
+== systemd-analyze verify
+== 1. plain systemctl start (no unlock) must fail
+PASS  refused to run: exit-code, exec status 208
+== 2. wrong passphrase is caught before starting anything
+PASS  wrong passphrase refused (Error: wrong passphrase or corrupted keystore); unit: inactive
+== 3. unlock-service starts the daemon
+passphrase handed to zenvoyd-systest.service; check `systemctl status zenvoyd-systest.service`
+PASS  agent socket up after 27 s (pid 560)
+PASS  unlock socket removed after hand-off
+== 4. process, environment, command line
+PASS  daemon runs as zenvoy
+PASS  passphrase not in environment
+PASS  passphrase not in command line
+PASS  core dumps disabled (LimitCORE=0)
+PASS  NoNewPrivs=1
+PASS  no effective capabilities
+       drwxr-x--- zenvoy zenvoy-agents /run/zenvoy
+       srw-rw---- zenvoy zenvoy-agents /run/zenvoy/zenvoyd.sock
+== 5. what the agent user can and cannot do
+PASS  agent can call status: {"id":1,"ok":true,"result":{"chain_tip":4609059,"paused":false,"spendable_notes":0,"synced
+PASS  agent cannot list the data dir
+PASS  agent cannot read the daemon's /proc environ
+PASS  agent cannot signal the daemon
+PASS  every file the daemon created in its data dir is owner-only (5 entries)
+== 6. kill switch via systemctl
+PASS  SIGUSR1 via systemctl engaged the kill switch
+== 7. systemd-analyze security
+→ Overall exposure level for zenvoyd-systest.service: 1.2 OK 🙂
+== 8. crash stays down (no restart without a human)
+PASS  stays down after a crash: failed
