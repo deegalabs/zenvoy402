@@ -194,7 +194,33 @@ pub async fn connect(server: &str) -> Result<Client, WalletError> {
 pub struct Wallet {
     db: Db,
     network: NetworkKind,
+    path: PathBuf,
 }
+
+/// A payment this wallet sent to someone else, as recorded in its own database (sent notes are
+/// also recovered from the chain via the OVK on rescan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingPayment {
+    /// Block time if mined, otherwise the local creation time (unix seconds).
+    pub ts: u64,
+    pub to: String,
+    pub zats: u64,
+}
+
+/// External outputs sent by any wallet account, excluding transactions that expired unmined
+/// (they never moved funds). Self-transfers (splits, change) have a receiving account and are
+/// excluded.
+const OUTGOING_SQL: &str = "
+    SELECT o.to_address,
+           o.value,
+           COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER))
+    FROM v_tx_outputs o
+    JOIN transactions t ON t.id_tx = o.transaction_id
+    LEFT JOIN blocks b ON b.height = t.mined_height
+    WHERE o.from_account_uuid IS NOT NULL
+      AND o.to_account_uuid IS NULL
+      AND NOT (t.mined_height IS NULL
+               AND t.expiry_height BETWEEN 1 AND (SELECT IFNULL(MAX(height), 0) FROM blocks))";
 
 impl Wallet {
     /// Opens (and migrates) the wallet database in `dir`.
@@ -207,7 +233,11 @@ impl Wallet {
         )
         .map_err(db_err)?;
         init_wallet_db(&mut db, None).map_err(|e| WalletError::Db(format!("{e:?}")))?;
-        Ok(Self { db, network })
+        Ok(Self {
+            db,
+            network,
+            path: db_path(dir),
+        })
     }
 
     pub fn has_account(&self) -> Result<bool, WalletError> {
@@ -273,6 +303,47 @@ impl Wallet {
         let elapsed = start.elapsed();
         debug!(ms = elapsed.as_millis() as u64, "sync complete");
         Ok(elapsed)
+    }
+
+    /// Payments sent to others at or after `since` (unix seconds). Rows without any timestamp
+    /// are reported with `ts = now_fallback` so they count (fail closed).
+    pub fn outgoing_since(
+        &self,
+        since: u64,
+        now_fallback: u64,
+    ) -> Result<Vec<OutgoingPayment>, WalletError> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_err)?;
+        let mut stmt = conn.prepare(OUTGOING_SQL).map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (to, value, ts) = row.map_err(db_err)?;
+            let ts = ts
+                .and_then(|t| u64::try_from(t).ok())
+                .unwrap_or(now_fallback);
+            if ts < since {
+                continue;
+            }
+            let zats = u64::try_from(value).map_err(|_| db_err("negative output value"))?;
+            out.push(OutgoingPayment {
+                ts,
+                to: to.unwrap_or_default(),
+                zats,
+            });
+        }
+        Ok(out)
     }
 
     pub fn status(&self, min_note_value: Zatoshis) -> Result<WalletStatus, WalletError> {
@@ -561,6 +632,13 @@ mod tests {
             w.build_payment(&seed, "not-an-address", 1_000, None, split),
             Err(WalletError::InvalidAddress)
         ));
+    }
+
+    #[test]
+    fn outgoing_query_matches_the_migrated_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(w.outgoing_since(0, 1).unwrap(), vec![]);
     }
 
     #[test]
