@@ -67,3 +67,12 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker compose -f deploy/docker/compose.yaml build zenvoyd
+      - name: Isolation smoke test
+        run: bash deploy/docker/smoke-test.sh

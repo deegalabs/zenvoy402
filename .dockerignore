@@ -1,0 +1,13 @@
+target/
+.git/
+.github/
+.claude/
+spikes/
+results/
+docs/
+sdk/
+**/node_modules/
+**/__pycache__/
+*.sqlite
+*.sqlite-*
+*.age
