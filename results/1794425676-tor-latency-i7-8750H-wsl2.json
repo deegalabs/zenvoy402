@@ -1,0 +1,142 @@
+{
+  "benchmark": "tor-latency",
+  "label": "i7-8750H-wsl2",
+  "date_utc": "2026-11-11T19:34:36Z",
+  "git": "63f5d9f",
+  "cpu": "Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz",
+  "threads": 12,
+  "os": "Linux-6.6.114.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+  "build": "release",
+  "lightwalletd": "https://testnet.zec.rocks:443",
+  "samples": 5,
+  "raw": {
+    "clearnet_run_once": [
+      {
+        "wall_ms": 4992,
+        "bootstrap_ms": null,
+        "sync_ms": 1215
+      },
+      {
+        "wall_ms": 4216,
+        "bootstrap_ms": null,
+        "sync_ms": 750
+      },
+      {
+        "wall_ms": 4990,
+        "bootstrap_ms": null,
+        "sync_ms": 1140
+      },
+      {
+        "wall_ms": 4419,
+        "bootstrap_ms": null,
+        "sync_ms": 760
+      },
+      {
+        "wall_ms": 5016,
+        "bootstrap_ms": null,
+        "sync_ms": 764
+      }
+    ],
+    "tor_cold_run_once": [
+      {
+        "wall_ms": 52226,
+        "bootstrap_ms": 7394,
+        "sync_ms": 25722
+      },
+      {
+        "wall_ms": 29521,
+        "bootstrap_ms": 15467,
+        "sync_ms": 6683
+      },
+      {
+        "wall_ms": 27835,
+        "bootstrap_ms": 18595,
+        "sync_ms": 3443
+      },
+      {
+        "wall_ms": 16671,
+        "bootstrap_ms": 6754,
+        "sync_ms": 2876
+      },
+      {
+        "wall_ms": 26731,
+        "bootstrap_ms": 7297,
+        "sync_ms": 9393
+      }
+    ],
+    "tor_warm_run_once": [
+      {
+        "wall_ms": 12836,
+        "bootstrap_ms": 287,
+        "sync_ms": 4477
+      },
+      {
+        "wall_ms": 11119,
+        "bootstrap_ms": 323,
+        "sync_ms": 2903
+      },
+      {
+        "wall_ms": 17264,
+        "bootstrap_ms": 287,
+        "sync_ms": 7428
+      },
+      {
+        "wall_ms": 12960,
+        "bootstrap_ms": 288,
+        "sync_ms": 4308
+      },
+      {
+        "wall_ms": 13350,
+        "bootstrap_ms": 285,
+        "sync_ms": 5613
+      }
+    ],
+    "clearnet_fetch_first_per_host_ms": [
+      94,
+      100,
+      149,
+      122,
+      123
+    ],
+    "clearnet_fetch_repeat_ms": [
+      29,
+      33,
+      28,
+      29,
+      30
+    ],
+    "tor_fetch_first_per_host_ms": [
+      3704,
+      3048,
+      3500,
+      2272,
+      2397
+    ],
+    "tor_fetch_repeat_ms": [
+      1464,
+      1542,
+      2571,
+      4783,
+      3699
+    ],
+    "fetch_urls": [
+      "https://www.example.com/",
+      "https://www.iana.org/",
+      "https://www.rfc-editor.org/",
+      "https://www.wikipedia.org/",
+      "https://www.debian.org/"
+    ]
+  },
+  "median_ms": {
+    "tor_bootstrap_cold": 7394,
+    "tor_bootstrap_warm": 287,
+    "sync_round_clearnet": 764,
+    "sync_round_tor": 5045,
+    "run_once_wall_clearnet": 4990,
+    "run_once_wall_tor_warm": 12960,
+    "fetch_first_clearnet": 122,
+    "fetch_first_tor": 3048,
+    "fetch_repeat_clearnet": 29,
+    "fetch_repeat_tor": 2571
+  }
+}

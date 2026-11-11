@@ -34,3 +34,17 @@ Method:
 | 2026-11-11 | i7-8750H-wsl2 (6c/12t) | 2,130 ms | 1,715 ms | [1794400688-prove-i7-8750H-wsl2.json](1794400688-prove-i7-8750H-wsl2.json) |
 
 Interpretation: the Phase 0 figure (prove+sign ≈ 4.0 s per payment, each payment a fresh process) ≈ key build (~2.1 s) + proof (~1.7 s) + signing/assembly. A long-running daemon with a pre-warmed key pays only the proof per payment.
+
+## Tor latency (`bench/tor_latency.py`, issue #19)
+
+```sh
+python3 bench/tor_latency.py --bin target/release/zenvoyd --label <machine-label> --samples 5
+```
+
+Throwaway unfunded wallet; `run --once` rounds (clearnet, Tor cold with the Arti state deleted, Tor warm) and `agent fetch` through a running daemon (first request per host, then repeats). Process start is included in fetch times.
+
+| Date (UTC) | Label | Tor bootstrap cold / warm | Sync round clearnet / Tor | HTTPS fetch first clearnet / Tor | Repeat clearnet / Tor | File |
+|---|---|---|---|---|---|---|
+| 2026-11-11 | i7-8750H-wsl2 | 7,394 / 287 ms | 764 / 5,045 ms | 122 / 3,048 ms | 29 / 2,571 ms | [1794425676-tor-latency-i7-8750H-wsl2.json](1794425676-tor-latency-i7-8750H-wsl2.json) |
+
+What it does not show: a paid x402 payment over Tor (that needs a public merchant); other networks or relays (Tor latency varies a lot run to run: cold bootstrap ranged 6.8–18.6 s); mainnet.
