@@ -16,6 +16,7 @@ zcash_protocol.workspace = true
 zcash_primitives.workspace = true
 zcash_proofs.workspace = true
 zcash_address.workspace = true
+orchard.workspace = true
 zip321.workspace = true
 tonic.workspace = true
 async-trait.workspace = true

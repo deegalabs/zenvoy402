@@ -4518,6 +4518,7 @@ name = "zenvoy-wallet"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "orchard",
  "rand 0.10.3",
  "rusqlite",
  "secrecy 0.8.0",

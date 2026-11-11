@@ -193,10 +193,18 @@ async fn run(cli: Cli) -> Result<()> {
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let split = NoteSplit::new(target_notes, min_note_zats)?;
+            // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
+            let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
             let mut client = connect(&server).await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, interval, target_notes, min_note_zats, "daemon started");
+            match warm.await {
+                Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
+                Err(e) => {
+                    warn!(error = %e, "proving key warm-up task failed; first payment will build it")
+                }
+            }
 
             loop {
                 if let Err(e) = round(&mut wallet, &mut guard, &server, &seed, split).await {

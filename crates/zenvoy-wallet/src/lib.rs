@@ -436,6 +436,17 @@ impl Wallet {
     }
 }
 
+/// Builds the post-NU6.3 (Ironwood) proving key into zcash_primitives' process-wide cache.
+/// Costs ~2 s once (results/README.md); afterwards every payment pays only the proof.
+/// Blocking: call from `spawn_blocking`. Returns how long it took.
+pub fn warm_proving_key() -> Duration {
+    let start = Instant::now();
+    let _ = zcash_primitives::transaction::builder::cached_orchard_proving_key(
+        orchard::circuit::OrchardCircuitVersion::PostNu6_3,
+    );
+    start.elapsed()
+}
+
 /// Broadcasts a built transaction.
 pub async fn broadcast(client: &mut Client, tx: &BuiltTx) -> Result<Duration, WalletError> {
     let start = Instant::now();
