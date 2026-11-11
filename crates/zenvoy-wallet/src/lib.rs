@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(coarse_birthday(50), 1);
         for tip in [10_100u32, 123_456, 4_609_058, u32::MAX] {
             let b = coarse_birthday(tip);
-            assert!(b <= tip.saturating_sub(100) && b % BIRTHDAY_BUCKET_BLOCKS == 0);
+            assert!(b <= tip.saturating_sub(100) && b.is_multiple_of(BIRTHDAY_BUCKET_BLOCKS));
         }
     }
 

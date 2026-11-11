@@ -1,0 +1,35 @@
+# Paid x402 under the hardened systemd unit (ADR-0014)
+
+Date: 2026-11-11 ~19:40 UTC, systemd 259, Ubuntu 26.04 (WSL2), i7-8750H, release build of aa03051+
+(birthday bucket working tree; daemon code identical to 63f5d9f for this path)
+Unit: deploy/systemd/zenvoyd.service, installed as zenvoyd-paidtest.service. The binary path and data
+dir were rewritten, and `--target-notes 1 --extra-root-ca /etc/zenvoy/demo-ca.pem` was appended for
+the local demo merchant.
+Wallet: dedicated funded test wallet (faucet txid 736966dc...970b), unlocked via `zenvoyd unlock-service`.
+Agent: OS user `agent` calling the 0660 socket.
+
+What this shows: a payment proved, signed and broadcast by zenvoyd inside the sandbox
+(MemoryDenyWriteExecute, syscall filter, no capabilities), verified by the merchant. The guard
+still refuses a 10x price.
+What this does not show: Tor (the demo merchant is local with a private CA); latency
+distribution (n=1).
+
+The funded-wallet status at the top is the stale offline view taken before the daemon synced.
+
+--- transcript ---
+== funded wallet status (operator, before copying)
+chain tip:        4609113
+fully scanned:    4609113
+ironwood:         0 spendable / 0 total zats
+ironwood notes > 1000000 zats: 0
+orchard total:    0
+sapling total:    0
+passphrase handed to zenvoyd-paidtest.service; check `systemctl status zenvoyd-paidtest.service`
+PASS  daemon up under zenvoyd-paidtest
+== agent pays for https://api.zenvoy-demo.test/premium/report
+PASS  paid and received the resource in 9.558 s; txid 7fc85684c139c5a4ece149767d4b2f047ce39922fc73fb6ef162e10940f57038
+== guard still holds under the unit
+PASS  10x price refused (price_not_allowed)
+"level":"INFO","fields":{"message":"payment broadcast","txid":"7fc85684c139c5a4ece149767d4b2f047ce39922fc73fb6ef162e10940f57038","prove_sign_ms":1821,"broadcast_ms":426},"target":"zenvoyd::service"}
+"level":"INFO","fields":{"message":"payment broadcast","txid":"7fc85684c139c5a4ece149767d4b2f047ce39922fc73fb6ef162e10940f57038","zats":50000,"host":"api.zenvoy-demo.test"},"target":"zenvoyd::flow"}
+"level":"WARN","fields":{"message":"guard denied payment","detail":"denied: 500000 zats exceeds the per-call cap of 100000","host":"api.zenvoy-demo.test"},"target":"zenvoyd::flow"}

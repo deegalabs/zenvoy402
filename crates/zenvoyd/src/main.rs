@@ -359,6 +359,7 @@ async fn run(cli: Cli) -> Result<()> {
             let pause_guard = guard_for_signal;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
+                _ = sigterm() => info!("SIGTERM received; shutting down"),
                 r = server_task => warn!(result = ?r, "agent API stopped"),
                 _ = pause_on_sigusr1(pause_guard) => {}
             }
@@ -614,6 +615,23 @@ fn network_name(n: NetworkKind) -> &'static str {
 /// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
 /// stopping the process. Only the daemon's OS user or root can send it — not the agent.
 /// Never returns on Unix; resolves immediately-pending forever on other platforms.
+/// Resolves on SIGTERM (systemctl stop, docker stop) so shutdown runs the same cleanup as
+/// Ctrl-C. Never resolves where SIGTERM does not exist.
+async fn sigterm() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+                return;
+            }
+            Err(e) => warn!(error = %e, "cannot install SIGTERM handler"),
+        }
+    }
+    std::future::pending::<()>().await
+}
+
 async fn pause_on_sigusr1(guard: Arc<Mutex<Guard>>) {
     #[cfg(unix)]
     {
