@@ -12,7 +12,7 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-004 | Passphrases are never read from environment variables or CLI arguments. | A1 | `zenvoyd::passphrase_is_not_read_from_environment` |
 | I-005 | The mnemonic and passphrase never appear in process output or in any file other than the keystore. | A1, A9 | `zenvoyd::init_never_reveals_mnemonic`, `backup_refuses_non_terminal_stdout` |
 | I-006 | Secret-bearing types redact `Debug`. | A9 | `debug_output_is_redacted`, `key_debug_is_redacted`, `built_tx_debug_does_not_dump_raw_bytes` |
-| I-007 | Spending keys are derived per build and never stored in the wallet DB. | A1 | Verified in Phase 0 (API takes `SpendingKeys` at spend time) — **UNTESTED** as an automated test |
+| I-007 | Spending keys are derived per build and never stored in the wallet DB. | A1 | `zenvoy-wallet::spending_keys_and_seed_never_reach_the_wallet_db` (account created offline, every `wallet.sqlite*` file scanned for seed and Orchard/Sapling spending-key bytes; payment building is not exercised offline because it needs spendable notes) |
 
 ## Guard and policy
 
@@ -56,8 +56,8 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-054 | The agent cannot inject payment headers. | A11 | `flow::agent_cannot_inject_payment_headers` |
 | I-055 | A failed wallet payment releases its reservation. | A4 | `flow::wallet_failure_releases_reservation` |
 | I-056 | Agent-facing errors are coarse codes; caps, amounts and hosts are not disclosed. | A9 | `zenvoy-guard::agent_facing_codes_leak_no_amounts_or_hosts`, `flow::inflated_price_is_refused_before_paying` |
-| I-057 | The agent API listens only on a 0600 Unix socket (or local-only named pipe), never TCP; requests are capped at 1 MiB. | A2, A9 | `ipc::bounded_line_reader_rejects_oversized_requests`; socket mode verified live (`srw-------`) — **UNTESTED** as an automated test |
-| I-058 | Only https URLs are fetched; redirects are not followed. | A5 | `flow::plain_http_and_unsupported_challenges_are_refused`; redirect policy by construction (`reqwest` `Policy::none`) — **UNTESTED** against a live redirect |
+| I-057 | The agent API listens only on a 0600 Unix socket (or local-only named pipe), never TCP; requests are capped at 1 MiB. | A2, A9 | `ipc::bounded_line_reader_rejects_oversized_requests`, `ipc::socket_permissions_are_enforced` (0600/0660 applied, world bits refused, live socket not replaced) |
+| I-058 | Only https URLs are fetched over trusted TLS; redirects are returned, not followed; bodies are capped at 10 MiB. | A5 | `flow::plain_http_and_unsupported_challenges_are_refused`, `http::redirects_are_returned_not_followed`, `http::plain_http_is_refused_by_the_client`, `http::untrusted_certificates_are_refused_without_the_extra_ca`, `http::oversized_bodies_are_refused` |
 
 ## Isolated deployment (ADR-0012)
 
@@ -71,4 +71,5 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | ID | Invariant | Attack | Tests |
 |---|---|---|---|
 | I-040 | Network must be named explicitly; mainnet is never a default. | — | `network_parsing_requires_explicit_name` |
-| I-041 | No silent fallback to a mock wallet or transparent address. | A8 | By construction (no such code path) — **UNTESTED** |
+| I-041 | No silent fallback to a mock wallet or transparent address: payments go only to Unified Addresses with an Orchard receiver (landing in Ironwood); transparent and Sapling-only recipients are refused before any key derivation. | A8 | `zenvoy-wallet::transparent_and_sapling_only_recipients_are_refused`; no mock wallet exists in non-test code |
+| I-042 | Mainnet requires an explicit `--allow-mainnet` acknowledgement in addition to `--network mainnet`; without it nothing is created or unlocked. | — | `zenvoyd::mainnet_requires_explicit_opt_in` |
