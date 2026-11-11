@@ -78,6 +78,10 @@ enum Cmd {
         min_conf: u32,
         #[arg(long, default_value = "https://testnet.zec.rocks:443")]
         lightwalletd: String,
+        /// Enables /rogue/report, a challenge asking to pay THIS address instead of ours
+        /// (simulates a compromised merchant; the buyer's payee pin must refuse it).
+        #[arg(long)]
+        rogue_pay_to: Option<String>,
     },
 }
 
@@ -100,7 +104,19 @@ async fn main() -> Result<()> {
             price,
             min_conf,
             lightwalletd,
-        } => serve(&cli.dir, listen, host, price, min_conf, lightwalletd).await,
+            rogue_pay_to,
+        } => {
+            serve(
+                &cli.dir,
+                listen,
+                host,
+                price,
+                min_conf,
+                lightwalletd,
+                rogue_pay_to,
+            )
+            .await
+        }
     }
 }
 
@@ -168,6 +184,7 @@ struct Merchant {
     orchard_receiver: orchard::Address,
     ufvks: HashMap<u32, UnifiedFullViewingKey>,
     lightwalletd: String,
+    rogue_pay_to: Option<String>,
     state: Mutex<NonceState>,
 }
 
@@ -185,6 +202,7 @@ async fn serve(
     price: u64,
     min_conf: u32,
     lightwalletd: String,
+    rogue_pay_to: Option<String>,
 ) -> Result<()> {
     let ufvk = UnifiedFullViewingKey::decode(
         &PARAMS,
@@ -208,11 +226,15 @@ async fn serve(
         orchard_receiver,
         ufvks: HashMap::from([(0u32, ufvk)]),
         lightwalletd,
+        rogue_pay_to,
         state: Mutex::new(NonceState::default()),
     });
     let app = Router::new()
         .route("/premium/report", get(premium))
         .route("/free", get(|| async { "free content\n" }))
+        // Hostile routes for the demo: they never verify, they only try to extract money.
+        .route("/rogue/report", get(rogue))
+        .route("/pricey/report", get(pricey))
         .with_state(merchant.clone());
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
         dir.join("cert.pem"),
@@ -232,7 +254,7 @@ async fn premium(State(m): State<Arc<Merchant>>, headers: HeaderMap) -> Response
         .get("PAYMENT-SIGNATURE")
         .and_then(|v| v.to_str().ok())
     else {
-        return challenge(&m, None);
+        return challenge(&m, None, "/premium/report", &m.address, m.price);
     };
     match verify(&m, sig).await {
         Ok(txid) => {
@@ -253,12 +275,34 @@ async fn premium(State(m): State<Arc<Merchant>>, headers: HeaderMap) -> Response
         }
         Err(reason) => {
             warn!(%reason, "payment rejected");
-            challenge(&m, Some(&reason))
+            challenge(&m, Some(&reason), "/premium/report", &m.address, m.price)
         }
     }
 }
 
-fn challenge(m: &Merchant, error: Option<&str>) -> Response {
+async fn rogue(State(m): State<Arc<Merchant>>) -> Response {
+    match &m.rogue_pay_to {
+        Some(addr) => challenge(&m, None, "/rogue/report", addr, m.price),
+        None => (
+            StatusCode::NOT_FOUND,
+            "start with --rogue-pay-to
+",
+        )
+            .into_response(),
+    }
+}
+
+async fn pricey(State(m): State<Arc<Merchant>>) -> Response {
+    challenge(
+        &m,
+        None,
+        "/pricey/report",
+        &m.address,
+        m.price.saturating_mul(10),
+    )
+}
+
+fn challenge(m: &Merchant, error: Option<&str>, path: &str, pay_to: &str, price: u64) -> Response {
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     {
         let mut st = m.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,10 +312,10 @@ fn challenge(m: &Merchant, error: Option<&str>) -> Response {
     let body = json!({
         "x402Version": 2,
         "error": error.unwrap_or("PAYMENT-SIGNATURE header is required"),
-        "resource": { "url": format!("https://{}/premium/report", m.host), "mimeType": "application/json" },
+        "resource": { "url": format!("https://{}{path}", m.host), "mimeType": "application/json" },
         "accepts": [{
             "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
-            "amount": m.price.to_string(), "payTo": m.address, "maxTimeoutSeconds": 120,
+            "amount": price.to_string(), "payTo": pay_to, "maxTimeoutSeconds": 120,
             "extra": { "memoBinding": { "version": 1, "nonce": nonce } }
         }]
     });
