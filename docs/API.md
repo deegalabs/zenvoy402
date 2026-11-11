@@ -27,6 +27,8 @@ echo '{"id":1,"method":"status"}' | socat - UNIX-CONNECT:$HOME/.zenvoy/testnet/z
 
 Reference client: `zenvoyd agent status | check | fetch` (prints the response JSON; adds `body_text` for UTF-8 bodies).
 
+Ready-made clients (no dependencies, no secrets): [Python](../sdk/python/), [TypeScript/Node](../sdk/typescript/), and an [MCP adapter](../sdk/mcp/) exposing `pay_and_fetch`, `check_payment` and `zenvoy_status` to MCP clients.
+
 ## Methods
 
 ### `pay_and_fetch`
