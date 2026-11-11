@@ -82,5 +82,6 @@ Progress (2026-11-11):
   - `--allow-mainnet` opt-in plus [MAINNET-READINESS.md](MAINNET-READINESS.md);
   - ledger-truncation cross-check against wallet-observed spends (#8);
   - Tor via Arti with `--tor` (ADR-0013, live transcript in results/);
-  - hardened systemd unit with a one-shot human unlock (#15, ADR-0014, live transcript in results/).
+  - hardened systemd unit with a one-shot human unlock (#15, ADR-0014, live transcript in results/);
+  - coarse wallet birthday (#7, ADR-0015).
 - **Next:** Tor default-on decision after a latency benchmark (#19), Docker packaging (#14), installers, external audit. Forum thread and ZCG application wait for the maintainer.

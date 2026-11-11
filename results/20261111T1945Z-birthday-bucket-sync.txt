@@ -1,0 +1,20 @@
+# First-sync cost of a bucketed wallet birthday (ADR-0015, issue #7)
+
+Date: 2026-11-11 ~19:45 UTC
+Hardware: i7-8750H (6c/12t), WSL2 Ubuntu 26.04; residential connection (Brazil)
+Build: release, working tree on top of aa03051 with coarse_birthday (committed right after)
+lightwalletd: https://testnet.zec.rocks:443
+Method: fresh throwaway wallet per mode: init, then `zenvoyd [--tor] run --once` (account creation
+at the bucketed birthday + one full sync). One run per mode.
+
+What this shows: the one-time cost of scanning ~9,100 extra testnet blocks.
+What this does not show: mainnet (heavier Ironwood blocks), variance (n=1), other hardware.
+
+--- output ---
+zenvoy_wallet: wallet account created birthday=4600000 tip=4609086
+zenvoyd::service: synced tip=4609086 scanned=4609086 ironwood_spendable=0 ironwood_total=0 notes_above_min=0 sync_ms=25334
+clearnet: total wall time 33.12 s
+zenvoyd: Tor bootstrapped ms=12320
+zenvoy_wallet: wallet account created birthday=4600000 tip=4609088
+zenvoyd::service: synced tip=4609088 scanned=4609088 ironwood_spendable=0 ironwood_total=0 notes_above_min=0 sync_ms=61960
+tor: total wall time 84.51 s

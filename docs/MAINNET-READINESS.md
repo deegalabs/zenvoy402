@@ -11,7 +11,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Area | Blocker | Tracking |
 |---|---|---|
 | Audit | No external security review of the guard, wallet integration, or isolation model. | Roadmap Phase 5 |
-| Privacy | Tor is available with `--tor` (ADR-0013) but is not the default. Decide default-on after a latency benchmark on reference hardware. The wallet birthday is still revealed to lightwalletd. | ADR-0013, #7 |
+| Privacy | Tor is available with `--tor` (ADR-0013) but is not the default. Decide default-on after a latency benchmark on reference hardware. The wallet birthday is bucketed to ~2.9-day windows (ADR-0015); the scan cost on mainnet is unmeasured. | ADR-0013, ADR-0015, #19 |
 | Deployment | Linux has a hardened systemd unit with a human unlock (ADR-0014). There are no macOS/Windows isolation equivalents and no container packaging yet. | #14, #16 |
 | Supply chain | Three advisory exceptions are open. Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
