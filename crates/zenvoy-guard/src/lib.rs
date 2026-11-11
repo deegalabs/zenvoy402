@@ -40,6 +40,7 @@ pub enum Denial {
     ExceedsDomainBudget { host: String },
     ExceedsDailyBudget,
     InternalLimit,
+    Paused,
     UnknownReservation(u64),
     Ledger(String),
 }
@@ -71,6 +72,10 @@ impl fmt::Display for Denial {
             }
             Denial::ExceedsDailyBudget => write!(f, "denied: global 24h budget exhausted"),
             Denial::InternalLimit => write!(f, "denied: internal operation limit reached"),
+            Denial::Paused => write!(
+                f,
+                "denied: payments are paused by the operator (kill switch)"
+            ),
             Denial::UnknownReservation(id) => {
                 write!(f, "denied: unknown or already settled reservation {id}")
             }
@@ -109,9 +114,67 @@ impl Guard {
         &self.policy
     }
 
+    /// True while the operator kill switch is engaged (last pause/resume event is a pause).
+    pub fn is_paused(&self) -> bool {
+        self.ledger
+            .events()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Pause { .. } => Some(true),
+                Event::Resume { .. } => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Engages the kill switch. Idempotent: pausing while paused records nothing new.
+    pub fn pause(&mut self, reason: &str, now: u64) -> Result<(), Denial> {
+        if self.is_paused() {
+            return Ok(());
+        }
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::Pause {
+            ts,
+            reason: reason.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Releases the kill switch. Idempotent.
+    pub fn resume(&mut self, now: u64) -> Result<(), Denial> {
+        if !self.is_paused() {
+            return Ok(());
+        }
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::Resume { ts })?;
+        Ok(())
+    }
+
+    /// Records the hash of the loaded policy if it differs from the last recorded one, so
+    /// every policy change made between runs is visible in the ledger. Returns true if recorded.
+    pub fn record_policy(&mut self, sha256: &str, now: u64) -> Result<bool, Denial> {
+        let last = self.ledger.events().iter().rev().find_map(|e| match e {
+            Event::PolicyLoaded { sha256, .. } => Some(sha256.as_str()),
+            _ => None,
+        });
+        if last == Some(sha256) {
+            return Ok(false);
+        }
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::PolicyLoaded {
+            ts,
+            sha256: sha256.to_string(),
+        })?;
+        Ok(true)
+    }
+
     /// Evaluates an intent at wall-clock time `now` (unix seconds). On approval, appends a
     /// `Reserve` entry before returning, so the amount counts even if the process crashes.
     pub fn evaluate(&mut self, intent: &SpendIntent<'_>, now: u64) -> Result<Reservation, Denial> {
+        if self.is_paused() {
+            return Err(Denial::Paused);
+        }
         if !intent.https {
             return Err(Denial::HttpsRequired);
         }
@@ -207,6 +270,9 @@ impl Guard {
     /// Authorizes an internal self-transfer (note split). Moves no value out except the fee,
     /// but is still recorded and bounded per 24h to cap fee drain.
     pub fn authorize_internal(&mut self, purpose: &str, now: u64) -> Result<(), Denial> {
+        if self.is_paused() {
+            return Err(Denial::Paused);
+        }
         let now = now.max(self.ledger.last_ts());
         let since = now.saturating_sub(DAY_SECS);
         let count = self
@@ -584,6 +650,62 @@ max_price_zats = 100000
         assert!(
             approved <= 150_000,
             "domain budget must cap total spend; got {approved}"
+        );
+    }
+
+    #[test]
+    fn kill_switch_blocks_payments_and_internal_ops() {
+        let (_d, mut g) = guard();
+        g.pause("incident", T0).unwrap();
+        assert!(g.is_paused());
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 1),
+            Err(Denial::Paused)
+        );
+        assert_eq!(g.authorize_internal("split", T0 + 1), Err(Denial::Paused));
+        g.resume(T0 + 2).unwrap();
+        assert!(!g.is_paused());
+        assert!(g
+            .evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 3)
+            .is_ok());
+    }
+
+    #[test]
+    fn kill_switch_survives_restart_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_FILE);
+        let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
+        {
+            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap());
+            g.pause("incident", T0).unwrap();
+            g.pause("again", T0 + 1).unwrap();
+        }
+        let ledger = Ledger::open(&path, key()).unwrap();
+        let pauses = ledger
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Pause { .. }))
+            .count();
+        assert_eq!(pauses, 1, "pausing twice must record one event");
+        let mut g = Guard::new(policy(), ledger);
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 5),
+            Err(Denial::Paused)
+        );
+    }
+
+    #[test]
+    fn policy_changes_are_recorded_once_per_change() {
+        let (_d, mut g) = guard();
+        assert!(g.record_policy("aaaa", T0).unwrap());
+        assert!(
+            !g.record_policy("aaaa", T0 + 1).unwrap(),
+            "same hash: no new entry"
+        );
+        assert!(g.record_policy("bbbb", T0 + 2).unwrap());
+        assert!(
+            g.record_policy("aaaa", T0 + 3).unwrap(),
+            "reverting is also a change"
         );
     }
 }

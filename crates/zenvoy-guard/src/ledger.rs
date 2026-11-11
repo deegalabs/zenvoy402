@@ -95,6 +95,20 @@ pub enum Event {
         ts: u64,
         purpose: String,
     },
+    /// Operator kill switch engaged: every payment and internal operation is denied.
+    Pause {
+        ts: u64,
+        reason: String,
+    },
+    /// Operator released the kill switch.
+    Resume {
+        ts: u64,
+    },
+    /// The daemon loaded a policy file with this SHA-256 (recorded when it changes).
+    PolicyLoaded {
+        ts: u64,
+        sha256: String,
+    },
 }
 
 impl Event {
@@ -104,7 +118,10 @@ impl Event {
             Event::Reserve { ts, .. }
             | Event::Commit { ts, .. }
             | Event::Release { ts, .. }
-            | Event::Internal { ts, .. } => *ts,
+            | Event::Internal { ts, .. }
+            | Event::Pause { ts, .. }
+            | Event::Resume { ts }
+            | Event::PolicyLoaded { ts, .. } => *ts,
         }
     }
 }
