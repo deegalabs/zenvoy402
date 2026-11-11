@@ -1,0 +1,51 @@
+# Invariants
+
+Numbered properties that must always hold. Each cites the tests that prove it and the threat-model attack (A-xx) it defends against. An invariant without a test is a design goal, not a claim — mark it **UNTESTED**.
+
+## Secrets
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-001 | The mnemonic is only written to disk encrypted (age/scrypt); the keystore file never contains mnemonic words. | A1 | `zenvoy-keystore::ciphertext_does_not_contain_mnemonic_words` |
+| I-002 | The keystore is created exclusively and never overwritten. | A1 | `refuses_to_overwrite_existing_keystore` |
+| I-003 | Keystore file is 0600 and the data dir 0700 (Unix). | A1 | `keystore_file_is_owner_only`, `zenvoyd::data_dir_and_keystore_are_owner_only` |
+| I-004 | Passphrases are never read from environment variables or CLI arguments. | A1 | `zenvoyd::passphrase_is_not_read_from_environment` |
+| I-005 | The mnemonic and passphrase never appear in process output or in any file other than the keystore. | A1, A9 | `zenvoyd::init_never_reveals_mnemonic`, `backup_refuses_non_terminal_stdout` |
+| I-006 | Secret-bearing types redact `Debug`. | A9 | `debug_output_is_redacted`, `key_debug_is_redacted`, `built_tx_debug_does_not_dump_raw_bytes` |
+| I-007 | Spending keys are derived per build and never stored in the wallet DB. | A1 | Verified in Phase 0 (API takes `SpendingKeys` at spend time) — **UNTESTED** as an automated test |
+
+## Guard and policy
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-010 | No payment is approved for a domain absent from the allowlist; the default policy allowlists nothing. | A5 | `denies_unlisted_domain_and_homographs`, `default_policy_is_valid_and_denies_everything`, `zenvoyd::default_policy_denies_everything` |
+| I-011 | A domain can only be paid at its pinned `pay_to`. | A5 | `denies_payee_swap`, `zenvoyd::payee_swap_is_denied` |
+| I-012 | Only https URLs without userinfo, with ASCII hosts, are payable. | A5 | `denies_plain_http`, `host_normalization`, `zenvoyd::over_price_and_plain_http_and_userinfo_are_denied` |
+| I-013 | No single payment exceeds `max_per_call_zats` or the domain's `max_price_zats`. | A4, A5 | `denies_zero_and_oversized_amounts` |
+| I-014 | Approved amounts within any rolling 24 h never exceed the global or per-domain budget. | A4 | `enforces_global_budget_across_domains_and_rolls_over`, `enforces_domain_budget`, `payment_loop_is_cut_off` |
+| I-015 | No more than `max_payments_per_minute` approvals in any rolling 60 s. | A4 | `enforces_rate_limit_then_recovers` |
+| I-016 | Approval is recorded (reservation) before any transaction is built or network accessed; unsettled reservations count. | A4 | `released_reservations_stop_counting_but_pending_ones_count`, `zenvoyd::approved_payment_without_network_is_released` |
+| I-017 | A reservation is settled at most once. | A3 | `reservations_cannot_be_settled_twice` |
+| I-018 | Moving the clock backwards cannot reopen a budget. | A4 | `clock_rollback_does_not_reopen_budget` |
+| I-019 | Budgets survive restarts. | A3, A4 | `budget_survives_restart` |
+| I-020 | Internal operations (note splits) need a guard decision and are capped per 24 h. | A4 | `internal_operations_are_bounded` |
+| I-021 | While the kill switch is engaged, every payment and internal operation is denied; the state survives restarts. | A4 | `kill_switch_blocks_payments_and_internal_ops`, `kill_switch_survives_restart_and_is_idempotent`, `zenvoyd::kill_switch_denies_until_resumed` |
+| I-022 | The policy file is rejected if group/world-writable, has unknown fields, inconsistent caps, or a network mismatch. | A2 | `refuses_group_writable_policy_file`, `rejects_unknown_fields`, `rejects_inconsistent_caps`, `rejects_network_mismatch`, `zenvoyd::group_writable_policy_fails_closed` |
+| I-023 | Every policy change between runs is recorded in the ledger. | A2 | `policy_changes_are_recorded_once_per_change`, `zenvoyd::policy_edits_between_runs_are_recorded` |
+
+## Ledger
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-030 | A missing ledger means no payment. | A3 | `missing_ledger_fails_closed`, `zenvoyd::deleted_ledger_fails_closed` |
+| I-031 | Edited, reordered, inserted or appended-garbage entries are detected; the daemon refuses to pay. | A3 | `edited_amount_is_detected`, `deleted_middle_line_is_detected`, `appended_garbage_is_detected`, `zenvoyd::tampered_ledger_fails_closed` |
+| I-032 | A ledger created under another seed is rejected. | A3 | `forged_ledger_without_seed_is_rejected`, `zenvoyd::forged_ledger_from_another_seed_fails_closed` |
+| I-033 | Only the operator (passphrase + explicit flag) can start a new ledger. | A3 | `zenvoyd::ledger_reset_requires_explicit_flag` |
+| I-034 | Tail truncation cannot under-count spends. | A3 | **UNTESTED — known gap, issue #8** |
+
+## Wallet
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-040 | Network must be named explicitly; mainnet is never a default. | — | `network_parsing_requires_explicit_name` |
+| I-041 | No silent fallback to a mock wallet or transparent address. | A8 | By construction (no such code path) — **UNTESTED** |

@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-10
 
+**Amendment 2026-11-11 (Phase 2.5):** added an operator **kill switch** (`pause` / `resume` ledger events; while paused every payment and internal operation is denied; survives restarts; `zenvoyd pause|resume` require the passphrase) and **policy-change audit** (`policy_loaded` entries carry the policy file's SHA-256 whenever it changes). Adopted from stellar-402-spendguard's `emergency_pause`. Invariants I-021 and I-023.
+
 ## Context
 
 Competitors enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
