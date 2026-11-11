@@ -10,15 +10,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-10):** Phases 0–2 done (see [docs/roadmap.md](docs/roadmap.md)). Next: Phase 3 (x402 v2 client + local agent API). GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-11):** Phases 0–2.5 done (see [docs/roadmap.md](docs/roadmap.md)). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. Next: Phase 3 (x402 v2 client + local agent API). GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
-Measured baseline to design against (i7-8750H): prove+sign ≈ 4.0 s per payment, broadcast → mined ≈ 36 s, full-tx memo decryption 73 ms, constant 9,166-byte v6 transactions.
+Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
 ## Non-negotiable project rules
 
 - **English only** for everything that enters the repo: code, comments, docs, ADRs, file/folder names, commit messages, PR titles/bodies, issues. (Conversation with the maintainer may be in Portuguese.)
 - **No AI attribution**: never add `Co-Authored-By: Claude …` or "Generated with Claude Code" to commits or PRs. Enforced in [.claude/settings.json](.claude/settings.json); do not override it.
-- Commit or push only when asked. Commit author: Dayane Bismark.
+- **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: Dayane Bismark. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Working mindset
 
@@ -87,6 +87,8 @@ zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --z
 zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
 zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside
+zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
+zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json
 ```
 
 Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
@@ -135,3 +137,8 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/threat-model.md](docs/threat-model.md) — actors, assets, attacks, mitigation status
 - [docs/adr/](docs/adr/) — architecture decision records
 - [docs/research/](docs/research/) — dated, sourced research notes
+- [docs/INVARIANTS.md](docs/INVARIANTS.md) — numbered invariants (I-xxx) ↔ tests ↔ attacks; add a row whenever you add a guarantee
+- [docs/PROOF.md](docs/PROOF.md) — testnet txids behind every on-chain claim
+- [docs/GLOSSARY.md](docs/GLOSSARY.md) — shared DeegaLabs terms (operator, agent, merchant, allowlist, kill switch)
+- [results/](results/) — raw benchmark JSON + method and "what this does not show"
+- Sibling DeegaLabs projects reviewed 2026-11-11: konclave (same Zcash crate pins), stellar-402-spendguard (policy model), cronos-shield (seller side; patterns only)

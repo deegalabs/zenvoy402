@@ -34,6 +34,12 @@ Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, 
 
 Exit: guard test suite green, including deletion/corruption/replay cases.
 
+## Phase 2.5 — Alignment with sibling projects — ✅ DONE 2026-11-11
+
+After reviewing konclave, stellar-402-spendguard and cronos-shield: operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
+
+Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md/INTEGRATION.md with copy-paste examples.
+
 ## Phase 3 — x402 client and local API
 
 - x402 v2 client compatible with CipherPay `exact` / `zcash:testnet`.
