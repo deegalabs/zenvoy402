@@ -1,0 +1,13 @@
+{
+  "name": "zenvoy402",
+  "version": "0.1.0",
+  "description": "Thin client for the zenvoyd agent API (shielded x402 payments on Zcash). Holds no secrets.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "test": "node --test test/client.test.ts"
+  },
+  "dependencies": {}
+}

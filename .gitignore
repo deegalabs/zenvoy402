@@ -26,3 +26,8 @@ data/
 Thumbs.db
 .idea/
 .vscode/
+
+# SDK build/test artifacts
+__pycache__/
+*.pyc
+node_modules/
