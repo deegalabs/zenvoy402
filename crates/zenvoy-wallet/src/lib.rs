@@ -304,6 +304,7 @@ const OUTGOING_SQL: &str = "
 impl Wallet {
     /// Opens (and migrates) the wallet database in `dir`.
     pub fn open(dir: &Path, network: NetworkKind) -> Result<Self, WalletError> {
+        restrict_db_file(&db_path(dir))?;
         let mut db = WalletDb::for_path(
             db_path(dir),
             network.params(),
@@ -638,6 +639,27 @@ pub async fn latest_height(client: &mut Client) -> Result<u32, WalletError> {
     u32::try_from(h).map_err(|_| WalletError::Sync("block height out of range".into()))
 }
 
+/// Creates the wallet DB owner-only (0600) before SQLite opens it, and tightens an existing
+/// one, instead of relying on the process umask (a container has no UMask=). SQLite gives its
+/// -wal/-shm files the main file's permissions.
+fn restrict_db_file(path: &Path) -> Result<(), WalletError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(db_err)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(db_err)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn db_path(dir: &Path) -> PathBuf {
     dir.join(WALLET_DB_FILE)
 }
@@ -726,6 +748,32 @@ mod tests {
         for tip in [10_100u32, 123_456, 4_609_058, u32::MAX] {
             let b = coarse_birthday(tip);
             assert!(b <= tip.saturating_sub(100) && b.is_multiple_of(BIRTHDAY_BUCKET_BLOCKS));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wallet_db_is_owner_only_regardless_of_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WALLET_DB_FILE);
+        // An existing DB created world-readable (pre-fix behaviour) is tightened on open.
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(Wallet::open(dir.path(), NetworkKind::Testnet).unwrap());
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        // A fresh DB is created owner-only.
+        let fresh = tempfile::tempdir().unwrap();
+        drop(Wallet::open(fresh.path(), NetworkKind::Testnet).unwrap());
+        for entry in std::fs::read_dir(fresh.path()).unwrap() {
+            let p = entry.unwrap().path();
+            assert_eq!(
+                mode(&p) & 0o077,
+                0,
+                "{} is group/world accessible",
+                p.display()
+            );
         }
     }
 

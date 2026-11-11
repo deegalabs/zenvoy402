@@ -8,7 +8,7 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 |---|---|---|---|
 | I-001 | The mnemonic is only written to disk encrypted (age/scrypt); the keystore file never contains mnemonic words. | A1 | `zenvoy-keystore::ciphertext_does_not_contain_mnemonic_words` |
 | I-002 | The keystore is created exclusively and never overwritten. | A1 | `refuses_to_overwrite_existing_keystore` |
-| I-003 | Keystore file is 0600 and the data dir 0700 (Unix). | A1 | `keystore_file_is_owner_only`, `zenvoyd::data_dir_and_keystore_are_owner_only` |
+| I-003 | Keystore and wallet DB are 0600 and the data dir 0700 (Unix), independent of the process umask; an existing world-readable wallet DB is tightened on open. | A1 | `keystore_file_is_owner_only`, `zenvoyd::data_dir_and_keystore_are_owner_only`, `zenvoy-wallet::wallet_db_is_owner_only_regardless_of_umask`; container: `deploy/docker/smoke-test.sh` (found the pre-fix 0644 wallet DB) |
 | I-004 | Passphrases are never read from environment variables or CLI arguments. | A1 | `zenvoyd::passphrase_is_not_read_from_environment` |
 | I-005 | The mnemonic and passphrase never appear in process output or in any file other than the keystore. | A1, A9 | `zenvoyd::init_never_reveals_mnemonic`, `backup_refuses_non_terminal_stdout` |
 | I-006 | Secret-bearing types redact `Debug`. | A9 | `debug_output_is_redacted`, `key_debug_is_redacted`, `built_tx_debug_does_not_dump_raw_bytes` |
