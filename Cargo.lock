@@ -4475,6 +4475,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenvoy-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "orchard",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "zenvoy-guard"
 version = "0.1.0"
 dependencies = [

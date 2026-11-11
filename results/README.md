@@ -1,0 +1,34 @@
+# Results
+
+Raw benchmark outputs. Every number quoted in docs, ADRs or posts must point to a file here (or to a txid in [../docs/PROOF.md](../docs/PROOF.md)).
+
+## Files
+
+`<unix-time>-<benchmark>-<label>.json` — one file per run, containing raw samples, medians and provenance (git commit, CPU model, threads, OS, build profile). Medians are recomputable from the raw `*_ms` arrays.
+
+## Proving benchmark (`zenvoy-bench`)
+
+```sh
+cargo build --release -p zenvoy-bench
+target/release/zenvoy-bench --label <machine-label> --samples 5 --key-samples 3
+```
+
+Method:
+- **Circuit:** post-NU6.3 (`BundleVersion::ironwood_v3()`), native, multithreaded (orchard default features), release build.
+- **`key_build_ms`:** fresh `ProvingKey::build` each sample. In the daemon this is paid once per process (zcash_primitives caches it), and zenvoyd pre-warms it at startup.
+- **`prove_ms`:** `Bundle::create_proof` with a warm key on a `BundleType::DEFAULT` bundle (outputs padded with dummy spends to ≥ 2 actions — the shape of a 1-input/2-output payment). The first sample is reported separately (`prove_first_ms`).
+- n ≥ 5 proof samples, ≥ 3 key-build samples per run.
+
+## What these numbers do not show
+
+- End-to-end payment latency (note selection, signing, serialization, broadcast, mining) — see the Phase 0/1 results and txids for those.
+- Behavior on other CPUs, under thermal throttling, or single-threaded/WASM builds (Konclave's prove-poc measures WASM; not comparable).
+- Variance across machines: one label = one machine.
+
+## Summary of runs
+
+| Date (UTC) | Label | Key build median | Prove median (2 actions) | File |
+|---|---|---|---|---|
+| 2026-11-11 | i7-8750H-wsl2 (6c/12t) | 2,130 ms | 1,715 ms | [1794400688-prove-i7-8750H-wsl2.json](1794400688-prove-i7-8750H-wsl2.json) |
+
+Interpretation: the Phase 0 figure (prove+sign ≈ 4.0 s per payment, each payment a fresh process) ≈ key build (~2.1 s) + proof (~1.7 s) + signing/assembly. A long-running daemon with a pre-warmed key pays only the proof per payment.

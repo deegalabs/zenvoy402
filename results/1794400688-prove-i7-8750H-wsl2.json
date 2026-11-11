@@ -1,0 +1,28 @@
+{
+  "benchmark": "zenvoy-bench/prove",
+  "circuit": "PostNu6_3 (Ironwood v3)",
+  "date_utc_unix": 1794400688,
+  "git_commit": "87efe76",
+  "label": "i7-8750H-wsl2",
+  "cpu_model": "Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz",
+  "threads": 12,
+  "os": "linux",
+  "build_profile": "release",
+  "actions": 2,
+  "key_build_ms": [
+    2110.563654,
+    2160.837566,
+    2130.1622359999997
+  ],
+  "prove_ms": [
+    1714.7718240000002,
+    1682.203882,
+    1729.439355,
+    1791.612237,
+    1658.539668
+  ],
+  "key_build_median_ms": 2130.1622359999997,
+  "prove_median_ms": 1714.7718240000002,
+  "prove_first_ms": 1714.7718240000002,
+  "notes": "Native, multithreaded (orchard default features). Proof only: excludes note selection, signing, serialization and broadcast. Dummy-padded actions cost the same as real ones."
+}
