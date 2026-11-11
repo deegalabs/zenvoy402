@@ -152,6 +152,10 @@ pub async fn round(
         "synced"
     );
 
+    if guard.lock().unwrap_or_else(|e| e.into_inner()).is_paused() {
+        // Kill switch engaged: no internal operations either; nothing to warn about.
+        return Ok(());
+    }
     let target = split.target_notes.get();
     let needed = (target as u64)
         .saturating_mul(split.min_note_value.into_u64())

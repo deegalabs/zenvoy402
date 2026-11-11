@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# DEMO ONLY (testnet). Sets up the reference isolated deployment on one Linux host (ADR-0012):
+#
+#   zenvoy   daemon user; owns /var/lib/zenvoy (0700): keystore, policy, ledger, wallet DB
+#   agent    untrusted agent user; member of zenvoy-agents; owns nothing of zenvoyd's
+#   /run/zenvoy  2750 zenvoy:zenvoy-agents (setgid) — holds the 0660 agent socket, the ONLY
+#                thing the agent can reach
+#
+# Run as root. Inputs (env):
+#   SRC_TARGET   directory containing release builds of zenvoyd and zenvoy-demo-merchant
+#   WALLET_SRC   optional existing zenvoyd testnet data dir to migrate (keystore, wallet, ledger)
+set -euo pipefail
+
+: "${SRC_TARGET:?set SRC_TARGET to the cargo release directory}"
+WALLET_SRC="${WALLET_SRC:-}"
+DATA=/var/lib/zenvoy/testnet
+MERCHANT=/var/lib/zenvoy-merchant
+HOST=api.zenvoy-demo.test
+
+getent group zenvoy-agents >/dev/null || groupadd --system zenvoy-agents
+id zenvoy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy
+id agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
+usermod -aG zenvoy-agents agent
+
+install -m 0755 "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd
+install -m 0755 "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant
+
+install -d -m 0700 -o zenvoy -g zenvoy /var/lib/zenvoy
+install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
+
+if [ -n "$WALLET_SRC" ] && [ ! -e "$DATA" ]; then
+  cp -a "$WALLET_SRC" "$DATA"
+  rm -f "$DATA/zenvoyd.sock" "$DATA/ledger.lock"
+fi
+chown -R zenvoy:zenvoy /var/lib/zenvoy
+chmod 0700 /var/lib/zenvoy "$DATA"
+
+install -d -m 0700 "$MERCHANT"
+[ -e "$MERCHANT/merchant.ufvk" ] || zenvoy-demo-merchant --dir "$MERCHANT" init >/dev/null
+[ -e "$MERCHANT/cert.pem" ] || zenvoy-demo-merchant --dir "$MERCHANT" cert --host "$HOST" >/dev/null
+install -d -m 0755 /etc/zenvoy
+install -m 0644 "$MERCHANT/ca.pem" /etc/zenvoy/demo-ca.pem
+grep -q " $HOST\$" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
+
+PAY_TO="$(cat "$MERCHANT/address.txt")"
+umask 077
+cat > "$DATA/policy.toml" <<EOF
+# Demo policy: one merchant, pinned payee, small caps.
+network = "testnet"
+max_per_call_zats = 100000
+daily_budget_zats = 100000
+max_payments_per_minute = 10
+max_internal_per_day = 24
+
+[domains."$HOST"]
+pay_to = "$PAY_TO"
+max_price_zats = 60000
+EOF
+chown zenvoy:zenvoy "$DATA/policy.toml"
+chmod 0600 "$DATA/policy.toml"
+
+echo "setup done: daemon data $DATA (zenvoy, 0700), socket dir /run/zenvoy (2750), merchant pays-to $PAY_TO"

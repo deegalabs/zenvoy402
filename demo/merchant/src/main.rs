@@ -164,6 +164,8 @@ fn cert(dir: &Path, host: &str) -> Result<()> {
     leaf_params
         .distinguished_name
         .push(DnType::CommonName, host);
+    // Strict verifiers (e.g. Python >= 3.13 with VERIFY_X509_STRICT) require the AKI extension.
+    leaf_params.use_authority_key_identifier_extension = true;
     let leaf = leaf_params.signed_by(&leaf_key, &issuer)?;
 
     std::fs::write(dir.join("ca.pem"), ca_cert.pem())?;
