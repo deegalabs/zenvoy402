@@ -184,6 +184,18 @@ impl std::fmt::Debug for BuiltTx {
 }
 
 /// Connects to a lightwalletd endpoint over TLS (webpki roots).
+/// Wallet birthdays are rounded down to a multiple of this many blocks (~2.9 days at 25 s
+/// blocks), so lightwalletd learns only the window a wallet was created in, shared by every
+/// wallet created in it, not the minute (issue #7, ADR-0015).
+pub const BIRTHDAY_BUCKET_BLOCKS: u32 = 10_000;
+
+/// Birthday for a new account: at least 100 blocks below `tip` (reorg margin), rounded down to
+/// a bucket boundary, never below height 1.
+pub fn coarse_birthday(tip: u32) -> u32 {
+    let h = tip.saturating_sub(100);
+    (h - h % BIRTHDAY_BUCKET_BLOCKS).max(1)
+}
+
 /// How the wallet reaches lightwalletd (ADR-0013). `Tor` never falls back to clearnet.
 #[derive(Clone)]
 pub enum Transport {
@@ -322,7 +334,7 @@ impl Wallet {
             return Ok(());
         }
         let tip = latest_height(client).await?;
-        let birthday_height = tip.saturating_sub(100).max(1);
+        let birthday_height = coarse_birthday(tip);
         let treestate = client
             .get_tree_state(service::BlockId {
                 height: u64::from(birthday_height - 1),
@@ -699,6 +711,22 @@ mod tests {
             w.build_payment(&seed, "not-an-address", 1_000, None, split),
             Err(WalletError::InvalidAddress)
         ));
+    }
+
+    #[test]
+    fn birthdays_are_bucketed_below_the_reorg_margin() {
+        assert_eq!(coarse_birthday(4_609_100), 4_600_000);
+        assert_eq!(coarse_birthday(4_600_100), 4_600_000);
+        assert_eq!(
+            coarse_birthday(4_600_099),
+            4_590_000,
+            "reorg margin crosses a boundary"
+        );
+        assert_eq!(coarse_birthday(50), 1);
+        for tip in [10_100u32, 123_456, 4_609_058, u32::MAX] {
+            let b = coarse_birthday(tip);
+            assert!(b <= tip.saturating_sub(100) && b % BIRTHDAY_BUCKET_BLOCKS == 0);
+        }
     }
 
     #[test]
