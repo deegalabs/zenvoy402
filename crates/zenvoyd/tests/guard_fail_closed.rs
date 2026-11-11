@@ -250,3 +250,34 @@ fn policy_edits_between_runs_are_recorded() {
         "{ledger}"
     );
 }
+
+#[test]
+fn mainnet_requires_explicit_opt_in() {
+    let d = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .args([
+            "--dir",
+            d.path().to_str().unwrap(),
+            "--network",
+            "mainnet",
+            "init",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{PASS}\n{PASS}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--allow-mainnet"), "{}", stderr(&out));
+    assert!(
+        !d.path().join("keystore.age").exists(),
+        "nothing may be created without opt-in"
+    );
+}

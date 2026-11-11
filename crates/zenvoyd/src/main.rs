@@ -51,6 +51,10 @@ struct Cli {
     /// Agent API endpoint (default: <dir>/zenvoyd.sock; on Windows \\.\pipe\zenvoyd-<network>).
     #[arg(long, global = true)]
     socket: Option<String>,
+    /// Required together with `--network mainnet`: acknowledges this is pre-alpha, unaudited
+    /// software that moves real money.
+    #[arg(long, global = true)]
+    allow_mainnet: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -210,7 +214,13 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or_else(|| cli.network.default_server().to_string());
     let keystore = dir.join(KEYSTORE_FILE);
     if cli.network == NetworkKind::Mainnet {
-        warn!("MAINNET selected: pre-alpha software, unaudited — do not use real funds");
+        if !cli.allow_mainnet {
+            bail!(
+                "mainnet requires --allow-mainnet: zenvoyd is pre-alpha and unaudited; \
+                 see docs/MAINNET-READINESS.md before moving real funds"
+            );
+        }
+        warn!("MAINNET selected: pre-alpha software, unaudited — real funds at risk");
     }
 
     match cli.cmd {
