@@ -27,10 +27,11 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | A3 | Agent deletes/corrupts ledger to reset daily cap | Append-only HMAC-chained ledger (seed-derived key); missing/corrupt → fail closed (ADR-0010) | **Tested**: deletion, edit, reorder, forged-from-other-seed all refuse to pay. Known gap: tail truncation (issue) |
 | A4 | Payment loop drains budget | Per-call cap, daily budget, rate limit; all spend paths through guard | **Tested**: loop simulation capped by domain budget; rate limit; splits bounded per 24 h; budget survives restart and clock rollback |
 | A5 | Rogue 402 redirects payment (`payTo` swap, inflated amount) | Per-domain `payTo` pinning, per-resource price cap, HTTPS only, no redirects | **Tested** (unit + process + live testnet): payee swap, over-price, plain http, userinfo URL, homograph host denied |
-| A6 | Leaked txid redeemed by a third party | Memo-bound nonce (extension); merchant-side single-use | Design |
+| A6 | Leaked txid redeemed by a third party | Memo-bound nonce (extension); merchant-side single-use | **Client side tested** (I-051): nonce written exactly, invalid binding refused. Merchant-side verification: Phase 4 mock merchant |
 | A7 | IP / timing correlation by merchant or lightwalletd | Tor (Arti) on both paths | Design (Phase 5) |
 | A8 | Silent fallback to mock wallet or transparent address | Explicit errors; no fallback code paths | Design |
 | A9 | Secrets leaked via logs/errors/IPC | Secret types with redacting `Debug`; tests grep logs for key material | **Tested** for init/backup paths (redacted `Debug`, output scan). IPC: Phase 3 |
+| A11 | Agent abuses the API (forged payment headers, huge requests, probing caps, paying arbitrary addresses) | Socket-only API with three methods; payment headers stripped; 1 MiB request cap; coarse error codes; no "pay address X" method | **Tested** (I-054, I-056, I-057 framing) |
 | A10 | Supply-chain compromise | Minimal deps, `cargo deny` in CI, lockfile committed (`--locked`) | **In CI**: cargo-deny gate passing with 3 reviewed exceptions (issues #1–#3) |
 
 ## Out of scope (stated, not hidden)

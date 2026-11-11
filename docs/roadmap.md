@@ -40,7 +40,13 @@ After reviewing konclave, stellar-402-spendguard and cronos-shield: operator kil
 
 Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md/INTEGRATION.md with copy-paste examples.
 
-## Phase 3 — x402 client and local API
+## Phase 3 — x402 client and local API — ✅ DONE 2026-11-11 (with one item moved to Phase 4)
+
+Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status`, `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
+
+**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint exists, and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
+
+Original plan:
 
 - x402 v2 client compatible with CipherPay `exact` / `zcash:testnet`.
 - Memo-binding extension: spec in `docs/spec/`, optional, backward compatible (falls back to plain txid).

@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-11):** Phases 0–2.5 done (see [docs/roadmap.md](docs/roadmap.md)). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. Next: Phase 3 (x402 v2 client + local agent API). GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-11):** Phases 0–3 done (see [docs/roadmap.md](docs/roadmap.md)); next is Phase 4 (mock merchant, paid end-to-end, OS-level isolation demo). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
@@ -89,6 +89,7 @@ zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
 zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside
 zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
 zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json
+zenvoyd agent status | check --url … --pay-to … --zats … | fetch <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
 Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
@@ -99,9 +100,10 @@ Implemented crates:
 - [crates/zenvoy-keystore](crates/zenvoy-keystore) — age/scrypt-encrypted mnemonic; `Passphrase`, `UnlockedSeed` (zeroizing, redacted `Debug`); exclusive 0600 file creation (ADR-0008).
 - [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
 - [crates/zenvoy-guard](crates/zenvoy-guard) — `Policy` (policy.toml), `Ledger` (HMAC-chained ledger.jsonl), `Guard::evaluate` → `Reservation` → `commit`/`release`, `authorize_internal` (ADR-0010). Pure logic + one file; time is passed in (`now`) so tests control the clock.
-- [crates/zenvoyd](crates/zenvoyd) — operator CLI + daemon loop (sync → status → note management, ADR-0009). `open_guard` must succeed before any spend; guard decisions happen before network access.
+- [crates/zenvoy-x402](crates/zenvoy-x402) — pure x402 v2 types + strict Zcash `exact` client profile + memo-binding extension ([docs/spec/x402-zcash-client.md](docs/spec/x402-zcash-client.md)).
+- [crates/zenvoyd](crates/zenvoyd) — operator CLI and daemon. Modules: `flow` (pay_and_fetch orchestration behind `Fetcher`/`Payer` traits — test new flow behavior there with fakes), `service` (the single task that owns the `Wallet` and seed; payments, status and sync rounds go through its `WalletHandle`), `http` (https-only reqwest fetcher), `ipc` (JSON-lines socket/named-pipe server + client, ADR-0011). `open_guard` must succeed before any spend; guard decisions happen before network access.
 
-Each CLI invocation currently opens its own SQLite connection; when the agent API lands (Phase 3) all wallet access must go through one owner task.
+Inside `zenvoyd run` all wallet access goes through the `service` task. Operator one-shot commands (`send`, `split`, `status`) still open their own connection — don't run them against a live daemon's wallet while it is paying.
 
 Target architecture:
 
@@ -116,8 +118,6 @@ Target architecture:
 ```
 
 Planned crates (names may change via ADR):
-- `zenvoy-x402` (Phase 3) — x402 v2 wire types (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`), CipherPay `exact` / `zcash:<net>` scheme, memo-binding extension. Pure, no I/O.
-- `zenvoy-ipc` (Phase 3) — local API protocol (Unix socket / Windows named pipe), the only surface the agent sees.
 - `demo/` (Phase 4) — mock merchant (verifies via UIVK + memo nonce) and attack scenarios for the video.
 
 Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks domain pin, price caps, daily budget, ledger → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
@@ -140,5 +140,6 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/INVARIANTS.md](docs/INVARIANTS.md) — numbered invariants (I-xxx) ↔ tests ↔ attacks; add a row whenever you add a guarantee
 - [docs/PROOF.md](docs/PROOF.md) — testnet txids behind every on-chain claim
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — shared DeegaLabs terms (operator, agent, merchant, allowlist, kill switch)
+- [docs/API.md](docs/API.md) — agent API methods, examples, error codes; [docs/spec/](docs/spec/) — x402 client profile
 - [results/](results/) — raw benchmark JSON + method and "what this does not show"
 - Sibling DeegaLabs projects reviewed 2026-11-11: konclave (same Zcash crate pins), stellar-402-spendguard (policy model), cronos-shield (seller side; patterns only)

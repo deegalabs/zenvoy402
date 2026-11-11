@@ -43,6 +43,20 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-033 | Only the operator (passphrase + explicit flag) can start a new ledger. | A3 | `zenvoyd::ledger_reset_requires_explicit_flag` |
 | I-034 | Tail truncation cannot under-count spends. | A3 | **UNTESTED — known gap, issue #8** |
 
+## x402 client and agent API
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-050 | Only x402 v2 challenges are accepted; a Zcash option must match network, asset `ZEC`, digit-only amount in range, network-prefixed Unified Address, timeout bounds. | A5, A8 | `zenvoy-x402::rejects_v1_and_garbage`, `rejects_wrong_network_asset_scheme`, `rejects_bad_amounts`, `rejects_non_unified_or_wrong_network_pay_to`, `rejects_out_of_range_timeouts` |
+| I-051 | When the merchant requests memo binding, the payment carries exactly `x402:v1:nonce=<nonce>`; an invalid binding refuses the option rather than paying unbound. | A6 | `memo_binding_is_honored`, `invalid_memo_binding_refuses_option_instead_of_paying_unbound`, `zenvoyd::flow::pays_and_returns_resource` |
+| I-052 | The guard decides before any payment: payee swap, inflated price and unlisted merchants never reach the wallet. | A5 | `flow::payee_swap_in_challenge_is_refused_before_paying`, `inflated_price_is_refused_before_paying`, `unlisted_merchant_is_refused` |
+| I-053 | One challenge is paid at most once, including across retried agent calls. | A4 | `flow::retries_until_merchant_accepts_without_paying_twice`, `timeout_returns_txid_and_a_second_call_reuses_it` |
+| I-054 | The agent cannot inject payment headers. | A11 | `flow::agent_cannot_inject_payment_headers` |
+| I-055 | A failed wallet payment releases its reservation. | A4 | `flow::wallet_failure_releases_reservation` |
+| I-056 | Agent-facing errors are coarse codes; caps, amounts and hosts are not disclosed. | A9 | `zenvoy-guard::agent_facing_codes_leak_no_amounts_or_hosts`, `flow::inflated_price_is_refused_before_paying` |
+| I-057 | The agent API listens only on a 0600 Unix socket (or local-only named pipe), never TCP; requests are capped at 1 MiB. | A2, A9 | `ipc::bounded_line_reader_rejects_oversized_requests`; socket mode verified live (`srw-------`) — **UNTESTED** as an automated test |
+| I-058 | Only https URLs are fetched; redirects are not followed. | A5 | `flow::plain_http_and_unsupported_challenges_are_refused`; redirect policy by construction (`reqwest` `Policy::none`) — **UNTESTED** against a live redirect |
+
 ## Wallet
 
 | ID | Invariant | Attack | Tests |
