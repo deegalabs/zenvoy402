@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-10):** Phase 0 passed (Ironwood spends proven on testnet; see [docs/research/2026-11-10-phase0-results.md](docs/research/2026-11-10-phase0-results.md)). Next: Phase 1 in [docs/roadmap.md](docs/roadmap.md). The product Cargo workspace does not exist yet; [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-10):** Phases 0 and 1 done (see [docs/roadmap.md](docs/roadmap.md)). Next: Phase 2 (guard: policy + tamper-evident ledger). [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H): prove+sign ≈ 4.0 s per payment, broadcast → mined ≈ 36 s, full-tx memo decryption 73 ms, constant 9,166-byte v6 transactions.
 
@@ -58,20 +58,46 @@ On the maintainer's Windows machine, build and run inside **WSL2 Ubuntu** (nativ
 MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/daygo/Projects/zenvoy402 && cargo build --workspace'
 ```
 
+Use a Linux-side target dir (`export CARGO_TARGET_DIR=/root/zenvoy-target/ws`) — building on `/mnt/c` is slow.
+
 ```sh
 cargo build --workspace
-cargo test --workspace                                   # all tests
-cargo test -p <crate> <test_name_substring>              # single test, e.g. cargo test -p zenvoy-guard daily_cap
-cargo test -p <crate> -- --ignored                       # testnet/integration tests (need network + funded testnet wallet)
+cargo test --workspace                                   # all tests (offline)
+cargo test -p zenvoy-keystore wrong_passphrase           # single test: -p <crate> <name substring>
+cargo test -p zenvoyd --test no_secret_leak              # adversarial secret-leak integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-cargo deny check                                         # licenses, advisories, bans (once deny.toml exists)
-cargo audit
+cargo deny check                                         # licenses, advisories, bans, sources (deny.toml)
 ```
 
-Update this section when the workspace, demo scripts, or CI are added.
+[deny.toml](deny.toml) carries three reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml) — re-review them whenever age or the Zcash crates are bumped; never add an exception without a reason.
 
-## Architecture (planned — see ADRs for rationale)
+Workspace lints deny `unwrap`/`expect`/`panic`/`todo`/`unsafe` in non-test code ([Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml)). Integration-test helper files need `#![allow(clippy::unwrap_used)]`. CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux/macOS/Windows build+test, fmt, clippy, cargo-deny).
+
+Running the daemon (testnet, data in `~/.zenvoy/testnet`):
+
+```sh
+zenvoyd init          # creates keystore.age; passphrase typed twice (TTY, or 2 stdin lines when piped)
+zenvoyd backup        # shows mnemonic, terminal only
+zenvoyd run           # unlock, create account on first run, sync every 15 s, keep 4 notes ≥ 1,000,000 zats
+zenvoyd status        # no passphrase
+zenvoyd address       # fresh Orchard-receiver UA (receives land in Ironwood)
+zenvoyd split --notes 4 --min-note-zats 1000000
+zenvoyd send --to <utest1…> --zats <n> --memo "<text>"   # operator test path until the agent API (Phase 3)
+```
+
+Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
+
+## Architecture (see ADRs for rationale)
+
+Implemented crates:
+- [crates/zenvoy-keystore](crates/zenvoy-keystore) — age/scrypt-encrypted mnemonic; `Passphrase`, `UnlockedSeed` (zeroizing, redacted `Debug`); exclusive 0600 file creation (ADR-0008).
+- [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
+- [crates/zenvoyd](crates/zenvoyd) — operator CLI + daemon loop (sync → status → note management, ADR-0009).
+
+Each CLI invocation currently opens its own SQLite connection; when the agent API lands (Phase 3) all wallet access must go through one owner task.
+
+Target architecture:
 
 ```
  agent process (untrusted, OS user A)          zenvoyd (trusted, OS user B / separate container)
@@ -84,12 +110,10 @@ Update this section when the workspace, demo scripts, or CI are added.
 ```
 
 Planned crates (names may change via ADR):
-- `zenvoy-x402` — x402 v2 wire types (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`), CipherPay `exact` / `zcash:<net>` scheme, memo-binding extension. Pure, no I/O.
-- `zenvoy-guard` — policy evaluation + append-only, tamper-evident spend ledger. Pure decision logic, heavily tested.
-- `zenvoy-wallet` — librustzcash integration (ADR-0004): sync worker, Ironwood note management/splitting, proposal → prove → broadcast.
-- `zenvoy-ipc` — local API protocol (Unix socket / Windows named pipe), the only surface the agent sees.
-- `zenvoyd` — daemon binary wiring the above; `zenvoy` — operator CLI (unlock, policy, status).
-- `demo/` — mock merchant (verifies via UIVK + memo nonce) and attack scenarios for the video.
+- `zenvoy-guard` (Phase 2) — policy evaluation + append-only, tamper-evident spend ledger. Pure decision logic, heavily tested. Every spend path must call it.
+- `zenvoy-x402` (Phase 3) — x402 v2 wire types (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`), CipherPay `exact` / `zcash:<net>` scheme, memo-binding extension. Pure, no I/O.
+- `zenvoy-ipc` (Phase 3) — local API protocol (Unix socket / Windows named pipe), the only surface the agent sees.
+- `demo/` (Phase 4) — mock merchant (verifies via UIVK + memo nonce) and attack scenarios for the video.
 
 Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks domain pin, price caps, daily budget, ledger → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
 

@@ -1,0 +1,28 @@
+# ADR-0009: Daemon loop and note management for concurrent payments
+
+- **Status:** Accepted
+- **Date:** 2026-11-10
+
+## Context
+
+Phase 0 measured ~4 s to prove a payment, and showed that a spent note's change is unavailable until it confirms (3 confirmations for own change under the default policy). With one large note the daemon can pay once per ~1–2 minutes. Proofs cannot be precomputed (they depend on recipient, amount and anchor), so the original "note pre-allocation" idea reduces to keeping **several spendable notes**.
+
+## Decision
+
+- `zenvoyd run` executes rounds: **sync** (in-memory compact block cache, `zcash_client_backend::sync::run`) → **status** → **note management** → sleep `--interval` (default 15 s) or exit on Ctrl-C.
+- Note management keeps at least `--target-notes` (default 4) unspent Ironwood notes above `--min-note-zats` (default 1,000,000). When below target, spendable balance covers `target × min + 20,000`, and no change is pending, it self-sends 1,000 zats with `MultiOutputChangeStrategy` + `SplitPolicy` so the change is split into `target` notes.
+- Every payment also uses the split change strategy, so the note count is replenished as a side effect of normal spending.
+- Errors in a round are logged and retried next round (the daemon does not exit on transient network failures).
+
+## Alternatives rejected
+
+- Proving worker pool with precomputed proofs: impossible (proof inputs unknown in advance).
+- Many small notes by default: higher fees per payment (more actions) and larger anonymity-set footprint; target is configurable instead.
+
+## Security and privacy trade-offs
+
+Split transactions are self-transfers visible as transactions (not their contents); their timing reveals wallet activity to an observer of the operator's IP — mitigated later by Tor (Phase 5). Payment concurrency is bounded by the note count: when exhausted, payments fail with an explicit insufficient-balance error rather than blocking.
+
+## Consequences
+
+Measured on testnet (2026-11-10): automatic split into 4 notes, then 4 back-to-back payments in 31 s with the 5th rejected cleanly. Phase 3 must serialize wallet DB access behind one owner task once the agent API can issue concurrent requests (today each CLI invocation opens its own connection).

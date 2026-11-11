@@ -14,7 +14,9 @@ Goal: prove the chosen wallet library can receive and **spend** from the Ironwoo
 
 Exit: testnet txid(s) recorded, numbers recorded, ADR-0004 moved from Proposed to Accepted (or alternative chosen).
 
-## Phase 1 — Daemon and wallet core
+## Phase 1 — Daemon and wallet core — ✅ DONE 2026-11-10
+
+Result: workspace (`zenvoy-keystore`, `zenvoy-wallet`, `zenvoyd`), 17 tests incl. 5 adversarial secret-leak tests, ADR-0008/0009. Testnet evidence: payment from a separate wallet received (`7d53e16a…2795`); daemon auto-split into 4 notes (`f67ef445…6ba1`) and stayed synced for ~9 min; 4 back-to-back payments in 31 s (`6afff179…`, `5fae205d…`, `4578694a…`, `e0547366…`), 5th rejected with insufficient balance. CI workflow written; runs once a GitHub remote exists.
 
 - Cargo workspace, CI matrix (Linux, macOS, Windows), `cargo deny`, clippy `-D warnings`.
 - `zenvoyd`: background sync worker, encrypted key store with human unlock at start, zeroization.

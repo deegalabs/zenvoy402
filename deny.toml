@@ -1,0 +1,47 @@
+# cargo-deny configuration (supply-chain gate, threat model A10).
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on any RustSec advisory affecting a dependency; exceptions must be listed with a reason
+# and re-reviewed whenever the affected dependency is bumped. Reviewed 2026-11-10.
+ignore = [
+  # crypto-bigint 0.5.5 timing variability, via age 0.12.1 -> hpke. Only age's `tag`/`tagpq`
+  # recipients use it (src/native/tag*.rs); zenvoy uses the scrypt recipient exclusively.
+  # Fix needs age to move to crypto-bigint >= 0.7.6 (semver-incompatible).
+  { id = "RUSTSEC-2026-0387", reason = "vulnerable code path (age tag/tagpq recipients) not used; awaiting age upgrade" },
+  # Bundled SQLite < 3.54 (CVE-2026-119375): needs a crafted db + -wal pair opened by the victim.
+  # Wallet DB lives in a 0700 data dir (service-user owned in Phase 4). Fix needs
+  # zcash_client_sqlite to move to rusqlite/libsqlite3-sys >= 0.39.
+  { id = "RUSTSEC-2026-0459", reason = "local file-planting attack mitigated by 0700 data dir; awaiting zcash_client_sqlite bump" },
+  # basic-toml unmaintained (not a vulnerability), transitive via age; no safe upgrade exists.
+  { id = "RUSTSEC-2026-0374", reason = "unmaintained, no known vulnerability; transitive via age" },
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

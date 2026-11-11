@@ -1,0 +1,21 @@
+[package]
+name = "zenvoy-keystore"
+description = "Passphrase-encrypted seed storage for zenvoyd (age/scrypt). Secrets never leave as plain types."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+age.workspace = true
+bip0039.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

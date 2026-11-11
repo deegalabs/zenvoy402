@@ -54,6 +54,6 @@ Explorer: `https://testnet.zcashexplorer.app/transactions/<txid>`. Final balance
 
 ## Not covered by this spike
 
-- Payment to a *separate* merchant wallet (we self-sent; recipient decryption was exercised with our own keys).
+- ~~Payment to a *separate* merchant wallet~~ — covered in Phase 1: zenvoyd paid the spike wallet (`e0547366fcc126a6b7e981d5f77546fc4052739e29217bc513c77bc6a9cc9c55`, mined 4,606,333) and the recipient decrypted `x402:v1:nonce=c0ffee04 concurrency test` (non-change note) in 60 ms.
 - Mainnet, Tor, Windows/macOS builds, key isolation (all later phases).
 - Library behavior under concurrent proposals from multiple tasks (input locking exists: `lock_inputs`).

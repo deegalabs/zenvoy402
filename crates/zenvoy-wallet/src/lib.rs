@@ -1,0 +1,519 @@
+//! librustzcash integration for zenvoyd (ADR-0004).
+//!
+//! Scope: wallet database lifecycle, chain sync, Ironwood payments with memos, and note
+//! splitting for concurrency (ADR-0009). Policy decisions (whether a payment is allowed)
+//! do NOT live here — that is the guard's job (Phase 2). Spending keys are derived from the
+//! [`UnlockedSeed`] only for the duration of a build call and are never stored.
+
+mod cache;
+
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{Duration, Instant},
+};
+
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use secrecy::ExposeSecret;
+use tonic::transport::{Channel, ClientTlsConfig};
+use tracing::{debug, info};
+
+use zcash_address::ZcashAddress;
+use zcash_client_backend::{
+    data_api::{
+        wallet::{
+            create_proposed_transactions,
+            input_selection::{GreedyInputSelector, LockFilter, SpendPolicy},
+            propose_transfer, ConfirmationsPolicy, SpendingKeys, TargetHeight,
+        },
+        Account, AccountBirthday, InputSource, NoteFilter, WalletRead, WalletWrite,
+    },
+    fees::{standard::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
+    proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
+    wallet::OvkPolicy,
+};
+use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, WalletDb};
+use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+use zcash_proofs::prover::LocalTxProver;
+use zcash_protocol::{
+    consensus,
+    memo::{Memo, MemoBytes},
+    value::Zatoshis,
+    ShieldedPool,
+};
+use zip321::{Payment, TransactionRequest};
+
+use zenvoy_keystore::UnlockedSeed;
+
+pub use cache::MemBlockCache;
+
+/// Name of the wallet database file inside the data directory.
+pub const WALLET_DB_FILE: &str = "wallet.sqlite";
+
+type Db = WalletDb<rusqlite::Connection, consensus::Network, SystemClock, UnwrapErr<SysRng>>;
+pub type Client = CompactTxStreamerClient<Channel>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WalletError {
+    #[error("wallet database error: {0}")]
+    Db(String),
+    #[error("wallet not initialized: run `zenvoyd init` and let the daemon create the account")]
+    NoAccount,
+    #[error("wallet has not been synced yet")]
+    NotSynced,
+    #[error("lightwalletd transport error: {0}")]
+    Transport(#[from] tonic::transport::Error),
+    #[error("lightwalletd returned an error: {0}")]
+    Rpc(#[from] tonic::Status),
+    #[error("chain sync failed: {0}")]
+    Sync(String),
+    #[error("invalid recipient address")]
+    InvalidAddress,
+    #[error("invalid amount")]
+    InvalidAmount,
+    #[error("invalid memo (max 512 bytes of UTF-8)")]
+    InvalidMemo,
+    #[error("could not build a transaction proposal: {0}")]
+    Proposal(String),
+    #[error("could not create the transaction: {0}")]
+    Build(String),
+    #[error("broadcast rejected by lightwalletd (code {code}): {message}")]
+    Broadcast { code: i32, message: String },
+    #[error("invalid note management parameters: {0}")]
+    InvalidSplit(&'static str),
+}
+
+fn db_err(e: impl std::fmt::Display) -> WalletError {
+    WalletError::Db(e.to_string())
+}
+
+/// Which Zcash network the wallet operates on. Mainnet must be chosen explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkKind {
+    Testnet,
+    Mainnet,
+}
+
+impl NetworkKind {
+    pub fn params(self) -> consensus::Network {
+        match self {
+            NetworkKind::Testnet => consensus::Network::TestNetwork,
+            NetworkKind::Mainnet => consensus::Network::MainNetwork,
+        }
+    }
+
+    pub fn default_server(self) -> &'static str {
+        match self {
+            NetworkKind::Testnet => "https://testnet.zec.rocks:443",
+            NetworkKind::Mainnet => "https://zec.rocks:443",
+        }
+    }
+}
+
+impl FromStr for NetworkKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "testnet" | "test" => Ok(NetworkKind::Testnet),
+            "mainnet" | "main" => Ok(NetworkKind::Mainnet),
+            other => Err(format!(
+                "unknown network {other:?} (expected testnet or mainnet)"
+            )),
+        }
+    }
+}
+
+/// How change should be split into spendable notes (ADR-0009).
+#[derive(Debug, Clone, Copy)]
+pub struct NoteSplit {
+    /// Number of notes the change should be split into.
+    pub target_notes: NonZeroUsize,
+    /// Minimum value of each split note.
+    pub min_note_value: Zatoshis,
+}
+
+impl NoteSplit {
+    pub fn new(target_notes: usize, min_note_zats: u64) -> Result<Self, WalletError> {
+        Ok(Self {
+            target_notes: NonZeroUsize::new(target_notes)
+                .ok_or(WalletError::InvalidSplit("target_notes must be >= 1"))?,
+            min_note_value: Zatoshis::from_u64(min_note_zats)
+                .map_err(|_| WalletError::InvalidSplit("min note value out of range"))?,
+        })
+    }
+
+    fn policy(self) -> SplitPolicy {
+        SplitPolicy::with_min_output_value(self.target_notes, self.min_note_value)
+    }
+}
+
+/// Wallet state snapshot for status reporting and note management.
+#[derive(Debug, Clone)]
+pub struct WalletStatus {
+    pub chain_tip: u32,
+    pub fully_scanned: u32,
+    pub ironwood_spendable: u64,
+    pub ironwood_total: u64,
+    pub orchard_total: u64,
+    pub sapling_total: u64,
+    /// Unspent Ironwood notes whose value strictly exceeds the configured minimum.
+    pub ironwood_notes_above_min: usize,
+}
+
+/// A built, proven and signed transaction ready for broadcast.
+#[derive(Clone)]
+pub struct BuiltTx {
+    pub txid: String,
+    pub raw: Vec<u8>,
+    pub prove_sign: Duration,
+}
+
+impl std::fmt::Debug for BuiltTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuiltTx")
+            .field("txid", &self.txid)
+            .field("bytes", &self.raw.len())
+            .field("prove_sign_ms", &self.prove_sign.as_millis())
+            .finish()
+    }
+}
+
+/// Connects to a lightwalletd endpoint over TLS (webpki roots).
+pub async fn connect(server: &str) -> Result<Client, WalletError> {
+    let channel = Channel::from_shared(server.to_string())
+        .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
+        .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .connect()
+        .await?;
+    Ok(CompactTxStreamerClient::new(channel))
+}
+
+pub struct Wallet {
+    db: Db,
+    network: NetworkKind,
+}
+
+impl Wallet {
+    /// Opens (and migrates) the wallet database in `dir`.
+    pub fn open(dir: &Path, network: NetworkKind) -> Result<Self, WalletError> {
+        let mut db = WalletDb::for_path(
+            db_path(dir),
+            network.params(),
+            SystemClock,
+            UnwrapErr(SysRng),
+        )
+        .map_err(db_err)?;
+        init_wallet_db(&mut db, None).map_err(|e| WalletError::Db(format!("{e:?}")))?;
+        Ok(Self { db, network })
+    }
+
+    pub fn has_account(&self) -> Result<bool, WalletError> {
+        Ok(!self.db.get_account_ids().map_err(db_err)?.is_empty())
+    }
+
+    /// Creates the wallet account from the seed with a birthday near the current chain tip.
+    /// NOTE: fetching the tree state reveals the approximate birthday to the server.
+    pub async fn create_account(
+        &mut self,
+        client: &mut Client,
+        seed: &UnlockedSeed,
+    ) -> Result<(), WalletError> {
+        if self.has_account()? {
+            return Ok(());
+        }
+        let tip = latest_height(client).await?;
+        let birthday_height = tip.saturating_sub(100).max(1);
+        let treestate = client
+            .get_tree_state(service::BlockId {
+                height: u64::from(birthday_height - 1),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let birthday = AccountBirthday::from_treestate(treestate, None)
+            .map_err(|e| WalletError::Sync(format!("birthday: {e:?}")))?;
+        self.db
+            .create_account("zenvoy", seed.as_secret(), &birthday, None)
+            .map_err(db_err)?;
+        info!(birthday = birthday_height, tip, "wallet account created");
+        Ok(())
+    }
+
+    fn account(&self) -> Result<<Db as WalletRead>::AccountId, WalletError> {
+        self.db
+            .get_account_ids()
+            .map_err(db_err)?
+            .into_iter()
+            .next()
+            .ok_or(WalletError::NoAccount)
+    }
+
+    /// Returns a fresh diversified Unified Address with an Orchard receiver
+    /// (post-NU6.3, payments to it land in the Ironwood pool).
+    pub fn next_address(&mut self) -> Result<String, WalletError> {
+        let account = self.account()?;
+        let (ua, _) = self
+            .db
+            .get_next_available_address(account, UnifiedAddressRequest::ORCHARD)
+            .map_err(db_err)?
+            .ok_or(WalletError::Db("could not derive address".into()))?;
+        Ok(ua.encode(&self.network.params()))
+    }
+
+    /// Scans the chain until the wallet is up to date.
+    pub async fn sync(&mut self, client: &mut Client) -> Result<Duration, WalletError> {
+        let cache = MemBlockCache::default();
+        let start = Instant::now();
+        zcash_client_backend::sync::run(client, &self.network.params(), &cache, &mut self.db, 1000)
+            .await
+            .map_err(|e| WalletError::Sync(e.to_string()))?;
+        let elapsed = start.elapsed();
+        debug!(ms = elapsed.as_millis() as u64, "sync complete");
+        Ok(elapsed)
+    }
+
+    pub fn status(&self, min_note_value: Zatoshis) -> Result<WalletStatus, WalletError> {
+        let summary = self
+            .db
+            .get_wallet_summary(ConfirmationsPolicy::default())
+            .map_err(db_err)?
+            .ok_or(WalletError::NotSynced)?;
+        let account = self.account()?;
+        let balance = summary
+            .account_balances()
+            .get(&account)
+            .ok_or(WalletError::NoAccount)?;
+        let tip = summary.chain_tip_height();
+        let meta = self
+            .db
+            .get_account_metadata(
+                account,
+                &NoteFilter::ExceedsMinValue(min_note_value),
+                TargetHeight::from(tip + 1),
+                &[],
+                LockFilter::Unfiltered,
+            )
+            .map_err(db_err)?;
+        Ok(WalletStatus {
+            chain_tip: u32::from(tip),
+            fully_scanned: u32::from(summary.fully_scanned_height()),
+            ironwood_spendable: balance.ironwood_balance().spendable_value().into_u64(),
+            ironwood_total: balance.ironwood_balance().total().into_u64(),
+            orchard_total: balance.orchard_balance().total().into_u64(),
+            sapling_total: balance.sapling_balance().total().into_u64(),
+            ironwood_notes_above_min: meta.ironwood().map(|p| p.note_count()).unwrap_or(0),
+        })
+    }
+
+    /// Builds (proposes, proves, signs) a payment. Change is split per `split`.
+    pub fn build_payment(
+        &mut self,
+        seed: &UnlockedSeed,
+        to: &str,
+        amount_zats: u64,
+        memo: Option<&str>,
+        split: NoteSplit,
+    ) -> Result<Vec<BuiltTx>, WalletError> {
+        let address = ZcashAddress::from_str(to).map_err(|_| WalletError::InvalidAddress)?;
+        let amount = Zatoshis::from_u64(amount_zats).map_err(|_| WalletError::InvalidAmount)?;
+        let memo = memo
+            .map(|m| {
+                Memo::from_str(m)
+                    .map(MemoBytes::from)
+                    .map_err(|_| WalletError::InvalidMemo)
+            })
+            .transpose()?;
+        let payment = Payment::new(address, Some(amount), memo, None, None, vec![])
+            .map_err(|_| WalletError::InvalidAddress)?;
+        let request = TransactionRequest::new(vec![payment])
+            .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
+        self.build(seed, request, split)
+    }
+
+    /// Splits the spendable balance into `split.target_notes` notes by paying a minimal amount
+    /// to our own address; the change becomes the split notes (ADR-0009).
+    pub fn build_split(
+        &mut self,
+        seed: &UnlockedSeed,
+        split: NoteSplit,
+    ) -> Result<Vec<BuiltTx>, WalletError> {
+        let own = self.next_address()?;
+        let address = ZcashAddress::from_str(&own).map_err(|_| WalletError::InvalidAddress)?;
+        let payment = Payment::without_memo(address, Zatoshis::const_from_u64(1_000));
+        let request = TransactionRequest::new(vec![payment])
+            .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
+        self.build(seed, request, split)
+    }
+
+    fn build(
+        &mut self,
+        seed: &UnlockedSeed,
+        request: TransactionRequest,
+        split: NoteSplit,
+    ) -> Result<Vec<BuiltTx>, WalletError> {
+        let params = self.network.params();
+        let account_id = self.account()?;
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(db_err)?
+            .ok_or(WalletError::NoAccount)?;
+        let derivation = account
+            .source()
+            .key_derivation()
+            .ok_or(WalletError::NoAccount)?;
+
+        let change_strategy = MultiOutputChangeStrategy::new(
+            StandardFeeRule::Zip317,
+            None,
+            ShieldedPool::Ironwood,
+            DustOutputPolicy::default(),
+            split.policy(),
+        );
+        let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
+            &mut self.db,
+            &params,
+            account_id,
+            &GreedyInputSelector::new(),
+            &change_strategy,
+            request,
+            ConfirmationsPolicy::default(),
+            &SpendPolicy::default(),
+            None,
+            None,
+        )
+        .map_err(|e| WalletError::Proposal(e.to_string()))?;
+
+        // Derive the spending key only now, and drop it as soon as the build returns.
+        let usk = UnifiedSpendingKey::from_seed(
+            &params,
+            seed.as_secret().expose_secret(),
+            derivation.account_index(),
+        )
+        .map_err(|e| WalletError::Build(format!("key derivation: {e:?}")))?;
+        let prover = LocalTxProver::bundled();
+        let start = Instant::now();
+        let txids = create_proposed_transactions::<
+            _,
+            _,
+            std::convert::Infallible,
+            _,
+            std::convert::Infallible,
+            _,
+        >(
+            &mut self.db,
+            &params,
+            &SystemClock,
+            &mut UnwrapErr(SysRng),
+            &prover,
+            &prover,
+            &SpendingKeys::from_unified_spending_key(usk),
+            OvkPolicy::Sender,
+            &proposal,
+            None,
+        )
+        .map_err(|e| WalletError::Build(e.to_string()))?;
+        let prove_sign = start.elapsed();
+
+        let mut built = Vec::new();
+        for txid in txids.iter() {
+            let tx = self
+                .db
+                .get_transaction(*txid)
+                .map_err(db_err)?
+                .ok_or(WalletError::Build("built tx missing from db".into()))?;
+            let mut raw = Vec::new();
+            tx.write(&mut raw)
+                .map_err(|e| WalletError::Build(e.to_string()))?;
+            built.push(BuiltTx {
+                txid: tx.txid().to_string(),
+                raw,
+                prove_sign,
+            });
+        }
+        Ok(built)
+    }
+}
+
+/// Broadcasts a built transaction.
+pub async fn broadcast(client: &mut Client, tx: &BuiltTx) -> Result<Duration, WalletError> {
+    let start = Instant::now();
+    let resp = client
+        .send_transaction(service::RawTransaction {
+            data: tx.raw.clone(),
+            height: 0,
+        })
+        .await?
+        .into_inner();
+    if resp.error_code != 0 {
+        return Err(WalletError::Broadcast {
+            code: resp.error_code,
+            message: resp.error_message,
+        });
+    }
+    Ok(start.elapsed())
+}
+
+pub async fn latest_height(client: &mut Client) -> Result<u32, WalletError> {
+    let h = client
+        .get_latest_block(service::ChainSpec::default())
+        .await?
+        .into_inner()
+        .height;
+    u32::try_from(h).map_err(|_| WalletError::Sync("block height out of range".into()))
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join(WALLET_DB_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_parsing_requires_explicit_name() {
+        assert_eq!(
+            "testnet".parse::<NetworkKind>().unwrap(),
+            NetworkKind::Testnet
+        );
+        assert_eq!(
+            "mainnet".parse::<NetworkKind>().unwrap(),
+            NetworkKind::Mainnet
+        );
+        assert!("".parse::<NetworkKind>().is_err());
+        assert!("prod".parse::<NetworkKind>().is_err());
+    }
+
+    #[test]
+    fn note_split_rejects_zero_notes() {
+        assert!(matches!(
+            NoteSplit::new(0, 1_000),
+            Err(WalletError::InvalidSplit(_))
+        ));
+        assert!(NoteSplit::new(4, 1_000_000).is_ok());
+    }
+
+    #[test]
+    fn fresh_wallet_db_has_no_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        assert!(!w.has_account().unwrap());
+        assert!(matches!(
+            w.status(Zatoshis::ZERO),
+            Err(WalletError::NotSynced | WalletError::NoAccount)
+        ));
+    }
+
+    #[test]
+    fn built_tx_debug_does_not_dump_raw_bytes() {
+        let tx = BuiltTx {
+            txid: "ab".into(),
+            raw: vec![0xde, 0xad, 0xbe, 0xef],
+            prove_sign: Duration::from_millis(5),
+        };
+        let s = format!("{tx:?}");
+        assert!(s.contains("bytes: 4") && !s.contains("222"));
+    }
+}
