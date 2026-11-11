@@ -49,6 +49,7 @@ tempfile = "3"
 
 zenvoy-keystore = { path = "crates/zenvoy-keystore" }
 zenvoy-wallet = { path = "crates/zenvoy-wallet" }
+zenvoy-guard = { path = "crates/zenvoy-guard" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

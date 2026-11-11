@@ -24,7 +24,9 @@ Result: workspace (`zenvoy-keystore`, `zenvoy-wallet`, `zenvoyd`), 17 tests incl
 
 Exit: `zenvoyd` stays synced on testnet; key never appears in env, args, logs (tested); concurrent-spend capacity measured.
 
-## Phase 2 — Guard (policy + ledger)
+## Phase 2 — Guard (policy + ledger) — ✅ DONE 2026-11-10
+
+Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, daemon auto-split). 32 unit + 9 process-level fail-closed tests. Live testnet: payments `5ed13c9d…a866` and `84feef0b…5a40` approved and committed; payee swap, unlisted domain and budget overrun denied; `ledger verify` OK. CI green on Linux/macOS/Windows since the first push.
 
 - Policy: per-call cap, per-resource price cap, daily budget, domain allowlist, per-domain `payTo` pinning.
 - Append-only, tamper-evident ledger; fail closed on missing/corrupt state.

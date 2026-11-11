@@ -23,15 +23,15 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | # | Attack | Mitigation | Status |
 |---|---|---|---|
 | A1 | Agent reads seed from env/file/process memory | Daemon runs as separate OS user/container; key encrypted at rest, human unlock, zeroized; never in env/args | **Tested (partial)**: encrypted at rest, 0600/0700, env ignored, no leak to output/files (`no_secret_leak.rs`). OS-user separation: Phase 4 |
-| A2 | Agent raises limits / edits policy | No policy-mutation command on agent API; policy owned by service user, read-only | Design |
-| A3 | Agent deletes/corrupts ledger to reset daily cap | Append-only tamper-evident ledger; missing/corrupt → fail closed | Design |
-| A4 | Payment loop drains budget | Per-call cap, daily budget, rate limit; all spend paths through guard | Design |
-| A5 | Rogue 402 redirects payment (`payTo` swap, inflated amount) | Per-domain `payTo` pinning, per-resource price cap, HTTPS only, no redirects | Design |
+| A2 | Agent raises limits / edits policy | No policy-mutation command on agent API; policy owned by service user, read-only | **Tested (partial)**: no runtime mutation path; group/world-writable policy refused; unknown fields rejected. Service-user ownership: Phase 4 |
+| A3 | Agent deletes/corrupts ledger to reset daily cap | Append-only HMAC-chained ledger (seed-derived key); missing/corrupt → fail closed (ADR-0010) | **Tested**: deletion, edit, reorder, forged-from-other-seed all refuse to pay. Known gap: tail truncation (issue) |
+| A4 | Payment loop drains budget | Per-call cap, daily budget, rate limit; all spend paths through guard | **Tested**: loop simulation capped by domain budget; rate limit; splits bounded per 24 h; budget survives restart and clock rollback |
+| A5 | Rogue 402 redirects payment (`payTo` swap, inflated amount) | Per-domain `payTo` pinning, per-resource price cap, HTTPS only, no redirects | **Tested** (unit + process + live testnet): payee swap, over-price, plain http, userinfo URL, homograph host denied |
 | A6 | Leaked txid redeemed by a third party | Memo-bound nonce (extension); merchant-side single-use | Design |
 | A7 | IP / timing correlation by merchant or lightwalletd | Tor (Arti) on both paths | Design (Phase 5) |
 | A8 | Silent fallback to mock wallet or transparent address | Explicit errors; no fallback code paths | Design |
 | A9 | Secrets leaked via logs/errors/IPC | Secret types with redacting `Debug`; tests grep logs for key material | **Tested** for init/backup paths (redacted `Debug`, output scan). IPC: Phase 3 |
-| A10 | Supply-chain compromise | Minimal deps, `cargo deny`/`cargo audit` in CI, lockfile committed | Design |
+| A10 | Supply-chain compromise | Minimal deps, `cargo deny` in CI, lockfile committed (`--locked`) | **In CI**: cargo-deny gate passing with 3 reviewed exceptions (issues #1–#3) |
 
 ## Out of scope (stated, not hidden)
 

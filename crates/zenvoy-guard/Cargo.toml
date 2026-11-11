@@ -1,0 +1,24 @@
+[package]
+name = "zenvoy-guard"
+description = "Spend policy evaluation and tamper-evident spend ledger for zenvoyd (ADR-0010)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+zeroize.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

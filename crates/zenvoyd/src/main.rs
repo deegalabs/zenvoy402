@@ -6,17 +6,19 @@
 //! never printed except by the explicit `backup` command on a terminal.
 
 use std::{
-    io::{BufRead, IsTerminal},
-    path::PathBuf,
-    time::Duration,
+    io::{BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
+use secrecy::ExposeSecret;
 use tracing::{info, warn};
 use zeroize::Zeroize;
 
-use zenvoy_keystore::{Passphrase, KEYSTORE_FILE};
+use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
+use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, connect, NetworkKind, NoteSplit, Wallet};
 
 #[derive(Parser)]
@@ -77,14 +79,36 @@ enum Cmd {
         #[arg(long, default_value_t = 1_000_000)]
         min_note_zats: u64,
     },
-    /// Operator test command until the agent API exists (Phase 3): send a payment.
+    /// Operator test command until the agent API exists (Phase 3): pay for a URL.
+    /// The guard evaluates the URL's host against the policy before anything is built.
     Send {
+        /// The resource being paid for (its host must be allowlisted in policy.toml).
+        #[arg(long)]
+        url: String,
         #[arg(long)]
         to: String,
         #[arg(long)]
         zats: u64,
         #[arg(long)]
         memo: Option<String>,
+    },
+    /// Spend ledger maintenance.
+    Ledger {
+        #[command(subcommand)]
+        cmd: LedgerCmd,
+    },
+    /// Validate policy.toml and print a summary (no passphrase needed).
+    PolicyCheck,
+}
+
+#[derive(Subcommand)]
+enum LedgerCmd {
+    /// Verify the ledger's integrity chain and print 24h usage.
+    Verify,
+    /// Start a new ledger (resets budget history). Requires the passphrase and an explicit flag.
+    Reset {
+        #[arg(long)]
+        confirm_budget_reset: bool,
     },
 }
 
@@ -131,8 +155,13 @@ async fn run(cli: Cli) -> Result<()> {
             if !same_passphrase(&p1, &p2) {
                 bail!("passphrases do not match");
             }
-            zenvoy_keystore::create(&keystore, &p1)?;
+            let seed = zenvoy_keystore::create(&keystore, &p1)?;
             info!(path = %keystore.display(), "keystore created; run `zenvoyd backup` on a terminal to record the mnemonic");
+            write_default_policy(&dir, cli.network)?;
+            Ledger::create(&dir.join(LEDGER_FILE), ledger_key(&seed)?, unix_now())?;
+            info!(
+                "spend ledger created; edit policy.toml to allowlist domains (deny-all by default)"
+            );
         }
         Cmd::Backup => {
             if !std::io::stdout().is_terminal() {
@@ -154,6 +183,8 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
+            // Fail closed: no daemon without a valid policy and an intact ledger.
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
             let split = NoteSplit::new(target_notes, min_note_zats)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
             let mut client = connect(&server).await?;
@@ -161,7 +192,7 @@ async fn run(cli: Cli) -> Result<()> {
             info!(server = %server, interval, target_notes, min_note_zats, "daemon started");
 
             loop {
-                if let Err(e) = round(&mut wallet, &server, &seed, split).await {
+                if let Err(e) = round(&mut wallet, &mut guard, &server, &seed, split).await {
                     warn!(error = %e, "round failed; will retry");
                 }
                 if once {
@@ -205,6 +236,8 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            guard.authorize_internal("operator split", unix_now())?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
             let mut client = connect(&server).await?;
             wallet.sync(&mut client).await?;
@@ -218,20 +251,97 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
-        Cmd::Send { to, zats, memo } => {
+        Cmd::Send {
+            url,
+            to,
+            zats,
+            memo,
+        } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let mut wallet = Wallet::open(&dir, cli.network)?;
-            let mut client = connect(&server).await?;
-            wallet.sync(&mut client).await?;
-            let split = NoteSplit::new(4, 1_000_000)?;
-            for tx in wallet.build_payment(&seed, &to, zats, memo.as_deref(), split)? {
-                let ms = broadcast(&mut client, &tx).await?;
+            drop(pass);
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let target = parse_url(&url)?;
+            // Decide (and reserve) before touching the network or building anything.
+            let reservation = guard.evaluate(
+                &SpendIntent {
+                    https: target.https,
+                    host: &target.host,
+                    resource: &target.resource,
+                    pay_to: &to,
+                    amount_zats: zats,
+                },
+                unix_now(),
+            )?;
+            info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
+
+            match pay(
+                &mut Wallet::open(&dir, cli.network)?,
+                &server,
+                &seed,
+                &to,
+                zats,
+                memo.as_deref(),
+            )
+            .await
+            {
+                Ok(txid) => {
+                    guard.commit(reservation, &txid, unix_now())?;
+                    println!("txid {txid}");
+                }
+                Err(e) => {
+                    guard.release(reservation, &e.to_string(), unix_now())?;
+                    return Err(e);
+                }
+            }
+        }
+        Cmd::Ledger {
+            cmd: LedgerCmd::Verify,
+        } => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let guard = open_guard(&dir, cli.network, &seed)?;
+            let u = guard.usage(unix_now());
+            println!(
+                "ledger OK; 24h usage: {} zats total, {} payments in the last minute",
+                u.total, u.payments_last_minute
+            );
+            for (host, v) in u.per_host {
+                println!("  {host}: {v} zats");
+            }
+        }
+        Cmd::Ledger {
+            cmd: LedgerCmd::Reset {
+                confirm_budget_reset,
+            },
+        } => {
+            if !confirm_budget_reset {
+                bail!("resetting the ledger erases budget history; re-run with --confirm-budget-reset");
+            }
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let path = dir.join(LEDGER_FILE);
+            if path.exists() {
+                let backup = dir.join(format!("{LEDGER_FILE}.{}.bak", unix_now()));
+                std::fs::rename(&path, &backup)?;
+                warn!(backup = %backup.display(), "previous ledger moved aside");
+            }
+            Ledger::create(&path, ledger_key(&seed)?, unix_now())?;
+            warn!("new spend ledger created by operator; budget history reset");
+        }
+        Cmd::PolicyCheck => {
+            let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
+            println!(
+                "policy OK: per-call {} zats, 24h budget {} zats, {} payments/min, {} allowlisted domain(s)",
+                p.max_per_call_zats,
+                p.daily_budget_zats,
+                p.max_payments_per_minute,
+                p.domains.len()
+            );
+            for (host, rule) in &p.domains {
                 println!(
-                    "txid {} (prove+sign {} ms, broadcast {} ms)",
-                    tx.txid,
-                    tx.prove_sign.as_millis(),
-                    ms.as_millis()
+                    "  {host} -> {} (max {} zats)",
+                    rule.pay_to, rule.max_price_zats
                 );
             }
         }
@@ -239,11 +349,115 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+/// Builds, proves and broadcasts one payment; returns the txid.
+async fn pay(
+    wallet: &mut Wallet,
+    server: &str,
+    seed: &UnlockedSeed,
+    to: &str,
+    zats: u64,
+    memo: Option<&str>,
+) -> Result<String> {
+    let mut client = connect(server).await?;
+    wallet.sync(&mut client).await?;
+    let split = NoteSplit::new(4, 1_000_000)?;
+    let txs = wallet.build_payment(seed, to, zats, memo, split)?;
+    let tx = match txs.as_slice() {
+        [single] => single,
+        _ => bail!("multi-transaction proposals are not supported"),
+    };
+    let ms = broadcast(&mut client, tx).await?;
+    info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
+    Ok(tx.txid.clone())
+}
+
+struct UrlTarget {
+    https: bool,
+    host: String,
+    resource: String,
+}
+
+/// Minimal, strict URL split: scheme, authority, path. Userinfo is rejected (classic
+/// `https://allowed.com@evil.com/` confusion); ports are passed through and rejected by the guard.
+fn parse_url(url: &str) -> Result<UrlTarget> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        bail!("URL must start with https:// or http://");
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if authority.contains('@') {
+        bail!("URLs with userinfo are not allowed");
+    }
+    if authority.is_empty() {
+        bail!("URL has no host");
+    }
+    let resource = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    Ok(UrlTarget {
+        https,
+        host: authority.to_string(),
+        resource,
+    })
+}
+
+fn network_name(n: NetworkKind) -> &'static str {
+    match n {
+        NetworkKind::Testnet => "testnet",
+        NetworkKind::Mainnet => "mainnet",
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {
+    Ok(LedgerKey::derive(seed.as_secret().expose_secret())?)
+}
+
+/// Loads the policy and verifies the ledger. Any failure means: do not pay.
+fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<Guard> {
+    let policy = Policy::load(&dir.join(POLICY_FILE), network_name(network))?;
+    let ledger = Ledger::open(&dir.join(LEDGER_FILE), ledger_key(seed)?)?;
+    Ok(Guard::new(policy, ledger))
+}
+
+/// Writes a deny-all default policy if none exists (never overwrites an operator's policy).
+fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
+    let path = dir.join(POLICY_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut f) => {
+            f.write_all(Policy::default_toml(network_name(network)).as_bytes())?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
 async fn round(
     wallet: &mut Wallet,
+    guard: &mut Guard,
     server: &str,
-    seed: &zenvoy_keystore::UnlockedSeed,
+    seed: &UnlockedSeed,
     split: NoteSplit,
 ) -> Result<()> {
     let mut client = connect(server).await?;
@@ -269,6 +483,8 @@ async fn round(
             have = s.ironwood_notes_above_min,
             target, "note count below target; splitting"
         );
+        // Even self-transfers need a guard decision (bounded per 24h to cap fee drain).
+        guard.authorize_internal("auto split", unix_now())?;
         for tx in wallet.build_split(seed, split)? {
             broadcast(&mut client, &tx).await?;
             info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");

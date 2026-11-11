@@ -1,0 +1,589 @@
+//! zenvoy-guard: decides whether a payment may happen, and records every decision in a
+//! tamper-evident ledger (ADR-0010). Pure logic plus one append-only file; no network.
+//!
+//! Evaluation order (first failure wins): HTTPS → host → allowlist → payee pin → amount →
+//! per-call cap → per-resource price cap → rate limit → domain budget → global budget.
+//! Approved amounts are *reserved* immediately and count against budgets until released.
+
+pub mod ledger;
+pub mod policy;
+
+use std::fmt;
+
+pub use ledger::{Event, Ledger, LedgerError, LedgerKey, LEDGER_FILE};
+pub use policy::{normalize_host, DomainRule, Policy, PolicyError, POLICY_FILE};
+
+const DAY_SECS: u64 = 86_400;
+const MINUTE_SECS: u64 = 60;
+
+/// What the caller wants to pay for. Fields come from the 402 challenge and the request URL.
+#[derive(Debug, Clone)]
+pub struct SpendIntent<'a> {
+    pub https: bool,
+    pub host: &'a str,
+    pub resource: &'a str,
+    pub pay_to: &'a str,
+    pub amount_zats: u64,
+}
+
+/// Why a payment was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Denial {
+    HttpsRequired,
+    InvalidHost,
+    DomainNotAllowed(String),
+    PayToMismatch { host: String },
+    ZeroAmount,
+    ExceedsPerCall { amount: u64, cap: u64 },
+    ExceedsResourcePrice { amount: u64, cap: u64 },
+    RateLimited { per_minute: u32 },
+    ExceedsDomainBudget { host: String },
+    ExceedsDailyBudget,
+    InternalLimit,
+    UnknownReservation(u64),
+    Ledger(String),
+}
+
+impl fmt::Display for Denial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Denial::HttpsRequired => write!(f, "denied: payments are only made for https URLs"),
+            Denial::InvalidHost => write!(f, "denied: invalid or non-ASCII host"),
+            Denial::DomainNotAllowed(h) => write!(f, "denied: domain {h} is not in the allowlist"),
+            Denial::PayToMismatch { host } => write!(
+                f,
+                "denied: payment address does not match the address pinned for {host}"
+            ),
+            Denial::ZeroAmount => write!(f, "denied: zero amount"),
+            Denial::ExceedsPerCall { amount, cap } => {
+                write!(f, "denied: {amount} zats exceeds the per-call cap of {cap}")
+            }
+            Denial::ExceedsResourcePrice { amount, cap } => write!(
+                f,
+                "denied: {amount} zats exceeds this domain's price cap of {cap}"
+            ),
+            Denial::RateLimited { per_minute } => write!(
+                f,
+                "denied: rate limit of {per_minute} payments per minute reached"
+            ),
+            Denial::ExceedsDomainBudget { host } => {
+                write!(f, "denied: 24h budget for {host} exhausted")
+            }
+            Denial::ExceedsDailyBudget => write!(f, "denied: global 24h budget exhausted"),
+            Denial::InternalLimit => write!(f, "denied: internal operation limit reached"),
+            Denial::UnknownReservation(id) => {
+                write!(f, "denied: unknown or already settled reservation {id}")
+            }
+            Denial::Ledger(e) => write!(f, "denied: ledger unavailable ({e})"),
+        }
+    }
+}
+
+impl std::error::Error for Denial {}
+
+impl From<LedgerError> for Denial {
+    fn from(e: LedgerError) -> Self {
+        Denial::Ledger(e.to_string())
+    }
+}
+
+/// Proof that a payment was approved; must be settled with [`Guard::commit`] or [`Guard::release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a reservation must be committed or released"]
+pub struct Reservation {
+    pub id: u64,
+    pub amount_zats: u64,
+}
+
+pub struct Guard {
+    policy: Policy,
+    ledger: Ledger,
+}
+
+impl Guard {
+    pub fn new(policy: Policy, ledger: Ledger) -> Self {
+        Self { policy, ledger }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// Evaluates an intent at wall-clock time `now` (unix seconds). On approval, appends a
+    /// `Reserve` entry before returning, so the amount counts even if the process crashes.
+    pub fn evaluate(&mut self, intent: &SpendIntent<'_>, now: u64) -> Result<Reservation, Denial> {
+        if !intent.https {
+            return Err(Denial::HttpsRequired);
+        }
+        let host = normalize_host(intent.host).ok_or(Denial::InvalidHost)?;
+        let rule = self
+            .policy
+            .domains
+            .get(&host)
+            .ok_or_else(|| Denial::DomainNotAllowed(host.clone()))?
+            .clone();
+        if intent.pay_to != rule.pay_to {
+            return Err(Denial::PayToMismatch { host });
+        }
+        let amount = intent.amount_zats;
+        if amount == 0 {
+            return Err(Denial::ZeroAmount);
+        }
+        if amount > self.policy.max_per_call_zats {
+            return Err(Denial::ExceedsPerCall {
+                amount,
+                cap: self.policy.max_per_call_zats,
+            });
+        }
+        if amount > rule.max_price_zats {
+            return Err(Denial::ExceedsResourcePrice {
+                amount,
+                cap: rule.max_price_zats,
+            });
+        }
+
+        // Never let time run backwards relative to the ledger (clock rollback cannot reopen budgets).
+        let now = now.max(self.ledger.last_ts());
+        let usage = self.usage(now);
+        if usage.payments_last_minute >= u64::from(self.policy.max_payments_per_minute) {
+            return Err(Denial::RateLimited {
+                per_minute: self.policy.max_payments_per_minute,
+            });
+        }
+        if let Some(domain_cap) = rule.daily_budget_zats {
+            let used = usage
+                .per_host
+                .iter()
+                .find(|(h, _)| *h == host)
+                .map(|(_, v)| *v)
+                .unwrap_or(0);
+            if used.saturating_add(amount) > domain_cap {
+                return Err(Denial::ExceedsDomainBudget { host });
+            }
+        }
+        if usage.total.saturating_add(amount) > self.policy.daily_budget_zats {
+            return Err(Denial::ExceedsDailyBudget);
+        }
+
+        let id = self.ledger.next_id();
+        self.ledger.append(Event::Reserve {
+            id,
+            ts: now,
+            host,
+            pay_to: intent.pay_to.to_string(),
+            amount_zats: amount,
+            resource: intent.resource.to_string(),
+        })?;
+        Ok(Reservation {
+            id,
+            amount_zats: amount,
+        })
+    }
+
+    /// Records that the reserved payment was broadcast as `txid`. The amount keeps counting.
+    pub fn commit(&mut self, r: Reservation, txid: &str, now: u64) -> Result<(), Denial> {
+        self.ensure_open(r.id)?;
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::Commit {
+            id: r.id,
+            ts,
+            txid: txid.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Releases a reservation whose payment was not broadcast; its amount stops counting.
+    pub fn release(&mut self, r: Reservation, reason: &str, now: u64) -> Result<(), Denial> {
+        self.ensure_open(r.id)?;
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::Release {
+            id: r.id,
+            ts,
+            reason: reason.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Authorizes an internal self-transfer (note split). Moves no value out except the fee,
+    /// but is still recorded and bounded per 24h to cap fee drain.
+    pub fn authorize_internal(&mut self, purpose: &str, now: u64) -> Result<(), Denial> {
+        let now = now.max(self.ledger.last_ts());
+        let since = now.saturating_sub(DAY_SECS);
+        let count = self
+            .ledger
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Internal { ts, .. } if *ts > since))
+            .count();
+        if count >= self.policy.max_internal_per_day as usize {
+            return Err(Denial::InternalLimit);
+        }
+        let id = self.ledger.next_id();
+        self.ledger.append(Event::Internal {
+            id,
+            ts: now,
+            purpose: purpose.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Spending within the rolling 24h window, as seen by the ledger.
+    pub fn usage(&self, now: u64) -> Usage {
+        let day_start = now.saturating_sub(DAY_SECS);
+        let minute_start = now.saturating_sub(MINUTE_SECS);
+        let released: Vec<u64> = self
+            .ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Release { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut u = Usage::default();
+        for e in self.ledger.events() {
+            if let Event::Reserve {
+                id,
+                ts,
+                host,
+                amount_zats,
+                ..
+            } = e
+            {
+                if *ts > minute_start {
+                    u.payments_last_minute += 1;
+                }
+                if *ts > day_start && !released.contains(id) {
+                    u.total = u.total.saturating_add(*amount_zats);
+                    match u.per_host.iter_mut().find(|(h, _)| h == host) {
+                        Some((_, v)) => *v = v.saturating_add(*amount_zats),
+                        None => u.per_host.push((host.clone(), *amount_zats)),
+                    }
+                }
+            }
+        }
+        u
+    }
+
+    fn ensure_open(&self, id: u64) -> Result<(), Denial> {
+        let events = self.ledger.events();
+        let reserved = events
+            .iter()
+            .any(|e| matches!(e, Event::Reserve { id: rid, .. } if *rid == id));
+        let settled = events
+            .iter()
+            .any(|e| matches!(e, Event::Commit { id: rid, .. } | Event::Release { id: rid, .. } if *rid == id));
+        if reserved && !settled {
+            Ok(())
+        } else {
+            Err(Denial::UnknownReservation(id))
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Usage {
+    pub total: u64,
+    pub per_host: Vec<(String, u64)>,
+    pub payments_last_minute: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAY_TO: &str = "utest1merchant";
+    const T0: u64 = 1_800_000_000;
+
+    fn policy() -> Policy {
+        Policy::from_toml(
+            &format!(
+                r#"
+network = "testnet"
+max_per_call_zats = 100000
+daily_budget_zats = 300000
+max_payments_per_minute = 3
+max_internal_per_day = 2
+
+[domains."api.example.com"]
+pay_to = "{PAY_TO}"
+max_price_zats = 60000
+daily_budget_zats = 150000
+
+[domains."data.example.org"]
+pay_to = "utest1other"
+max_price_zats = 100000
+"#
+            ),
+            "testnet",
+        )
+        .unwrap()
+    }
+
+    fn guard() -> (tempfile::TempDir, Guard) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        (dir, Guard::new(policy(), ledger))
+    }
+
+    fn intent(host: &str, pay_to: &'static str, amount: u64) -> SpendIntent<'static> {
+        SpendIntent {
+            https: true,
+            host: Box::leak(host.to_string().into_boxed_str()),
+            resource: "/data",
+            pay_to,
+            amount_zats: amount,
+        }
+    }
+
+    #[test]
+    fn approves_valid_payment_and_records_it() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(r, "txid1", T0 + 1).unwrap();
+        assert_eq!(g.usage(T0 + 2).total, 50_000);
+    }
+
+    #[test]
+    fn denies_plain_http() {
+        let (_d, mut g) = guard();
+        let mut i = intent("api.example.com", PAY_TO, 1000);
+        i.https = false;
+        assert_eq!(g.evaluate(&i, T0), Err(Denial::HttpsRequired));
+    }
+
+    #[test]
+    fn denies_unlisted_domain_and_homographs() {
+        let (_d, mut g) = guard();
+        assert!(matches!(
+            g.evaluate(&intent("evil.com", PAY_TO, 1000), T0),
+            Err(Denial::DomainNotAllowed(_))
+        ));
+        assert_eq!(
+            g.evaluate(&intent("аpi.example.com", PAY_TO, 1000), T0),
+            Err(Denial::InvalidHost)
+        );
+        assert!(matches!(
+            g.evaluate(&intent("api.example.com.evil.com", PAY_TO, 1000), T0),
+            Err(Denial::DomainNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn host_case_and_trailing_dot_are_normalized() {
+        let (_d, mut g) = guard();
+        assert!(g
+            .evaluate(&intent("API.Example.com.", PAY_TO, 1000), T0)
+            .is_ok());
+    }
+
+    #[test]
+    fn denies_payee_swap() {
+        let (_d, mut g) = guard();
+        assert!(matches!(
+            g.evaluate(&intent("api.example.com", "utest1attacker", 1000), T0),
+            Err(Denial::PayToMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn denies_zero_and_oversized_amounts() {
+        let (_d, mut g) = guard();
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 0), T0),
+            Err(Denial::ZeroAmount)
+        );
+        assert!(matches!(
+            g.evaluate(&intent("data.example.org", "utest1other", 100_001), T0),
+            Err(Denial::ExceedsPerCall { .. })
+        ));
+        assert!(matches!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 60_001), T0),
+            Err(Denial::ExceedsResourcePrice { .. })
+        ));
+    }
+
+    #[test]
+    fn enforces_rate_limit_then_recovers() {
+        let (_d, mut g) = guard();
+        for i in 0..3 {
+            let r = g
+                .evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + i)
+                .unwrap();
+            g.commit(r, "t", T0 + i).unwrap();
+        }
+        assert!(matches!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 10),
+            Err(Denial::RateLimited { .. })
+        ));
+        assert!(g
+            .evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 61)
+            .is_ok());
+    }
+
+    #[test]
+    fn enforces_domain_budget() {
+        let (_d, mut g) = guard();
+        for i in 0..2 {
+            let r = g
+                .evaluate(&intent("api.example.com", PAY_TO, 60_000), T0 + i * 100)
+                .unwrap();
+            g.commit(r, "t", T0 + i * 100).unwrap();
+        }
+        // 120k used of 150k: 60k more would exceed the domain budget.
+        assert!(matches!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 60_000), T0 + 300),
+            Err(Denial::ExceedsDomainBudget { .. })
+        ));
+        assert!(g
+            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 300)
+            .is_ok());
+    }
+
+    #[test]
+    fn enforces_global_budget_across_domains_and_rolls_over() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 60_000), T0)
+            .unwrap();
+        g.commit(r, "t", T0).unwrap();
+        for i in 1..=2 {
+            let r = g
+                .evaluate(
+                    &intent("data.example.org", "utest1other", 100_000),
+                    T0 + i * 100,
+                )
+                .unwrap();
+            g.commit(r, "t", T0 + i * 100).unwrap();
+        }
+        // 260k of 300k used.
+        assert_eq!(
+            g.evaluate(&intent("data.example.org", "utest1other", 50_000), T0 + 400),
+            Err(Denial::ExceedsDailyBudget)
+        );
+        // After 24h the first payments leave the window.
+        assert!(g
+            .evaluate(
+                &intent("data.example.org", "utest1other", 50_000),
+                T0 + DAY_SECS + 250
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn released_reservations_stop_counting_but_pending_ones_count() {
+        let (_d, mut g) = guard();
+        let r1 = g
+            .evaluate(&intent("data.example.org", "utest1other", 100_000), T0)
+            .unwrap();
+        let _pending = g
+            .evaluate(
+                &intent("data.example.org", "utest1other", 100_000),
+                T0 + 100,
+            )
+            .unwrap();
+        assert_eq!(
+            g.usage(T0 + 200).total,
+            200_000,
+            "unsettled reservations must count (crash safety)"
+        );
+        g.release(r1, "broadcast failed", T0 + 200).unwrap();
+        assert_eq!(g.usage(T0 + 201).total, 100_000);
+    }
+
+    #[test]
+    fn reservations_cannot_be_settled_twice() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1000), T0)
+            .unwrap();
+        g.commit(r, "t", T0).unwrap();
+        assert_eq!(g.release(r, "x", T0), Err(Denial::UnknownReservation(r.id)));
+        assert_eq!(
+            g.commit(
+                Reservation {
+                    id: 999,
+                    amount_zats: 1
+                },
+                "t",
+                T0
+            ),
+            Err(Denial::UnknownReservation(999))
+        );
+    }
+
+    #[test]
+    fn clock_rollback_does_not_reopen_budget() {
+        let (_d, mut g) = guard();
+        // Spend the full 300k global budget, spaced to stay under the rate limit.
+        for i in 0..3 {
+            let t = T0 + DAY_SECS + i * 100;
+            let r = g
+                .evaluate(&intent("data.example.org", "utest1other", 100_000), t)
+                .unwrap();
+            g.commit(r, "t", t).unwrap();
+        }
+        // Attacker sets the clock back two days. Without clamping to the ledger's last
+        // timestamp the 24h window would be empty and this would be approved.
+        assert_eq!(
+            g.evaluate(&intent("data.example.org", "utest1other", 1), T0 - DAY_SECS),
+            Err(Denial::ExceedsDailyBudget)
+        );
+    }
+
+    #[test]
+    fn budget_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_FILE);
+        let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
+        {
+            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap());
+            for i in 0..3 {
+                let r = g
+                    .evaluate(
+                        &intent("data.example.org", "utest1other", 100_000),
+                        T0 + i * 100,
+                    )
+                    .unwrap();
+                g.commit(r, "t", T0 + i * 100).unwrap();
+            }
+        }
+        let mut g = Guard::new(policy(), Ledger::open(&path, key()).unwrap());
+        assert_eq!(
+            g.evaluate(&intent("data.example.org", "utest1other", 1), T0 + 500),
+            Err(Denial::ExceedsDailyBudget)
+        );
+    }
+
+    #[test]
+    fn internal_operations_are_bounded() {
+        let (_d, mut g) = guard();
+        g.authorize_internal("split", T0).unwrap();
+        g.authorize_internal("split", T0 + 1).unwrap();
+        assert_eq!(
+            g.authorize_internal("split", T0 + 2),
+            Err(Denial::InternalLimit)
+        );
+        assert!(g.authorize_internal("split", T0 + DAY_SECS + 1).is_ok());
+    }
+
+    #[test]
+    fn payment_loop_is_cut_off() {
+        // Simulates a prompt-injected agent hammering one allowed endpoint.
+        let (_d, mut g) = guard();
+        let mut approved = 0u64;
+        for i in 0..1000 {
+            if let Ok(r) = g.evaluate(&intent("api.example.com", PAY_TO, 60_000), T0 + i * 30) {
+                g.commit(r, "t", T0 + i * 30).unwrap();
+                approved += r.amount_zats;
+            }
+        }
+        assert!(
+            approved <= 150_000,
+            "domain budget must cap total spend; got {approved}"
+        );
+    }
+}

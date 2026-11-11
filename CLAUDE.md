@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-10):** Phases 0 and 1 done (see [docs/roadmap.md](docs/roadmap.md)). Next: Phase 2 (guard: policy + tamper-evident ledger). [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-10):** Phases 0–2 done (see [docs/roadmap.md](docs/roadmap.md)). Next: Phase 3 (x402 v2 client + local agent API). GitHub: private repo `dayanebismark/zenvoy402`; follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H): prove+sign ≈ 4.0 s per payment, broadcast → mined ≈ 36 s, full-tx memo decryption 73 ms, constant 9,166-byte v6 transactions.
 
@@ -83,7 +83,10 @@ zenvoyd run           # unlock, create account on first run, sync every 15 s, ke
 zenvoyd status        # no passphrase
 zenvoyd address       # fresh Orchard-receiver UA (receives land in Ironwood)
 zenvoyd split --notes 4 --min-note-zats 1000000
-zenvoyd send --to <utest1…> --zats <n> --memo "<text>"   # operator test path until the agent API (Phase 3)
+zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --zats <n> --memo "<text>"   # guard-checked; operator path until Phase 3
+zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
+zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
+zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside
 ```
 
 Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
@@ -93,7 +96,8 @@ Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet f
 Implemented crates:
 - [crates/zenvoy-keystore](crates/zenvoy-keystore) — age/scrypt-encrypted mnemonic; `Passphrase`, `UnlockedSeed` (zeroizing, redacted `Debug`); exclusive 0600 file creation (ADR-0008).
 - [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
-- [crates/zenvoyd](crates/zenvoyd) — operator CLI + daemon loop (sync → status → note management, ADR-0009).
+- [crates/zenvoy-guard](crates/zenvoy-guard) — `Policy` (policy.toml), `Ledger` (HMAC-chained ledger.jsonl), `Guard::evaluate` → `Reservation` → `commit`/`release`, `authorize_internal` (ADR-0010). Pure logic + one file; time is passed in (`now`) so tests control the clock.
+- [crates/zenvoyd](crates/zenvoyd) — operator CLI + daemon loop (sync → status → note management, ADR-0009). `open_guard` must succeed before any spend; guard decisions happen before network access.
 
 Each CLI invocation currently opens its own SQLite connection; when the agent API lands (Phase 3) all wallet access must go through one owner task.
 
@@ -110,7 +114,6 @@ Target architecture:
 ```
 
 Planned crates (names may change via ADR):
-- `zenvoy-guard` (Phase 2) — policy evaluation + append-only, tamper-evident spend ledger. Pure decision logic, heavily tested. Every spend path must call it.
 - `zenvoy-x402` (Phase 3) — x402 v2 wire types (`PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE`), CipherPay `exact` / `zcash:<net>` scheme, memo-binding extension. Pure, no I/O.
 - `zenvoy-ipc` (Phase 3) — local API protocol (Unix socket / Windows named pipe), the only surface the agent sees.
 - `demo/` (Phase 4) — mock merchant (verifies via UIVK + memo nonce) and attack scenarios for the video.

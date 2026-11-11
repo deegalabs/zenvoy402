@@ -1,0 +1,268 @@
+//! Operator-owned spend policy (ADR-0010). Loaded once at daemon start; there is no API to
+//! change it at runtime. The file must not be writable by group/others.
+
+use std::{collections::BTreeMap, path::Path};
+
+use serde::Deserialize;
+
+pub const POLICY_FILE: &str = "policy.toml";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    #[error("policy file not found at {0}")]
+    NotFound(String),
+    #[error("policy file {0} is writable by group or others; refusing to load (chmod 600)")]
+    InsecurePermissions(String),
+    #[error("policy file is invalid: {0}")]
+    Parse(String),
+    #[error("policy is inconsistent: {0}")]
+    Invalid(String),
+    #[error("policy I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Per-domain rule. A domain without a rule is denied.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DomainRule {
+    /// The only Unified Address this domain may be paid at (payee pinning).
+    pub pay_to: String,
+    /// Maximum price for a single resource from this domain.
+    pub max_price_zats: u64,
+    /// Optional rolling-24h budget for this domain (in addition to the global one).
+    #[serde(default)]
+    pub daily_budget_zats: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// "testnet" or "mainnet"; must match the daemon's network.
+    pub network: String,
+    /// Hard cap for any single payment.
+    pub max_per_call_zats: u64,
+    /// Global rolling-24h budget across all domains.
+    pub daily_budget_zats: u64,
+    /// Maximum number of payments approved in any rolling 60 s window.
+    pub max_payments_per_minute: u32,
+    /// Maximum internal self-transfers (note splits) per rolling 24 h; bounds fee drain.
+    #[serde(default = "default_internal_per_day")]
+    pub max_internal_per_day: u32,
+    /// Allowlisted domains keyed by lowercase ASCII host name.
+    #[serde(default)]
+    pub domains: BTreeMap<String, DomainRule>,
+}
+
+fn default_internal_per_day() -> u32 {
+    24
+}
+
+impl Policy {
+    pub fn from_toml(text: &str, expected_network: &str) -> Result<Self, PolicyError> {
+        let policy: Policy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
+        policy.validate(expected_network)?;
+        Ok(policy)
+    }
+
+    /// Loads and validates the policy file, refusing group/world-writable files on Unix.
+    pub fn load(path: &Path, expected_network: &str) -> Result<Self, PolicyError> {
+        if !path.exists() {
+            return Err(PolicyError::NotFound(path.display().to_string()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)?.permissions().mode();
+            if mode & 0o022 != 0 {
+                return Err(PolicyError::InsecurePermissions(path.display().to_string()));
+            }
+        }
+        Self::from_toml(&std::fs::read_to_string(path)?, expected_network)
+    }
+
+    fn validate(&self, expected_network: &str) -> Result<(), PolicyError> {
+        let invalid = |m: String| Err(PolicyError::Invalid(m));
+        if self.network != expected_network {
+            return invalid(format!(
+                "policy is for {:?} but daemon runs on {expected_network:?}",
+                self.network
+            ));
+        }
+        if self.max_per_call_zats == 0 || self.daily_budget_zats == 0 {
+            return invalid("caps must be greater than zero".into());
+        }
+        if self.max_per_call_zats > self.daily_budget_zats {
+            return invalid("max_per_call_zats exceeds daily_budget_zats".into());
+        }
+        if self.max_payments_per_minute == 0 {
+            return invalid("max_payments_per_minute must be greater than zero".into());
+        }
+        for (host, rule) in &self.domains {
+            if normalize_host(host).as_deref() != Some(host.as_str()) {
+                return invalid(format!(
+                    "domain key {host:?} must be a lowercase ASCII host name"
+                ));
+            }
+            if rule.pay_to.trim().is_empty() || rule.pay_to.trim() != rule.pay_to {
+                return invalid(format!(
+                    "domain {host:?}: pay_to must be a non-empty address without whitespace"
+                ));
+            }
+            if rule.max_price_zats == 0 || rule.max_price_zats > self.max_per_call_zats {
+                return invalid(format!(
+                    "domain {host:?}: max_price_zats must be in 1..=max_per_call_zats"
+                ));
+            }
+            if let Some(b) = rule.daily_budget_zats {
+                if b == 0 || b > self.daily_budget_zats {
+                    return invalid(format!(
+                        "domain {host:?}: daily_budget_zats must be in 1..=daily_budget_zats"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A conservative starting policy: testnet-sized caps and no allowed domains (deny-all).
+    pub fn default_toml(network: &str) -> String {
+        format!(
+            "# Zenvoy402 spend policy. Owned by the operator; the agent cannot change it.\n\
+             # Domains not listed below are denied. Amounts are in zatoshis (1 ZEC = 100000000).\n\
+             network = \"{network}\"\n\
+             max_per_call_zats = 100000\n\
+             daily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\n\
+             max_internal_per_day = 24\n\
+             \n\
+             # [domains.\"api.example.com\"]\n\
+             # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
+             # max_price_zats = 50000\n\
+             # daily_budget_zats = 200000     # optional per-domain cap\n"
+        )
+    }
+}
+
+/// Normalizes a host for policy lookup: ASCII only (punycode required for IDNs, which
+/// blocks homograph look-alikes), lowercased, single trailing dot removed, no ports/paths.
+pub fn normalize_host(host: &str) -> Option<String> {
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.is_empty() || h.len() > 253 || !h.is_ascii() {
+        return None;
+    }
+    let valid = h.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    valid.then(|| h.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = r#"
+network = "testnet"
+max_per_call_zats = 100000
+daily_budget_zats = 1000000
+max_payments_per_minute = 10
+
+[domains."api.example.com"]
+pay_to = "utest1abc"
+max_price_zats = 50000
+daily_budget_zats = 200000
+"#;
+
+    #[test]
+    fn parses_valid_policy() {
+        let p = Policy::from_toml(GOOD, "testnet").unwrap();
+        assert_eq!(p.domains["api.example.com"].max_price_zats, 50000);
+        assert_eq!(p.max_internal_per_day, 24);
+    }
+
+    #[test]
+    fn rejects_network_mismatch() {
+        assert!(matches!(
+            Policy::from_toml(GOOD, "mainnet"),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = format!("{GOOD}\nallow_everything = true\n");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_inconsistent_caps() {
+        let text = GOOD.replace("max_per_call_zats = 100000", "max_per_call_zats = 5000000");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Invalid(_))
+        ));
+        let text = GOOD.replace("max_price_zats = 50000", "max_price_zats = 200000");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_canonical_domain_keys() {
+        let text = GOOD.replace("api.example.com", "API.Example.com");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn default_policy_is_valid_and_denies_everything() {
+        let p = Policy::from_toml(&Policy::default_toml("testnet"), "testnet").unwrap();
+        assert!(p.domains.is_empty());
+    }
+
+    #[test]
+    fn host_normalization() {
+        assert_eq!(
+            normalize_host("API.Example.COM.").as_deref(),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            normalize_host("xn--pple-43d.com").as_deref(),
+            Some("xn--pple-43d.com")
+        );
+        assert_eq!(
+            normalize_host("аpple.com"),
+            None,
+            "Cyrillic homograph must be rejected"
+        );
+        assert_eq!(normalize_host("example.com:443"), None);
+        assert_eq!(normalize_host("evil.com/x"), None);
+        assert_eq!(normalize_host("-bad.com"), None);
+        assert_eq!(normalize_host(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_group_writable_policy_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        std::fs::write(&path, GOOD).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(matches!(
+            Policy::load(&path, "testnet"),
+            Err(PolicyError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Policy::load(&path, "testnet").is_ok());
+    }
+}

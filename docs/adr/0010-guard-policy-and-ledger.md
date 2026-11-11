@@ -1,0 +1,42 @@
+# ADR-0010: Guard — operator policy and HMAC-chained spend ledger
+
+- **Status:** Accepted
+- **Date:** 2026-11-10
+
+## Context
+
+Competitors enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
+
+## Decision
+
+**Policy** (`policy.toml`, crate `zenvoy-guard`):
+- Global: `max_per_call_zats`, `daily_budget_zats` (rolling 24 h), `max_payments_per_minute`, `max_internal_per_day`.
+- Per domain: `pay_to` (the only address it may be paid at), `max_price_zats`, optional `daily_budget_zats`. Unlisted domains are denied; the default policy written by `zenvoyd init` allowlists nothing.
+- Loaded once at start; no runtime mutation API. Rejected if group/world-writable, if fields are unknown (`deny_unknown_fields`), if caps are inconsistent, or if the network does not match.
+- Hosts must be ASCII (punycode for IDNs — blocks homographs), lowercased, no ports; URLs with userinfo are rejected.
+
+**Evaluation order** (first failure wins): HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → rate limit → domain budget → global budget. The guard runs **before** any network access or transaction build.
+
+**Ledger** (`ledger.jsonl`): append-only JSON lines (`genesis`, `reserve`, `commit`, `release`, `internal`), each with `mac = HMAC-SHA256(key, prev_mac ‖ canonical(seq, event))`, key = HMAC-SHA256(seed, `"zenvoy402/ledger-mac/v1"`). Every append is fsynced. On open the whole chain is verified.
+- Approval appends `reserve` first; the amount counts until `release` (unsettled reservations count — crash safety).
+- Missing ledger → refuse to pay. Edited, reordered, inserted, or forged entries (including a fresh ledger made with another seed) → refuse to pay.
+- Only `zenvoyd ledger reset --confirm-budget-reset` plus the passphrase creates a new ledger (old one moved aside).
+- Time is clamped to the ledger's last timestamp, so moving the clock back cannot reopen a budget.
+- Internal self-transfers (note splits) also need a guard decision and are capped per 24 h (fee-drain bound).
+
+## Alternatives rejected
+
+- Policy via env vars / CLI flags: the agent controls its environment.
+- Signed policy file: adds key management without adding protection beyond OS file ownership (ADR-0003); revisit if remote policy management is ever needed.
+- SQLite ledger: more surface, and deletion still needs the same fail-closed rule.
+- Budget derived only from the chain: correct but slow and blind to pending/reserved spends; kept as a future cross-check (issue).
+
+## Security and privacy trade-offs
+
+- **Tail truncation**: an attacker who can write the ledger file can drop trailing entries and keep a valid chain, under-counting recent spends. Mitigations: OS ownership of the data dir (Phase 4), and a planned cross-check against the wallet's outgoing transactions (tracked in an issue). Deleting the whole file is a DoS, never a budget reset.
+- An attacker with the seed can forge the ledger — but with the seed they can spend directly; out of scope.
+- Denial messages are explicit for the operator; the agent-facing API (Phase 3) should return coarser reasons.
+
+## Consequences
+
+32 unit tests (policy, ledger tamper cases, every denial, rolling windows, restart, clock rollback, payment-loop cut-off) and 9 process-level fail-closed tests. Testnet run 2026-11-10: two allowed payments broadcast, payee swap / unlisted domain / budget overrun denied, ledger verified.
