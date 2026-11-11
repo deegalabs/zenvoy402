@@ -37,5 +37,6 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 ## Out of scope (stated, not hidden)
 
 - Agent running as **root/Administrator** on the same host: OS isolation cannot hold. Documentation must tell operators to run agents unprivileged.
+- **macOS and Windows isolation** (not yet tested): every "Demo (live)" result above is Linux-only. On macOS and Windows the daemon builds and its tests pass, but no separate-account deployment has been built or attacked (#16, ADR-0007: guarantees are labelled per platform).
 - Compromise of the host kernel or the daemon's service account.
 - Merchant-side double-spend risk when the merchant accepts 0-conf (merchant's choice via `min_confirmations`).
