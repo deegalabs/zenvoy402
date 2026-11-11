@@ -37,6 +37,10 @@ pub enum LedgerError {
     Serde(String),
     #[error("could not derive the ledger key")]
     Key,
+    #[error(
+        "spend ledger is in use by another zenvoyd process (stop it, or send it SIGUSR1 to pause)"
+    )]
+    Locked,
 }
 
 /// MAC key derived from the wallet seed. Zeroized on drop; never logged.
@@ -152,11 +156,32 @@ pub struct Ledger {
     key: LedgerKey,
     events: Vec<Event>,
     last_mac: [u8; 32],
+    /// Exclusive advisory lock on `<ledger>.lock`, held for the lifetime of this value so two
+    /// processes can never append to (and fork) the same HMAC chain.
+    _lock: std::fs::File,
+}
+
+fn acquire_lock(path: &Path) -> Result<std::fs::File, LedgerError> {
+    let lock_path = path.with_extension("lock");
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(&lock_path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LedgerError::Locked),
+        Err(std::fs::TryLockError::Error(e)) => Err(LedgerError::Io(e)),
+    }
 }
 
 impl Ledger {
     /// Creates a new ledger with a genesis entry. Fails if one already exists.
     pub fn create(path: &Path, key: LedgerKey, now: u64) -> Result<Self, LedgerError> {
+        let lock = acquire_lock(path)?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -175,6 +200,7 @@ impl Ledger {
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            _lock: lock,
         };
         ledger.append(Event::Genesis { created_at: now })?;
         Ok(ledger)
@@ -185,12 +211,14 @@ impl Ledger {
         if !path.exists() {
             return Err(LedgerError::Missing(path.display().to_string()));
         }
+        let lock = acquire_lock(path)?;
         let file = std::fs::File::open(path)?;
         let mut ledger = Self {
             path: path.to_path_buf(),
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            _lock: lock,
         };
         for (i, line) in BufReader::new(file).lines().enumerate() {
             let line_no = i + 1;
@@ -397,6 +425,18 @@ mod tests {
             Ledger::open(&path, key()),
             Err(LedgerError::Tampered { line: 5, .. })
         ));
+    }
+
+    #[test]
+    fn second_opener_is_locked_out_until_first_drops() {
+        let (_d, path) = setup();
+        let first = Ledger::open(&path, key()).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Locked)
+        ));
+        drop(first);
+        assert!(Ledger::open(&path, key()).is_ok());
     }
 
     #[test]

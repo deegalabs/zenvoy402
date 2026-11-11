@@ -198,7 +198,12 @@ fn init_logging(json: bool) {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let dir = data_dir(&cli)?;
+    // An agent client with an explicit socket needs no data directory (it may run as a user
+    // that has none, which is exactly the isolated deployment).
+    let dir = match (&cli.cmd, &cli.socket) {
+        (Cmd::Agent { .. }, Some(_)) => PathBuf::new(),
+        _ => data_dir(&cli)?,
+    };
     let server = cli
         .server
         .clone()
@@ -282,6 +287,7 @@ async fn run(cli: Cli) -> Result<()> {
                     interval: Duration::from_secs(interval),
                 },
             );
+            let guard_for_signal = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
                     fetcher: http::HttpsFetcher::new(extra_root_ca.as_deref())?,
@@ -303,9 +309,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
             });
+            let pause_guard = guard_for_signal;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
                 r = server_task => warn!(result = ?r, "agent API stopped"),
+                _ = pause_on_sigusr1(pause_guard) => {}
             }
             wallet_task.abort();
             #[cfg(unix)]
@@ -524,6 +532,41 @@ fn network_name(n: NetworkKind) -> &'static str {
     match n {
         NetworkKind::Testnet => "testnet",
         NetworkKind::Mainnet => "mainnet",
+    }
+}
+
+/// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
+/// stopping the process. Only the daemon's OS user or root can send it — not the agent.
+/// Never returns on Unix; resolves immediately-pending forever on other platforms.
+async fn pause_on_sigusr1(guard: Arc<Mutex<Guard>>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sig = match signal(SignalKind::user_defined1()) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "cannot install SIGUSR1 handler; use `zenvoyd pause` after stopping");
+                return std::future::pending().await;
+            }
+        };
+        loop {
+            sig.recv().await;
+            let res = guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pause("SIGUSR1 from operator", unix_now());
+            match res {
+                Ok(()) => warn!(
+                    "kill switch engaged by SIGUSR1: all payments denied until `zenvoyd resume`"
+                ),
+                Err(e) => warn!(error = %e, "could not record pause"),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = guard;
+        std::future::pending::<()>().await
     }
 }
 
