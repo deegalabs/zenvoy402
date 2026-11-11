@@ -16,7 +16,7 @@ use zenvoy_guard::{Guard, SpendIntent};
 
 use crate::{
     flow::{parse_url, AgentError, Flow, HttpRequest},
-    http::HttpsFetcher,
+    http::MerchantFetcher,
     service::WalletHandle,
 };
 
@@ -24,7 +24,7 @@ pub const SOCKET_FILE: &str = "zenvoyd.sock";
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 pub struct Api {
-    pub flow: Flow<HttpsFetcher, WalletHandle>,
+    pub flow: Flow<MerchantFetcher, WalletHandle>,
     pub wallet: WalletHandle,
     pub guard: Arc<Mutex<Guard>>,
 }

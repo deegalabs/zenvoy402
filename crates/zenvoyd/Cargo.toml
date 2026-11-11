@@ -25,6 +25,9 @@ anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zcash_client_backend.workspace = true
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+http-body-util = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true

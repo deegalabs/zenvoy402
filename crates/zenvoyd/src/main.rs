@@ -27,7 +27,7 @@ mod service;
 
 use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
-use zenvoy_wallet::{broadcast, connect, NetworkKind, NoteSplit, Wallet};
+use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +55,10 @@ struct Cli {
     /// software that moves real money.
     #[arg(long, global = true)]
     allow_mainnet: bool,
+    /// Route lightwalletd and merchant traffic through Tor (in-process Arti, state in
+    /// <dir>/tor). Never falls back to clearnet (ADR-0013).
+    #[arg(long, global = true)]
+    tor: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -261,20 +265,29 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
+            if cli.tor && extra_root_ca.is_some() {
+                bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
+            }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
+            let transport = base_transport(cli.tor, &dir).await?;
+            // lightwalletd and merchants never share circuits (ADR-0013).
+            let lwd = service::Lightwalletd {
+                server: server.clone(),
+                transport: transport.isolated(),
+            };
             let split = NoteSplit::new(target_notes, min_note_zats)?;
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
             // Load the wallet's view of recent spends before any payment can be evaluated.
             service::refresh_observed(&wallet, &guard)?;
-            let mut client = connect(&server).await?;
+            let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
-            info!(server = %server, interval, target_notes, min_note_zats, "daemon started");
+            info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
             match warm.await {
                 Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
                 Err(e) => {
@@ -283,7 +296,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
 
             if once {
-                if let Err(e) = service::round(&mut wallet, &guard, &server, &seed, split).await {
+                if let Err(e) = service::round(&mut wallet, &guard, &lwd, &seed, split).await {
                     warn!(error = %e, "round failed");
                 }
                 return Ok(());
@@ -295,7 +308,7 @@ async fn run(cli: Cli) -> Result<()> {
                 seed,
                 guard.clone(),
                 service::ServiceConfig {
-                    server: server.clone(),
+                    lightwalletd: lwd,
                     split,
                     interval: Duration::from_secs(interval),
                 },
@@ -303,7 +316,14 @@ async fn run(cli: Cli) -> Result<()> {
             let guard_for_signal = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
-                    fetcher: http::HttpsFetcher::new(extra_root_ca.as_deref())?,
+                    fetcher: match &transport {
+                        Transport::Tor(tor) => {
+                            http::MerchantFetcher::Tor(http::TorFetcher::new(tor.clone()))
+                        }
+                        Transport::Direct => http::MerchantFetcher::Direct(
+                            http::HttpsFetcher::new(extra_root_ca.as_deref())?,
+                        ),
+                    },
                     payer: handle.clone(),
                     guard: guard.clone(),
                     pending: flow::PendingPayments::default(),
@@ -414,7 +434,11 @@ async fn run(cli: Cli) -> Result<()> {
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             guard.authorize_internal("operator split", unix_now())?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            let mut client = connect(&server).await?;
+            let lwd = service::Lightwalletd {
+                server: server.clone(),
+                transport: base_transport(cli.tor, &dir).await?,
+            };
+            let mut client = lwd.connect().await?;
             wallet.sync(&mut client).await?;
             for tx in wallet.build_split(&seed, NoteSplit::new(notes, min_note_zats)?)? {
                 let ms = broadcast(&mut client, &tx).await?;
@@ -452,17 +476,25 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
             info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
 
-            match service::pay_once(
-                &mut wallet,
-                &server,
-                &seed,
-                &to,
-                zats,
-                memo.as_deref(),
-                NoteSplit::new(4, 1_000_000)?,
-            )
-            .await
-            {
+            // Tor bootstrap happens after the decision; a failure releases the reservation.
+            let result = async {
+                let lwd = service::Lightwalletd {
+                    server: server.clone(),
+                    transport: base_transport(cli.tor, &dir).await?,
+                };
+                service::pay_once(
+                    &mut wallet,
+                    &lwd,
+                    &seed,
+                    &to,
+                    zats,
+                    memo.as_deref(),
+                    NoteSplit::new(4, 1_000_000)?,
+                )
+                .await
+            }
+            .await;
+            match result {
                 Ok(txid) => {
                     guard.commit(reservation, &txid, unix_now())?;
                     println!("txid {txid}");
@@ -601,6 +633,21 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Clearnet unless `--tor`; with `--tor`, bootstraps Arti or fails (no fallback).
+async fn base_transport(tor: bool, dir: &Path) -> Result<Transport> {
+    if !tor {
+        return Ok(Transport::Direct);
+    }
+    info!("bootstrapping Tor");
+    let started = std::time::Instant::now();
+    let t = Transport::tor(&dir.join("tor")).await?;
+    info!(
+        ms = started.elapsed().as_millis() as u64,
+        "Tor bootstrapped"
+    );
+    Ok(t)
 }
 
 fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {

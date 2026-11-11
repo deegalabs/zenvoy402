@@ -1,4 +1,5 @@
-//! HTTPS fetcher used by `pay_and_fetch`: https only, no redirects, bounded time and size.
+//! Merchant fetchers used by `pay_and_fetch`: https only, no redirects, bounded time and size,
+//! over clearnet or Tor (ADR-0013).
 
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ impl HttpsFetcher {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("zenvoy402/", env!("CARGO_PKG_VERSION")));
+            .user_agent(USER_AGENT);
         if let Some(path) = extra_root_ca {
             let pem = std::fs::read(path)?;
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
@@ -59,10 +60,7 @@ impl Fetcher for HttpsFetcher {
         };
         let mut builder = self.client.request(method, &req.url);
         for (k, v) in &req.headers {
-            if BLOCKED_REQUEST_HEADERS
-                .iter()
-                .any(|b| k.eq_ignore_ascii_case(b))
-            {
+            if is_blocked_header(k) {
                 continue;
             }
             builder = builder.header(k, v);
@@ -92,6 +90,168 @@ impl Fetcher for HttpsFetcher {
             status,
             headers,
             body,
+        })
+    }
+}
+
+const USER_AGENT: &str = concat!("zenvoy402/", env!("CARGO_PKG_VERSION"));
+/// Merchant hosts with a remembered isolated Tor circuit; beyond this the map is reset.
+const MAX_CIRCUIT_HOSTS: usize = 256;
+
+fn is_blocked_header(name: &str) -> bool {
+    BLOCKED_REQUEST_HEADERS
+        .iter()
+        .any(|b| name.eq_ignore_ascii_case(b))
+}
+
+/// The merchant-side fetcher selected at startup: clearnet HTTPS or Tor (ADR-0013).
+pub enum MerchantFetcher {
+    Direct(HttpsFetcher),
+    Tor(TorFetcher),
+}
+
+#[async_trait]
+impl Fetcher for MerchantFetcher {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        match self {
+            MerchantFetcher::Direct(f) => f.fetch(req).await,
+            MerchantFetcher::Tor(f) => f.fetch(req).await,
+        }
+    }
+}
+
+/// One isolated client per merchant host, so merchants cannot be linked to each other (or to
+/// lightwalletd) by circuit. Bounded: the map is cleared when it would exceed `cap` hosts.
+struct CircuitMap<C: Clone> {
+    cap: usize,
+    clients: std::sync::Mutex<std::collections::HashMap<String, C>>,
+}
+
+impl<C: Clone> CircuitMap<C> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            clients: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn get(&self, host: &str, isolate: impl FnOnce() -> C) -> C {
+        let host = host.to_ascii_lowercase();
+        let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&host) && map.len() >= self.cap {
+            map.clear();
+        }
+        map.entry(host).or_insert_with(isolate).clone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TorMethod {
+    Get,
+    Post,
+}
+
+/// Validates a request before any Tor traffic: https only, GET/POST only, a host present.
+fn plan_tor_request(req: &HttpRequest) -> Result<(hyper::Uri, String, TorMethod), String> {
+    let uri: hyper::Uri = req.url.parse().map_err(|_| "invalid URL".to_string())?;
+    if uri.scheme_str() != Some("https") {
+        return Err("only https URLs are fetched".into());
+    }
+    let host = uri.host().ok_or("URL has no host")?.to_string();
+    let method = match req.method.to_ascii_uppercase().as_str() {
+        "GET" => TorMethod::Get,
+        "POST" => TorMethod::Post,
+        other => {
+            return Err(format!(
+                "method {other} is not supported over Tor (GET and POST only)"
+            ))
+        }
+    };
+    Ok((uri, host, method))
+}
+
+/// Reads a response body, refusing anything over `MAX_BODY_BYTES`.
+async fn read_capped(
+    mut body: hyper::body::Incoming,
+) -> Result<Vec<u8>, zcash_client_backend::tor::Error> {
+    use http_body_util::BodyExt;
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(std::io::Error::other)?;
+        if let Some(data) = frame.data_ref() {
+            if out.len() + data.len() > MAX_BODY_BYTES {
+                return Err(std::io::Error::other("response body exceeds 10 MiB").into());
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches merchant URLs over Tor: https only, GET/POST only, no redirects, no retries, 10 MiB
+/// cap, Arti timeouts (30 s connect, 60 s headers, 60 s body). Never falls back to clearnet.
+pub struct TorFetcher {
+    tor: zcash_client_backend::tor::Client,
+    circuits: CircuitMap<zcash_client_backend::tor::Client>,
+}
+
+impl TorFetcher {
+    pub fn new(tor: zcash_client_backend::tor::Client) -> Self {
+        Self {
+            tor,
+            circuits: CircuitMap::new(MAX_CIRCUIT_HOSTS),
+        }
+    }
+}
+
+#[async_trait]
+impl Fetcher for TorFetcher {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        let (uri, host, method) = plan_tor_request(req)?;
+        let headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !is_blocked_header(k))
+            .cloned()
+            .collect();
+        let set_headers = move |mut b: hyper::http::request::Builder| {
+            b = b.header("user-agent", USER_AGENT);
+            for (k, v) in &headers {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b
+        };
+        let client = self.circuits.get(&host, || self.tor.isolated_client());
+        let resp = match method {
+            TorMethod::Get => {
+                client
+                    .http_get(uri, set_headers, read_capped, 0, |_| None)
+                    .await
+            }
+            TorMethod::Post => {
+                let body = http_body_util::Full::new(hyper::body::Bytes::from(
+                    req.body.clone().unwrap_or_default(),
+                ));
+                client
+                    .http_post(uri, set_headers, body, read_capped, 0, |_| None)
+                    .await
+            }
+        }
+        .map_err(|e| format!("tor: {e}"))?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (k.as_str().to_string(), v.to_string()))
+            })
+            .collect();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: resp.into_body(),
         })
     }
 }
@@ -215,5 +375,66 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("10 MiB"), "{err}");
         task.abort();
+    }
+
+    #[test]
+    fn tor_requests_are_validated_before_any_traffic() {
+        let req = |url: &str, method: &str| HttpRequest {
+            url: url.into(),
+            method: method.into(),
+            headers: vec![],
+            body: None,
+        };
+        let (_, host, m) = plan_tor_request(&req("https://API.example.com/x", "get")).unwrap();
+        assert_eq!((host.as_str(), m), ("API.example.com", TorMethod::Get));
+        assert_eq!(
+            plan_tor_request(&req("https://a.example/x", "POST"))
+                .unwrap()
+                .2,
+            TorMethod::Post
+        );
+        assert!(plan_tor_request(&req("http://a.example/x", "GET")).is_err());
+        assert!(plan_tor_request(&req("ftp://a.example/x", "GET")).is_err());
+        assert!(plan_tor_request(&req("https://a.example/x", "PUT"))
+            .unwrap_err()
+            .contains("not supported over Tor"));
+        assert!(plan_tor_request(&req("not a url", "GET")).is_err());
+    }
+
+    #[test]
+    fn each_merchant_host_gets_its_own_circuit_and_the_map_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let made = AtomicUsize::new(0);
+        let isolate = || made.fetch_add(1, Ordering::SeqCst);
+        let map = CircuitMap::new(2);
+        let a = map.get("a.example", isolate);
+        assert_eq!(
+            map.get("A.EXAMPLE", isolate),
+            a,
+            "same host reuses its circuit"
+        );
+        let b = map.get("b.example", isolate);
+        assert_ne!(a, b, "different hosts are isolated");
+        let c = map.get("c.example", isolate);
+        assert_ne!(
+            map.get("a.example", isolate),
+            a,
+            "map was reset past the cap"
+        );
+        assert_ne!(c, b);
+        assert!(map.clients.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn hop_by_hop_and_routing_headers_are_blocked() {
+        for h in [
+            "Host",
+            "connection",
+            "Transfer-Encoding",
+            "proxy-authorization",
+        ] {
+            assert!(is_blocked_header(h), "{h}");
+        }
+        assert!(!is_blocked_header("accept"));
     }
 }

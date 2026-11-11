@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use zenvoy_guard::{Guard, ObservedSpend};
 use zenvoy_keystore::UnlockedSeed;
-use zenvoy_wallet::{broadcast, connect, NoteSplit, Wallet, WalletStatus};
+use zenvoy_wallet::{broadcast, Client, NoteSplit, Transport, Wallet, WalletStatus};
 
 use crate::flow::Payer;
 
@@ -63,8 +63,21 @@ impl Payer for WalletHandle {
     }
 }
 
-pub struct ServiceConfig {
+/// A lightwalletd endpoint and the transport used to reach it (ADR-0013).
+#[derive(Clone, Debug)]
+pub struct Lightwalletd {
     pub server: String,
+    pub transport: Transport,
+}
+
+impl Lightwalletd {
+    pub async fn connect(&self) -> Result<Client> {
+        Ok(self.transport.connect(&self.server).await?)
+    }
+}
+
+pub struct ServiceConfig {
+    pub lightwalletd: Lightwalletd,
     pub split: NoteSplit,
     pub interval: Duration,
 }
@@ -86,7 +99,7 @@ pub fn spawn(
                 cmd = rx.recv() => match cmd {
                     None => break,
                     Some(Command::Pay { to, zats, memo, reply }) => {
-                        let res = pay_once(&mut wallet, &config.server, &seed, &to, zats, memo.as_deref(), config.split)
+                        let res = pay_once(&mut wallet, &config.lightwalletd, &seed, &to, zats, memo.as_deref(), config.split)
                             .await
                             .map_err(|e| e.to_string());
                         let _ = reply.send(res);
@@ -96,7 +109,7 @@ pub fn spawn(
                     }
                 },
                 _ = ticker.tick() => {
-                    if let Err(e) = round(&mut wallet, &guard, &config.server, &seed, config.split).await {
+                    if let Err(e) = round(&mut wallet, &guard, &config.lightwalletd, &seed, config.split).await {
                         warn!(error = %e, "round failed; will retry");
                     }
                 }
@@ -111,14 +124,14 @@ pub fn spawn(
 /// guard reservation first.
 pub async fn pay_once(
     wallet: &mut Wallet,
-    server: &str,
+    lightwalletd: &Lightwalletd,
     seed: &UnlockedSeed,
     to: &str,
     zats: u64,
     memo: Option<&str>,
     split: NoteSplit,
 ) -> Result<String> {
-    let mut client = connect(server).await?;
+    let mut client = lightwalletd.connect().await?;
     wallet.sync(&mut client).await?;
     // Proving is CPU-bound (~1.7 s); keep it off the async worker's cooperative budget.
     let txs = tokio::task::block_in_place(|| wallet.build_payment(seed, to, zats, memo, split))?;
@@ -166,11 +179,11 @@ pub fn refresh_observed(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()
 pub async fn round(
     wallet: &mut Wallet,
     guard: &Arc<Mutex<Guard>>,
-    server: &str,
+    lightwalletd: &Lightwalletd,
     seed: &UnlockedSeed,
     split: NoteSplit,
 ) -> Result<()> {
-    let mut client = connect(server).await?;
+    let mut client = lightwalletd.connect().await?;
     let took = wallet.sync(&mut client).await?;
     let s = wallet.status(split.min_note_value)?;
     info!(

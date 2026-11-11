@@ -281,3 +281,45 @@ fn mainnet_requires_explicit_opt_in() {
         "nothing may be created without opt-in"
     );
 }
+
+#[test]
+fn tor_refuses_a_private_merchant_ca_before_unlocking() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let ca = d.path().join("ca.pem");
+    std::fs::write(&ca, "not used").unwrap();
+    let out = zenvoyd(
+        d.path(),
+        &[
+            "--tor",
+            "run",
+            "--once",
+            "--extra-root-ca",
+            ca.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--extra-root-ca cannot be combined with --tor"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !d.path().join("tor").exists(),
+        "no Tor state may be created"
+    );
+}
+
+#[test]
+fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    // A file where Arti's state directory must go: Tor cannot start.
+    std::fs::write(d.path().join("tor"), "not a directory").unwrap();
+    let out = zenvoyd(d.path(), &["--tor", "run", "--once"], &format!("{PASS}\n"));
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("tor:"), "{err}");
+    assert!(!err.contains("daemon started"), "{err}");
+}
