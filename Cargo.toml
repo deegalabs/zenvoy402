@@ -24,7 +24,7 @@ orchard = "=0.16.0"
 zip321 = "0.10"
 
 # Runtime / plumbing
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync"] }
 tonic = { version = "0.14", features = ["tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 async-trait = "0.1"
@@ -51,6 +51,7 @@ tempfile = "3"
 zenvoy-keystore = { path = "crates/zenvoy-keystore" }
 zenvoy-wallet = { path = "crates/zenvoy-wallet" }
 zenvoy-guard = { path = "crates/zenvoy-guard" }
+zenvoy-x402 = { path = "crates/zenvoy-x402" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

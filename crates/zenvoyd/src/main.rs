@@ -8,14 +8,22 @@
 use std::{
     io::{BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use base64::Engine as _;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use secrecy::ExposeSecret;
 use tracing::{info, warn};
 use zeroize::Zeroize;
+
+mod flow;
+mod http;
+mod ipc;
+mod service;
 
 use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
@@ -40,6 +48,9 @@ struct Cli {
     /// Emit logs as JSON.
     #[arg(long, global = true)]
     log_json: bool,
+    /// Agent API endpoint (default: <dir>/zenvoyd.sock; on Windows \\.\pipe\zenvoyd-<network>).
+    #[arg(long, global = true)]
+    socket: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -61,9 +72,17 @@ enum Cmd {
         /// Minimum value (zatoshis) of a note counted towards the target.
         #[arg(long, default_value_t = 1_000_000)]
         min_note_zats: u64,
-        /// Exit after one sync + note-management round (for scripted checks).
+        /// Exit after one sync + note-management round (for scripted checks; no agent API).
         #[arg(long)]
         once: bool,
+        /// Max seconds to keep retrying a merchant after paying (also capped by the challenge).
+        #[arg(long, default_value_t = 120)]
+        max_wait: u64,
+    },
+    /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
     },
     /// Print sync state, balances and note counts (no passphrase needed).
     Status {
@@ -106,6 +125,33 @@ enum Cmd {
     },
     /// Release the kill switch. Operator only.
     Resume,
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Fetch a URL, paying its x402 challenge if the operator's policy allows it.
+    Fetch {
+        url: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Extra request header, "Name: value" (repeatable).
+        #[arg(long = "header")]
+        headers: Vec<String>,
+        /// Request body (sent as-is).
+        #[arg(long)]
+        data: Option<String>,
+    },
+    /// Ask whether a payment would be allowed right now (no payment, nothing reserved).
+    Check {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        pay_to: String,
+        #[arg(long)]
+        zats: u64,
+    },
+    /// Coarse daemon status: paused, synced, spendable notes.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -186,12 +232,13 @@ async fn run(cli: Cli) -> Result<()> {
             target_notes,
             min_note_zats,
             once,
+            max_wait,
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             // Fail closed: no daemon without a valid policy and an intact ledger.
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
             let split = NoteSplit::new(target_notes, min_note_zats)?;
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
@@ -206,19 +253,100 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
 
-            loop {
-                if let Err(e) = round(&mut wallet, &mut guard, &server, &seed, split).await {
-                    warn!(error = %e, "round failed; will retry");
+            if once {
+                if let Err(e) = service::round(&mut wallet, &guard, &server, &seed, split).await {
+                    warn!(error = %e, "round failed");
                 }
-                if once {
-                    break;
+                return Ok(());
+            }
+
+            // One task owns the wallet and seed; everything else talks to it via a handle.
+            let (handle, wallet_task) = service::spawn(
+                wallet,
+                seed,
+                guard.clone(),
+                service::ServiceConfig {
+                    server: server.clone(),
+                    split,
+                    interval: Duration::from_secs(interval),
+                },
+            );
+            let api = Arc::new(ipc::Api {
+                flow: flow::Flow {
+                    fetcher: http::HttpsFetcher::new()?,
+                    payer: handle.clone(),
+                    guard: guard.clone(),
+                    pending: flow::PendingPayments::default(),
+                    config: flow::FlowConfig {
+                        network: x402_network(cli.network),
+                        max_wait: Duration::from_secs(max_wait),
+                        retry_interval: Duration::from_secs(5),
+                    },
+                    now: unix_now,
+                },
+                wallet: handle,
+                guard,
+            });
+            let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
+            let server_task = tokio::spawn({
+                let endpoint = endpoint.clone();
+                async move { ipc::serve(api, &endpoint).await }
+            });
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
+                r = server_task => warn!(result = ?r, "agent API stopped"),
+            }
+            wallet_task.abort();
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&endpoint);
+            // The seed lives inside the wallet task and is zeroized when it is dropped.
+        }
+        Cmd::Agent { cmd } => {
+            let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
+            let req = match cmd {
+                AgentCmd::Fetch {
+                    url,
+                    method,
+                    headers,
+                    data,
+                } => {
+                    let mut map = serde_json::Map::new();
+                    for h in headers {
+                        let (k, v) = h
+                            .split_once(':')
+                            .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                        map.insert(
+                            k.trim().to_string(),
+                            serde_json::Value::String(v.trim().to_string()),
+                        );
+                    }
+                    let mut params =
+                        serde_json::json!({ "url": url, "method": method, "headers": map });
+                    if let Some(d) = data {
+                        params["body_base64"] = serde_json::Value::String(
+                            base64::engine::general_purpose::STANDARD.encode(d),
+                        );
+                    }
+                    serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
                 }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-                    _ = tokio::signal::ctrl_c() => { info!("shutdown requested"); break; }
+                AgentCmd::Check { url, pay_to, zats } => serde_json::json!({
+                    "id": 1, "method": "check", "params": { "url": url, "pay_to": pay_to, "amount_zats": zats }
+                }),
+                AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+            };
+            let mut resp = ipc::request(&endpoint, &req).await?;
+            // Show text bodies inline for humans; keep base64 for binary.
+            if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        resp["result"]["body_text"] = serde_json::Value::String(text);
+                    }
                 }
             }
-            // `seed` is zeroized when dropped here.
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if resp.get("ok") != Some(&serde_json::Value::Bool(true)) {
+                std::process::exit(2);
+            }
         }
         Cmd::Status { min_note_zats } => {
             let wallet = Wallet::open(&dir, cli.network)?;
@@ -276,7 +404,7 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             let mut guard = open_guard(&dir, cli.network, &seed)?;
-            let target = parse_url(&url)?;
+            let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
             // Decide (and reserve) before touching the network or building anything.
             let reservation = guard.evaluate(
                 &SpendIntent {
@@ -290,13 +418,14 @@ async fn run(cli: Cli) -> Result<()> {
             )?;
             info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
 
-            match pay(
+            match service::pay_once(
                 &mut Wallet::open(&dir, cli.network)?,
                 &server,
                 &seed,
                 &to,
                 zats,
                 memo.as_deref(),
+                NoteSplit::new(4, 1_000_000)?,
             )
             .await
             {
@@ -380,64 +509,6 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// Builds, proves and broadcasts one payment; returns the txid.
-async fn pay(
-    wallet: &mut Wallet,
-    server: &str,
-    seed: &UnlockedSeed,
-    to: &str,
-    zats: u64,
-    memo: Option<&str>,
-) -> Result<String> {
-    let mut client = connect(server).await?;
-    wallet.sync(&mut client).await?;
-    let split = NoteSplit::new(4, 1_000_000)?;
-    let txs = wallet.build_payment(seed, to, zats, memo, split)?;
-    let tx = match txs.as_slice() {
-        [single] => single,
-        _ => bail!("multi-transaction proposals are not supported"),
-    };
-    let ms = broadcast(&mut client, tx).await?;
-    info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
-    Ok(tx.txid.clone())
-}
-
-struct UrlTarget {
-    https: bool,
-    host: String,
-    resource: String,
-}
-
-/// Minimal, strict URL split: scheme, authority, path. Userinfo is rejected (classic
-/// `https://allowed.com@evil.com/` confusion); ports are passed through and rejected by the guard.
-fn parse_url(url: &str) -> Result<UrlTarget> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        bail!("URL must start with https:// or http://");
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(end);
-    if authority.contains('@') {
-        bail!("URLs with userinfo are not allowed");
-    }
-    if authority.is_empty() {
-        bail!("URL has no host");
-    }
-    let resource = if path.is_empty() {
-        "/".to_string()
-    } else {
-        path.to_string()
-    };
-    Ok(UrlTarget {
-        https,
-        host: authority.to_string(),
-        resource,
-    })
-}
-
 fn network_name(n: NetworkKind) -> &'static str {
     match n {
         NetworkKind::Testnet => "testnet",
@@ -445,7 +516,14 @@ fn network_name(n: NetworkKind) -> &'static str {
     }
 }
 
-fn unix_now() -> u64 {
+fn x402_network(n: NetworkKind) -> zenvoy_x402::ZcashNetwork {
+    match n {
+        NetworkKind::Testnet => zenvoy_x402::ZcashNetwork::Testnet,
+        NetworkKind::Mainnet => zenvoy_x402::ZcashNetwork::Mainnet,
+    }
+}
+
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -488,47 +566,6 @@ fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e.into()),
     }
-}
-
-/// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
-async fn round(
-    wallet: &mut Wallet,
-    guard: &mut Guard,
-    server: &str,
-    seed: &UnlockedSeed,
-    split: NoteSplit,
-) -> Result<()> {
-    let mut client = connect(server).await?;
-    let took = wallet.sync(&mut client).await?;
-    let s = wallet.status(split.min_note_value)?;
-    info!(
-        tip = s.chain_tip,
-        scanned = s.fully_scanned,
-        ironwood_spendable = s.ironwood_spendable,
-        ironwood_total = s.ironwood_total,
-        notes_above_min = s.ironwood_notes_above_min,
-        sync_ms = took.as_millis() as u64,
-        "synced"
-    );
-
-    let target = split.target_notes.get();
-    let needed = (target as u64)
-        .saturating_mul(split.min_note_value.into_u64())
-        .saturating_add(20_000);
-    let pending_change = s.ironwood_total > s.ironwood_spendable;
-    if s.ironwood_notes_above_min < target && s.ironwood_spendable >= needed && !pending_change {
-        info!(
-            have = s.ironwood_notes_above_min,
-            target, "note count below target; splitting"
-        );
-        // Even self-transfers need a guard decision (bounded per 24h to cap fee drain).
-        guard.authorize_internal("auto split", unix_now())?;
-        for tx in wallet.build_split(seed, split)? {
-            broadcast(&mut client, &tx).await?;
-            info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
-        }
-    }
-    Ok(())
 }
 
 fn data_dir(cli: &Cli) -> Result<PathBuf> {

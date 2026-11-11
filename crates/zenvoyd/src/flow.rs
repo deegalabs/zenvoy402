@@ -1,0 +1,639 @@
+//! `pay_and_fetch` orchestration (ADR-0011): fetch → on 402 parse the challenge → guard
+//! decides and reserves → pay → commit → retry with PAYMENT-SIGNATURE until accepted or
+//! timeout. Network and wallet are behind traits so the whole flow is testable offline.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use tracing::{info, warn};
+use zenvoy_guard::{Guard, SpendIntent};
+use zenvoy_x402::{
+    parse_payment_required, parse_settlement_response, payment_signature, select_option,
+    ZcashNetwork, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[async_trait]
+pub trait Fetcher: Send + Sync {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
+}
+
+#[async_trait]
+pub trait Payer: Send + Sync {
+    /// Builds, proves and broadcasts a payment; returns the txid.
+    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, String>;
+}
+
+/// Agent-facing error: `code` is stable and coarse; `message` is safe to show the agent.
+/// Operator detail goes to logs only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentError {
+    pub code: &'static str,
+    pub message: String,
+    /// Present when money already moved (so the agent/operator can reconcile).
+    pub txid: Option<String>,
+}
+
+impl AgentError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            txid: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentInfo {
+    pub txid: String,
+    pub amount_zats: u64,
+    pub settlement_success: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchOutcome {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+    pub payment: Option<PaymentInfo>,
+}
+
+pub struct FlowConfig {
+    pub network: ZcashNetwork,
+    /// Upper bound on how long we keep retrying after paying (also capped by the challenge).
+    pub max_wait: Duration,
+    pub retry_interval: Duration,
+}
+
+/// Payments broadcast but not yet accepted, keyed by URL + challenge option, so a retried
+/// `pay_and_fetch` for the same challenge reuses the txid instead of paying twice.
+#[derive(Default)]
+pub struct PendingPayments(Mutex<HashMap<String, (String, u64, Instant)>>);
+
+impl PendingPayments {
+    fn get(&self, key: &str) -> Option<(String, u64)> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (_, _, exp)| *exp > Instant::now());
+        map.get(key).map(|(t, a, _)| (t.clone(), *a))
+    }
+    fn put(&self, key: String, txid: String, amount: u64, ttl: Duration) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key, (txid, amount, Instant::now() + ttl));
+    }
+    fn remove(&self, key: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+}
+
+pub struct Flow<F: Fetcher, P: Payer> {
+    pub fetcher: F,
+    pub payer: P,
+    pub guard: Arc<Mutex<Guard>>,
+    pub pending: PendingPayments,
+    pub config: FlowConfig,
+    pub now: fn() -> u64,
+}
+
+pub struct UrlTarget {
+    pub https: bool,
+    pub host: String,
+    pub resource: String,
+}
+
+/// Strict URL split: scheme, authority, path. Userinfo is rejected (`https://ok.com@evil.com`);
+/// ports and odd hosts are passed through and rejected by the guard's host normalization.
+pub fn parse_url(url: &str) -> Result<UrlTarget, String> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("URL must start with https:// or http://".into());
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if authority.contains('@') {
+        return Err("URLs with userinfo are not allowed".into());
+    }
+    if authority.is_empty() {
+        return Err("URL has no host".into());
+    }
+    let resource = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    Ok(UrlTarget {
+        https,
+        host: authority.to_string(),
+        resource,
+    })
+}
+
+impl<F: Fetcher, P: Payer> Flow<F, P> {
+    pub async fn pay_and_fetch(&self, mut req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+        let target = parse_url(&req.url).map_err(|m| AgentError::new("invalid_request", m))?;
+        if !target.https {
+            return Err(AgentError::new(
+                "invalid_request",
+                "only https URLs are supported",
+            ));
+        }
+        // The agent may not inject protocol headers; we own the payment conversation.
+        req.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case(HEADER_PAYMENT_SIGNATURE)
+                && !k.eq_ignore_ascii_case("X-PAYMENT")
+        });
+
+        let first = self.fetch(&req).await?;
+        if first.status != 402 {
+            return Ok(outcome(first, None));
+        }
+
+        let header = first.header(HEADER_PAYMENT_REQUIRED).ok_or_else(|| {
+            AgentError::new(
+                "unsupported_challenge",
+                "402 without an x402 v2 PAYMENT-REQUIRED header",
+            )
+        })?;
+        let required = parse_payment_required(header).map_err(|e| {
+            warn!(error = %e, url = %req.url, "unparseable challenge");
+            AgentError::new(
+                "unsupported_challenge",
+                "the payment challenge could not be parsed",
+            )
+        })?;
+        let option = select_option(&required, self.config.network).map_err(|e| {
+            warn!(error = %e, url = %req.url, "no compatible option");
+            AgentError::new(
+                "no_compatible_option",
+                "the merchant offers no compatible Zcash payment option",
+            )
+        })?;
+
+        let key = format!("{}\n{}", req.url, option.raw);
+        let (txid, amount) = match self.pending.get(&key) {
+            Some(prev) => {
+                info!(txid = %prev.0, "reusing pending payment for identical challenge");
+                prev
+            }
+            None => {
+                let txid = self.pay(&target, &option).await?;
+                let ttl = Duration::from_secs(option.max_timeout_seconds) + self.config.max_wait;
+                self.pending
+                    .put(key.clone(), txid.clone(), option.amount_zats, ttl);
+                (txid, option.amount_zats)
+            }
+        };
+
+        let signature = payment_signature(&option, &txid).map_err(|_| AgentError {
+            code: "payment_failed",
+            message: "invalid txid".into(),
+            txid: Some(txid.clone()),
+        })?;
+        let mut paid_req = req.clone();
+        paid_req
+            .headers
+            .push((HEADER_PAYMENT_SIGNATURE.to_string(), signature));
+
+        let wait = Duration::from_secs(option.max_timeout_seconds).min(self.config.max_wait);
+        let deadline = Instant::now() + wait;
+        loop {
+            let resp = self.fetch(&paid_req).await.map_err(|mut e| {
+                e.txid = Some(txid.clone());
+                e
+            })?;
+            if resp.status != 402 {
+                self.pending.remove(&key);
+                let settlement = resp
+                    .header(HEADER_PAYMENT_RESPONSE)
+                    .and_then(|h| parse_settlement_response(h).ok())
+                    .map(|s| s.success);
+                info!(txid = %txid, status = resp.status, "merchant accepted payment");
+                return Ok(outcome(
+                    resp,
+                    Some(PaymentInfo {
+                        txid,
+                        amount_zats: amount,
+                        settlement_success: settlement,
+                    }),
+                ));
+            }
+            if Instant::now() >= deadline {
+                warn!(txid = %txid, "merchant did not accept the payment before the deadline");
+                return Err(AgentError {
+                    code: "not_accepted",
+                    message: "payment broadcast but not yet accepted by the merchant; retry the same request later (it will not pay again)".into(),
+                    txid: Some(txid),
+                });
+            }
+            tokio::time::sleep(self.config.retry_interval).await;
+        }
+    }
+
+    async fn pay(
+        &self,
+        target: &UrlTarget,
+        option: &zenvoy_x402::SelectedOption,
+    ) -> Result<String, AgentError> {
+        let now = (self.now)();
+        let reservation = {
+            let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            guard.evaluate(
+                &SpendIntent {
+                    https: target.https,
+                    host: &target.host,
+                    resource: &target.resource,
+                    pay_to: &option.pay_to,
+                    amount_zats: option.amount_zats,
+                },
+                now,
+            )
+        }
+        .map_err(|d| {
+            warn!(detail = %d, host = %target.host, "guard denied payment");
+            AgentError::new(
+                d.code(),
+                "payment refused by the operator's spending policy",
+            )
+        })?;
+
+        match self
+            .payer
+            .pay(&option.pay_to, option.amount_zats, option.memo())
+            .await
+        {
+            Ok(txid) => {
+                let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = guard.commit(reservation, &txid, (self.now)()) {
+                    // Money moved; the reservation keeps counting, which is the safe direction.
+                    warn!(error = %e, txid = %txid, "could not record commit");
+                }
+                info!(txid = %txid, zats = option.amount_zats, host = %target.host, "payment broadcast");
+                Ok(txid)
+            }
+            Err(detail) => {
+                warn!(detail = %detail, "payment failed; releasing reservation");
+                let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.release(reservation, &detail, (self.now)());
+                Err(AgentError::new(
+                    "payment_failed",
+                    "the wallet could not make the payment",
+                ))
+            }
+        }
+    }
+
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, AgentError> {
+        self.fetcher.fetch(req).await.map_err(|detail| {
+            warn!(detail = %detail, url = %req.url, "fetch failed");
+            AgentError::new("fetch_failed", "the merchant could not be reached")
+        })
+    }
+}
+
+fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
+    FetchOutcome {
+        status: resp.status,
+        content_type: resp.header("content-type").map(str::to_string),
+        body: resp.body,
+        payment,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenvoy_guard::{Ledger, LedgerKey, Policy, LEDGER_FILE};
+
+    const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
+    const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const URL: &str = "https://api.example.com/report";
+
+    fn challenge(pay_to: &str, amount: &str, extra: serde_json::Value) -> String {
+        STANDARD.encode(
+            serde_json::to_vec(&json!({ "x402Version": 2, "resource": { "url": URL },
+                "accepts": [{ "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
+                    "amount": amount, "payTo": pay_to, "maxTimeoutSeconds": 60, "extra": extra }] }))
+            .unwrap(),
+        )
+    }
+
+    /// Fake merchant: returns 402 until it sees a PAYMENT-SIGNATURE, then (after
+    /// `accept_after` paid requests) 200 with a body.
+    struct FakeMerchant {
+        challenge: String,
+        accept_after: usize,
+        paid_requests: AtomicUsize,
+        seen_signatures: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Arc<FakeMerchant> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            match req
+                .headers
+                .iter()
+                .find(|(k, _)| k == HEADER_PAYMENT_SIGNATURE)
+            {
+                None => Ok(HttpResponse {
+                    status: 402,
+                    headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.challenge.clone())],
+                    body: vec![],
+                }),
+                Some((_, sig)) => {
+                    self.seen_signatures.lock().unwrap().push(sig.clone());
+                    let n = self.paid_requests.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= self.accept_after {
+                        Ok(HttpResponse {
+                            status: 200,
+                            headers: vec![("content-type".into(), "application/json".into())],
+                            body: b"{\"data\":42}".to_vec(),
+                        })
+                    } else {
+                        Ok(HttpResponse {
+                            status: 402,
+                            headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.challenge.clone())],
+                            body: vec![],
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    struct FakePayer {
+        calls: AtomicUsize,
+        memos: Mutex<Vec<Option<String>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Payer for Arc<FakePayer> {
+        async fn pay(&self, _to: &str, _zats: u64, memo: Option<String>) -> Result<String, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.memos.lock().unwrap().push(memo);
+            if self.fail {
+                Err("insufficient funds".into())
+            } else {
+                Ok(TXID.into())
+            }
+        }
+    }
+
+    fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
+            "testnet",
+        ).unwrap();
+        let ledger = Ledger::create(
+            &dir.join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        Arc::new(Mutex::new(Guard::new(policy, ledger)))
+    }
+
+    type Setup = (
+        tempfile::TempDir,
+        Arc<FakeMerchant>,
+        Arc<FakePayer>,
+        Flow<Arc<FakeMerchant>, Arc<FakePayer>>,
+    );
+
+    fn setup(challenge: String, accept_after: usize, fail: bool, max_price: u64) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let merchant = Arc::new(FakeMerchant {
+            challenge,
+            accept_after,
+            paid_requests: AtomicUsize::new(0),
+            seen_signatures: Mutex::new(vec![]),
+        });
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fail,
+        });
+        let flow = Flow {
+            fetcher: merchant.clone(),
+            payer: payer.clone(),
+            guard: guard(dir.path(), max_price),
+            pending: PendingPayments::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(50),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1_800_000_000,
+        };
+        (dir, merchant, payer, flow)
+    }
+
+    fn get(url: &str) -> HttpRequest {
+        HttpRequest {
+            url: url.into(),
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pays_and_returns_resource() {
+        let (_d, merchant, payer, flow) = setup(
+            challenge(
+                PAY_TO,
+                "50000",
+                json!({ "memoBinding": { "version": 1, "nonce": "n42" } }),
+            ),
+            1,
+            false,
+            60_000,
+        );
+        let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, b"{\"data\":42}");
+        assert_eq!(out.payment.unwrap().txid, TXID);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            payer.memos.lock().unwrap()[0].as_deref(),
+            Some("x402:v1:nonce=n42")
+        );
+        let sig = merchant.seen_signatures.lock().unwrap()[0].clone();
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&STANDARD.decode(sig).unwrap()).unwrap();
+        assert_eq!(decoded["payload"]["txid"], TXID);
+    }
+
+    #[tokio::test]
+    async fn retries_until_merchant_accepts_without_paying_twice() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 3, false, 60_000);
+        let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_txid_and_a_second_call_reuses_it() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        let _ = flow.pay_and_fetch(get(URL)).await;
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            1,
+            "identical challenge must not be paid twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn payee_swap_in_challenge_is_refused_before_paying() {
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (_d, _m, payer, flow) =
+            setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payee_mismatch");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn inflated_price_is_refused_before_paying() {
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "90000", json!({})), 1, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "price_not_allowed");
+        assert!(
+            !err.message.contains("90000") && !err.message.contains("60000"),
+            "agent must not learn caps"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unlisted_merchant_is_refused() {
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        let err = flow
+            .pay_and_fetch(get("https://other.example.com/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn wallet_failure_releases_reservation() {
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, true, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            flow.guard.lock().unwrap().usage(1_800_000_000).total,
+            0,
+            "failed payment must not count"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_402_is_passed_through_without_payment() {
+        struct Plain;
+        #[async_trait]
+        impl Fetcher for Plain {
+            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, String> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"free".to_vec(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fail: false,
+        });
+        let flow = Flow {
+            fetcher: Plain,
+            payer: payer.clone(),
+            guard: guard(dir.path(), 60_000),
+            pending: PendingPayments::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1,
+        };
+        let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!((out.status, out.payment), (200, None));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn plain_http_and_unsupported_challenges_are_refused() {
+        let (_d, _m, payer, flow) = setup("bm90IGpzb24=".into(), 1, false, 60_000);
+        assert_eq!(
+            flow.pay_and_fetch(get("http://api.example.com/x"))
+                .await
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+        assert_eq!(
+            flow.pay_and_fetch(get(URL)).await.unwrap_err().code,
+            "unsupported_challenge"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_cannot_inject_payment_headers() {
+        let (_d, merchant, _p, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let mut req = get(URL);
+        req.headers
+            .push((HEADER_PAYMENT_SIGNATURE.into(), "forged".into()));
+        let _ = flow.pay_and_fetch(req).await.unwrap();
+        assert!(merchant
+            .seen_signatures
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s != "forged"));
+    }
+}
