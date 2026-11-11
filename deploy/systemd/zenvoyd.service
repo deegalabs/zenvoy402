@@ -1,0 +1,72 @@
+# zenvoyd as an isolated system service (ADR-0012, ADR-0014). Testnet by default.
+#
+# Start it ONLY with:   sudo zenvoyd --dir /var/lib/zenvoy/testnet unlock-service
+# That command checks the passphrase against the keystore, runs `systemctl start zenvoyd`, and
+# hands the passphrase once over the root-only socket below, which becomes the daemon's stdin.
+# A plain `systemctl start` fails (the socket does not exist): no passphrase, no daemon.
+# The passphrase never appears in Environment=, the command line, a credential or any file.
+#
+# Kill switch on a running daemon:  sudo systemctl kill --kill-whom=main --signal=SIGUSR1 zenvoyd
+# Agents (users in group zenvoy-agents) connect to /run/zenvoy/zenvoyd.sock.
+
+[Unit]
+Description=Zenvoy402 payment daemon (shielded Zcash x402)
+Documentation=https://github.com/deegalabs/zenvoy402
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zenvoy
+# Primary group zenvoy-agents gives the 0660 agent socket its group. UMask=0077 keeps every
+# other file the daemon creates (data dir, ledger, wallet DB, Tor state) closed to that group.
+# No ExecStartPre: StandardInput= applies to it too and would consume the one-shot passphrase.
+Group=zenvoy-agents
+ExecStart=/usr/local/bin/zenvoyd --dir /var/lib/zenvoy/testnet --socket /run/zenvoy/zenvoyd.sock --log-json run --socket-mode 660
+# Passphrase arrives once on stdin from `zenvoyd unlock-service`. systemd connects as root.
+StandardInput=file:/run/zenvoy-unlock/socket
+StandardOutput=journal
+StandardError=journal
+# A crashed daemon stays down: the unlock socket is gone, so a human must unlock again.
+Restart=no
+
+# The agent socket directory, zenvoy:zenvoy-agents 0750. The socket inside is 0660.
+RuntimeDirectory=zenvoy
+RuntimeDirectoryMode=0750
+ReadWritePaths=/var/lib/zenvoy
+UMask=0077
+
+# No core dumps, which could contain the seed or spending keys.
+LimitCORE=0
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Privileges and kernel attack surface
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# lightwalletd, merchants and Tor need IP. The agent socket needs AF_UNIX.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+# No [Install] section on purpose: starting at boot is pointless without a human to unlock.

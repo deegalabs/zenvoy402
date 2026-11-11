@@ -50,6 +50,18 @@ impl Passphrase {
         Self(SecretString::from(value))
     }
 
+    /// Writes the passphrase followed by a newline to `w`, without an intermediate copy.
+    /// Only for handing it to a local zenvoyd over a root-only channel (ADR-0014).
+    pub fn write_line_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        use age::secrecy::ExposeSecret;
+        w.write_all(self.0.expose_secret().as_bytes())?;
+        w.write_all(
+            b"
+",
+        )?;
+        w.flush()
+    }
+
     fn secret(&self) -> SecretString {
         use age::secrecy::ExposeSecret;
         SecretString::from(self.0.expose_secret().to_owned())

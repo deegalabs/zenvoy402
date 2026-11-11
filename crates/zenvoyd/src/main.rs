@@ -140,6 +140,20 @@ enum Cmd {
     },
     /// Release the kill switch. Operator only.
     Resume,
+    /// Operator (root, Linux): start a systemd-managed zenvoyd and hand it the passphrase once,
+    /// over a root-only socket the unit reads as stdin (ADR-0014). The passphrase is checked
+    /// against the keystore first.
+    UnlockService {
+        /// systemd unit to start.
+        #[arg(long, default_value = "zenvoyd.service")]
+        unit: String,
+        /// Socket the unit names in `StandardInput=file:`; its directory must be root-only.
+        #[arg(long, default_value = "/run/zenvoy-unlock/socket")]
+        unlock_socket: PathBuf,
+        /// Seconds to wait for systemd to connect.
+        #[arg(long, default_value_t = 90)]
+        timeout: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -559,6 +573,17 @@ async fn run(cli: Cli) -> Result<()> {
             info!("kill switch released");
             println!("resumed");
         }
+        Cmd::UnlockService {
+            unit,
+            unlock_socket,
+            timeout,
+        } => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            // Catch typos before starting anything: the passphrase must open this keystore.
+            drop(zenvoy_keystore::unlock(&keystore, &pass)?);
+            unlock_service(&pass, &unit, &unlock_socket, Duration::from_secs(timeout))?;
+            println!("passphrase handed to {unit}; check `systemctl status {unit}`");
+        }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
             println!(
@@ -717,6 +742,87 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Reads a passphrase from the controlling terminal, or one stdin line when not a terminal.
+/// Removes the unlock socket on every exit path.
+#[cfg(unix)]
+struct UnlockSocket(PathBuf);
+
+#[cfg(unix)]
+impl Drop for UnlockSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Serves the passphrase exactly once on a root-only socket, then removes it. systemd (as root)
+/// connects when it starts the unit and wires the connection to the daemon's stdin (ADR-0014).
+#[cfg(unix)]
+fn unlock_service(pass: &Passphrase, unit: &str, socket: &Path, timeout: Duration) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    let dir = socket
+        .parent()
+        .ok_or_else(|| anyhow!("--unlock-socket needs a parent directory"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let meta = std::fs::metadata(dir)?;
+    if meta.mode() & 0o077 != 0 || meta.uid() != current_uid()? {
+        bail!(
+            "{} must be a 0700 directory owned by the operator",
+            dir.display()
+        );
+    }
+    match std::fs::symlink_metadata(socket) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(socket)?,
+        Ok(_) => bail!("{} exists and is not a socket", socket.display()),
+        Err(_) => {}
+    }
+    let listener = std::os::unix::net::UnixListener::bind(socket)?;
+    let _cleanup = UnlockSocket(socket.to_path_buf());
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+
+    let status = std::process::Command::new("systemctl")
+        .args(["start", "--no-block", unit])
+        .status()
+        .context("running systemctl")?;
+    if !status.success() {
+        bail!("systemctl start {unit} failed ({status})");
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "systemd did not connect within {} s; does {unit} use StandardInput=file:{}?",
+                        timeout.as_secs(),
+                        socket.display()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    pass.write_line_to(&mut stream)?;
+    Ok(())
+}
+
+/// The effective uid: `/proc/self` is owned by it (std has no safe getuid).
+#[cfg(unix)]
+fn current_uid() -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata("/proc/self")?.uid())
+}
+
+#[cfg(not(unix))]
+fn unlock_service(_: &Passphrase, _: &str, _: &Path, _: Duration) -> Result<()> {
+    bail!("unlock-service is only available on Linux with systemd")
+}
+
 fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(prompt)?

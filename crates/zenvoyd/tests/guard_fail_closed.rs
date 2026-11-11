@@ -323,3 +323,36 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     assert!(err.contains("tor:"), "{err}");
     assert!(!err.contains("daemon started"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn unlock_service_refuses_a_shared_socket_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let open = d.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock = open.join("socket");
+    let out = zenvoyd(
+        d.path(),
+        &[
+            "unlock-service",
+            "--unit",
+            "zenvoyd-does-not-exist.service",
+            "--unlock-socket",
+            sock.to_str().unwrap(),
+        ],
+        &format!("{PASS}\n"),
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("must be a 0700 directory"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        !sock.exists(),
+        "no socket may be created in a shared directory"
+    );
+}
