@@ -109,6 +109,12 @@ pub enum Event {
         ts: u64,
         sha256: String,
     },
+    /// A spend intent was denied (throttled: once per host+code per minute).
+    Denied {
+        ts: u64,
+        host: String,
+        code: String,
+    },
 }
 
 impl Event {
@@ -121,7 +127,8 @@ impl Event {
             | Event::Internal { ts, .. }
             | Event::Pause { ts, .. }
             | Event::Resume { ts }
-            | Event::PolicyLoaded { ts, .. } => *ts,
+            | Event::PolicyLoaded { ts, .. }
+            | Event::Denied { ts, .. } => *ts,
         }
     }
 }

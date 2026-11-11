@@ -86,6 +86,26 @@ impl fmt::Display for Denial {
 
 impl std::error::Error for Denial {}
 
+impl Denial {
+    /// Stable, coarse code safe to return to the (untrusted) agent. Details such as caps,
+    /// amounts or remaining budget stay in the operator-facing `Display` text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Denial::HttpsRequired | Denial::InvalidHost => "invalid_request",
+            Denial::DomainNotAllowed(_) => "merchant_not_allowed",
+            Denial::PayToMismatch { .. } => "payee_mismatch",
+            Denial::ZeroAmount
+            | Denial::ExceedsPerCall { .. }
+            | Denial::ExceedsResourcePrice { .. } => "price_not_allowed",
+            Denial::RateLimited { .. } => "rate_limited",
+            Denial::ExceedsDomainBudget { .. } | Denial::ExceedsDailyBudget => "budget_exhausted",
+            Denial::InternalLimit => "internal_limit",
+            Denial::Paused => "paused",
+            Denial::UnknownReservation(_) | Denial::Ledger(_) => "unavailable",
+        }
+    }
+}
+
 impl From<LedgerError> for Denial {
     fn from(e: LedgerError) -> Self {
         Denial::Ledger(e.to_string())
@@ -172,6 +192,65 @@ impl Guard {
     /// Evaluates an intent at wall-clock time `now` (unix seconds). On approval, appends a
     /// `Reserve` entry before returning, so the amount counts even if the process crashes.
     pub fn evaluate(&mut self, intent: &SpendIntent<'_>, now: u64) -> Result<Reservation, Denial> {
+        let (host, now) = match self.decide(intent, now) {
+            Ok(ok) => ok,
+            Err(denial) => {
+                self.record_denial(intent.host, &denial, now)?;
+                return Err(denial);
+            }
+        };
+        let id = self.ledger.next_id();
+        self.ledger.append(Event::Reserve {
+            id,
+            ts: now,
+            host,
+            pay_to: intent.pay_to.to_string(),
+            amount_zats: intent.amount_zats,
+            resource: intent.resource.to_string(),
+        })?;
+        Ok(Reservation {
+            id,
+            amount_zats: intent.amount_zats,
+        })
+    }
+
+    /// Dry run: would `evaluate` approve this intent right now? Records nothing and
+    /// reserves nothing (the answer can change before a real payment).
+    pub fn check(&self, intent: &SpendIntent<'_>, now: u64) -> Result<(), Denial> {
+        self.decide(intent, now).map(|_| ())
+    }
+
+    /// Records a denial in the ledger for audit, at most once per (host, code) per minute so a
+    /// misbehaving agent cannot grow the ledger without bound.
+    fn record_denial(&mut self, host: &str, denial: &Denial, now: u64) -> Result<(), Denial> {
+        if matches!(denial, Denial::Ledger(_)) {
+            return Ok(());
+        }
+        let now = now.max(self.ledger.last_ts());
+        let host = normalize_host(host).unwrap_or_else(|| "<invalid>".to_string());
+        let code = denial.code();
+        let since = now.saturating_sub(MINUTE_SECS);
+        let recent = self
+            .ledger
+            .events()
+            .iter()
+            .rev()
+            .take_while(|e| e.ts() > since)
+            .any(
+                |e| matches!(e, Event::Denied { host: h, code: c, .. } if *h == host && c == code),
+            );
+        if !recent {
+            self.ledger.append(Event::Denied {
+                ts: now,
+                host,
+                code: code.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Pure decision: returns the normalized host and the clamped time on approval.
+    fn decide(&self, intent: &SpendIntent<'_>, now: u64) -> Result<(String, u64), Denial> {
         if self.is_paused() {
             return Err(Denial::Paused);
         }
@@ -227,20 +306,7 @@ impl Guard {
         if usage.total.saturating_add(amount) > self.policy.daily_budget_zats {
             return Err(Denial::ExceedsDailyBudget);
         }
-
-        let id = self.ledger.next_id();
-        self.ledger.append(Event::Reserve {
-            id,
-            ts: now,
-            host,
-            pay_to: intent.pay_to.to_string(),
-            amount_zats: amount,
-            resource: intent.resource.to_string(),
-        })?;
-        Ok(Reservation {
-            id,
-            amount_zats: amount,
-        })
+        Ok((host, now))
     }
 
     /// Records that the reserved payment was broadcast as `txid`. The amount keeps counting.
@@ -692,6 +758,71 @@ max_price_zats = 100000
             g.evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 5),
             Err(Denial::Paused)
         );
+    }
+
+    #[test]
+    fn check_is_a_dry_run() {
+        let (_d, mut g) = guard();
+        assert!(g
+            .check(&intent("api.example.com", PAY_TO, 60_000), T0)
+            .is_ok());
+        assert_eq!(g.usage(T0).total, 0, "check must not reserve");
+        assert!(matches!(
+            g.check(&intent("evil.com", PAY_TO, 1), T0),
+            Err(Denial::DomainNotAllowed(_))
+        ));
+        // check agrees with evaluate.
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 60_000), T0)
+            .unwrap();
+        g.commit(r, "t", T0).unwrap();
+        assert_eq!(g.usage(T0).total, 60_000);
+    }
+
+    #[test]
+    fn denials_are_audited_but_throttled() {
+        let (_d, mut g) = guard();
+        for i in 0..50 {
+            let _ = g.evaluate(&intent("evil.com", PAY_TO, 1), T0 + i);
+        }
+        let denied = |g: &Guard| {
+            g.ledger
+                .events()
+                .iter()
+                .filter(|e| matches!(e, Event::Denied { .. }))
+                .count()
+        };
+        assert_eq!(
+            denied(&g),
+            1,
+            "50 identical denials within a minute → 1 entry"
+        );
+        let _ = g.evaluate(&intent("evil.com", PAY_TO, 1), T0 + 120);
+        assert_eq!(denied(&g), 2);
+        let _ = g.evaluate(&intent("api.example.com", "utest1attacker", 1), T0 + 121);
+        assert_eq!(denied(&g), 3, "a different code is recorded separately");
+    }
+
+    #[test]
+    fn agent_facing_codes_leak_no_amounts_or_hosts() {
+        let denials = [
+            Denial::ExceedsPerCall {
+                amount: 123,
+                cap: 456,
+            },
+            Denial::ExceedsDomainBudget {
+                host: "secret.example".into(),
+            },
+            Denial::DomainNotAllowed("secret.example".into()),
+            Denial::RateLimited { per_minute: 9 },
+        ];
+        for d in denials {
+            let code = d.code();
+            assert!(
+                code.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{code}"
+            );
+        }
     }
 
     #[test]
