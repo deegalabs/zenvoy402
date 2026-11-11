@@ -95,3 +95,125 @@ impl Fetcher for HttpsFetcher {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Local TLS server (test CA) that answers every request with `response`.
+    async fn tls_server(
+        response: &'static [u8],
+    ) -> (tempfile::TempDir, u16, tokio::task::JoinHandle<()>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
+
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let _ = tls.write_all(response).await;
+                    let _ = tls.shutdown().await;
+                }
+            }
+        });
+        (dir, port, task)
+    }
+
+    fn get(url: String) -> HttpRequest {
+        HttpRequest {
+            url,
+            method: "GET".into(),
+            headers: vec![],
+            body: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_returned_not_followed() {
+        let (dir, port, task) = tls_server(
+            b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let resp = fetcher
+            .fetch(&get(format!("https://localhost:{port}/paid")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.header("location"), Some("https://evil.example/steal"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn untrusted_certificates_are_refused_without_the_extra_ca() {
+        let (_dir, port, task) =
+            tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        let fetcher = HttpsFetcher::new(None).unwrap();
+        assert!(fetcher
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_by_the_client() {
+        let fetcher = HttpsFetcher::new(None).unwrap();
+        assert!(fetcher
+            .fetch(&get("http://127.0.0.1:9/".into()))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_bodies_are_refused() {
+        // Declares and sends just over 10 MiB.
+        static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let body = BIG.get_or_init(|| {
+            let n = MAX_BODY_BYTES + 1;
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
+            v.extend(std::iter::repeat_n(b'a', n));
+            v
+        });
+        let (dir, port, task) = tls_server(body.as_slice()).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let err = fetcher
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap_err();
+        assert!(err.contains("10 MiB"), "{err}");
+        task.abort();
+    }
+}

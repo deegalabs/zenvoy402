@@ -237,6 +237,18 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(api: Arc<Api>, stre
 
 #[cfg(unix)]
 pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32) -> Result<()> {
+    let listener = bind_unix(endpoint, mode)?;
+    info!(socket = %endpoint.display(), mode = %format!("{mode:o}"), "agent API listening");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        tokio::spawn(serve_connection(api.clone(), stream));
+    }
+}
+
+/// Binds the agent socket with exactly `mode` (world bits refused). Replaces only a stale
+/// socket; any other file at the path is left alone and reported.
+#[cfg(unix)]
+pub(crate) fn bind_unix(endpoint: &Path, mode: u32) -> Result<tokio::net::UnixListener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     if mode & 0o007 != 0 {
         return Err(anyhow!(
@@ -255,11 +267,7 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32) -> Result<()> {
     }
     let listener = tokio::net::UnixListener::bind(endpoint)?;
     std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(mode))?;
-    info!(socket = %endpoint.display(), mode = %format!("{mode:o}"), "agent API listening");
-    loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(serve_connection(api.clone(), stream));
-    }
+    Ok(listener)
 }
 
 #[cfg(windows)]
@@ -312,6 +320,46 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_permissions_are_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zenvoyd.sock");
+
+        let l = bind_unix(&path, 0o600).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(l);
+        // A stale socket is replaced; group mode is honored.
+        let l = bind_unix(&path, 0o660).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        drop(l);
+
+        assert!(
+            bind_unix(&dir.path().join("w.sock"), 0o666).is_err(),
+            "world access must be refused"
+        );
+        assert!(
+            bind_unix(&dir.path().join("o.sock"), 0o604).is_err(),
+            "other-read must be refused"
+        );
+
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"keep me").unwrap();
+        assert!(bind_unix(&regular, 0o600).is_err());
+        assert_eq!(
+            std::fs::read(&regular).unwrap(),
+            b"keep me",
+            "non-socket file must be left untouched"
+        );
+    }
 
     #[tokio::test]
     async fn bounded_line_reader_rejects_oversized_requests() {
