@@ -423,7 +423,9 @@ mod tests {
             1,
         )
         .unwrap();
-        Arc::new(Mutex::new(Guard::new(policy, ledger)))
+        Arc::new(Mutex::new(
+            Guard::new(policy, ledger).with_observed_spends(vec![]),
+        ))
     }
 
     type Setup = (

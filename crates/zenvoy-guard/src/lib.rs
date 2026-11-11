@@ -120,14 +120,50 @@ pub struct Reservation {
     pub amount_zats: u64,
 }
 
+/// An outgoing payment observed by the wallet itself (from its own sent notes, which it
+/// recovers from the chain), independent of the ledger. See [`Guard::set_observed_spends`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedSpend {
+    /// Block time if mined, otherwise creation time (unix seconds).
+    pub ts: u64,
+    pub pay_to: String,
+    pub amount_zats: u64,
+}
+
 pub struct Guard {
     policy: Policy,
     ledger: Ledger,
+    /// `None` until the wallet cross-check is loaded; payments are refused until then.
+    observed: Option<Vec<ObservedSpend>>,
 }
 
 impl Guard {
+    /// Payments stay refused until [`Guard::set_observed_spends`] is called (fail closed).
     pub fn new(policy: Policy, ledger: Ledger) -> Self {
-        Self { policy, ledger }
+        Self {
+            policy,
+            ledger,
+            observed: None,
+        }
+    }
+
+    /// Loads the wallet's own view of outgoing payments. Budgets then use the larger of the
+    /// ledger's and the wallet's usage, so dropping trailing ledger entries (which leaves a
+    /// valid HMAC chain) cannot hide recent spends (issue #8). Payee pins attribute wallet
+    /// spends to domains; spends to unpinned addresses count against the global budget only.
+    pub fn set_observed_spends(&mut self, spends: Vec<ObservedSpend>) {
+        self.observed = Some(spends);
+    }
+
+    /// Forgets the wallet cross-check; payments are refused until it is loaded again.
+    pub fn clear_observed_spends(&mut self) {
+        self.observed = None;
+    }
+
+    /// Builder form of [`Guard::set_observed_spends`].
+    pub fn with_observed_spends(mut self, spends: Vec<ObservedSpend>) -> Self {
+        self.set_observed_spends(spends);
+        self
     }
 
     pub fn policy(&self) -> &Policy {
@@ -286,6 +322,9 @@ impl Guard {
 
         // Never let time run backwards relative to the ledger (clock rollback cannot reopen budgets).
         let now = now.max(self.ledger.last_ts());
+        if self.observed.is_none() {
+            return Err(Denial::Ledger("wallet cross-check not loaded".into()));
+        }
         let usage = self.usage(now);
         if usage.payments_last_minute >= u64::from(self.policy.max_payments_per_minute) {
             return Err(Denial::RateLimited {
@@ -359,8 +398,37 @@ impl Guard {
         Ok(())
     }
 
-    /// Spending within the rolling 24h window, as seen by the ledger.
+    /// Spending within the rolling 24h window: the larger of the ledger's and the wallet's view,
+    /// per domain and in total. The per-minute count comes from the ledger only.
     pub fn usage(&self, now: u64) -> Usage {
+        let mut u = self.ledger_usage(now);
+        let day_start = now.saturating_sub(DAY_SECS);
+        let mut wallet_total = 0u64;
+        let mut wallet_per_host: Vec<(String, u64)> = Vec::new();
+        for s in self.observed.iter().flatten().filter(|s| s.ts > day_start) {
+            wallet_total = wallet_total.saturating_add(s.amount_zats);
+            for (host, rule) in &self.policy.domains {
+                if rule.pay_to == s.pay_to {
+                    match wallet_per_host.iter_mut().find(|(h, _)| h == host) {
+                        Some((_, v)) => *v = v.saturating_add(s.amount_zats),
+                        None => wallet_per_host.push((host.clone(), s.amount_zats)),
+                    }
+                }
+            }
+        }
+        u.wallet_total = wallet_total;
+        u.total = u.total.max(wallet_total);
+        for (host, w) in wallet_per_host {
+            match u.per_host.iter_mut().find(|(h, _)| *h == host) {
+                Some((_, v)) => *v = (*v).max(w),
+                None => u.per_host.push((host, w)),
+            }
+        }
+        u
+    }
+
+    /// Spending within the rolling 24h window, as seen by the ledger alone.
+    fn ledger_usage(&self, now: u64) -> Usage {
         let day_start = now.saturating_sub(DAY_SECS);
         let minute_start = now.saturating_sub(MINUTE_SECS);
         let released: Vec<u64> = self
@@ -415,7 +483,10 @@ impl Guard {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Usage {
+    /// Max of the ledger total and `wallet_total`.
     pub total: u64,
+    /// Outgoing value the wallet observed in the window (cross-check, issue #8).
+    pub wallet_total: u64,
     pub per_host: Vec<(String, u64)>,
     pub payments_last_minute: u64,
 }
@@ -456,7 +527,10 @@ max_price_zats = 100000
         let dir = tempfile::tempdir().unwrap();
         let key = LedgerKey::derive(&[3u8; 64]).unwrap();
         let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
-        (dir, Guard::new(policy(), ledger))
+        (
+            dir,
+            Guard::new(policy(), ledger).with_observed_spends(vec![]),
+        )
     }
 
     fn intent(host: &str, pay_to: &'static str, amount: u64) -> SpendIntent<'static> {
@@ -672,7 +746,8 @@ max_price_zats = 100000
         let path = dir.path().join(LEDGER_FILE);
         let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
         {
-            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap());
+            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap())
+                .with_observed_spends(vec![]);
             for i in 0..3 {
                 let r = g
                     .evaluate(
@@ -683,7 +758,8 @@ max_price_zats = 100000
                 g.commit(r, "t", T0 + i * 100).unwrap();
             }
         }
-        let mut g = Guard::new(policy(), Ledger::open(&path, key()).unwrap());
+        let mut g =
+            Guard::new(policy(), Ledger::open(&path, key()).unwrap()).with_observed_spends(vec![]);
         assert_eq!(
             g.evaluate(&intent("data.example.org", "utest1other", 1), T0 + 500),
             Err(Denial::ExceedsDailyBudget)
@@ -742,7 +818,8 @@ max_price_zats = 100000
         let path = dir.path().join(LEDGER_FILE);
         let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
         {
-            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap());
+            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap())
+                .with_observed_spends(vec![]);
             g.pause("incident", T0).unwrap();
             g.pause("again", T0 + 1).unwrap();
         }
@@ -753,7 +830,7 @@ max_price_zats = 100000
             .filter(|e| matches!(e, Event::Pause { .. }))
             .count();
         assert_eq!(pauses, 1, "pausing twice must record one event");
-        let mut g = Guard::new(policy(), ledger);
+        let mut g = Guard::new(policy(), ledger).with_observed_spends(vec![]);
         assert_eq!(
             g.evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 5),
             Err(Denial::Paused)
@@ -837,6 +914,118 @@ max_price_zats = 100000
         assert!(
             g.record_policy("aaaa", T0 + 3).unwrap(),
             "reverting is also a change"
+        );
+    }
+
+    fn spent(ts: u64, pay_to: &str, amount_zats: u64) -> ObservedSpend {
+        ObservedSpend {
+            ts,
+            pay_to: pay_to.to_string(),
+            amount_zats,
+        }
+    }
+
+    #[test]
+    fn payments_are_refused_until_the_wallet_cross_check_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        let mut g = Guard::new(policy(), ledger);
+        let denial = g
+            .evaluate(&intent("api.example.com", PAY_TO, 10_000), T0)
+            .unwrap_err();
+        assert_eq!(denial.code(), "unavailable");
+        g.set_observed_spends(vec![]);
+        assert!(g
+            .evaluate(&intent("api.example.com", PAY_TO, 10_000), T0)
+            .is_ok());
+    }
+
+    /// Issue #8: dropping trailing ledger lines leaves a valid HMAC chain, so the ledger alone
+    /// under-counts. The wallet's own sent notes keep the budget intact.
+    #[test]
+    fn truncated_ledger_cannot_hide_spends_the_wallet_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_FILE);
+        let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
+        let mut observed = Vec::new();
+        {
+            let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap())
+                .with_observed_spends(vec![]);
+            for i in 0..3 {
+                let t = T0 + i * 100;
+                let r = g
+                    .evaluate(&intent("data.example.org", "utest1other", 100_000), t)
+                    .unwrap();
+                g.commit(r, &format!("tx{i}"), t).unwrap();
+                observed.push(spent(t + 30, "utest1other", 100_000));
+            }
+        }
+        // Attacker keeps only the genesis line: still a valid chain.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let first = text.lines().next().unwrap();
+        std::fs::write(&path, format!("{first}\n")).unwrap();
+
+        {
+            let ledger_only = Guard::new(policy(), Ledger::open(&path, key()).unwrap())
+                .with_observed_spends(vec![]);
+            assert_eq!(
+                ledger_only.usage(T0 + 500).total,
+                0,
+                "precondition: the truncated ledger alone forgets the spends"
+            );
+        }
+
+        let mut g = Guard::new(policy(), Ledger::open(&path, key()).unwrap())
+            .with_observed_spends(observed);
+        let u = g.usage(T0 + 500);
+        assert_eq!((u.total, u.wallet_total), (300_000, 300_000));
+        assert_eq!(
+            g.evaluate(&intent("data.example.org", "utest1other", 1), T0 + 500),
+            Err(Denial::ExceedsDailyBudget)
+        );
+    }
+
+    #[test]
+    fn wallet_spends_count_against_the_pinned_domain_budget() {
+        let (_d, mut g) = guard();
+        g.set_observed_spends(vec![spent(T0, PAY_TO, 150_000)]);
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1), T0 + 10),
+            Err(Denial::ExceedsDomainBudget {
+                host: "api.example.com".into()
+            })
+        );
+        // Another domain still has global headroom (150k of 300k used).
+        assert!(g
+            .evaluate(&intent("data.example.org", "utest1other", 100_000), T0 + 10)
+            .is_ok());
+    }
+
+    #[test]
+    fn ledger_and_wallet_views_are_not_double_counted_and_expire_after_24h() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(r, "tx", T0).unwrap();
+        // The same payment as seen by the wallet, plus an unpinned spend from a day ago.
+        g.set_observed_spends(vec![
+            spent(T0 + 40, PAY_TO, 50_000),
+            spent(T0 - DAY_SECS, "utest1elsewhere", 290_000),
+        ]);
+        let u = g.usage(T0 + 60);
+        assert_eq!(u.total, 50_000, "max of the two views, not their sum");
+        assert_eq!(u.per_host, vec![("api.example.com".to_string(), 50_000)]);
+    }
+
+    #[test]
+    fn spends_to_unpinned_addresses_count_globally() {
+        let (_d, mut g) = guard();
+        g.set_observed_spends(vec![spent(T0, "utest1elsewhere", 290_000)]);
+        assert_eq!(
+            g.evaluate(&intent("data.example.org", "utest1other", 20_000), T0 + 1),
+            Err(Denial::ExceedsDailyBudget)
         );
     }
 }

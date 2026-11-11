@@ -86,7 +86,7 @@ zenvoyd split --notes 4 --min-note-zats 1000000
 zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --zats <n> --memo "<text>"   # guard-checked; operator path until Phase 3
 zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
-zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside
+zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside (wallet-observed spends of the last 24 h still count, #8)
 zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
 zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json
 zenvoyd agent status | check --url … --pay-to … --zats … | fetch <https-url>   # agent-side client of the local API (needs `zenvoyd run`)

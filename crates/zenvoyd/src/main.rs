@@ -169,7 +169,8 @@ enum AgentCmd {
 enum LedgerCmd {
     /// Verify the ledger's integrity chain and print 24h usage.
     Verify,
-    /// Start a new ledger (resets budget history). Requires the passphrase and an explicit flag.
+    /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
+    /// still count against budgets). Requires the passphrase and an explicit flag.
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
@@ -269,6 +270,8 @@ async fn run(cli: Cli) -> Result<()> {
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
+            // Load the wallet's view of recent spends before any payment can be evaluated.
+            service::refresh_observed(&wallet, &guard)?;
             let mut client = connect(&server).await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, interval, target_notes, min_note_zats, "daemon started");
@@ -433,6 +436,8 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let mut wallet = Wallet::open(&dir, cli.network)?;
+            guard.set_observed_spends(service::observed_spends(&wallet, unix_now())?);
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
             // Decide (and reserve) before touching the network or building anything.
             let reservation = guard.evaluate(
@@ -448,7 +453,7 @@ async fn run(cli: Cli) -> Result<()> {
             info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
 
             match service::pay_once(
-                &mut Wallet::open(&dir, cli.network)?,
+                &mut wallet,
                 &server,
                 &seed,
                 &to,
@@ -473,11 +478,13 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let guard = open_guard(&dir, cli.network, &seed)?;
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let wallet = Wallet::open(&dir, cli.network)?;
+            guard.set_observed_spends(service::observed_spends(&wallet, unix_now())?);
             let u = guard.usage(unix_now());
             println!(
-                "ledger OK; 24h usage: {} zats total, {} payments in the last minute",
-                u.total, u.payments_last_minute
+                "ledger OK; 24h usage: {} zats total (wallet observed {} zats), {} payments in the last minute",
+                u.total, u.wallet_total, u.payments_last_minute
             );
             for (host, v) in u.per_host {
                 println!("  {host}: {v} zats");
@@ -489,7 +496,9 @@ async fn run(cli: Cli) -> Result<()> {
             },
         } => {
             if !confirm_budget_reset {
-                bail!("resetting the ledger erases budget history; re-run with --confirm-budget-reset");
+                bail!(
+                    "resetting the ledger erases its history (wallet-observed spends of the last 24 h still count); re-run with --confirm-budget-reset"
+                );
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;

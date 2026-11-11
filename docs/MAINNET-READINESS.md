@@ -11,7 +11,6 @@ Each item must be closed, with its evidence linked, before this document can say
 | Area | Blocker | Tracking |
 |---|---|---|
 | Audit | No external security review of the guard, wallet integration, or isolation model. | Roadmap Phase 5 |
-| Ledger | Truncating the ledger tail can under-count recent spends; there is no cross-check against the wallet's outgoing transactions yet. | #8 |
 | Privacy | All traffic, including lightwalletd and merchant requests, goes over clearnet. The wallet birthday is revealed to lightwalletd. | Tor (Phase 5), #7 |
 | Deployment | The only reference isolated deployment is a demo script. There is no hardened systemd unit, and there are no macOS/Windows isolation equivalents. | #15, #16 |
 | Supply chain | Three advisory exceptions are open. Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6 |
@@ -25,7 +24,7 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 - Payments go only to Unified Addresses with an Orchard receiver, so they land in the Ironwood pool. Transparent and Sapling-only recipients are refused (I-041).
 - Spending keys and the seed never reach the wallet DB (I-007).
 - The policy is deny-all by default. The guard runs before network access, and every spend path goes through it.
-- The HMAC-chained ledger fails closed when it is missing or corrupt.
+- The HMAC-chained ledger fails closed when it is missing or corrupt. Truncating it cannot reopen budgets, because the wallet's own outgoing payments of the last 24 h still count (I-034).
 
 ## Before you pass `--allow-mainnet`
 

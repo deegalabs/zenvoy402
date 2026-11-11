@@ -11,7 +11,7 @@ use anyhow::{bail, Result};
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use zenvoy_guard::Guard;
+use zenvoy_guard::{Guard, ObservedSpend};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{broadcast, connect, NoteSplit, Wallet, WalletStatus};
 
@@ -131,6 +131,37 @@ pub async fn pay_once(
     Ok(tx.txid.clone())
 }
 
+/// The wallet's own record of payments sent to others in the last 24h, for the guard's
+/// ledger cross-check (issue #8).
+pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> {
+    Ok(wallet
+        .outgoing_since(now.saturating_sub(86_400), now)?
+        .into_iter()
+        .map(|p| ObservedSpend {
+            ts: p.ts,
+            pay_to: p.to,
+            amount_zats: p.zats,
+        })
+        .collect())
+}
+
+/// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
+/// successful refresh (fail closed).
+pub fn refresh_observed(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()> {
+    let result = observed_spends(wallet, crate::unix_now());
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(spends) => {
+            g.set_observed_spends(spends);
+            Ok(())
+        }
+        Err(e) => {
+            g.clear_observed_spends();
+            Err(e)
+        }
+    }
+}
+
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
 pub async fn round(
     wallet: &mut Wallet,
@@ -151,6 +182,7 @@ pub async fn round(
         sync_ms = took.as_millis() as u64,
         "synced"
     );
+    refresh_observed(wallet, guard)?;
 
     if guard.lock().unwrap_or_else(|e| e.into_inner()).is_paused() {
         // Kill switch engaged: no internal operations either; nothing to warn about.
