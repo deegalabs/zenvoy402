@@ -1,0 +1,106 @@
+# Agent API
+
+How an AI agent (or any program) asks zenvoyd to fetch a paid resource. Design rationale: [ADR-0011](adr/0011-agent-api-and-payment-flow.md).
+
+The agent never handles keys, never builds transactions and never sees the operator's limits. It sends a URL; zenvoyd pays only if the operator's policy allows it.
+
+## Connecting
+
+| Platform | Endpoint |
+|---|---|
+| Linux / macOS | Unix socket `~/.zenvoy/<network>/zenvoyd.sock` (or `--socket`) |
+| Windows | Named pipe `\\.\pipe\zenvoyd-<network>` |
+
+Protocol: one JSON object per line in each direction. Every request may carry an `id`, echoed in the response.
+
+```json
+{"id": 1, "method": "<name>", "params": { ... }}
+{"id": 1, "ok": true,  "result": { ... }}
+{"id": 1, "ok": false, "error": {"code": "<code>", "message": "<text>", "txid": "<optional>"}}
+```
+
+Quick test from a shell (Linux/macOS):
+
+```sh
+echo '{"id":1,"method":"status"}' | socat - UNIX-CONNECT:$HOME/.zenvoy/testnet/zenvoyd.sock
+```
+
+Reference client: `zenvoyd agent status | check | fetch` (prints the response JSON; adds `body_text` for UTF-8 bodies).
+
+## Methods
+
+### `pay_and_fetch`
+
+Fetches an `https` URL. If the server answers `402` with an x402 v2 challenge offering Zcash `exact`, zenvoyd checks the policy, pays, and retries until the server accepts.
+
+```json
+{"id": 7, "method": "pay_and_fetch", "params": {
+  "url": "https://api.example.com/premium/report",
+  "method": "GET",
+  "headers": {"Accept": "application/json"},
+  "body_base64": null
+}}
+```
+
+Success:
+
+```json
+{"id": 7, "ok": true, "result": {
+  "status": 200,
+  "content_type": "application/json",
+  "body_base64": "eyJkYXRhIjo0Mn0=",
+  "payment": {"txid": "5ed13c9d…a866", "amount_zats": 50000, "settlement_success": true}
+}}
+```
+
+`payment` is `null` when no payment was needed (non-402 response).
+
+Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmation):
+
+```json
+{"id": 7, "ok": false, "error": {"code": "not_accepted",
+  "message": "payment broadcast but not yet accepted by the merchant; retry the same request later (it will not pay again)",
+  "txid": "5ed13c9d…a866"}}
+```
+
+Repeating the same request for the same challenge reuses that txid — it never pays twice.
+
+### `check`
+
+Would a payment be allowed right now? Reserves nothing; the answer can change before a real payment.
+
+```json
+{"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}
+{"id": 2, "ok": true, "result": {"allowed": false, "code": "payee_mismatch"}}
+```
+
+### `status`
+
+```json
+{"id": 3, "method": "status"}
+{"id": 3, "ok": true, "result": {"paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
+```
+
+## Error codes
+
+| Code | Meaning | Money moved? |
+|---|---|---|
+| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no |
+| `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no |
+| `no_compatible_option` | No Zcash `exact` option valid for this network | no |
+| `merchant_not_allowed` | Domain not in the operator's allowlist | no |
+| `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no |
+| `price_not_allowed` | Amount above the operator's caps (or zero) | no |
+| `rate_limited` | Too many payments in the last minute | no |
+| `budget_exhausted` | 24 h budget (global or per merchant) exhausted | no |
+| `paused` | Operator kill switch engaged | no |
+| `payment_failed` | The wallet could not build/broadcast the payment (reservation released) | no |
+| `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
+| `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
+| `unavailable` | Daemon state unavailable (e.g. ledger problem) | no |
+
+Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
+
+## What the agent cannot do
+
+Unlock the wallet, read or change the policy, pause/resume, reset the ledger, export keys, pay an arbitrary address, or send its own payment headers. Those are operator CLI commands that require the passphrase, or are stripped by the daemon.
