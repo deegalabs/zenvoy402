@@ -66,6 +66,16 @@ impl Policy {
 
     /// Loads and validates the policy file, refusing group/world-writable files on Unix.
     pub fn load(path: &Path, expected_network: &str) -> Result<Self, PolicyError> {
+        Self::load_with_hash(path, expected_network).map(|(p, _)| p)
+    }
+
+    /// Like [`Policy::load`], also returning the SHA-256 (hex) of the exact file bytes so the
+    /// daemon can record policy changes in the ledger.
+    pub fn load_with_hash(
+        path: &Path,
+        expected_network: &str,
+    ) -> Result<(Self, String), PolicyError> {
+        use sha2::{Digest, Sha256};
         if !path.exists() {
             return Err(PolicyError::NotFound(path.display().to_string()));
         }
@@ -77,7 +87,11 @@ impl Policy {
                 return Err(PolicyError::InsecurePermissions(path.display().to_string()));
             }
         }
-        Self::from_toml(&std::fs::read_to_string(path)?, expected_network)
+        let bytes = std::fs::read(path)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| PolicyError::Parse("policy file is not valid UTF-8".into()))?;
+        let policy = Self::from_toml(text, expected_network)?;
+        Ok((policy, hex::encode(Sha256::digest(&bytes))))
     }
 
     fn validate(&self, expected_network: &str) -> Result<(), PolicyError> {

@@ -211,3 +211,42 @@ fn group_writable_policy_fails_closed() {
         stderr(&out)
     );
 }
+
+#[test]
+fn kill_switch_denies_until_resumed() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let out = zenvoyd(
+        d.path(),
+        &["pause", "--reason", "incident drill"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert!(stderr(&out).contains("kill switch"), "{}", stderr(&out));
+    let out = zenvoyd(d.path(), &["resume"], &format!("{PASS}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    // After resume the guard approves again (then the unroutable network fails → release).
+    let ledger_before = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
+    let _ = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    let ledger_after = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
+    assert!(
+        ledger_after.len() > ledger_before.len() && ledger_after.contains("\"kind\":\"reserve\"")
+    );
+}
+
+#[test]
+fn policy_edits_between_runs_are_recorded() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let _ = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let _ = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
+    assert_eq!(
+        ledger.matches("\"kind\":\"policy_loaded\"").count(),
+        2,
+        "{ledger}"
+    );
+}

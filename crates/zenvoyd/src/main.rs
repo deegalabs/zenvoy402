@@ -99,6 +99,13 @@ enum Cmd {
     },
     /// Validate policy.toml and print a summary (no passphrase needed).
     PolicyCheck,
+    /// Kill switch: deny every payment and internal operation until `resume`. Operator only.
+    Pause {
+        #[arg(long, default_value = "operator pause")]
+        reason: String,
+    },
+    /// Release the kill switch. Operator only.
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -329,6 +336,22 @@ async fn run(cli: Cli) -> Result<()> {
             Ledger::create(&path, ledger_key(&seed)?, unix_now())?;
             warn!("new spend ledger created by operator; budget history reset");
         }
+        Cmd::Pause { reason } => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            guard.pause(&reason, unix_now())?;
+            warn!(reason = %reason, "kill switch engaged: all payments denied");
+            println!("paused");
+        }
+        Cmd::Resume => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            guard.resume(unix_now())?;
+            info!("kill switch released");
+            println!("resumed");
+        }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
             println!(
@@ -427,9 +450,16 @@ fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {
 
 /// Loads the policy and verifies the ledger. Any failure means: do not pay.
 fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<Guard> {
-    let policy = Policy::load(&dir.join(POLICY_FILE), network_name(network))?;
+    let (policy, sha256) = Policy::load_with_hash(&dir.join(POLICY_FILE), network_name(network))?;
     let ledger = Ledger::open(&dir.join(LEDGER_FILE), ledger_key(seed)?)?;
-    Ok(Guard::new(policy, ledger))
+    let mut guard = Guard::new(policy, ledger);
+    if guard.record_policy(&sha256, unix_now())? {
+        info!(policy_sha256 = %sha256, "policy change recorded in ledger");
+    }
+    if guard.is_paused() {
+        warn!("kill switch is engaged: all payments are denied until `zenvoyd resume`");
+    }
+    Ok(guard)
 }
 
 /// Writes a deny-all default policy if none exists (never overwrites an operator's policy).
