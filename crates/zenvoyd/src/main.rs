@@ -78,6 +78,13 @@ enum Cmd {
         /// Max seconds to keep retrying a merchant after paying (also capped by the challenge).
         #[arg(long, default_value_t = 120)]
         max_wait: u64,
+        /// Additional trusted root CA (PEM) for private merchants. Operator setting only.
+        #[arg(long)]
+        extra_root_ca: Option<PathBuf>,
+        /// Unix socket permissions in octal: 600 (same user) or 660 (agent in the socket's group;
+        /// put the socket in a setgid directory owned by that group). World access is refused.
+        #[arg(long, default_value = "600")]
+        socket_mode: String,
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
@@ -233,7 +240,11 @@ async fn run(cli: Cli) -> Result<()> {
             min_note_zats,
             once,
             max_wait,
+            extra_root_ca,
+            socket_mode,
         } => {
+            let socket_mode = u32::from_str_radix(&socket_mode, 8)
+                .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
@@ -273,7 +284,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
-                    fetcher: http::HttpsFetcher::new()?,
+                    fetcher: http::HttpsFetcher::new(extra_root_ca.as_deref())?,
                     payer: handle.clone(),
                     guard: guard.clone(),
                     pending: flow::PendingPayments::default(),
@@ -290,7 +301,7 @@ async fn run(cli: Cli) -> Result<()> {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
             let server_task = tokio::spawn({
                 let endpoint = endpoint.clone();
-                async move { ipc::serve(api, &endpoint).await }
+                async move { ipc::serve(api, &endpoint, socket_mode).await }
             });
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),

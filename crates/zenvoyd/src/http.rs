@@ -26,15 +26,23 @@ pub struct HttpsFetcher {
 }
 
 impl HttpsFetcher {
-    pub fn new() -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+    /// `extra_root_ca`: optional PEM file with an additional trusted root (operator-only, for
+    /// private merchants or the demo merchant). Public web PKI roots stay trusted.
+    pub fn new(extra_root_ca: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("zenvoy402/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        Ok(Self { client })
+            .user_agent(concat!("zenvoy402/", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = extra_root_ca {
+            let pem = std::fs::read(path)?;
+            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+            tracing::warn!(ca = %path.display(), "trusting an additional root CA (operator setting)");
+        }
+        Ok(Self {
+            client: builder.build()?,
+        })
     }
 }
 

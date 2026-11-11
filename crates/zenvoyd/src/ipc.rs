@@ -236,8 +236,13 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(api: Arc<Api>, stre
 }
 
 #[cfg(unix)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if mode & 0o007 != 0 {
+        return Err(anyhow!(
+            "socket mode {mode:o} grants access to all users; use 600 or 660 (with a group-owned directory)"
+        ));
+    }
     if let Ok(meta) = std::fs::symlink_metadata(endpoint) {
         if meta.file_type().is_socket() {
             std::fs::remove_file(endpoint)?; // stale socket from a previous run
@@ -249,8 +254,8 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path) -> Result<()> {
         }
     }
     let listener = tokio::net::UnixListener::bind(endpoint)?;
-    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
-    info!(socket = %endpoint.display(), "agent API listening");
+    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(mode))?;
+    info!(socket = %endpoint.display(), mode = %format!("{mode:o}"), "agent API listening");
     loop {
         let (stream, _) = listener.accept().await?;
         tokio::spawn(serve_connection(api.clone(), stream));
@@ -258,7 +263,7 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = endpoint.to_string_lossy().to_string();
     let mut server = ServerOptions::new()
