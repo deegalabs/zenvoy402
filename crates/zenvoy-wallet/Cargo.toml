@@ -29,6 +29,7 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
+zip32 = "0.3"
 
 [lints]
 workspace = true

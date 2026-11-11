@@ -82,6 +82,8 @@ pub enum WalletError {
     Broadcast { code: i32, message: String },
     #[error("invalid note management parameters: {0}")]
     InvalidSplit(&'static str),
+    #[error("recipient must be a Unified Address with an Orchard receiver (payments land in Ironwood); transparent and Sapling-only addresses are refused")]
+    UnshieldedRecipient,
 }
 
 fn db_err(e: impl std::fmt::Display) -> WalletError {
@@ -315,6 +317,9 @@ impl Wallet {
         memo: Option<&str>,
         split: NoteSplit,
     ) -> Result<Vec<BuiltTx>, WalletError> {
+        // ADR-0001 / I-041: never pay to transparent or Sapling-only recipients, whatever the
+        // caller. Checked before anything touches the wallet.
+        self.ensure_ironwood_recipient(to)?;
         let address = ZcashAddress::from_str(to).map_err(|_| WalletError::InvalidAddress)?;
         let amount = Zatoshis::from_u64(amount_zats).map_err(|_| WalletError::InvalidAmount)?;
         let memo = memo
@@ -329,6 +334,14 @@ impl Wallet {
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
         self.build(seed, request, split)
+    }
+
+    fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
+        match zcash_keys::address::Address::decode(&self.network.params(), to) {
+            Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
+            Some(_) => Err(WalletError::UnshieldedRecipient),
+            None => Err(WalletError::InvalidAddress),
+        }
     }
 
     /// Splits the spendable balance into `split.target_notes` notes by paying a minimal amount
@@ -504,6 +517,97 @@ mod tests {
             Err(WalletError::InvalidSplit(_))
         ));
         assert!(NoteSplit::new(4, 1_000_000).is_ok());
+    }
+
+    fn test_seed(dir: &Path) -> UnlockedSeed {
+        zenvoy_keystore::create(
+            &dir.join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap()
+    }
+
+    fn usk(seed: &UnlockedSeed) -> UnifiedSpendingKey {
+        UnifiedSpendingKey::from_seed(
+            &NetworkKind::Testnet.params(),
+            seed.as_secret().expose_secret(),
+            zip32::AccountId::ZERO,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn transparent_and_sapling_only_recipients_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        use zcash_address::ToAddress;
+        let net = zcash_protocol::consensus::NetworkType::Test;
+        let sapling_bytes = usk(&seed).sapling().default_address().1.to_bytes();
+        let sapling_only = zcash_address::ZcashAddress::from_sapling(net, sapling_bytes).encode();
+        let transparent =
+            zcash_address::ZcashAddress::from_transparent_p2pkh(net, [7u8; 20]).encode();
+        let split = NoteSplit::new(1, 1_000).unwrap();
+        for to in [&sapling_only, &transparent] {
+            assert!(
+                matches!(
+                    w.build_payment(&seed, to, 1_000, None, split),
+                    Err(WalletError::UnshieldedRecipient)
+                ),
+                "{to} must be refused"
+            );
+        }
+        assert!(matches!(
+            w.build_payment(&seed, "not-an-address", 1_000, None, split),
+            Err(WalletError::InvalidAddress)
+        ));
+    }
+
+    #[test]
+    fn spending_keys_and_seed_never_reach_the_wallet_db() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        {
+            let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+            let birthday = AccountBirthday::from_parts(
+                ChainState::empty(
+                    zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                    zcash_primitives::block::BlockHash([0u8; 32]),
+                ),
+                None,
+            );
+            w.db.create_account("t", seed.as_secret(), &birthday, None)
+                .unwrap();
+            assert!(w.has_account().unwrap());
+            let _ = w.next_address().unwrap();
+        }
+        let k = usk(&seed);
+        let secrets: Vec<(&str, Vec<u8>)> = vec![
+            ("seed", seed.as_secret().expose_secret().clone()),
+            ("orchard spending key", k.orchard().to_bytes().to_vec()),
+            (
+                "sapling extended spending key",
+                k.sapling().to_bytes().to_vec(),
+            ),
+        ];
+        let mut scanned = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if !name.starts_with(WALLET_DB_FILE) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            scanned += bytes.len();
+            for (label, secret) in &secrets {
+                assert!(
+                    !bytes.windows(secret.len()).any(|w| w == secret.as_slice()),
+                    "{label} found in {name}"
+                );
+            }
+        }
+        assert!(scanned > 0, "wallet DB files were scanned");
     }
 
     #[test]
