@@ -1,4 +1,5 @@
 [toolchain]
-# Pin to an exact version once Phase 0 confirms librustzcash's MSRV.
-channel = "stable"
+# Exact pin for reproducible builds across machines and CI (issue #4). Bump deliberately in
+# its own commit. The minimum supported version stays `rust-version = "1.89"` in Cargo.toml.
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]
