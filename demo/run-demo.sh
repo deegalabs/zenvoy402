@@ -45,6 +45,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# /run is tmpfs: recreate the setgid socket directory on every start (systemd RuntimeDirectory= does this in production).
+install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
+# Some hosts (e.g. WSL) regenerate /etc/hosts on restart; make sure the demo name resolves.
+grep -q " $HOST$" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
+
 say "Topology"
 id zenvoy; id agent
 ls -ld /var/lib/zenvoy "$DATA" /run/zenvoy
@@ -130,7 +135,8 @@ for i in 1 2 3 4; do
   R="$(agent_api fetch "https://$HOST/premium/report")"
   CODE="$(grep -oE '"code": "[a-z_]+"' <<<"$R" | head -1)"
   ST="$(grep -oE '"status": [0-9]+' <<<"$R" | head -1)"
-  echo "  attempt $i: ${ST:-}${CODE:+ $CODE}"
+  PTX="$(grep -oE '"txid": "[0-9a-f]{64}"' <<<"$R" | head -1 | grep -oE '[0-9a-f]{64}')"
+  echo "  attempt $i: ${ST:-}${CODE:+ $CODE}${PTX:+ txid $PTX}"
   LAST="$R"
 done
 expect_code "loop is cut off by the 24h budget" budget_exhausted "$LAST"

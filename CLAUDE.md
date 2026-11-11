@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-11):** Phases 0–3 done (see [docs/roadmap.md](docs/roadmap.md)); next is Phase 4 (mock merchant, paid end-to-end, OS-level isolation demo). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-11):** Phases 0–4 done (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet and the OS-isolation attack demo pass (results/*phase4-demo-transcript.txt). Next is Phase 5 (Tor, MCP adapter, SDKs, mainnet hardening, grant). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
@@ -117,8 +117,10 @@ Target architecture:
                                               └──────────────────────────────────────────────┘
 ```
 
-Planned crates (names may change via ADR):
-- `demo/` (Phase 4) — mock merchant (verifies via UIVK + memo nonce) and attack scenarios for the video.
+Demo (DEMO ONLY code, never product):
+- [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
+- [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root in WSL/Linux with `SRC_TARGET=/root/zenvoy-target/ws/release` and `PASSFILE=…`. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both.
+- The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
 Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks domain pin, price caps, daily budget, ledger → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
 

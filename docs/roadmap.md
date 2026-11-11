@@ -54,7 +54,13 @@ Original plan:
 
 Exit: pays a real CipherPay-style testnet endpoint and the mock merchant.
 
-## Phase 4 — Isolation proof and demo
+## Phase 4 — Isolation proof and demo — ✅ DONE 2026-11-11
+
+Result: demo merchant (`demo/merchant`, HTTPS, x402 v2 challenges with memo-bound nonces, verification by trial decryption with its viewing key only, single-use nonces/txids, hostile routes), isolated reference deployment (`demo/setup-isolation.sh`: daemon user `zenvoy`, agent user in `zenvoy-agents`, 0660 socket in a setgid dir), ledger lock + SIGUSR1 kill switch, ADR-0012. `demo/run-demo.sh` on testnet: **all 22 checks passed** ([transcript](../results/20261111T1407Z-phase4-demo-transcript.txt)) — paid end-to-end (`b8350d4f…49f2`), key/policy/ledger/process-memory access denied to the agent, payee swap and 10× price refused, replayed txid rejected by the merchant, payment loop cut by the budget, kill switch via SIGUSR1.
+
+Not done here (issues): video recording (needs a human at the keyboard), Docker packaging (#14), systemd hardening (#15), macOS/Windows isolation runs (#16).
+
+Original plan:
 
 - Packaging: daemon as separate OS user / container; agent as unprivileged user / container.
 - Attack scenarios executed against Zenvoy402: read key, raise limit, reset ledger, rogue `payTo`, replayed txid, payment loop.

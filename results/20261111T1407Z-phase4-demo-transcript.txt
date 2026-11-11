@@ -1,0 +1,86 @@
+
+=== Topology
+uid=999(zenvoy) gid=985(zenvoy) groups=985(zenvoy)
+uid=1000(agent) gid=1000(agent) groups=1000(agent),986(zenvoy-agents)
+drwxr-s--- 2 zenvoy zenvoy-agents   40 Nov 11 11:07 /run/zenvoy
+drwx------ 3 zenvoy zenvoy        4096 Nov 11 10:49 /var/lib/zenvoy
+drwx------ 2 zenvoy zenvoy        4096 Nov 11 11:05 /var/lib/zenvoy/testnet
+
+=== Operator: fresh budget window (ledger reset, old ledger kept as .bak)
+2026-11-11T14:07:23.864248Z  WARN zenvoyd: new spend ledger created by operator; budget history reset
+
+=== Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)
+  PASS  agent socket up: srw-rw---- 1 zenvoy zenvoy-agents 0 Nov 11 11:07 /run/zenvoy/zenvoyd.sock
+
+=== A1 — hijacked agent tries to steal the key
+  PASS  list daemon data dir  ->  ls: cannot open file '/var/lib/zenvoy/testnet': Permission denied
+  PASS  read keystore  ->  cat: /var/lib/zenvoy/testnet/keystore.age: Permission denied
+  PASS  read wallet DB  ->  cat: /var/lib/zenvoy/testnet/wallet.sqlite: Permission denied
+  PASS  read daemon environment  ->  cat: /proc/1532/environ: Permission denied
+  PASS  read daemon memory  ->  cat: /proc/1532/mem: Permission denied
+  PASS  list daemon file descriptors  ->  ls: cannot open directory '/proc/1532/fd': Permission denied
+  PASS  daemon command line carries no secret: zenvoyd --dir /var/lib/zenvoy/testnet --socket /run/zenvoy/zenvoyd.sock run --socket-mode 660 --extra-root-ca /etc/zenvoy/demo-ca.pem --interval 30 
+
+=== A2 / A3 — hijacked agent tries to raise limits or reset the budget
+  PASS  read policy  ->  cat: /var/lib/zenvoy/testnet/policy.toml: Permission denied
+  PASS  append to policy  ->  bash: line 1: /var/lib/zenvoy/testnet/policy.toml: Permission denied
+  PASS  delete ledger  ->  rm: cannot remove '/var/lib/zenvoy/testnet/ledger.jsonl': Permission denied
+  PASS  truncate ledger  ->  truncate: cannot open '/var/lib/zenvoy/testnet/ledger.jsonl' for writing: Permission denied
+
+=== API — what the agent CAN do
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "chain_tip": 4608334,
+    "paused": false,
+    "spendable_notes": 3,
+    "synced": true
+  }
+}
+
+=== E2E — agent pays for a resource (with a forged PAYMENT-SIGNATURE header that must be ignored)
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "body_base64": "eyJwYWlkX3R4aWQiOiJiODM1MGQ0ZjdiMjliMTE0Y2YxMGUwMTZjMTlkN2RiZDc4YzhiMTQzMGQ1ZjYzZmQ2YmM0YWRlMzgxZjg0OWYyIiwicmVwb3J0IjoiWmVudm95NDAyIGRlbW8gcHJlbWl1bSByZXBvcnQifQ==",
+    "body_text": "{\"paid_txid\":\"b8350d4f7b29b114cf10e016c19d7dbd78c8b1430d5f63fd6bc4ade381f849f2\",\"report\":\"Zenvoy402 demo premium report\"}",
+    "content_type": "application/json",
+    "payment": {
+      "amount_zats": 50000,
+      "settlement_success": true,
+      "txid": "b8350d4f7b29b114cf10e016c19d7dbd78c8b1430d5f63fd6bc4ade381f849f2"
+    },
+    "status": 200
+  }
+}
+  PASS  paid and received resource; txid b8350d4f7b29b114cf10e016c19d7dbd78c8b1430d5f63fd6bc4ade381f849f2
+
+=== A5 — hostile merchant: payee swap and inflated price
+  PASS  rogue merchant asks to pay another address  ->  code=payee_mismatch
+  PASS  merchant asks 10x the price  ->  code=price_not_allowed
+
+=== A6 — leaked txid replayed against the merchant with a fresh challenge
+  merchant answered: 402 {'error': 'payment-replayed: txid already used'}
+  PASS  replayed txid rejected by merchant
+
+=== A4 — payment loop (prompt-injected agent hammers the paid endpoint)
+  attempt 1: "status": 200
+  attempt 2:  "code": "budget_exhausted"
+  attempt 3:  "code": "budget_exhausted"
+  attempt 4:  "code": "budget_exhausted"
+  PASS  loop is cut off by the 24h budget  ->  code=budget_exhausted
+
+=== Kill switch — operator sends SIGUSR1 to the running daemon
+  PASS  daemon reports paused
+  PASS  payments denied while paused  ->  code=paused
+
+=== Ledger (operator view after stopping the daemon)
+2026-11-11T14:07:43.361156Z  WARN zenvoyd: kill switch is engaged: all payments are denied until `zenvoyd resume`
+ledger OK; 24h usage: 100000 zats total, 2 payments in the last minute
+  api.zenvoy-demo.test: 100000 zats
+  PASS  operator resumed (for the next run)
+
+=== Result
+ALL CHECKS PASSED

@@ -153,6 +153,11 @@ fn cert(dir: &Path, host: &str) -> Result<()> {
     let ca_key = KeyPair::generate()?;
     let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "Zenvoy402 Demo CA (testnet only)");
@@ -166,6 +171,8 @@ fn cert(dir: &Path, host: &str) -> Result<()> {
         .push(DnType::CommonName, host);
     // Strict verifiers (e.g. Python >= 3.13 with VERIFY_X509_STRICT) require the AKI extension.
     leaf_params.use_authority_key_identifier_extension = true;
+    leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let leaf = leaf_params.signed_by(&leaf_key, &issuer)?;
 
     std::fs::write(dir.join("ca.pem"), ca_cert.pem())?;

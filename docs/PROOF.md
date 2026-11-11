@@ -13,5 +13,8 @@ On-chain evidence for claims made in this repository. All transactions are on **
 | 2026-11-10 | Recipient (separate wallet) decrypted memo `x402:v1:nonce=c0ffee04 concurrency test` in 60 ms | `e0547366fcc126a6b7e981d5f77546fc4052739e29217bc513c77bc6a9cc9c55` | 4,606,333 | Phase 1 |
 | 2026-11-10 | Guard-approved payments to an allowlisted, payee-pinned domain (payee swap, unlisted domain and budget overrun were denied in the same run) | `5ed13c9de57ef0f30923fb71d27aa93304cd6c1d63ec8a0cc34a96ce634da866`, `84feef0bc6de8029dff61565b5eabb358138f29e2ccf34fa05cc8bc3f0f45a40` | — | Phase 2 |
 | 2026-11-11 | Split proved+signed in 1,842 ms with a pre-warmed proving key (vs 8,830 ms cold in Phase 1) | `0f9832bdffd08d9115194b5fabf044d9749a009eac870003f7ece3a6e4532f94` | — | Phase 2.5 |
+| 2026-11-11 | **Paid end-to-end x402 on testnet**: agent (separate OS user) → zenvoyd → demo merchant, verified by trial decryption with a memo-bound nonce; the agent's forged `PAYMENT-SIGNATURE` header was ignored | `b8350d4f7b29b114cf10e016c19d7dbd78c8b1430d5f63fd6bc4ade381f849f2` | — | Phase 4, [transcript](../results/20261111T1407Z-phase4-demo-transcript.txt) |
+| 2026-11-11 | Same txid replayed with a fresh challenge → merchant answered `402 payment-replayed: txid already used` | `b8350d4f…49f2` | — | Phase 4 transcript (A6) |
+| 2026-11-11 | Earlier demo runs, merchant-verified payments (runs aborted later by script/environment issues, see commit history) | `9db5a617226e2666faedc6b922fdc0cdf757c2dcd0402995810b885c283ebd73`, `25142bbd736e14c2647fe633662d521230c681ca5a79598683ab0db017cfb57c`, `1ba1175c56584e99e31cd0c2404f0a9bd06341bd8f8002faa6e56ddfaf8c8d8d` | — | Phase 4 |
 
 Benchmarks (not on-chain) live in [../results/](../results/).

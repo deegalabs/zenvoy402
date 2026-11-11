@@ -42,6 +42,8 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-032 | A ledger created under another seed is rejected. | A3 | `forged_ledger_without_seed_is_rejected`, `zenvoyd::forged_ledger_from_another_seed_fails_closed` |
 | I-033 | Only the operator (passphrase + explicit flag) can start a new ledger. | A3 | `zenvoyd::ledger_reset_requires_explicit_flag` |
 | I-034 | Tail truncation cannot under-count spends. | A3 | **UNTESTED — known gap, issue #8** |
+| I-059 | Only one process can hold the ledger open; a second opener is refused instead of forking the HMAC chain. | A3 | `second_opener_is_locked_out_until_first_drops` |
+| I-060 | A running daemon engages the kill switch on SIGUSR1 (signal restricted to its OS user/root). | A4 | Live demo (`run-demo.sh` kill-switch section) — **UNTESTED** as an automated test |
 
 ## x402 client and agent API
 
@@ -56,6 +58,13 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-056 | Agent-facing errors are coarse codes; caps, amounts and hosts are not disclosed. | A9 | `zenvoy-guard::agent_facing_codes_leak_no_amounts_or_hosts`, `flow::inflated_price_is_refused_before_paying` |
 | I-057 | The agent API listens only on a 0600 Unix socket (or local-only named pipe), never TCP; requests are capped at 1 MiB. | A2, A9 | `ipc::bounded_line_reader_rejects_oversized_requests`; socket mode verified live (`srw-------`) — **UNTESTED** as an automated test |
 | I-058 | Only https URLs are fetched; redirects are not followed. | A5 | `flow::plain_http_and_unsupported_challenges_are_refused`; redirect policy by construction (`reqwest` `Policy::none`) — **UNTESTED** against a live redirect |
+
+## Isolated deployment (ADR-0012)
+
+| ID | Invariant | Attack | Evidence |
+|---|---|---|---|
+| I-070 | The agent's OS user cannot read or modify anything in the daemon's data dir, nor read the daemon's environment, memory or file descriptors. | A1, A2, A3 | `demo/run-demo.sh` checks (live transcript in results/) |
+| I-071 | The only object shared with the agent is the 0660 socket in a setgid group directory; world-accessible socket modes are refused. | A11 | `ipc::serve` mode check; live transcript |
 
 ## Wallet
 
