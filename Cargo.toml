@@ -13,7 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # Zcash stack: exact pins (ADR-0004). Bump deliberately, together.
-zcash_client_backend = { version = "=0.25.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync"] }
+zcash_client_backend = { version = "=0.25.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync", "tor"] }
 zcash_client_sqlite = { version = "=0.23.0", features = ["orchard"] }
 zcash_keys = { version = "=0.17.0", features = ["orchard", "sapling"] }
 zcash_protocol = "=0.11.0"

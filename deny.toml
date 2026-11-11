@@ -17,6 +17,12 @@ ignore = [
   { id = "RUSTSEC-2026-0459", reason = "local file-planting attack mitigated by 0700 data dir; awaiting zcash_client_sqlite bump" },
   # basic-toml unmaintained (not a vulnerability), transitive via age; no safe upgrade exists.
   { id = "RUSTSEC-2026-0374", reason = "unmaintained, no known vulnerability; transitive via age" },
+  # rsa 0.9 Marvin attack (timing of PKCS#1 v1.5 *decryption* with a private key), via
+  # arti-client -> tor-hscrypto -> tor-key-forge -> ssh-key-fork-arti (ADR-0013). zenvoyd is a
+  # Tor client only: it never decrypts with an RSA private key. Reviewed 2026-11-11.
+  { id = "RUSTSEC-2023-0071", reason = "private-key decryption path unused by a Tor client; no fixed rsa release" },
+  # paste unmaintained (compile-time proc macro, no known vulnerability), via fs-mistrust -> pwd-grp.
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained proc macro, no known vulnerability; transitive via Arti" },
 ]
 
 [licenses]
@@ -33,6 +39,7 @@ allow = [
   "BSL-1.0",
   "CDLA-Permissive-2.0",
   "MPL-2.0",
+  "Unlicense", # public-domain dedication (OSI-approved); async_executors via Arti (ADR-0013)
 ]
 confidence-threshold = 0.9
 

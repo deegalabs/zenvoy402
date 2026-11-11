@@ -84,6 +84,8 @@ pub enum WalletError {
     InvalidSplit(&'static str),
     #[error("recipient must be a Unified Address with an Orchard receiver (payments land in Ironwood); transparent and Sapling-only addresses are refused")]
     UnshieldedRecipient,
+    #[error("tor: {0}")]
+    Tor(String),
 }
 
 fn db_err(e: impl std::fmt::Display) -> WalletError {
@@ -182,6 +184,71 @@ impl std::fmt::Debug for BuiltTx {
 }
 
 /// Connects to a lightwalletd endpoint over TLS (webpki roots).
+/// How the wallet reaches lightwalletd (ADR-0013). `Tor` never falls back to clearnet.
+#[derive(Clone)]
+pub enum Transport {
+    Direct,
+    Tor(zcash_client_backend::tor::Client),
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Transport::Direct => "Transport::Direct",
+            Transport::Tor(_) => "Transport::Tor",
+        })
+    }
+}
+
+impl Transport {
+    /// Bootstraps an in-process Tor client (Arti) with its state under `state_dir`, which is
+    /// created owner-only if missing. Arti's own permission checks stay enabled.
+    pub async fn tor(state_dir: &Path) -> Result<Self, WalletError> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(state_dir)
+            .map_err(|e| WalletError::Tor(format!("cannot create Tor state dir: {e}")))?;
+        let client = zcash_client_backend::tor::Client::create(state_dir, |_| {})
+            .await
+            .map_err(|e| WalletError::Tor(format!("bootstrap failed: {e}")))?;
+        Ok(Transport::Tor(client))
+    }
+
+    /// A handle whose Tor streams never share circuits with this one (no-op for `Direct`).
+    pub fn isolated(&self) -> Self {
+        match self {
+            Transport::Direct => Transport::Direct,
+            Transport::Tor(c) => Transport::Tor(c.isolated_client()),
+        }
+    }
+
+    pub fn is_tor(&self) -> bool {
+        matches!(self, Transport::Tor(_))
+    }
+
+    /// Opens a lightwalletd gRPC client over this transport.
+    pub async fn connect(&self, server: &str) -> Result<Client, WalletError> {
+        match self {
+            Transport::Direct => connect(server).await,
+            Transport::Tor(tor) => {
+                let uri = server
+                    .parse::<tonic::transport::Uri>()
+                    .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?;
+                tor.connect_to_lightwalletd(uri, true)
+                    .await
+                    .map_err(|e| WalletError::Tor(format!("lightwalletd over Tor: {e}")))
+            }
+        }
+    }
+}
+
+/// Direct (clearnet) connection to lightwalletd. Prefer [`Transport::connect`].
 pub async fn connect(server: &str) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
         .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
