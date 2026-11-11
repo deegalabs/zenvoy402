@@ -1,0 +1,40 @@
+# Tor transport live check (ADR-0013)
+
+Date: 2026-11-11 17:59 UTC
+Code: aea1e46 (debug build), WSL2 Ubuntu on i7-8750H, residential connection (Brazil)
+Wallet: throwaway testnet wallet created for this run (no funds), deleted afterwards
+lightwalletd: https://testnet.zec.rocks:443
+Script: init -> `zenvoyd --tor run --once` (account creation + sync over Tor)
+        -> `zenvoyd --tor run` + `zenvoyd agent fetch https://check.torproject.org/api/ip`
+        -> clearnet control with curl (our public IP redacted)
+
+What this shows:
+- Account creation (GetTreeState) and sync both go to lightwalletd over Tor. A cold Arti
+  bootstrap took 12.5 s here (15.4 s in an earlier run that day); a warm bootstrap with the
+  Arti cache took 4.3 s.
+- The merchant path (pay_and_fetch through the agent API) leaves through a Tor exit:
+  check.torproject.org reports IsTor=true, while a direct request reports IsTor=false.
+- The Tor state dir is created owner-only (0700).
+
+What this does not show:
+- A paid x402 payment over Tor (the throwaway wallet has no funds). The payment path
+  uses the same Lightwalletd/MerchantFetcher values exercised here.
+- Latency distributions: one run, one machine, one network.
+- Circuit isolation on the wire. Separate isolated clients for lightwalletd and per
+  merchant are a code property (tested in http::tests), not observed here.
+
+--- transcript ---
+== init
+2026-11-11T17:58:58.874117Z  INFO zenvoyd: spend ledger created; edit policy.toml to allowlist domains (deny-all by default)
+== run --once --tor (account creation + sync over Tor)
+2026-11-11T17:59:13.463801Z  INFO zenvoyd: Tor bootstrapped ms=12530
+2026-11-11T17:59:21.653729Z  INFO zenvoyd: daemon started server=https://testnet.zec.rocks:443 tor=true interval=15 target_notes=4 min_note_zats=1000000
+2026-11-11T17:59:42.389441Z  INFO zenvoyd::service: synced tip=4608905 scanned=4608905 ironwood_spendable=0 ironwood_total=0 notes_above_min=0 sync_ms=5548
+elapsed: 44 s
+tor dir mode: drwx------ root
+== daemon --tor + agent fetch (merchant path over Tor)
+status 200 {"IsTor":true,"IP":"185.220.101.19"}
+-- clearnet control (no Tor): same URL fetched by curl directly
+{"IsTor":false,"IP":"<redacted>"}
+2026-11-11T17:59:48.756391Z  INFO zenvoyd: Tor bootstrapped ms=4331
+2026-11-11T17:59:53.545174Z  INFO zenvoyd: daemon started server=https://testnet.zec.rocks:443 tor=true interval=3600 target_notes=4 min_note_zats=1000000

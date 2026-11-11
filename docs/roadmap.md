@@ -72,3 +72,14 @@ Exit: every attack scenario fails with a logged guard/OS denial; video recorded.
 ## Phase 5 — Post-POC
 
 Tor (Arti) on agent and lightwalletd paths, MCP thin adapter, mainnet hardening, prepaid-session model, installers, external audit, forum thread, ZCG application.
+
+Progress (2026-11-11):
+- **Done:**
+  - pinned toolchain (#4);
+  - Python/TypeScript SDKs (#11);
+  - MCP adapter (#12);
+  - hardening tests for I-007, I-041, I-057 and I-058 (#9, #10, #13);
+  - `--allow-mainnet` opt-in plus [MAINNET-READINESS.md](MAINNET-READINESS.md);
+  - ledger-truncation cross-check against wallet-observed spends (#8);
+  - Tor via Arti with `--tor` (ADR-0013, live transcript in results/).
+- **Next:** systemd hardening (#15), Tor default-on decision after a latency benchmark, installers, external audit. Forum thread and ZCG application wait for the maintainer.

@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-11):** Phases 0–4 done (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet and the OS-isolation attack demo pass (results/*phase4-demo-transcript.txt). Next is Phase 5 (Tor, MCP adapter, SDKs, mainnet hardening, grant). Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status (2026-11-11):** Phases 0–4 done (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet and the OS-isolation attack demo pass (results/*phase4-demo-transcript.txt). Phase 5 in progress: SDKs, MCP adapter, hardening tests, ledger cross-check (#8), mainnet opt-in and Tor (`--tor`, ADR-0013) are done; next are systemd (#15) and the Tor default-on decision. Forum post and ZCG grant wait for the maintainer. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
 Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
@@ -70,7 +70,7 @@ cargo fmt --all -- --check
 cargo deny check                                         # licenses, advisories, bans, sources (deny.toml)
 ```
 
-[deny.toml](deny.toml) carries three reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml) — re-review them whenever age or the Zcash crates are bumped; never add an exception without a reason.
+[deny.toml](deny.toml) carries five reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml, Arti's rsa Marvin path a Tor client never uses, unmaintained `paste` proc macro) — re-review them whenever age, Arti or the Zcash crates are bumped; never add an exception without a reason. Arti (+234 crates, 503 → 737) arrives via `zcash_client_backend`'s `tor` feature and pins its version.
 
 Workspace lints deny `unwrap`/`expect`/`panic`/`todo`/`unsafe` in non-test code ([Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml)). Integration-test helper files need `#![allow(clippy::unwrap_used)]`. CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux/macOS/Windows build+test, fmt, clippy, cargo-deny).
 
@@ -80,6 +80,7 @@ Running the daemon (testnet, data in `~/.zenvoy/testnet`):
 zenvoyd init          # creates keystore.age; passphrase typed twice (TTY, or 2 stdin lines when piped)
 zenvoyd backup        # shows mnemonic, terminal only
 zenvoyd run           # unlock, create account on first run, sync every 15 s, keep 4 notes ≥ 1,000,000 zats
+zenvoyd --tor run     # same, with lightwalletd + merchants over in-process Tor (Arti, state in <dir>/tor); no clearnet fallback (ADR-0013)
 zenvoyd status        # no passphrase
 zenvoyd address       # fresh Orchard-receiver UA (receives land in Ironwood)
 zenvoyd split --notes 4 --min-note-zats 1000000
@@ -101,7 +102,7 @@ Implemented crates:
 - [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
 - [crates/zenvoy-guard](crates/zenvoy-guard) — `Policy` (policy.toml), `Ledger` (HMAC-chained ledger.jsonl), `Guard::evaluate` → `Reservation` → `commit`/`release`, `authorize_internal` (ADR-0010). Pure logic + one file; time is passed in (`now`) so tests control the clock.
 - [crates/zenvoy-x402](crates/zenvoy-x402) — pure x402 v2 types + strict Zcash `exact` client profile + memo-binding extension ([docs/spec/x402-zcash-client.md](docs/spec/x402-zcash-client.md)).
-- [crates/zenvoyd](crates/zenvoyd) — operator CLI and daemon. Modules: `flow` (pay_and_fetch orchestration behind `Fetcher`/`Payer` traits — test new flow behavior there with fakes), `service` (the single task that owns the `Wallet` and seed; payments, status and sync rounds go through its `WalletHandle`), `http` (https-only reqwest fetcher), `ipc` (JSON-lines socket/named-pipe server + client, ADR-0011). `open_guard` must succeed before any spend; guard decisions happen before network access.
+- [crates/zenvoyd](crates/zenvoyd) — operator CLI and daemon. Modules: `flow` (pay_and_fetch orchestration behind `Fetcher`/`Payer` traits — test new flow behavior there with fakes), `service` (the single task that owns the `Wallet` and seed; payments, status and sync rounds go through its `WalletHandle`), `http` (merchant fetchers: https-only reqwest, or Tor with one isolated circuit per host), `ipc` (JSON-lines socket/named-pipe server + client, ADR-0011). `open_guard` must succeed before any spend; guard decisions happen before network access.
 
 Inside `zenvoyd run` all wallet access goes through the `service` task. Operator one-shot commands (`send`, `split`, `status`) still open their own connection — don't run them against a live daemon's wallet while it is paying.
 

@@ -11,7 +11,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Area | Blocker | Tracking |
 |---|---|---|
 | Audit | No external security review of the guard, wallet integration, or isolation model. | Roadmap Phase 5 |
-| Privacy | All traffic, including lightwalletd and merchant requests, goes over clearnet. The wallet birthday is revealed to lightwalletd. | Tor (Phase 5), #7 |
+| Privacy | Tor is available with `--tor` (ADR-0013) but is not the default. Decide default-on after a latency benchmark on reference hardware. The wallet birthday is still revealed to lightwalletd. | ADR-0013, #7 |
 | Deployment | The only reference isolated deployment is a demo script. There is no hardened systemd unit, and there are no macOS/Windows isolation equivalents. | #15, #16 |
 | Supply chain | Three advisory exceptions are open. Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |

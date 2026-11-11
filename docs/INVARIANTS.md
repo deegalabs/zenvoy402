@@ -59,6 +59,14 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-057 | The agent API listens only on a 0600 Unix socket (or local-only named pipe), never TCP; requests are capped at 1 MiB. | A2, A9 | `ipc::bounded_line_reader_rejects_oversized_requests`, `ipc::socket_permissions_are_enforced` (0600/0660 applied, world bits refused, live socket not replaced) |
 | I-058 | Only https URLs are fetched over trusted TLS; redirects are returned, not followed; bodies are capped at 10 MiB. | A5 | `flow::plain_http_and_unsupported_challenges_are_refused`, `http::redirects_are_returned_not_followed`, `http::plain_http_is_refused_by_the_client`, `http::untrusted_certificates_are_refused_without_the_extra_ca`, `http::oversized_bodies_are_refused` |
 
+## Network privacy (ADR-0013)
+
+| ID | Invariant | Attack | Tests |
+|---|---|---|---|
+| I-090 | With `--tor`, lightwalletd and merchant traffic go through Tor; if Tor cannot start, the daemon stops instead of falling back to clearnet. | A7 | `zenvoyd::tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet`; live: `results/20261111T1759Z-tor-live-transcript.txt` (sync over Tor; merchant fetch reports `IsTor=true`) |
+| I-091 | lightwalletd and each merchant host use separate isolated Tor circuits; the per-host map is bounded. | A7 | `http::each_merchant_host_gets_its_own_circuit_and_the_map_is_bounded` (circuit isolation itself is Arti's `isolated_client` guarantee, not observed on the wire) |
+| I-092 | Tor merchant requests keep the clearnet rules: https only, GET/POST only, blocked hop-by-hop headers, no redirects, 10 MiB cap; a private merchant CA is refused with `--tor`. | A5, A7 | `http::tor_requests_are_validated_before_any_traffic`, `http::hop_by_hop_and_routing_headers_are_blocked`, `zenvoyd::tor_refuses_a_private_merchant_ca_before_unlocking` |
+
 ## Isolated deployment (ADR-0012)
 
 | ID | Invariant | Attack | Evidence |

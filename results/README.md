@@ -6,6 +6,8 @@ Raw benchmark outputs. Every number quoted in docs, ADRs or posts must point to 
 
 `<unix-time>-<benchmark>-<label>.json` — one file per run, containing raw samples, medians and provenance (git commit, CPU model, threads, OS, build profile). Medians are recomputable from the raw `*_ms` arrays.
 
+`*-transcript.txt`: live runs (isolation attack demo, Tor check). Each one has a header saying what it shows and what it does not.
+
 ## Proving benchmark (`zenvoy-bench`)
 
 ```sh
