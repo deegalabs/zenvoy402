@@ -44,5 +44,6 @@ Limits are daemon constants in `ipc::LIMITS`. The agent cannot read or change th
 ## Consequences
 
 - Clients must handle `busy` and `too_many_requests` by backing off. The bundled SDKs map both to `Unavailable`, so a bare close and a `busy` reply look the same to callers.
+- This ADR bounds resource use only. It does not close every way the agent API can be abused: an external review on 2026-11-12 reported further agent-API findings that these limits do not address. They are tracked separately and will be handled in their own change.
 - The limits are tested in-process (I-061). No live flood against a deployed daemon has been run. The Windows branch is covered only by CI compilation, not by a test.
 - Revisit the values if a real deployment needs more than 16 concurrent agent calls.
