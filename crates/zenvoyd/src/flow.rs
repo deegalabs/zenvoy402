@@ -20,20 +20,30 @@ use zenvoy_x402::{
 /// may be up to 1 MiB, so logging it whole would let the agent inflate the log (#21).
 const LOG_FIELD_MAX: usize = 256;
 
-/// `s` cut to at most `LOG_FIELD_MAX` bytes on a character boundary, with its full length noted.
+/// `s` made safe for one log field: control characters (newlines included) are escaped so the
+/// text cannot forge log lines, and the result is cut to about `LOG_FIELD_MAX` bytes on a
+/// character boundary, with the original length noted.
 fn clip(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.len() <= LOG_FIELD_MAX {
+    if s.len() <= LOG_FIELD_MAX && !s.chars().any(char::is_control) {
         return std::borrow::Cow::Borrowed(s);
     }
-    let mut end = LOG_FIELD_MAX;
-    while !s.is_char_boundary(end) {
-        end -= 1;
+    let mut out = String::with_capacity(LOG_FIELD_MAX + 32);
+    let mut truncated = false;
+    for c in s.chars() {
+        if out.len() >= LOG_FIELD_MAX {
+            truncated = true;
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
     }
-    std::borrow::Cow::Owned(format!(
-        "{}...[{} bytes]",
-        s.get(..end).unwrap_or(""),
-        s.len()
-    ))
+    if truncated {
+        out.push_str(&format!("...[{} bytes]", s.len()));
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +382,14 @@ mod tests {
         let wide = "é".repeat(LOG_FIELD_MAX);
         assert!(clip(&wide).starts_with('é'));
         assert!(clip(&wide).len() <= LOG_FIELD_MAX + 32);
+        // Control characters cannot start a new log line.
+        let forged = "x\n2026-11-12T00:00:00Z  INFO zenvoyd: payment broadcast\r\u{1b}[2J";
+        let c = clip(forged);
+        assert!(!c.chars().any(char::is_control), "{c}");
+        assert!(c.contains("\\n"));
+        let many = "\n".repeat(10_000);
+        assert!(!clip(&many).contains('\n'));
+        assert!(clip(&many).len() <= LOG_FIELD_MAX + 32);
     }
 
     fn challenge(pay_to: &str, amount: &str, extra: serde_json::Value) -> String {
