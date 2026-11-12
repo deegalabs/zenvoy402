@@ -1,0 +1,53 @@
+# Isolated zenvoyd + agent with Docker Compose (issue #14, ADR-0016). Testnet.
+#
+#   docker compose -f deploy/docker/compose.yaml build
+#   docker compose -f deploy/docker/compose.yaml run --rm zenvoyd init      # passphrase twice (TTY)
+#   docker compose -f deploy/docker/compose.yaml up -d zenvoyd
+#   docker attach zenvoy402-zenvoyd-1    # type the passphrase, then detach with Ctrl-P Ctrl-Q
+#   docker compose -f deploy/docker/compose.yaml --profile agent run --rm agent status
+#
+# The passphrase is typed by a human into the container's TTY. It is never in `environment:`,
+# the command, a secret or a file. The daemon does not restart by itself: a human unlocks
+# every start.
+# Kill switch:  docker kill --signal=SIGUSR1 zenvoy402-zenvoyd-1
+
+name: zenvoy402
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    core: 0
+  restart: "no"
+  init: true                       # tini forwards SIGTERM/SIGUSR1 to zenvoyd
+
+services:
+  zenvoyd:
+    <<: *hardening
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: zenvoy402/zenvoyd:local
+    user: "65532:10500"
+    stdin_open: true
+    tty: true
+    tmpfs: ["/tmp"]
+    volumes:
+      - zenvoy-data:/data          # keystore, policy, ledger, wallet DB: daemon only
+      - zenvoy-sock:/run/zenvoy    # the agent socket: the only shared object
+
+  # Example untrusted agent: another uid, in group 10500, sees only the socket volume.
+  agent:
+    <<: *hardening
+    image: zenvoy402/zenvoyd:local
+    user: "10001:10500"
+    entrypoint: ["/usr/local/bin/zenvoyd", "--socket", "/run/zenvoy/zenvoyd.sock", "agent"]
+    command: ["status"]
+    volumes:
+      - zenvoy-sock:/run/zenvoy
+    profiles: [agent]
+
+volumes:
+  zenvoy-data: {}
+  zenvoy-sock: {}
