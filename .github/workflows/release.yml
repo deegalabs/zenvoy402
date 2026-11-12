@@ -1,0 +1,80 @@
+name: Release artifacts
+
+# Builds the Linux zenvoyd binary twice from separate checkouts and fails unless both builds are
+# bit-identical. Then publishes the binary, SHA256SUMS and a build-provenance attestation.
+# Manual runs keep the artifacts in the workflow run. Tag pushes (v*) also attach them to a
+# GitHub release.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write        # create the release on tag pushes
+  id-token: write        # sign the provenance attestation
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Determinism: one codegen unit, stripped symbols, build paths removed from the binary.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  SOURCE_DATE_EPOCH: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04   # older glibc, so the binary runs on more distributions
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: a
+      - uses: actions/checkout@v4
+        with:
+          path: b
+      - name: Install toolchain from rust-toolchain.toml
+        working-directory: a
+        run: rustup show
+      - name: Build (checkout a)
+        working-directory: a
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE/a=/build --remap-path-prefix=$HOME/.cargo=/cargo"
+          cargo build --release --locked -p zenvoyd
+      - name: Build (checkout b, separate path and target dir)
+        working-directory: b
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE/b=/build --remap-path-prefix=$HOME/.cargo=/cargo"
+          cargo build --release --locked -p zenvoyd
+      - name: Compare builds
+        run: |
+          sha256sum a/target/release/zenvoyd b/target/release/zenvoyd
+          if ! cmp -s a/target/release/zenvoyd b/target/release/zenvoyd; then
+            echo "::error::the two builds differ: not reproducible"
+            exit 1
+          fi
+          echo "builds are bit-identical"
+      - name: Package
+        run: |
+          mkdir dist
+          cp a/target/release/zenvoyd dist/zenvoyd-x86_64-linux-gnu
+          cp a/deploy/systemd/zenvoyd.service dist/
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Provenance attestation
+        # Needs a public repository or GitHub Enterprise Cloud for private ones; if unavailable,
+        # SHA256SUMS plus the reproducibility check above remain the evidence.
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: dist/zenvoyd-x86_64-linux-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenvoyd-x86_64-linux-gnu
+          path: dist/
+      - name: GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" --prerelease \
+            --notes "Pre-alpha, unaudited, testnet by default. Verify with: sha256sum -c SHA256SUMS. See docs/MAINNET-READINESS.md."
