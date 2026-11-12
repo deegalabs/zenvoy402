@@ -68,6 +68,8 @@ class ClientTests(unittest.TestCase):
             ("fetch_failed", MerchantError),
             ("unsupported_challenge", MerchantError),
             ("unavailable", Unavailable),
+            ("busy", Unavailable),
+            ("too_many_requests", Unavailable),
         ]
         for code, exc in cases:
             with self.subTest(code=code):

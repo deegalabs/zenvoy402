@@ -32,13 +32,15 @@ export class Unavailable extends ZenvoyError {}
 
 const POLICY = new Set(["merchant_not_allowed", "payee_mismatch", "price_not_allowed", "rate_limited", "budget_exhausted", "paused", "internal_limit"]);
 const MERCHANT = new Set(["fetch_failed", "unsupported_challenge", "no_compatible_option"]);
+// zenvoyd refused the connection or request under load (agent API limits); retry later.
+const UNAVAILABLE = new Set(["unavailable", "busy", "too_many_requests"]);
 
 export function errorFor(code: string, message: string, txid?: string): ZenvoyError {
   if (POLICY.has(code)) return new PolicyDenied(code, message, txid);
   if (code === "not_accepted") return new NotAccepted(code, message, txid);
   if (code === "payment_failed") return new PaymentFailed(code, message, txid);
   if (MERCHANT.has(code)) return new MerchantError(code, message, txid);
-  if (code === "unavailable") return new Unavailable(code, message, txid);
+  if (UNAVAILABLE.has(code)) return new Unavailable(code, message, txid);
   return new ZenvoyError(code, message, txid);
 }
 
