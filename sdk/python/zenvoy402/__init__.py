@@ -72,6 +72,8 @@ _POLICY_CODES = {
     "internal_limit",
 }
 _MERCHANT_CODES = {"fetch_failed", "unsupported_challenge", "no_compatible_option"}
+# zenvoyd refused the connection or request under load (agent API limits); retry later.
+_UNAVAILABLE_CODES = {"unavailable", "busy", "too_many_requests"}
 
 
 def _error_for(code: str, message: str, txid: Optional[str]) -> ZenvoyError:
@@ -83,7 +85,7 @@ def _error_for(code: str, message: str, txid: Optional[str]) -> ZenvoyError:
         return PaymentFailed(code, message, txid)
     if code in _MERCHANT_CODES:
         return MerchantError(code, message, txid)
-    if code == "unavailable":
+    if code in _UNAVAILABLE_CODES:
         return Unavailable(code, message, txid)
     return ZenvoyError(code, message, txid)
 

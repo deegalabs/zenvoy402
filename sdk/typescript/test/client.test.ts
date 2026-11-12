@@ -33,6 +33,8 @@ test("error codes map to typed errors", async () => {
     ["payment_failed", PaymentFailed],
     ["fetch_failed", MerchantError],
     ["unavailable", Unavailable],
+    ["busy", Unavailable],
+    ["too_many_requests", Unavailable],
   ];
   for (const [code, cls] of cases) {
     await assert.rejects(new Zenvoy("x", err(code)).payAndFetch("https://x/"), (e: unknown) => e instanceof cls && (e as PolicyDenied).code === code);
