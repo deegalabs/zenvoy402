@@ -510,10 +510,16 @@ async fn run(cli: Cli) -> Result<()> {
                 pay_to: &to,
                 amount_zats: zats,
             };
-            let txid =
+            let paid =
                 flow::reserve_pay_settle(&Mutex::new(guard), &payer, &intent, memo, unix_now)
                     .await?;
-            println!("txid {txid}");
+            println!("txid {}", paid.txid);
+            if !paid.recorded {
+                bail!(
+                    "payment {} was sent but the ledger could not record it; it keeps counting and is recorded at the next `zenvoyd run`",
+                    paid.txid
+                );
+            }
         }
         Cmd::Ledger {
             cmd: LedgerCmd::Verify,

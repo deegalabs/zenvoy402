@@ -46,7 +46,7 @@ Inputs an attacker controls:
 ## 4. Where to look first (highest risk first)
 
 1. **Spend authorization: no transaction without a guard decision.**
-   - In `crates/zenvoyd/src/flow.rs`, `reserve_pay_settle` is the only reserve → pay → settle path: it calls `Guard::evaluate` before `Payer::pay` and consumes the `Reservation` token exactly once. The agent flow (`Flow::pay_and_fetch`) and the `send` CLI in `main.rs` (through `service::OneShotPayer`) both use it. Check that no path reaches `service::pay_once` or `Wallet::build_payment` without it; `authorize_internal` covers splits.
+   - In `crates/zenvoyd/src/flow.rs`, `reserve_pay_settle` is the only reserve → pay → settle path: it calls `Guard::evaluate` before `Payer::pay` and settles the `Reservation` token at most once (one left open, e.g. after an uncertain broadcast or a failed ledger write, keeps counting until startup reconciliation). If the commit cannot be written after a payment, `send` prints the txid and exits non-zero. The agent flow (`Flow::pay_and_fetch`) and the `send` CLI in `main.rs` (through `service::OneShotPayer`) both use it. Check that no path reaches `service::pay_once` or `Wallet::build_payment` without it; `authorize_internal` covers splits.
    - In `crates/zenvoy-guard/src/lib.rs`, `Guard::decide` checks, in order: kill switch, HTTPS, host normalization, allowlist, payee pin, per-call cap, per-resource cap, rate limit, then the domain and global budgets. `Guard::usage` takes max(ledger, wallet-observed spends) (I-034).
 2. **Untrusted merchant input.**
    - `zenvoy_x402::parse_payment_required` and `select_option`: strict network, asset, amount and address validation, plus the memo-binding rules.

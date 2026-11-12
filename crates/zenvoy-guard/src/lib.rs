@@ -119,17 +119,18 @@ impl From<LedgerError> for Denial {
 
 /// Proof that a payment was approved; must be settled with [`Guard::commit`] or [`Guard::release`].
 ///
-/// A linear token: only the guard creates one, and settling it consumes it, so the compiler
-/// rejects a second settlement or a forged reservation.
+/// An affine token: only the guard creates one and settling it consumes it, so the compiler
+/// rejects a second settlement or a forged reservation. Dropping one unsettled leaves its
+/// ledger entry open, which keeps counting until reconciliation (the safe direction).
 ///
-/// ```compile_fail
+/// ```compile_fail,E0382
 /// fn settle_twice(g: &mut zenvoy_guard::Guard, r: zenvoy_guard::Reservation) {
 ///     let _ = g.commit(r, "tx", 0);
 ///     let _ = g.release(r, "again", 0);
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// fn forge() -> zenvoy_guard::Reservation {
 ///     zenvoy_guard::Reservation { id: 1, amount_zats: 1 }
 /// }

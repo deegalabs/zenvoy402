@@ -77,6 +77,15 @@ pub trait Payer: Send + Sync {
     async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError>;
 }
 
+/// A payment [`reserve_pay_settle`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paid {
+    pub txid: String,
+    /// False when the ledger could not record the commit: the reservation then stays open
+    /// and counting, and startup reconciliation records it later.
+    pub recorded: bool,
+}
+
 /// Why [`reserve_pay_settle`] returned no txid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpendError {
@@ -106,17 +115,19 @@ impl std::error::Error for SpendError {}
 
 /// The single reserve -> pay -> settle path: every payment, from the agent API or the
 /// operator `send` command, goes through it, so the settlement rules exist once. The guard
-/// decides and reserves before the wallet (or the network) is touched; the reservation is a
-/// linear token consumed exactly once here: committed on a txid, released when the payment
-/// was not sent, kept open when it may have been sent. A failed commit or release is logged
-/// and leaves the reservation open, which keeps counting (the safe direction).
+/// decides and reserves before the wallet (or the network) is touched; the reservation token
+/// is settled at most once here: committed on a txid, released when the payment was not
+/// sent, kept open when it may have been sent (it then keeps counting until startup
+/// reconciliation settles it). A failed commit or release is logged and leaves the
+/// reservation open, which keeps counting (the safe direction); a failed commit is also
+/// reported in [`Paid::recorded`].
 pub async fn reserve_pay_settle<P: Payer + ?Sized>(
     guard: &Mutex<Guard>,
     payer: &P,
     intent: &SpendIntent<'_>,
     memo: Option<String>,
     now: fn() -> u64,
-) -> Result<String, SpendError> {
+) -> Result<Paid, SpendError> {
     let reservation = {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
         g.evaluate(intent, now())
@@ -132,12 +143,16 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(txid) => {
-            if let Err(e) = g.commit(reservation, &txid, now()) {
-                // Money moved; the reservation keeps counting, which is the safe direction.
-                warn!(error = %e, txid = %txid, "could not record commit");
-            }
+            let recorded = match g.commit(reservation, &txid, now()) {
+                Ok(()) => true,
+                Err(e) => {
+                    // Money moved; the reservation keeps counting, which is the safe direction.
+                    warn!(error = %e, txid = %txid, "could not record commit");
+                    false
+                }
+            };
             info!(txid = %txid, zats = intent.amount_zats, host = %intent.host, "payment broadcast");
-            Ok(txid)
+            Ok(Paid { txid, recorded })
         }
         Err(PayError::NotSent(detail)) => {
             warn!(detail = %detail, id, "payment failed; releasing reservation");
@@ -438,7 +453,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             amount_zats: option.amount_zats,
         };
         match reserve_pay_settle(&self.guard, &self.payer, &intent, option.memo(), self.now).await {
-            Ok(txid) => Ok(txid),
+            Ok(paid) => Ok(paid.txid),
             // The code is coarse and safe for the agent; the detail went to the log.
             Err(SpendError::Denied(d)) => Err(AgentError::new(
                 d.code(),
@@ -1017,7 +1032,10 @@ mod tests {
         let paid = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
         assert_eq!(
             reserve_pay_settle(&g, &paid, &operator_intent(10_000), None, now).await,
-            Ok(TXID.to_string())
+            Ok(Paid {
+                txid: TXID.to_string(),
+                recorded: true
+            })
         );
 
         let not_sent = FixedPayer(
@@ -1065,5 +1083,57 @@ mod tests {
         assert!(matches!(err, SpendError::Denied(_)), "{err:?}");
         assert_eq!(payer.1.load(Ordering::SeqCst), 0);
         assert!(g.lock().unwrap().open_reservations().is_empty());
+    }
+
+    /// A wallet that makes the ledger unwritable while it pays, then returns `outcome`.
+    struct LedgerBreakingPayer {
+        ledger: std::path::PathBuf,
+        outcome: Result<String, PayError>,
+    }
+
+    #[async_trait]
+    impl Payer for LedgerBreakingPayer {
+        async fn pay(&self, _: &str, _: u64, _: Option<String>) -> Result<String, PayError> {
+            std::fs::remove_file(&self.ledger).unwrap();
+            self.outcome.clone()
+        }
+    }
+
+    // Money moved but the commit could not be written: the txid is still returned, flagged
+    // unrecorded, and the reservation stays open and counting for reconciliation.
+    #[tokio::test]
+    async fn an_unrecorded_commit_still_returns_the_txid_and_keeps_counting() {
+        let now: fn() -> u64 = || 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let g = guard(dir.path(), 60_000);
+        let payer = LedgerBreakingPayer {
+            ledger: dir.path().join(LEDGER_FILE),
+            outcome: Ok(TXID.into()),
+        };
+        let paid = reserve_pay_settle(&g, &payer, &operator_intent(10_000), None, now)
+            .await
+            .unwrap();
+        assert_eq!((paid.txid.as_str(), paid.recorded), (TXID, false));
+        let gg = g.lock().unwrap();
+        assert_eq!(gg.open_reservations().len(), 1);
+        assert_eq!(gg.usage(now()).total, 10_000);
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_release_keeps_the_reservation_counting() {
+        let now: fn() -> u64 = || 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let g = guard(dir.path(), 60_000);
+        let payer = LedgerBreakingPayer {
+            ledger: dir.path().join(LEDGER_FILE),
+            outcome: Err(PayError::NotSent("no funds".into())),
+        };
+        let err = reserve_pay_settle(&g, &payer, &operator_intent(10_000), None, now)
+            .await
+            .unwrap_err();
+        assert_eq!(err, SpendError::NotSent("no funds".into()));
+        let gg = g.lock().unwrap();
+        assert_eq!(gg.open_reservations().len(), 1);
+        assert_eq!(gg.usage(now()).total, 10_000);
     }
 }
