@@ -27,7 +27,8 @@ use zcash_client_backend::{
             input_selection::{GreedyInputSelector, LockFilter, SpendPolicy},
             propose_transfer, ConfirmationsPolicy, SpendingKeys, TargetHeight,
         },
-        Account, AccountBirthday, InputSource, NoteFilter, WalletRead, WalletWrite,
+        Account, AccountBirthday, InputSource, MaxSpendMode, NoteFilter, TargetValue, WalletRead,
+        WalletWrite,
     },
     fees::{standard::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
@@ -161,8 +162,12 @@ pub struct WalletStatus {
     pub ironwood_total: u64,
     pub orchard_total: u64,
     pub sapling_total: u64,
-    /// Unspent Ironwood notes whose value strictly exceeds the configured minimum.
+    /// Unspent Ironwood notes whose value strictly exceeds the configured minimum. Counts notes
+    /// that are not confirmed yet: the note manager uses it so that it does not split twice.
     pub ironwood_notes_above_min: usize,
+    /// Ironwood notes above the minimum that a payment built now could spend, under the same
+    /// confirmations policy as `ironwood_spendable`. This is what the agent is told (#24).
+    pub ironwood_spendable_notes: usize,
 }
 
 /// A built, proven and signed transaction ready for broadcast.
@@ -448,6 +453,26 @@ impl Wallet {
                 LockFilter::Unfiltered,
             )
             .map_err(db_err)?;
+        // Fail closed: if the selection cannot be made (no anchor yet, for example), report none.
+        let spendable_notes = self
+            .db
+            .select_spendable_notes(
+                account,
+                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+                &[ShieldedPool::Ironwood],
+                TargetHeight::from(tip + 1),
+                ConfirmationsPolicy::default(),
+                &[],
+                LockFilter::Unfiltered,
+            )
+            .map(|notes| {
+                notes
+                    .ironwood()
+                    .iter()
+                    .filter(|n| n.note_value().is_ok_and(|v| v > min_note_value))
+                    .count()
+            })
+            .unwrap_or(0);
         Ok(WalletStatus {
             chain_tip: u32::from(tip),
             fully_scanned: u32::from(summary.fully_scanned_height()),
@@ -456,6 +481,7 @@ impl Wallet {
             orchard_total: balance.orchard_balance().total().into_u64(),
             sapling_total: balance.sapling_balance().total().into_u64(),
             ironwood_notes_above_min: meta.ironwood().map(|p| p.note_count()).unwrap_or(0),
+            ironwood_spendable_notes: spendable_notes,
         })
     }
 
