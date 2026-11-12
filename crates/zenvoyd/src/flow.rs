@@ -16,6 +16,26 @@ use zenvoy_x402::{
     ZcashNetwork, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
 };
 
+/// Longest piece of agent- or merchant-supplied text written to one log field. A request line
+/// may be up to 1 MiB, so logging it whole would let the agent inflate the log (#21).
+const LOG_FIELD_MAX: usize = 256;
+
+/// `s` cut to at most `LOG_FIELD_MAX` bytes on a character boundary, with its full length noted.
+fn clip(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.len() <= LOG_FIELD_MAX {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut end = LOG_FIELD_MAX;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}...[{} bytes]",
+        s.get(..end).unwrap_or(""),
+        s.len()
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub url: String,
@@ -185,14 +205,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
         let required = parse_payment_required(header).map_err(|e| {
-            warn!(error = %e, url = %req.url, "unparseable challenge");
+            warn!(error = %clip(&e.to_string()), url = %clip(&req.url), "unparseable challenge");
             AgentError::new(
                 "unsupported_challenge",
                 "the payment challenge could not be parsed",
             )
         })?;
         let option = select_option(&required, self.config.network).map_err(|e| {
-            warn!(error = %e, url = %req.url, "no compatible option");
+            warn!(error = %clip(&e.to_string()), url = %clip(&req.url), "no compatible option");
             AgentError::new(
                 "no_compatible_option",
                 "the merchant offers no compatible Zcash payment option",
@@ -279,7 +299,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         }
         .map_err(|d| {
-            warn!(detail = %d, host = %target.host, "guard denied payment");
+            warn!(detail = %clip(&d.to_string()), host = %clip(&target.host), "guard denied payment");
             AgentError::new(
                 d.code(),
                 "payment refused by the operator's spending policy",
@@ -297,11 +317,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                     // Money moved; the reservation keeps counting, which is the safe direction.
                     warn!(error = %e, txid = %txid, "could not record commit");
                 }
-                info!(txid = %txid, zats = option.amount_zats, host = %target.host, "payment broadcast");
+                info!(txid = %txid, zats = option.amount_zats, host = %clip(&target.host), "payment broadcast");
                 Ok(txid)
             }
             Err(detail) => {
-                warn!(detail = %detail, "payment failed; releasing reservation");
+                warn!(detail = %clip(&detail.to_string()), "payment failed; releasing reservation");
                 let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = guard.release(reservation, &detail, (self.now)());
                 Err(AgentError::new(
@@ -314,7 +334,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, AgentError> {
         self.fetcher.fetch(req).await.map_err(|detail| {
-            warn!(detail = %detail, url = %req.url, "fetch failed");
+            warn!(detail = %clip(&detail.to_string()), url = %clip(&req.url), "fetch failed");
             AgentError::new("fetch_failed", "the merchant could not be reached")
         })
     }
@@ -340,6 +360,19 @@ mod tests {
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
     const URL: &str = "https://api.example.com/report";
+
+    #[test]
+    fn log_fields_are_clipped_to_a_bounded_length() {
+        assert_eq!(clip("short"), "short");
+        let huge = format!("https://x/{}", "a".repeat(1024 * 1024));
+        let c = clip(&huge);
+        assert!(c.len() <= LOG_FIELD_MAX + 32, "{} bytes", c.len());
+        assert!(c.ends_with(&format!("[{} bytes]", huge.len())));
+        // Never splits a multi-byte character.
+        let wide = "é".repeat(LOG_FIELD_MAX);
+        assert!(clip(&wide).starts_with('é'));
+        assert!(clip(&wide).len() <= LOG_FIELD_MAX + 32);
+    }
 
     fn challenge(pay_to: &str, amount: &str, extra: serde_json::Value) -> String {
         STANDARD.encode(

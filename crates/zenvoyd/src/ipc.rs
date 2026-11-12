@@ -300,8 +300,9 @@ impl TokenBucket {
     }
 
     fn try_take(&mut self, now: Instant) -> bool {
+        // Callers sharing the global bucket may pass slightly older instants; never go back.
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
+        self.last = self.last.max(now);
         self.tokens = (self.tokens + elapsed * self.per_second).min(self.capacity);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
