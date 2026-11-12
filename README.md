@@ -14,6 +14,10 @@ A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with 
 
 Until #16 lands, use Linux (bare metal, VM or container) wherever the agent could be hostile.
 
+## Try it
+
+[Quickstart (testnet)](docs/QUICKSTART-testnet.md): about 30 minutes, mostly waiting for testnet blocks. You set up a wallet and a spend policy, start a demo paywall, and have an agent (a script or Claude Code over MCP) pay it with shielded testnet ZEC. Then you watch zenvoyd refuse a swapped payee, an inflated price and an unlisted domain.
+
 ## Why
 
 AI agents are untrusted actors: prompt injection and hallucination can turn them against their operator. Existing Zcash agent wallets keep keys and spend policy under the same OS user as the agent. Zenvoy402 puts them behind an OS-level boundary and proves it with attack scenarios.

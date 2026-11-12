@@ -121,6 +121,7 @@ Target architecture:
 
 Demo (DEMO ONLY code, never product):
 - [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
+- [demo/local-playground.sh](demo/local-playground.sh) — one-user playground behind [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md): `setup` / `start` / `address` / `try` / `mcp` / `info`, data in `~/.zenvoy-playground`, merchant on :443 (the guard pins hosts without ports, so non-443 merchants are refused). No isolation by design. Don't edit the script while a `start` is running: bash reads scripts lazily.
 - [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root in WSL/Linux with `SRC_TARGET=/root/zenvoy-target/ws/release` and `PASSFILE=…`. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both.
 - systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
@@ -146,6 +147,7 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/AUDIT.md](docs/AUDIT.md) — guide for external reviewers (scope, risk-ordered review map, evidence, known weaknesses); [docs/MAINNET-READINESS.md](docs/MAINNET-READINESS.md) — open mainnet blockers
 - [docs/PROOF.md](docs/PROOF.md) — testnet txids behind every on-chain claim
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — shared DeegaLabs terms (operator, agent, merchant, allowlist, kill switch)
+- [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md) — hands-on testnet walkthrough (playground, faucet, agent scenarios, Claude Code over MCP)
 - [docs/API.md](docs/API.md) — agent API methods, examples, error codes; [docs/spec/](docs/spec/) — x402 client profile
 - [results/](results/) — raw benchmark JSON + method and "what this does not show"
 - Sibling DeegaLabs projects reviewed 2026-11-11: konclave (same Zcash crate pins), stellar-402-spendguard (policy model), cronos-shield (seller side; patterns only)

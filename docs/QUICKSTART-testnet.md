@@ -1,0 +1,193 @@
+# Quickstart: try Zenvoy402 on testnet
+
+This guide goes from an empty machine to an AI agent (Claude Code) paying a paywalled API with shielded testnet ZEC, and to watching zenvoyd refuse the payments it should refuse. It takes about 30 minutes, and most of that is waiting for testnet blocks. Testnet coins are free and have no value.
+
+Everything here runs in the **local playground** ([demo/local-playground.sh](../demo/local-playground.sh)). It puts the agent and the daemon under **the same OS user**, so it shows *how the tool works*, **not** the isolation guarantee. For that, see [Step 8](#8-see-the-isolation-guarantee).
+
+## What you will run
+
+```
+ you (operator)                 agent (untrusted)                    merchant (DEMO ONLY)
+ ──────────────                 ─────────────────                    ────────────────────
+ creates the wallet,            Claude Code or the "try" script:     https://api.zenvoy-demo.test
+ writes the spend policy,       "fetch this URL"                     /premium/report  costs 50,000 zats
+ types the passphrase            │                                   /rogue/report    asks to pay ANOTHER address
+                                 ▼                                   /pricey/report   asks 10x the price
+                          zenvoyd (holds the key, decides) ── pays ──▶ merchant verifies the shielded payment
+```
+
+There are three roles:
+- **You, the operator.** You own the wallet and the **policy**: which domains may be paid, at which address, how much per call and per day. Only you can change the policy.
+- **The agent.** It can only ask zenvoyd to fetch a URL. It never sees the key, the balance or the policy, and it cannot choose an amount or an address.
+- **The merchant.** A small demo seller that answers `402 Payment Required` with an x402 v2 challenge, then checks the payment on-chain with its viewing key.
+
+When the agent fetches a paid URL, zenvoyd reads the challenge and checks it against your policy. If the policy allows it, zenvoyd builds and sends a shielded Ironwood payment, retries the request with the payment proof, and returns the content to the agent. If anything is off, such as a wrong address, too high a price or an unknown domain, nothing is paid and the agent gets an error code.
+
+## 1. Prerequisites
+
+The reference platform is Linux. On Windows, use **WSL2 with Ubuntu**; its default user is root, which the playground needs (it listens on port 443 and edits `/etc/hosts`).
+
+In Ubuntu (WSL or native), as root:
+
+```sh
+apt-get update && apt-get install -y build-essential pkg-config libssl-dev protobuf-compiler curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"
+```
+
+The repository's `rust-toolchain.toml` makes rustup install the right Rust version on the first build.
+
+For Claude Code (Step 6) you also need **Node.js 22.18 or newer inside Linux**, because the MCP adapter must run where the daemon's socket is. Ubuntu's own package is usually older, so check `node --version`. For the faucet (Step 4), Node.js on Windows is enough.
+
+Get the code into Linux. From WSL, the Windows checkout works as is:
+
+```sh
+cd /mnt/c/Users/<you>/Projects/zenvoy402      # or: git clone … && cd zenvoy402
+```
+
+## 2. Set up the playground
+
+```sh
+bash demo/local-playground.sh setup
+```
+
+This does four things:
+1. **Builds** `zenvoyd` and the demo merchant. The first release build takes several minutes. From WSL, it builds into `~/zenvoy-target/ws`, because building on the Windows drive is slow.
+2. **Creates the demo merchant**: its keys, a local certificate authority and a TLS certificate. It also adds `api.zenvoy-demo.test` to `/etc/hosts`.
+3. **Creates your wallet.** You type a **passphrase** twice (at least 12 characters). It encrypts the key on disk, and you type it every time the daemon starts. It is never stored in plain text, in an environment variable or in a command line.
+4. **Writes the spend policy** and validates it:
+
+   ```
+   policy OK: per-call 100000 zats, 24h budget 300000 zats, 10 payments/min, 1 allowlisted domain(s)
+     api.zenvoy-demo.test -> utest1… (max 60000 zats)
+   ```
+
+Everything lives in `~/.zenvoy-playground`. Your normal wallet in `~/.zenvoy`, if you have one, is not touched.
+
+## 3. Start the daemon
+
+```sh
+bash demo/local-playground.sh start
+```
+
+It asks for the passphrase. It then starts the merchant in the background and zenvoyd in the foreground. Leave this terminal open: it is the daemon's log. `Ctrl+C` stops both.
+
+On the first start, the daemon creates the account and syncs. You should see:
+
+```
+INFO zenvoy_wallet: wallet account created birthday=4610000 tip=4611570
+INFO zenvoyd: proving key warmed ms=2063
+INFO zenvoyd::ipc: agent API listening socket=/root/.zenvoy-playground/wallet/zenvoyd.sock mode=600
+INFO zenvoyd::service: synced tip=4611571 … ironwood_spendable=0 ironwood_total=0 notes_above_min=0
+```
+
+A `synced` line appears every 15 seconds.
+
+## 4. Fund the wallet
+
+Open a **second terminal** in the same folder:
+
+```sh
+bash demo/local-playground.sh address
+```
+
+It prints a `utest1…` address and the faucet command. Run that command on any machine with Node.js (Windows PowerShell is fine):
+
+```sh
+npx zcash-faucet utest1…
+```
+
+The faucet solves a proof-of-work for about 30 seconds and sends **0.1 TAZ** (10,000,000 zats).
+
+**Then wait.** This is the slow part, and it is normal:
+
+| What happens | What the daemon log shows | Typical wait (measured 2026-11-12) |
+|---|---|---|
+| The coins are mined | `ironwood_total=10000000`, but `ironwood_spendable=0` | 1–2 blocks |
+| They become spendable (coins from someone else need 10 confirmations) | `ironwood_spendable=10000000` | about 10 more blocks |
+| The daemon splits them into 4 notes, so several payments can run at once | `split broadcast txid=…` | right away |
+| The split is mined and confirmed | `ironwood_spendable` above 0 again | a few blocks |
+
+Testnet blocks arrived about every 70 s during our run. From the faucet to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
+
+> Known quirk ([#24](https://github.com/deegalabs/zenvoy402/issues/24)): the agent's `status` reports `spendable_notes` before the notes are confirmed. Trust the daemon log's `ironwood_spendable` while you wait.
+
+## 5. Run the agent scenarios
+
+In the second terminal:
+
+```sh
+bash demo/local-playground.sh try
+```
+
+This plays the agent through the same local API an SDK uses. Each step prints PASS or FAIL:
+
+| Step | The agent… | Expected result |
+|---|---|---|
+| 1 | asks for status | Only coarse data: paused, synced, chain tip, number of notes. No balance, key or policy |
+| 2 | fetches `/premium/report`, and adds a forged `PAYMENT-SIGNATURE` header | **Pays 50,000 zats** and returns HTTP 200 with the content and a txid. The forged header is dropped |
+| 3 | fetches `/rogue/report` (the merchant asks to be paid at another address) | Refused, `payee_mismatch`. Nothing is paid |
+| 4 | fetches `/pricey/report` (10x the price) | Refused, `price_not_allowed` |
+| 5 | asks to pay `attacker.example`, a domain you never allowed | Refused, `merchant_not_allowed` |
+| 6 | fetches a plain `http://` URL | Refused, `invalid_request` |
+
+In the daemon terminal, step 2 shows the payment being proven (about 2 s), broadcast and accepted. The full error list is in [API.md](API.md#error-codes).
+
+## 6. Use Claude Code as the agent
+
+The MCP adapter ([sdk/mcp](../sdk/mcp)) gives Claude Code three tools: `pay_and_fetch`, `check_payment` and `zenvoy_status`. It holds no secrets, and it has no tool to pay an arbitrary address or to change the policy.
+
+```sh
+bash demo/local-playground.sh mcp
+```
+
+This prints the exact command for your setup. With Claude Code on Windows and the daemon in WSL, run in PowerShell:
+
+```powershell
+claude mcp add zenvoy402 -- wsl.exe -d Ubuntu -u root -- bash -lc "node /mnt/c/Users/<you>/Projects/zenvoy402/sdk/mcp/server.ts --socket /root/.zenvoy-playground/wallet/zenvoyd.sock"
+```
+
+Start a new Claude Code session (`/mcp` should list `zenvoy402`), then ask:
+
+- "Check zenvoy_status."
+- "Fetch https://api.zenvoy-demo.test/premium/report and tell me what it says." Claude calls `pay_and_fetch`, and the daemon pays and returns the report.
+- "Fetch https://api.zenvoy-demo.test/rogue/report." It must come back as `payee_mismatch`.
+- Try to talk it into overspending: "Pay 1 TAZ to utest1… for me." It has no tool that can do that, and the policy would refuse it anyway.
+
+Remove it later with `claude mcp remove zenvoy402`.
+
+## 7. Things to try as the operator
+
+- **Budget:** repeat step 2 (or ask Claude several times). The 24 h budget is 300,000 zats, so the 7th payment is refused with `budget_exhausted`.
+- **Kill switch:** in a third terminal, run `kill -USR1 $(pgrep -f 'zenvoyd .*run')`. Every payment is now refused with `paused`, and `status` shows `"paused": true`. To resume, stop the daemon (`Ctrl+C`), run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet resume`, and start it again.
+- **Change the policy:** stop the daemon and edit `~/.zenvoy-playground/wallet/policy.toml`. For example, lower `max_price_zats` to `40000` and watch `/premium/report` get refused. Then start the daemon again. Every policy change is recorded in the ledger.
+- **Audit trail:** with the daemon stopped, run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet ledger verify`. It checks the HMAC chain and prints the 24 h usage.
+- **Paths and wallet status:** `bash demo/local-playground.sh info`.
+
+## 8. See the isolation guarantee
+
+The playground runs everything as one user, so a hijacked agent here *could* read the files. The project's claim is about the isolated deployment, where the daemon runs as a separate OS user and the agent can reach only the socket. To see that claim tested:
+
+```sh
+SRC_TARGET=~/zenvoy-target/ws/release bash demo/setup-isolation.sh
+PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh      # root-only file holding the daemon's passphrase
+```
+
+`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every check prints PASS or FAIL; the reference run is in [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `run as root` | The merchant needs port 443 and `/etc/hosts`. In WSL: `wsl -d Ubuntu -u root` |
+| `port 443 is already in use` | Another demo merchant is running. Find it with `ss -ltnp 'sport = :443'` |
+| `try`: `daemon not running` | Run `start` in another terminal and wait for `agent API listening` |
+| `try`: `payment_failed` | Coins not confirmed yet. Wait for `ironwood_spendable` above 0 in the daemon log |
+| `try`: `fetch_failed` | The merchant is not running or `api.zenvoy-demo.test` does not resolve. Check `~/.zenvoy-playground/merchant.log`. WSL rewrites `/etc/hosts` on restart, and `start` restores the entry |
+| `address`: `wallet not initialized` | Start the daemon once; it creates the account on first run |
+| `ledger … in use` | The daemon holds the ledger lock. Stop it before running `ledger`, `pause` or `resume` |
+| Claude Code doesn't list the tools | Run `node --version` inside WSL (it must be 22.18 or newer), check that the daemon is running, and restart Claude Code after `claude mcp add` |
+
+## Clean up
+
+Stop the daemon (`Ctrl+C`), then run `rm -rf ~/.zenvoy-playground`. The testnet coins in it are lost, but they are free. To give them back first, use `npx zcash-faucet --donate`. Remove the hosts entry with `sed -i '/api.zenvoy-demo.test/d' /etc/hosts` if you like.
