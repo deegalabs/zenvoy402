@@ -1,0 +1,53 @@
+Local playground run (docs/QUICKSTART-testnet.md, demo/local-playground.sh)
+Date: 2026-11-12, 11:01-11:20 UTC. Host: i7-8750H, WSL2 Ubuntu 26.04, user root. Testnet.
+Purpose: confirm the quickstart works from an empty playground dir to a paid fetch by an agent,
+including the MCP adapter called the way Claude Code on Windows calls it (wsl.exe stdio).
+What this does NOT show: OS isolation. The playground runs agent and daemon as the same user by
+design; isolation evidence is results/20261111T1407Z-phase4-demo-transcript.txt.
+
+Throwaway wallet in PLAYGROUND_DIR=/root/pg-check; passphrase piped from a root-only file.
+
+--- setup
+release build: 2m 27s (incremental)
+merchant pays-to utest1xmxe7tgju43npg4tea3e8a2uvkkkq5qwr8n5qmunxh778wgcwt05vsy6p0ys3mmh2kpwav54ntxevvkgec3z6h4r0ntyetcpnqukqmlg
+policy OK: per-call 100000 zats, 24h budget 300000 zats, 10 payments/min, 1 allowlisted domain(s)
+
+--- start
+11:03:04 wallet account created birthday=4610000 tip=4611570
+11:03:05 proving key warmed ms=2063
+11:03:05 agent API listening socket=/root/pg-check/wallet/zenvoyd.sock mode=600
+
+--- funding (npx zcash-faucet, PoW 28.0 s, 0.1 TAZ)
+faucet txid 9120b158b3932f6f993341f206fec9c48b637230e392d2e0502b31c1d33d5242
+11:07:06 ironwood_total=10000000 ironwood_spendable=0          (mined, 0 confirmations usable)
+11:17:21 ironwood_spendable=10000000                            (10 confirmations, ~10 blocks later)
+11:17:26 split broadcast txid=fb557952db90ae1fd4046240633365a4643cfd281d583849d04ef7e16c7f0214 prove_sign_ms=3764
+11:18:51 ironwood_spendable=9974000 notes_above_min=4
+Observed block interval: tip 4611572 -> 4611580 in ~9 min (~70 s/block).
+Faucet to first payable state: ~12 min.
+Finding: agent status reported spendable_notes=1 at 11:07 while ironwood_spendable=0 (#24).
+
+--- try (6/6 PASS)
+1. status: {"chain_tip": 4611587, "paused": false, "spendable_notes": 4, "synced": true}
+2. PASS paid and received the resource (forged PAYMENT-SIGNATURE header dropped)
+   status 200, amount_zats 50000, settlement_success true
+   txid 5d6c572b07f1d712062bacffa08e102168385d171c2b2503385968fbb61b41af
+3. PASS payee swap      -> payee_mismatch
+4. PASS inflated price  -> price_not_allowed
+5. PASS unlisted domain -> merchant_not_allowed (check, dry run)
+6. PASS http URL        -> invalid_request
+
+--- MCP adapter over wsl.exe stdio (command printed by `local-playground.sh mcp`)
+initialize -> serverInfo zenvoy402 0.1.0
+tools/call pay_and_fetch /premium/report -> "HTTP 200 (application/json) — paid 50000 zats
+  (txid 6a0c0d870b6b09cad8977576d55db0015246fda77198548384c8d533d921227b)"
+tools/call pay_and_fetch /rogue/report   -> isError: "payee_mismatch: payment refused by the
+  operator's spending policy"
+
+--- stop + ledger
+11:19:36 shutdown requested (SIGINT); daemon and merchant both exited
+ledger OK; 24h usage: 100000 zats total (wallet observed 100000 zats), 2 payments in the last minute
+  api.zenvoy-demo.test: 100000 zats
+
+Script bug found and fixed during this run: the start command's EXIT trap referenced a function-local
+merchant PID (unbound after return). Re-tested: start -> socket in 6 s -> SIGINT -> no process left.
