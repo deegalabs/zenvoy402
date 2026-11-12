@@ -1,0 +1,113 @@
+# Audit guide
+
+For external security reviewers. It covers what to review, where the risk concentrates, what we already claim with evidence, and what we know is weak. Status as of 2026-11-11, `main`.
+
+## 1. What the system promises
+
+zenvoyd pays HTTP 402 (x402 v2) paywalls with shielded Zcash (Ironwood pool) on behalf of an AI agent. The agent is assumed hostile: prompt-injected, or hijacked with shell access. The central claim is in [threat-model.md](threat-model.md) and [ADR-0003](adr/0003-os-level-isolation.md):
+
+> An agent running as a different OS user, with shell access, cannot read the spending key, change the spend policy, reset the spend ledger, or redirect payments.
+
+The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](INVARIANTS.md) maps every numbered guarantee (I-xxx) to the tests or live transcripts behind it. Anything marked UNTESTED there is a design goal, not a claim.
+
+## 2. Scope
+
+| Component | Path | Rust LOC (incl. tests) | In scope | Why it matters |
+|---|---|---|---|---|
+| Keystore | `crates/zenvoy-keystore` | ~300 | **Yes** | age/scrypt encryption of the mnemonic, zeroizing secret types |
+| Guard | `crates/zenvoy-guard` | ~1,800 | **Yes** | Every spend decision: policy, payee pinning, budgets, HMAC-chained ledger, kill switch |
+| Wallet | `crates/zenvoy-wallet` | ~1,000 | **Yes** | librustzcash integration: recipient checks, transaction building, wallet-DB permissions, Tor transport |
+| x402 client | `crates/zenvoy-x402` | ~480 | **Yes** | Strict parsing of untrusted merchant headers, memo binding |
+| Daemon | `crates/zenvoyd` | ~3,100 | **Yes** | Agent API (socket), payment flow, merchant fetchers, wallet-owner task, CLI, `unlock-service` |
+| Deployment | `deploy/systemd`, `deploy/docker` | config | **Yes** | The isolation boundary in practice |
+| SDKs / MCP adapter | `sdk/` | ~800 (Py/TS) | Light | Thin clients of the socket API. They hold no secrets and are part of the untrusted side |
+| Benchmarks, demo merchant, spikes | `crates/zenvoy-bench`, `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |
+
+Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the five reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
+
+## 3. Trust boundaries
+
+```
+ agent (OS user A / container A)        zenvoyd (OS user B / container B)
+ untrusted ──── JSON lines over a ────▶ ipc::Api::handle ─▶ flow::Flow::pay_and_fetch
+                0600/0660 Unix socket                        │ guard (decide → reserve)
+                (never TCP)                                  │ wallet (build, prove, sign)
+                                                             ▼
+                              merchant (HTTPS, untrusted) + lightwalletd (untrusted), optionally over Tor
+ operator (human, root/service user): passphrase on TTY or via unlock-service; edits policy.toml
+```
+
+Inputs an attacker controls:
+- every byte on the socket (the agent);
+- every HTTP response header and body from a merchant, including `PAYMENT-REQUIRED`;
+- every response from lightwalletd;
+- files in the data dir, but only if the attacker already runs as the daemon user (out of scope; see §6).
+
+## 4. Where to look first (highest risk first)
+
+1. **Spend authorization: no transaction without a guard decision.**
+   - In `crates/zenvoyd/src/flow.rs`, `Flow::pay_and_fetch` calls `Guard::evaluate` before `Payer::pay`. Check that no path reaches `service::pay_once` or `Wallet::build_payment` without a reservation. The paths that exist are the `send` CLI in `main.rs`, the IPC path, and `authorize_internal` for splits.
+   - In `crates/zenvoy-guard/src/lib.rs`, `Guard::decide` checks, in order: kill switch, HTTPS, host normalization, allowlist, payee pin, per-call cap, per-resource cap, rate limit, then the domain and global budgets. `Guard::usage` takes max(ledger, wallet-observed spends) (I-034).
+2. **Untrusted merchant input.**
+   - `zenvoy_x402::parse_payment_required` and `select_option`: strict network, asset, amount and address validation, plus the memo-binding rules.
+   - `flow.rs` must ignore agent-supplied payment headers (I-054) and retry without paying twice (I-053).
+3. **Secrets.**
+   - `zenvoy-keystore` (`create`, `unlock`, the `Passphrase` and `UnlockedSeed` types).
+   - `read_passphrase` and `unlock_service` in `zenvoyd/src/main.rs`.
+   - The seed's lifetime inside the `service` task.
+   - `Passphrase::write_line_to`, the only path that writes a passphrase out, over a root-only socket (ADR-0014).
+   - The adversarial tests are in `crates/zenvoyd/tests/no_secret_leak.rs`.
+4. **Ledger integrity.**
+   - `crates/zenvoy-guard/src/ledger.rs`: HMAC chain keyed from the seed (`LedgerKey::derive`), `Ledger::open` verification, the exclusive lock, and the fail-closed behaviour when the ledger is missing or corrupt.
+   - The cross-check against wallet-observed spends is `Wallet::outgoing_since` (its SQL is in `OUTGOING_SQL`).
+5. **Recipient and pool rules.** `Wallet::ensure_ironwood_recipient` (Unified Address with an Orchard receiver only) and `build_payment` / `build_split`.
+6. **Local attack surface of the daemon.**
+   - `ipc::bind_unix`: mode enforcement, and stale-socket replacement only.
+   - The bounded line reader (1 MiB).
+   - The Windows named pipe (`ipc::serve` on Windows): remote clients are rejected. It has not been reviewed for ACLs (see §6).
+7. **Network fetchers.**
+   - `http::HttpsFetcher` (reqwest: https only, no redirects, 10 MiB cap).
+   - `http::TorFetcher` (GET/POST only, a per-host isolated circuit map).
+   - `Transport::connect` must never fall back to clearnet under `--tor`.
+8. **Deployment.**
+   - `deploy/systemd/zenvoyd.service` and `zenvoyd unlock-service`: socket directory checks, a single accept, timeout.
+   - `deploy/docker/*`.
+
+## 5. Evidence already collected
+
+| Kind | Where |
+|---|---|
+| Unit, integration and adversarial tests (114 Rust tests, plus 21 SDK/MCP tests) | `cargo test --workspace`; SDK commands in `.github/workflows/ci.yml` |
+| Invariant ↔ test map | [INVARIANTS.md](INVARIANTS.md) |
+| Live isolation attack demo (22/22) | `results/20261111T1407Z-phase4-demo-transcript.txt` |
+| systemd unit (17 checks, exposure 1.2) and a paid payment under it | `results/20261111T1903Z-systemd-unit-transcript.txt`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` |
+| Container isolation (9 checks, CI) | `deploy/docker/smoke-test.sh`, CI job `docker` |
+| Tor (sync over Tor, `IsTor=true` from a merchant fetch) | `results/20261111T1759Z-tor-live-transcript.txt` |
+| On-chain txids | [PROOF.md](PROOF.md) |
+| Benchmarks with method and limits | `results/README.md` |
+
+## 6. Known weaknesses and open questions
+
+These are stated so reviewers can confirm, refute, or rate them.
+
+- **The daemon user is fully trusted.** Code running as the service user can read the keystore ciphertext and the unlocked process memory, and can rewrite both the ledger and `wallet.sqlite`. That defeats the I-034 cross-check. OS isolation is the only control here (ADR-0003, I-070).
+- **Shutdown during a payment** (#22). On SIGINT or SIGTERM the wallet task is aborted. A payment caught between reservation and commit leaves its reservation open. It counts against the budget (conservative), but nothing settles it later, and no test covers this.
+- **IPC denial of service** is not bounded (#21). Concurrent connections and requests per second from the agent are not limited at the socket layer; the guard rate-limits *payments*, not requests. A hostile agent could keep the daemon busy. This is an availability issue, not a confidentiality or integrity one. Not reviewed.
+- **Windows named pipe ACLs** and **macOS** deployment are untested for isolation (#16). Only Linux is claimed.
+- **Tor fingerprinting:** a constant `zenvoy402/<version>` User-Agent, a new TLS connection per request, and the daemon's 15 s sync cadence reveals its uptime (ADR-0013, #19).
+- **The anonymity set of the birthday bucket** is limited to wallets that bucket identically (ADR-0015).
+- **Merchant trust:** a merchant can take the payment and refuse to serve. x402 has no escrow. The memo nonce binds a payment to one challenge; it does not force delivery.
+- **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18.
+- **Single account; no seed-restore flow** yet. When one is added, it must not ask for an exact birthday (ADR-0015).
+- `unlock-service` reads the effective uid from the owner of `/proc/self` (std has no safe `getuid`, and `unsafe` is denied). Reviewers may want to confirm this is sound in containers and user namespaces.
+
+## 7. Reproducing
+
+- **Build and test:** see "Commands" in the repository's CLAUDE.md. The reference platform is Linux (WSL2 Ubuntu works). The toolchain is pinned by `rust-toolchain.toml`.
+- **Live isolation demo:** `demo/setup-isolation.sh` + `demo/run-demo.sh` (root, testnet). They need a funded wallet (`npx zcash-faucet <utest1…>`).
+- **systemd:** `deploy/systemd/zenvoyd.service`. **Containers:** `deploy/docker/` (the smoke test runs unattended).
+- **Testnet only.** Mainnet requires `--allow-mainnet`, and [MAINNET-READINESS.md](MAINNET-READINESS.md) lists why it is not ready.
+
+## 8. Contact and reporting
+
+Report findings privately to the maintainers through the GitHub repository (`deegalabs/zenvoy402`, private during pre-alpha). Please do not open public issues for unfixed vulnerabilities.

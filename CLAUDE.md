@@ -143,6 +143,7 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/adr/](docs/adr/) — architecture decision records
 - [docs/research/](docs/research/) — dated, sourced research notes
 - [docs/INVARIANTS.md](docs/INVARIANTS.md) — numbered invariants (I-xxx) ↔ tests ↔ attacks; add a row whenever you add a guarantee
+- [docs/AUDIT.md](docs/AUDIT.md) — guide for external reviewers (scope, risk-ordered review map, evidence, known weaknesses); [docs/MAINNET-READINESS.md](docs/MAINNET-READINESS.md) — open mainnet blockers
 - [docs/PROOF.md](docs/PROOF.md) — testnet txids behind every on-chain claim
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — shared DeegaLabs terms (operator, agent, merchant, allowlist, kill switch)
 - [docs/API.md](docs/API.md) — agent API methods, examples, error codes; [docs/spec/](docs/spec/) — x402 client profile
