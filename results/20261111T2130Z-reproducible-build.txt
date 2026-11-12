@@ -1,0 +1,22 @@
+# Reproducible release build (workflow .github/workflows/release.yml)
+
+Date: 2026-11-11, GitHub Actions run 43126980219 (workflow_dispatch on main, commit f7de5cf)
+Runner: ubuntu-22.04, toolchain 1.99.1 (rust-toolchain.toml), cargo --locked
+Method: two separate checkouts (a/, b/) with their own target dirs, built one after the other
+with CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1, strip=symbols, --remap-path-prefix for the checkout
+and ~/.cargo, SOURCE_DATE_EPOCH=0.
+
+Result:
+28a533a2a58eafcef4b9bf9703613735b70d3051502dfb9dbfa1e397fe10b80b  a/target/release/zenvoyd
+28a533a2a58eafcef4b9bf9703613735b70d3051502dfb9dbfa1e397fe10b80b  b/target/release/zenvoyd
+builds are bit-identical
+
+Provenance attestation: NOT created. "Feature not available for the deegalabs organization ...
+upgrade the billing plan, or make this repository public." The step is continue-on-error and
+works unchanged once the repository is public.
+
+What this shows: the build does not depend on its checkout path or target directory, on one
+runner image.
+What this does not show: reproducibility across machines, distributions or toolchain installs (an
+independent rebuild by a third party, e.g. on a different host, is still to do), or the provenance of
+the dependency sources beyond Cargo.lock checksums.

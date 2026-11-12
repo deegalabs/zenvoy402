@@ -83,5 +83,8 @@ Progress (2026-11-11):
   - ledger-truncation cross-check against wallet-observed spends (#8);
   - Tor via Arti with `--tor` (ADR-0013, live transcript in results/);
   - hardened systemd unit with a one-shot human unlock (#15, ADR-0014, live transcript in results/);
-  - coarse wallet birthday (#7, ADR-0015).
+  - coarse wallet birthday (#7, ADR-0015);
+  - Tor latency benchmark (#19, opt-in kept) and a paid payment under the systemd unit;
+  - audit guide ([AUDIT.md](AUDIT.md));
+  - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan).
 - **Next:** Tor default-on decision after a latency benchmark (#19), Docker packaging (#14), installers, external audit. Forum thread and ZCG application wait for the maintainer.
