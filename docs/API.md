@@ -96,10 +96,10 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 | `rate_limited` | Too many payments in the last minute | no |
 | `budget_exhausted` | 24 h budget (global or per merchant) exhausted | no |
 | `paused` | Operator kill switch engaged | no |
-| `payment_failed` | The wallet could not build/broadcast the payment (reservation released) | no |
+| `payment_failed` | The wallet could not build/broadcast the payment. If it failed before broadcast the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start | no |
 | `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
-| `unavailable` | Daemon state unavailable (e.g. ledger problem) | no |
+| `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 

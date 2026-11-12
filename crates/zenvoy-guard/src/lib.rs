@@ -631,6 +631,19 @@ impl Guard {
         Ok(report)
     }
 
+    /// Ids of reservations not yet committed or released, oldest first.
+    pub fn open_reservations(&self) -> Vec<u64> {
+        self.ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reserve { id, .. } => Some(*id),
+                _ => None,
+            })
+            .filter(|id| self.ensure_open(*id).is_ok())
+            .collect()
+    }
+
     fn ensure_open(&self, id: u64) -> Result<(), Denial> {
         let events = self.ledger.events();
         let reserved = events
@@ -1100,15 +1113,7 @@ max_price_zats = 100000
     }
 
     fn open_ids(g: &Guard) -> Vec<u64> {
-        g.ledger
-            .events()
-            .iter()
-            .filter_map(|ev| match ev {
-                Event::Reserve { id, .. } => Some(*id),
-                _ => None,
-            })
-            .filter(|id| g.ensure_open(*id).is_ok())
-            .collect()
+        g.open_reservations()
     }
 
     /// A new process on the same ledger, as after a crash or kill: the previous process's

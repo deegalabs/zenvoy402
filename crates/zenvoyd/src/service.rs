@@ -7,22 +7,25 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use zenvoy_guard::{Guard, ObservedSpend};
+use zenvoy_guard::{Guard, ObservedSpend, ReconcileReport, WalletWindow};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{broadcast, Client, Expired, NoteSplit, Transport, Wallet, WalletStatus};
 
-use crate::flow::Payer;
+use crate::flow::{PayError, Payer};
+
+/// The wallet window the guard cross-checks and reconciles against (24 h).
+const WINDOW_SECS: u64 = 86_400;
 
 enum Command {
     Pay {
         to: String,
         zats: u64,
         memo: Option<String>,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<String, PayError>>,
     },
     Status {
         reply: oneshot::Sender<Result<WalletStatus, String>>,
@@ -48,7 +51,7 @@ impl WalletHandle {
 
 #[async_trait]
 impl Payer for WalletHandle {
-    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, String> {
+    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Pay {
@@ -58,8 +61,10 @@ impl Payer for WalletHandle {
                 reply,
             })
             .await
-            .map_err(|_| "wallet task stopped".to_string())?;
-        rx.await.map_err(|_| "wallet task stopped".to_string())?
+            .map_err(|_| PayError::NotSent("wallet task stopped".into()))?;
+        // Once queued, the wallet task may have broadcast before it stopped.
+        rx.await
+            .map_err(|_| PayError::MaybeSent("wallet task stopped during the payment".into()))?
     }
 }
 
@@ -100,8 +105,7 @@ pub fn spawn(
                     None => break,
                     Some(Command::Pay { to, zats, memo, reply }) => {
                         let res = pay_once(&mut wallet, &config.lightwalletd, &seed, &to, zats, memo.as_deref(), config.split)
-                            .await
-                            .map_err(|e| e.to_string());
+                            .await;
                         let _ = reply.send(res);
                     }
                     Some(Command::Status { reply }) => {
@@ -121,7 +125,8 @@ pub fn spawn(
 }
 
 /// Builds, proves and broadcasts one payment; returns the txid. Callers must have obtained a
-/// guard reservation first.
+/// guard reservation first. Errors before broadcast are [`PayError::NotSent`]; a broadcast
+/// error is [`PayError::MaybeSent`] (the node may have relayed it before failing).
 pub async fn pay_once(
     wallet: &mut Wallet,
     lightwalletd: &Lightwalletd,
@@ -130,16 +135,24 @@ pub async fn pay_once(
     zats: u64,
     memo: Option<&str>,
     split: NoteSplit,
-) -> Result<String> {
-    let mut client = lightwalletd.connect().await?;
-    wallet.sync(&mut client).await?;
+) -> Result<String, PayError> {
+    let not_sent = |e: &dyn std::fmt::Display| PayError::NotSent(e.to_string());
+    let mut client = lightwalletd.connect().await.map_err(|e| not_sent(&e))?;
+    wallet.sync(&mut client).await.map_err(|e| not_sent(&e))?;
     // Proving is CPU-bound (~1.7 s); keep it off the async worker's cooperative budget.
-    let txs = tokio::task::block_in_place(|| wallet.build_payment(seed, to, zats, memo, split))?;
+    let txs = tokio::task::block_in_place(|| wallet.build_payment(seed, to, zats, memo, split))
+        .map_err(|e| not_sent(&e))?;
     let tx = match txs.as_slice() {
         [single] => single,
-        _ => bail!("multi-transaction proposals are not supported"),
+        _ => {
+            return Err(PayError::NotSent(
+                "multi-transaction proposals are not supported".into(),
+            ))
+        }
     };
-    let ms = broadcast(&mut client, tx).await?;
+    let ms = broadcast(&mut client, tx)
+        .await
+        .map_err(|e| PayError::MaybeSent(e.to_string()))?;
     info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
 }
@@ -147,8 +160,13 @@ pub async fn pay_once(
 /// The wallet's own record of payments sent to others in the last 24h, for the guard's
 /// ledger cross-check (issue #8).
 pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> {
-    Ok(wallet
-        .outgoing_since(now.saturating_sub(86_400), now, Expired::Exclude)?
+    Ok(wallet_window(wallet, now, Expired::Exclude)?.spends)
+}
+
+fn wallet_window(wallet: &Wallet, now: u64, expired: Expired) -> Result<WalletWindow> {
+    let since = now.saturating_sub(WINDOW_SECS);
+    let spends = wallet
+        .outgoing_since(since, now, expired)?
         .into_iter()
         .map(|p| ObservedSpend {
             ts: p.ts,
@@ -156,7 +174,22 @@ pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> 
             amount_zats: p.zats,
             txid: p.txid,
         })
-        .collect())
+        .collect();
+    Ok(WalletWindow { since, spends })
+}
+
+/// Settles reservations a previous process left open (issue #22). Call at startup, before
+/// any payment can be evaluated, with the wallet as stored on disk (before syncing): every
+/// transaction the wallet built is recorded there before broadcast, and expired ones are
+/// included so a partial scan cannot make a sent payment look absent.
+pub fn reconcile_stale(
+    wallet: &Wallet,
+    guard: &Arc<Mutex<Guard>>,
+    now: u64,
+) -> Result<ReconcileReport> {
+    let window = wallet_window(wallet, now, Expired::Include)?;
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(g.reconcile_stale(&window, now, now)?)
 }
 
 /// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
@@ -224,4 +257,59 @@ pub async fn round(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenvoy_guard::{Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE};
+    use zenvoy_wallet::NetworkKind;
+
+    const PAY_TO: &str = "utest1merchant";
+
+    fn guard_at(dir: &std::path::Path, create: bool) -> Guard {
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let key = LedgerKey::derive(&[5u8; 64]).unwrap();
+        let path = dir.join(LEDGER_FILE);
+        let ledger = if create {
+            Ledger::create(&path, key, 1).unwrap()
+        } else {
+            Ledger::open(&path, key).unwrap()
+        };
+        Guard::new(policy, ledger).with_observed_spends(vec![])
+    }
+
+    // Issue #22 (c) through the daemon's wiring: a reservation left by a killed process, with
+    // no payment in the wallet database, is released at the next start.
+    #[test]
+    fn startup_releases_a_stale_reservation_the_wallet_never_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let id = {
+            let mut g = guard_at(dir.path(), true);
+            g.evaluate(
+                &SpendIntent {
+                    https: true,
+                    host: "api.example.com",
+                    resource: "/r",
+                    pay_to: PAY_TO,
+                    amount_zats: 50_000,
+                },
+                now - 60,
+            )
+            .unwrap()
+            .id
+        };
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let report = reconcile_stale(&wallet, &guard, now).unwrap();
+        assert_eq!(report.released, vec![id]);
+        let g = guard.lock().unwrap();
+        assert!(g.open_reservations().is_empty());
+        assert_eq!(g.usage(now).total, 0);
+    }
 }

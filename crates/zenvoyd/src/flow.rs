@@ -4,7 +4,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    fmt,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -45,10 +49,89 @@ pub trait Fetcher: Send + Sync {
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
 }
 
+/// Why a payment returned no txid, split by whether money may have moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayError {
+    /// Failed before any transaction was handed to the network: the reservation is released.
+    NotSent(String),
+    /// Failed at or after broadcast (or the wallet task stopped mid-payment): the payment may
+    /// be on the network, so the reservation stays open and keeps counting until startup
+    /// reconciliation settles it against the wallet (issue #22).
+    MaybeSent(String),
+}
+
+impl fmt::Display for PayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PayError::NotSent(d) => write!(f, "payment not sent: {d}"),
+            PayError::MaybeSent(d) => write!(f, "payment may have been sent: {d}"),
+        }
+    }
+}
+
+impl std::error::Error for PayError {}
+
 #[async_trait]
 pub trait Payer: Send + Sync {
     /// Builds, proves and broadcasts a payment; returns the txid.
-    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, String>;
+    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError>;
+}
+
+/// Lets shutdown stop new payments and wait for the ones in flight (issue #22). A payment
+/// holds a ticket from before the guard reserves until its reservation is committed or
+/// released, so "no tickets" means no reservation of this process is unsettled by its flow.
+#[derive(Default)]
+pub struct PaymentGate {
+    closing: AtomicBool,
+    active: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl PaymentGate {
+    /// `None` once shutdown has begun. Counts first, then checks, so `close_and_wait` either
+    /// sees this payment or this payment sees the gate closed.
+    fn enter(&self) -> Option<GateTicket<'_>> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let ticket = GateTicket(self);
+        if self.closing.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(ticket)
+    }
+
+    /// Payments currently between reservation and settlement.
+    pub fn in_flight(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Refuses new payments, then waits up to `limit` for in-flight ones to settle.
+    /// Returns false if some were still in flight when the limit expired.
+    pub async fn close_and_wait(&self, limit: Duration) -> bool {
+        self.closing.store(true, Ordering::SeqCst);
+        tokio::time::timeout(limit, async {
+            loop {
+                let idle = self.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if self.in_flight() == 0 {
+                    return;
+                }
+                idle.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+struct GateTicket<'a>(&'a PaymentGate);
+
+impl Drop for GateTicket<'_> {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
 }
 
 /// Agent-facing error: `code` is stable and coarse; `message` is safe to show the agent.
@@ -118,6 +201,7 @@ pub struct Flow<F: Fetcher, P: Payer> {
     pub payer: P,
     pub guard: Arc<Mutex<Guard>>,
     pub pending: PendingPayments,
+    pub gate: PaymentGate,
     pub config: FlowConfig,
     pub now: fn() -> u64,
 }
@@ -264,6 +348,10 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         target: &UrlTarget,
         option: &zenvoy_x402::SelectedOption,
     ) -> Result<String, AgentError> {
+        // Held until the reservation is settled below; shutdown waits for it.
+        let _ticket = self.gate.enter().ok_or_else(|| {
+            AgentError::new("unavailable", "the daemon is shutting down; retry later")
+        })?;
         let now = (self.now)();
         let reservation = {
             let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,13 +388,21 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 info!(txid = %txid, zats = option.amount_zats, host = %target.host, "payment broadcast");
                 Ok(txid)
             }
-            Err(detail) => {
+            Err(PayError::NotSent(detail)) => {
                 warn!(detail = %detail, "payment failed; releasing reservation");
                 let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = guard.release(reservation, &detail, (self.now)());
                 Err(AgentError::new(
                     "payment_failed",
                     "the wallet could not make the payment",
+                ))
+            }
+            Err(PayError::MaybeSent(detail)) => {
+                // Fail closed: never release what may have left; reconciliation settles it.
+                warn!(detail = %detail, id = reservation.id, "payment outcome unknown; reservation stays open until reconciled");
+                Err(AgentError::new(
+                    "payment_failed",
+                    "the wallet could not confirm the payment",
                 ))
             }
         }
@@ -401,11 +497,16 @@ mod tests {
 
     #[async_trait]
     impl Payer for Arc<FakePayer> {
-        async fn pay(&self, _to: &str, _zats: u64, memo: Option<String>) -> Result<String, String> {
+        async fn pay(
+            &self,
+            _to: &str,
+            _zats: u64,
+            memo: Option<String>,
+        ) -> Result<String, PayError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.memos.lock().unwrap().push(memo);
             if self.fail {
-                Err("insufficient funds".into())
+                Err(PayError::NotSent("insufficient funds".into()))
             } else {
                 Ok(TXID.into())
             }
@@ -453,6 +554,7 @@ mod tests {
             payer: payer.clone(),
             guard: guard(dir.path(), max_price),
             pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(50),
@@ -594,6 +696,7 @@ mod tests {
             payer: payer.clone(),
             guard: guard(dir.path(), 60_000),
             pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(10),
@@ -637,5 +740,133 @@ mod tests {
             .unwrap()
             .iter()
             .all(|s| s != "forged"));
+    }
+
+    /// A wallet that blocks mid-payment until the test lets it finish (with `outcome`), so a
+    /// shutdown can arrive while the reservation is open.
+    struct SlowPayer {
+        started: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+        outcome: Result<String, PayError>,
+    }
+
+    #[async_trait]
+    impl Payer for Arc<SlowPayer> {
+        async fn pay(&self, _: &str, _: u64, _: Option<String>) -> Result<String, PayError> {
+            self.started.notify_one();
+            self.finish.notified().await;
+            self.outcome.clone()
+        }
+    }
+
+    type SlowSetup = (
+        tempfile::TempDir,
+        Arc<SlowPayer>,
+        Arc<Flow<Arc<FakeMerchant>, Arc<SlowPayer>>>,
+    );
+
+    fn slow_setup(outcome: Result<String, PayError>) -> SlowSetup {
+        let (dir, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let payer = Arc::new(SlowPayer {
+            started: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+            outcome,
+        });
+        let flow = Arc::new(Flow {
+            fetcher: merchant,
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        });
+        (dir, payer, flow)
+    }
+
+    // Issue #22 (a): shutdown waits for a payment in flight and lets it commit.
+    #[tokio::test]
+    async fn shutdown_waits_for_an_in_flight_payment_to_settle() {
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        assert_eq!(flow.gate.in_flight(), 1);
+
+        let mut closing = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.gate.close_and_wait(Duration::from_secs(5)).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut closing)
+                .await
+                .is_err(),
+            "shutdown must wait for the payment"
+        );
+        payer.finish.notify_one();
+
+        assert!(closing.await.unwrap(), "settled within the limit");
+        let out = task.await.unwrap().unwrap();
+        assert_eq!(out.payment.unwrap().txid, TXID);
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(g.usage(1_800_000_000).total, 50_000);
+        // Settled: a fresh instance has nothing stale to reconcile.
+        assert_eq!(g.open_reservations(), Vec::<u64>::new());
+    }
+
+    #[tokio::test]
+    async fn no_payment_starts_once_shutdown_began() {
+        let (_d, _payer, flow) = slow_setup(Ok(TXID.into()));
+        assert!(flow.gate.close_and_wait(Duration::from_millis(10)).await);
+        // Bounded: if the gate let it through, the slow wallet would block it forever.
+        let err = tokio::time::timeout(Duration::from_secs(2), flow.pay_and_fetch(get(URL)))
+            .await
+            .expect("refused without reaching the wallet")
+            .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(
+            g.usage(1_800_000_000).payments_last_minute,
+            0,
+            "nothing reserved"
+        );
+        assert_eq!(flow.gate.in_flight(), 0);
+    }
+
+    // Issue #22 (d): the wait is bounded; the payment's reservation stays open (counting), and
+    // the next start can settle it.
+    #[tokio::test]
+    async fn shutdown_timeout_leaves_the_reservation_open_and_counting() {
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let _task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        assert!(!flow.gate.close_and_wait(Duration::from_millis(20)).await);
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(g.open_reservations().len(), 1);
+        assert_eq!(g.usage(1_800_000_000).total, 50_000, "still counts");
+    }
+
+    // A broadcast error does not prove the payment never left: keep counting it.
+    #[tokio::test]
+    async fn an_uncertain_payment_failure_keeps_the_reservation_open() {
+        let (_d, payer, flow) = slow_setup(Err(PayError::MaybeSent("broadcast timed out".into())));
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        payer.finish.notify_one();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(g.open_reservations().len(), 1);
+        assert_eq!(g.usage(1_800_000_000).total, 50_000);
+        assert_eq!(flow.gate.in_flight(), 0);
     }
 }

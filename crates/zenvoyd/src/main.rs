@@ -25,7 +25,9 @@ mod http;
 mod ipc;
 mod service;
 
-use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
+use zenvoy_guard::{
+    Guard, Ledger, LedgerKey, Policy, ReconcileReport, SpendIntent, LEDGER_FILE, POLICY_FILE,
+};
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
 
@@ -93,6 +95,10 @@ enum Cmd {
         /// put the socket in a setgid directory owned by that group). World access is refused.
         #[arg(long, default_value = "600")]
         socket_mode: String,
+        /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
+        /// exiting. Unsettled reservations are reconciled at the next start (issue #22).
+        #[arg(long, default_value_t = 30)]
+        shutdown_wait: u64,
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
@@ -276,6 +282,7 @@ async fn run(cli: Cli) -> Result<()> {
             max_wait,
             extra_root_ca,
             socket_mode,
+            shutdown_wait,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
@@ -299,6 +306,21 @@ async fn run(cli: Cli) -> Result<()> {
             let mut wallet = Wallet::open(&dir, cli.network)?;
             // Load the wallet's view of recent spends before any payment can be evaluated.
             service::refresh_observed(&wallet, &guard)?;
+            // Settle reservations a previous process left open, from the wallet as stored on
+            // disk and before the agent API exists (issue #22). On error they stay open and
+            // keep counting (fail closed).
+            match service::reconcile_stale(&wallet, &guard, unix_now()) {
+                Ok(r) if r == ReconcileReport::default() => {}
+                Ok(r) => info!(
+                    committed = ?r.committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                    released = ?r.released,
+                    unverifiable = ?r.unverifiable,
+                    "reconciled reservations left open by a previous run"
+                ),
+                Err(e) => {
+                    warn!(error = %e, "could not reconcile stale reservations; they keep counting")
+                }
+            }
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
@@ -328,6 +350,7 @@ async fn run(cli: Cli) -> Result<()> {
                 },
             );
             let guard_for_signal = guard.clone();
+            let guard_for_shutdown = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
                     fetcher: match &transport {
@@ -341,6 +364,7 @@ async fn run(cli: Cli) -> Result<()> {
                     payer: handle.clone(),
                     guard: guard.clone(),
                     pending: flow::PendingPayments::default(),
+                    gate: flow::PaymentGate::default(),
                     config: flow::FlowConfig {
                         network: x402_network(cli.network),
                         max_wait: Duration::from_secs(max_wait),
@@ -352,6 +376,7 @@ async fn run(cli: Cli) -> Result<()> {
                 guard,
             });
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
+            let api_for_shutdown = api.clone();
             let server_task = tokio::spawn({
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
@@ -363,6 +388,21 @@ async fn run(cli: Cli) -> Result<()> {
                 r = server_task => warn!(result = ?r, "agent API stopped"),
                 _ = pause_on_sigusr1(pause_guard) => {}
             }
+            // Refuse new payments and let the ones in flight settle (bounded, issue #22). The
+            // wallet task keeps running meanwhile so their broadcasts can complete.
+            let gate = &api_for_shutdown.flow.gate;
+            if !gate
+                .close_and_wait(Duration::from_secs(shutdown_wait))
+                .await
+            {
+                warn!(
+                    in_flight = gate.in_flight(),
+                    "shutdown wait expired; their reservations stay open and are reconciled at the next start"
+                );
+            }
+            // Every ledger append happens under this lock: holding it until exit means no
+            // append is cut mid-line, so the next start opens a consistent ledger.
+            let _ledger_quiet = guard_for_shutdown.lock().unwrap_or_else(|e| e.into_inner());
             wallet_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
@@ -495,18 +535,13 @@ async fn run(cli: Cli) -> Result<()> {
             let result = async {
                 let lwd = service::Lightwalletd {
                     server: server.clone(),
-                    transport: base_transport(cli.tor, &dir).await?,
+                    transport: base_transport(cli.tor, &dir)
+                        .await
+                        .map_err(|e| flow::PayError::NotSent(e.to_string()))?,
                 };
-                service::pay_once(
-                    &mut wallet,
-                    &lwd,
-                    &seed,
-                    &to,
-                    zats,
-                    memo.as_deref(),
-                    NoteSplit::new(4, 1_000_000)?,
-                )
-                .await
+                let split = NoteSplit::new(4, 1_000_000)
+                    .map_err(|e| flow::PayError::NotSent(e.to_string()))?;
+                service::pay_once(&mut wallet, &lwd, &seed, &to, zats, memo.as_deref(), split).await
             }
             .await;
             match result {
@@ -514,9 +549,16 @@ async fn run(cli: Cli) -> Result<()> {
                     guard.commit(reservation, &txid, unix_now())?;
                     println!("txid {txid}");
                 }
-                Err(e) => {
-                    guard.release(reservation, &e.to_string(), unix_now())?;
-                    return Err(e);
+                Err(flow::PayError::NotSent(detail)) => {
+                    guard.release(reservation, &detail, unix_now())?;
+                    bail!("payment not sent: {detail}");
+                }
+                Err(e @ flow::PayError::MaybeSent(_)) => {
+                    // Fail closed: keep counting it; `zenvoyd run` reconciles it at start.
+                    bail!(
+                        "{e}; reservation {} stays open until reconciled",
+                        reservation.id
+                    );
                 }
             }
         }
