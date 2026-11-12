@@ -20,6 +20,36 @@ use zenvoy_x402::{
     ZcashNetwork, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
 };
 
+/// Longest piece of agent- or merchant-supplied text written to one log field. A request line
+/// may be up to 1 MiB, so logging it whole would let the agent inflate the log (#21).
+const LOG_FIELD_MAX: usize = 256;
+
+/// `s` made safe for one log field: control characters (newlines included) are escaped so the
+/// text cannot forge log lines, and the result is cut to about `LOG_FIELD_MAX` bytes on a
+/// character boundary, with the original length noted.
+fn clip(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.len() <= LOG_FIELD_MAX && !s.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(LOG_FIELD_MAX + 32);
+    let mut truncated = false;
+    for c in s.chars() {
+        if out.len() >= LOG_FIELD_MAX {
+            truncated = true;
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if truncated {
+        out.push_str(&format!("...[{} bytes]", s.len()));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub url: String,
@@ -133,11 +163,11 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
         g.evaluate(intent, now())
     }
     .map_err(|d| {
-        warn!(detail = %d, host = %intent.host, "guard denied payment");
+        warn!(detail = %clip(&d.to_string()), host = %clip(intent.host), "guard denied payment");
         SpendError::Denied(d)
     })?;
     let id = reservation.id();
-    info!(id, zats = intent.amount_zats, host = %intent.host, "guard approved; reservation recorded");
+    info!(id, zats = intent.amount_zats, host = %clip(intent.host), "guard approved; reservation recorded");
 
     let result = payer.pay(intent.pay_to, intent.amount_zats, memo).await;
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,15 +177,15 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
                 Ok(()) => true,
                 Err(e) => {
                     // Money moved; the reservation keeps counting, which is the safe direction.
-                    warn!(error = %e, txid = %txid, "could not record commit");
+                    warn!(error = %e, txid = %clip(&txid), "could not record commit");
                     false
                 }
             };
-            info!(txid = %txid, zats = intent.amount_zats, host = %intent.host, "payment broadcast");
+            info!(txid = %clip(&txid), zats = intent.amount_zats, host = %clip(intent.host), "payment broadcast");
             Ok(Paid { txid, recorded })
         }
         Err(PayError::NotSent(detail)) => {
-            warn!(detail = %detail, id, "payment failed; releasing reservation");
+            warn!(detail = %clip(&detail), id, "payment failed; releasing reservation");
             if let Err(e) = g.release(reservation, &detail, now()) {
                 warn!(error = %e, id, "could not record release; the reservation keeps counting");
             }
@@ -163,7 +193,7 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
         }
         Err(PayError::MaybeSent(detail)) => {
             // Fail closed: never release what may have left; reconciliation settles it.
-            warn!(detail = %detail, id, "payment outcome unknown; reservation stays open until reconciled");
+            warn!(detail = %clip(&detail), id, "payment outcome unknown; reservation stays open until reconciled");
             drop(reservation);
             Err(SpendError::MaybeSent { id, detail })
         }
@@ -362,14 +392,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
         let required = parse_payment_required(header).map_err(|e| {
-            warn!(error = %e, url = %req.url, "unparseable challenge");
+            warn!(error = %clip(&e.to_string()), url = %clip(&req.url), "unparseable challenge");
             AgentError::new(
                 "unsupported_challenge",
                 "the payment challenge could not be parsed",
             )
         })?;
         let option = select_option(&required, self.config.network).map_err(|e| {
-            warn!(error = %e, url = %req.url, "no compatible option");
+            warn!(error = %clip(&e.to_string()), url = %clip(&req.url), "no compatible option");
             AgentError::new(
                 "no_compatible_option",
                 "the merchant offers no compatible Zcash payment option",
@@ -472,7 +502,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, AgentError> {
         self.fetcher.fetch(req).await.map_err(|detail| {
-            warn!(detail = %detail, url = %req.url, "fetch failed");
+            warn!(detail = %clip(&detail.to_string()), url = %clip(&req.url), "fetch failed");
             AgentError::new("fetch_failed", "the merchant could not be reached")
         })
     }
@@ -498,6 +528,27 @@ mod tests {
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
     const URL: &str = "https://api.example.com/report";
+
+    #[test]
+    fn log_fields_are_clipped_to_a_bounded_length() {
+        assert_eq!(clip("short"), "short");
+        let huge = format!("https://x/{}", "a".repeat(1024 * 1024));
+        let c = clip(&huge);
+        assert!(c.len() <= LOG_FIELD_MAX + 32, "{} bytes", c.len());
+        assert!(c.ends_with(&format!("[{} bytes]", huge.len())));
+        // Never splits a multi-byte character.
+        let wide = "é".repeat(LOG_FIELD_MAX);
+        assert!(clip(&wide).starts_with('é'));
+        assert!(clip(&wide).len() <= LOG_FIELD_MAX + 32);
+        // Control characters cannot start a new log line.
+        let forged = "x\n2026-11-12T00:00:00Z  INFO zenvoyd: payment broadcast\r\u{1b}[2J";
+        let c = clip(forged);
+        assert!(!c.chars().any(char::is_control), "{c}");
+        assert!(c.contains("\\n"));
+        let many = "\n".repeat(10_000);
+        assert!(!clip(&many).contains('\n'));
+        assert!(clip(&many).len() <= LOG_FIELD_MAX + 32);
+    }
 
     fn challenge(pay_to: &str, amount: &str, extra: serde_json::Value) -> String {
         STANDARD.encode(
@@ -1000,17 +1051,26 @@ mod tests {
         assert_eq!(flow.gate.in_flight(), 0);
     }
 
-    /// A wallet returning a fixed outcome, recording what it was asked to pay.
-    struct FixedPayer(Result<String, PayError>, AtomicUsize);
-
     type PayCall = (String, u64, Option<String>);
-    static LAST_CALL: Mutex<Option<PayCall>> = Mutex::new(None);
+
+    /// A wallet returning a fixed outcome, recording what it was asked to pay.
+    struct FixedPayer(
+        Result<String, PayError>,
+        AtomicUsize,
+        Mutex<Option<PayCall>>,
+    );
+
+    impl FixedPayer {
+        fn new(outcome: Result<String, PayError>) -> Self {
+            Self(outcome, AtomicUsize::new(0), Mutex::new(None))
+        }
+    }
 
     #[async_trait]
     impl Payer for FixedPayer {
         async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError> {
             self.1.fetch_add(1, Ordering::SeqCst);
-            *LAST_CALL.lock().unwrap() = Some((to.to_string(), zats, memo));
+            *self.2.lock().unwrap() = Some((to.to_string(), zats, memo));
             self.0.clone()
         }
     }
@@ -1033,7 +1093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let g = guard(dir.path(), 60_000);
 
-        let paid = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
+        let paid = FixedPayer::new(Ok(TXID.into()));
         assert_eq!(
             reserve_pay_settle(&g, &paid, &operator_intent(10_000), Some("m".into()), now).await,
             Ok(Paid {
@@ -1042,24 +1102,18 @@ mod tests {
             })
         );
         assert_eq!(
-            LAST_CALL.lock().unwrap().clone(),
+            paid.2.lock().unwrap().clone(),
             Some((PAY_TO.to_string(), 10_000, Some("m".to_string()))),
             "the wallet pays exactly what the guard approved"
         );
 
-        let not_sent = FixedPayer(
-            Err(PayError::NotSent("no funds".into())),
-            AtomicUsize::new(0),
-        );
+        let not_sent = FixedPayer::new(Err(PayError::NotSent("no funds".into())));
         assert_eq!(
             reserve_pay_settle(&g, &not_sent, &operator_intent(20_000), None, now).await,
             Err(SpendError::NotSent("no funds".into()))
         );
 
-        let maybe = FixedPayer(
-            Err(PayError::MaybeSent("timeout".into())),
-            AtomicUsize::new(0),
-        );
+        let maybe = FixedPayer::new(Err(PayError::MaybeSent("timeout".into())));
         let err = reserve_pay_settle(&g, &maybe, &operator_intent(30_000), None, now)
             .await
             .unwrap_err();
@@ -1103,7 +1157,7 @@ mod tests {
         let now: fn() -> u64 = || 1_800_000_000;
         let dir = tempfile::tempdir().unwrap();
         let g = guard(dir.path(), 60_000);
-        let payer = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
+        let payer = FixedPayer::new(Ok(TXID.into()));
         let err = reserve_pay_settle(&g, &payer, &operator_intent(60_001), None, now)
             .await
             .unwrap_err();
@@ -1162,5 +1216,88 @@ mod tests {
         let gg = g.lock().unwrap();
         assert_eq!(gg.open_reservations().len(), 1);
         assert_eq!(gg.usage(now()).total, 10_000);
+    }
+
+    /// Log output of the whole test process. A global subscriber (set once) is used because
+    /// call-site interest is process-wide: a thread-local one misses events whose call sites
+    /// other tests hit first.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn process_logs() -> &'static LogBuffer {
+        static LOGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = LogBuffer::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+            logs
+        })
+    }
+
+    // #21/ADR-0017: agent-, merchant- and wallet-supplied text reaches the log clipped and
+    // escaped on the shared spend path too (it moved there from Flow::pay).
+    #[tokio::test]
+    async fn the_shared_spend_path_clips_supplied_log_fields() {
+        let logs = process_logs();
+        let now: fn() -> u64 = || 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let g = guard(dir.path(), 60_000);
+        const MARK: &str = "zv-clip-test";
+        let forged = "\n2026-11-12T00:00:00Z  INFO zenvoyd: payment broadcast";
+        let huge_host = format!("{MARK}{}{}.com", forged, "a".repeat(4096));
+        let denied = SpendIntent {
+            host: &huge_host,
+            ..operator_intent(1_000)
+        };
+        let payer = FixedPayer::new(Ok(TXID.into()));
+        assert!(reserve_pay_settle(&g, &payer, &denied, None, now)
+            .await
+            .is_err());
+        let detail = format!("{MARK}{}{}", forged, "b".repeat(4096));
+        let failing = FixedPayer::new(Err(PayError::NotSent(detail.clone())));
+        let _ = reserve_pay_settle(&g, &failing, &operator_intent(1_000), None, now).await;
+        let uncertain = FixedPayer::new(Err(PayError::MaybeSent(detail)));
+        let _ = reserve_pay_settle(&g, &uncertain, &operator_intent(1_000), None, now).await;
+
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains(MARK)).collect();
+        assert!(
+            ours.iter().any(|l| l.contains("guard denied payment")),
+            "{text}"
+        );
+        assert!(
+            ours.iter()
+                .any(|l| l.contains("payment failed; releasing reservation")),
+            "{text}"
+        );
+        assert!(
+            ours.iter().any(|l| l.contains("payment outcome unknown")),
+            "{text}"
+        );
+        for line in &ours {
+            assert!(
+                line.len() < 2 * LOG_FIELD_MAX + 400,
+                "unclipped line: {} bytes",
+                line.len()
+            );
+        }
+        assert!(
+            !text.lines().any(|l| l.starts_with("2026-11-12T00:00:00Z")),
+            "a supplied newline forged a log line"
+        );
     }
 }

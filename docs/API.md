@@ -19,6 +19,21 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 {"id": 1, "ok": false, "error": {"code": "<code>", "message": "<text>", "txid": "<optional>"}}
 ```
 
+### Limits
+
+The daemon protects itself from a misbehaving client. The limits are fixed in the daemon; no method reads or changes them.
+
+| Limit | Value | When exceeded |
+|---|---|---|
+| Connections served at once | 16 | the new connection gets `busy` and is closed; during a connection flood it may be closed with no reply at all |
+| Request line | 1 MiB | `invalid_request`, connection closed |
+| Requests per connection | 20 back to back, then 20 per second (blank lines count) | `too_many_requests`, connection closed |
+| Requests across all connections | 50 back to back, then 50 per second | `too_many_requests`, connection closed |
+| Idle connection | 30 s after connecting or after the last answered request (blank lines do not count) | connection closed without a reply |
+| Time to read one response | 30 s | connection closed |
+
+Refusals carry `"id": null`, because the request was not parsed; there is no id to match them with. The time a request spends being handled (a payment can take a minute) does not count against the 30 s. The bundled SDKs open one connection per request, so a normal client stays well inside these limits. They report `busy`, `too_many_requests` and a close without a reply as `Unavailable`; retry after a short pause. Rationale: [ADR-0017](adr/0017-agent-api-resource-limits.md).
+
 Quick test from a shell (Linux/macOS):
 
 ```sh
@@ -100,6 +115,8 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 | `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
+| `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |
+| `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no |
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 
