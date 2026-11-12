@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use tracing::{info, warn};
-use zenvoy_guard::{Guard, SpendIntent};
+use zenvoy_guard::{Denial, Guard, SpendIntent};
 use zenvoy_x402::{
     parse_payment_required, parse_settlement_response, payment_signature, select_option,
     ZcashNetwork, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -75,6 +75,84 @@ impl std::error::Error for PayError {}
 pub trait Payer: Send + Sync {
     /// Builds, proves and broadcasts a payment; returns the txid.
     async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError>;
+}
+
+/// Why [`reserve_pay_settle`] returned no txid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpendError {
+    /// The guard refused: nothing was reserved and the wallet was not called.
+    Denied(Denial),
+    /// The payment was not sent; its reservation was released.
+    NotSent(String),
+    /// The payment may have been sent; reservation `id` stays open and counting until startup
+    /// reconciliation settles it (fail closed, issue #22).
+    MaybeSent { id: u64, detail: String },
+}
+
+impl fmt::Display for SpendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SpendError::Denied(d) => write!(f, "{d}"),
+            SpendError::NotSent(d) => write!(f, "payment not sent: {d}"),
+            SpendError::MaybeSent { id, detail } => write!(
+                f,
+                "payment may have been sent: {detail}; reservation {id} stays open until reconciled"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpendError {}
+
+/// The single reserve -> pay -> settle path: every payment, from the agent API or the
+/// operator `send` command, goes through it, so the settlement rules exist once. The guard
+/// decides and reserves before the wallet (or the network) is touched; the reservation is a
+/// linear token consumed exactly once here: committed on a txid, released when the payment
+/// was not sent, kept open when it may have been sent. A failed commit or release is logged
+/// and leaves the reservation open, which keeps counting (the safe direction).
+pub async fn reserve_pay_settle<P: Payer + ?Sized>(
+    guard: &Mutex<Guard>,
+    payer: &P,
+    intent: &SpendIntent<'_>,
+    memo: Option<String>,
+    now: fn() -> u64,
+) -> Result<String, SpendError> {
+    let reservation = {
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        g.evaluate(intent, now())
+    }
+    .map_err(|d| {
+        warn!(detail = %d, host = %intent.host, "guard denied payment");
+        SpendError::Denied(d)
+    })?;
+    let id = reservation.id();
+    info!(id, zats = intent.amount_zats, host = %intent.host, "guard approved; reservation recorded");
+
+    let result = payer.pay(intent.pay_to, intent.amount_zats, memo).await;
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(txid) => {
+            if let Err(e) = g.commit(reservation, &txid, now()) {
+                // Money moved; the reservation keeps counting, which is the safe direction.
+                warn!(error = %e, txid = %txid, "could not record commit");
+            }
+            info!(txid = %txid, zats = intent.amount_zats, host = %intent.host, "payment broadcast");
+            Ok(txid)
+        }
+        Err(PayError::NotSent(detail)) => {
+            warn!(detail = %detail, id, "payment failed; releasing reservation");
+            if let Err(e) = g.release(reservation, &detail, now()) {
+                warn!(error = %e, id, "could not record release; the reservation keeps counting");
+            }
+            Err(SpendError::NotSent(detail))
+        }
+        Err(PayError::MaybeSent(detail)) => {
+            // Fail closed: never release what may have left; reconciliation settles it.
+            warn!(detail = %detail, id, "payment outcome unknown; reservation stays open until reconciled");
+            drop(reservation);
+            Err(SpendError::MaybeSent { id, detail })
+        }
+    }
 }
 
 /// Lets shutdown stop new payments and wait for the ones in flight (issue #22). A payment
@@ -352,59 +430,28 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let _ticket = self.gate.enter().ok_or_else(|| {
             AgentError::new("unavailable", "the daemon is shutting down; retry later")
         })?;
-        let now = (self.now)();
-        let reservation = {
-            let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-            guard.evaluate(
-                &SpendIntent {
-                    https: target.https,
-                    host: &target.host,
-                    resource: &target.resource,
-                    pay_to: &option.pay_to,
-                    amount_zats: option.amount_zats,
-                },
-                now,
-            )
-        }
-        .map_err(|d| {
-            warn!(detail = %d, host = %target.host, "guard denied payment");
-            AgentError::new(
+        let intent = SpendIntent {
+            https: target.https,
+            host: &target.host,
+            resource: &target.resource,
+            pay_to: &option.pay_to,
+            amount_zats: option.amount_zats,
+        };
+        match reserve_pay_settle(&self.guard, &self.payer, &intent, option.memo(), self.now).await {
+            Ok(txid) => Ok(txid),
+            // The code is coarse and safe for the agent; the detail went to the log.
+            Err(SpendError::Denied(d)) => Err(AgentError::new(
                 d.code(),
                 "payment refused by the operator's spending policy",
-            )
-        })?;
-
-        match self
-            .payer
-            .pay(&option.pay_to, option.amount_zats, option.memo())
-            .await
-        {
-            Ok(txid) => {
-                let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = guard.commit(reservation, &txid, (self.now)()) {
-                    // Money moved; the reservation keeps counting, which is the safe direction.
-                    warn!(error = %e, txid = %txid, "could not record commit");
-                }
-                info!(txid = %txid, zats = option.amount_zats, host = %target.host, "payment broadcast");
-                Ok(txid)
-            }
-            Err(PayError::NotSent(detail)) => {
-                warn!(detail = %detail, "payment failed; releasing reservation");
-                let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.release(reservation, &detail, (self.now)());
-                Err(AgentError::new(
-                    "payment_failed",
-                    "the wallet could not make the payment",
-                ))
-            }
-            Err(PayError::MaybeSent(detail)) => {
-                // Fail closed: never release what may have left; reconciliation settles it.
-                warn!(detail = %detail, id = reservation.id, "payment outcome unknown; reservation stays open until reconciled");
-                Err(AgentError::new(
-                    "payment_failed",
-                    "the wallet could not confirm the payment",
-                ))
-            }
+            )),
+            Err(SpendError::NotSent(_)) => Err(AgentError::new(
+                "payment_failed",
+                "the wallet could not make the payment",
+            )),
+            Err(SpendError::MaybeSent { .. }) => Err(AgentError::new(
+                "payment_failed",
+                "the wallet could not confirm the payment",
+            )),
         }
     }
 
@@ -936,5 +983,87 @@ mod tests {
         assert_eq!(g.open_reservations().len(), 1);
         assert_eq!(g.usage(1_800_000_000).total, 50_000);
         assert_eq!(flow.gate.in_flight(), 0);
+    }
+
+    /// A wallet returning a fixed outcome, counting calls (for the shared spend path).
+    struct FixedPayer(Result<String, PayError>, AtomicUsize);
+
+    #[async_trait]
+    impl Payer for FixedPayer {
+        async fn pay(&self, _: &str, _: u64, _: Option<String>) -> Result<String, PayError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.clone()
+        }
+    }
+
+    fn operator_intent(amount: u64) -> SpendIntent<'static> {
+        SpendIntent {
+            https: true,
+            host: "api.example.com",
+            resource: "/r",
+            pay_to: PAY_TO,
+            amount_zats: amount,
+        }
+    }
+
+    // The operator `send` command and the agent flow share `reserve_pay_settle`; these pin
+    // its settlement rules without the HTTP flow around it.
+    #[tokio::test]
+    async fn the_shared_spend_path_settles_each_outcome_once() {
+        let now: fn() -> u64 = || 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let g = guard(dir.path(), 60_000);
+
+        let paid = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
+        assert_eq!(
+            reserve_pay_settle(&g, &paid, &operator_intent(10_000), None, now).await,
+            Ok(TXID.to_string())
+        );
+
+        let not_sent = FixedPayer(
+            Err(PayError::NotSent("no funds".into())),
+            AtomicUsize::new(0),
+        );
+        assert_eq!(
+            reserve_pay_settle(&g, &not_sent, &operator_intent(20_000), None, now).await,
+            Err(SpendError::NotSent("no funds".into()))
+        );
+
+        let maybe = FixedPayer(
+            Err(PayError::MaybeSent("timeout".into())),
+            AtomicUsize::new(0),
+        );
+        let err = reserve_pay_settle(&g, &maybe, &operator_intent(30_000), None, now)
+            .await
+            .unwrap_err();
+        let SpendError::MaybeSent { id, .. } = err else {
+            panic!("expected MaybeSent, got {err:?}");
+        };
+
+        let gg = g.lock().unwrap();
+        assert_eq!(
+            gg.open_reservations(),
+            vec![id],
+            "only the uncertain one stays open"
+        );
+        assert_eq!(
+            gg.usage(now()).total,
+            40_000,
+            "paid + uncertain count; not-sent does not"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_spend_path_never_calls_the_wallet_on_a_denial() {
+        let now: fn() -> u64 = || 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let g = guard(dir.path(), 60_000);
+        let payer = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
+        let err = reserve_pay_settle(&g, &payer, &operator_intent(60_001), None, now)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SpendError::Denied(_)), "{err:?}");
+        assert_eq!(payer.1.load(Ordering::SeqCst), 0);
+        assert!(g.lock().unwrap().open_reservations().is_empty());
     }
 }

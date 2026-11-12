@@ -68,6 +68,41 @@ impl Payer for WalletHandle {
     }
 }
 
+/// Payer for one-shot operator commands (`send`): it connects to lightwalletd, bootstrapping
+/// Tor if asked, only when `pay` is called, i.e. after the guard has decided.
+pub struct OneShotPayer<'a> {
+    pub wallet: tokio::sync::Mutex<Wallet>,
+    pub seed: &'a UnlockedSeed,
+    pub server: String,
+    pub tor: bool,
+    pub dir: std::path::PathBuf,
+    pub split: NoteSplit,
+}
+
+#[async_trait]
+impl Payer for OneShotPayer<'_> {
+    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError> {
+        let transport = crate::base_transport(self.tor, &self.dir)
+            .await
+            .map_err(|e| PayError::NotSent(e.to_string()))?;
+        let lwd = Lightwalletd {
+            server: self.server.clone(),
+            transport,
+        };
+        let mut wallet = self.wallet.lock().await;
+        pay_once(
+            &mut wallet,
+            &lwd,
+            self.seed,
+            to,
+            zats,
+            memo.as_deref(),
+            self.split,
+        )
+        .await
+    }
+}
+
 /// A lightwalletd endpoint and the transport used to reach it (ADR-0013).
 #[derive(Clone, Debug)]
 pub struct Lightwalletd {
@@ -404,7 +439,7 @@ mod tests {
                 now - 60,
             )
             .unwrap()
-            .id
+            .id()
         };
         let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
         let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();

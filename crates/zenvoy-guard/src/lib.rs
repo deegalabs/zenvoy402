@@ -118,11 +118,38 @@ impl From<LedgerError> for Denial {
 }
 
 /// Proof that a payment was approved; must be settled with [`Guard::commit`] or [`Guard::release`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A linear token: only the guard creates one, and settling it consumes it, so the compiler
+/// rejects a second settlement or a forged reservation.
+///
+/// ```compile_fail
+/// fn settle_twice(g: &mut zenvoy_guard::Guard, r: zenvoy_guard::Reservation) {
+///     let _ = g.commit(r, "tx", 0);
+///     let _ = g.release(r, "again", 0);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn forge() -> zenvoy_guard::Reservation {
+///     zenvoy_guard::Reservation { id: 1, amount_zats: 1 }
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 #[must_use = "a reservation must be committed or released"]
 pub struct Reservation {
-    pub id: u64,
-    pub amount_zats: u64,
+    id: u64,
+    amount_zats: u64,
+}
+
+impl Reservation {
+    /// Ledger id of the `Reserve` entry.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn amount_zats(&self) -> u64 {
+        self.amount_zats
+    }
 }
 
 /// An outgoing payment observed by the wallet itself (from its own sent notes, which it
@@ -885,8 +912,18 @@ max_price_zats = 100000
         let r = g
             .evaluate(&intent("api.example.com", PAY_TO, 1000), T0)
             .unwrap();
+        let id = r.id;
         g.commit(r, "t", T0).unwrap();
-        assert_eq!(g.release(r, "x", T0), Err(Denial::UnknownReservation(r.id)));
+        // Outside this crate a second settlement does not compile (see `Reservation`); the
+        // ledger check still refuses a copy made here.
+        let copy = Reservation {
+            id,
+            amount_zats: 1000,
+        };
+        assert_eq!(
+            g.release(copy, "x", T0),
+            Err(Denial::UnknownReservation(id))
+        );
         assert_eq!(
             g.commit(
                 Reservation {
@@ -964,8 +1001,8 @@ max_price_zats = 100000
         let mut approved = 0u64;
         for i in 0..1000 {
             if let Ok(r) = g.evaluate(&intent("api.example.com", PAY_TO, 60_000), T0 + i * 30) {
-                g.commit(r, "t", T0 + i * 30).unwrap();
                 approved += r.amount_zats;
+                g.commit(r, "t", T0 + i * 30).unwrap();
             }
         }
         assert!(

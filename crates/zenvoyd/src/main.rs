@@ -490,52 +490,30 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             let mut guard = open_guard(&dir, cli.network, &seed)?;
-            let mut wallet = Wallet::open(&dir, cli.network)?;
+            let wallet = Wallet::open(&dir, cli.network)?;
             guard.set_observed_spends(service::observed_spends(&wallet, unix_now())?);
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
-            // Decide (and reserve) before touching the network or building anything.
-            let reservation = guard.evaluate(
-                &SpendIntent {
-                    https: target.https,
-                    host: &target.host,
-                    resource: &target.resource,
-                    pay_to: &to,
-                    amount_zats: zats,
-                },
-                unix_now(),
-            )?;
-            info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
-
-            // Tor bootstrap happens after the decision; a failure releases the reservation.
-            let result = async {
-                let lwd = service::Lightwalletd {
-                    server: server.clone(),
-                    transport: base_transport(cli.tor, &dir)
-                        .await
-                        .map_err(|e| flow::PayError::NotSent(e.to_string()))?,
-                };
-                let split = NoteSplit::new(4, 1_000_000)
-                    .map_err(|e| flow::PayError::NotSent(e.to_string()))?;
-                service::pay_once(&mut wallet, &lwd, &seed, &to, zats, memo.as_deref(), split).await
-            }
-            .await;
-            match result {
-                Ok(txid) => {
-                    guard.commit(reservation, &txid, unix_now())?;
-                    println!("txid {txid}");
-                }
-                Err(flow::PayError::NotSent(detail)) => {
-                    guard.release(reservation, &detail, unix_now())?;
-                    bail!("payment not sent: {detail}");
-                }
-                Err(e @ flow::PayError::MaybeSent(_)) => {
-                    // Fail closed: keep counting it; `zenvoyd run` reconciles it at start.
-                    bail!(
-                        "{e}; reservation {} stays open until reconciled",
-                        reservation.id
-                    );
-                }
-            }
+            // The guard decides (and reserves) before any network access; the payer connects
+            // (Tor bootstrap included) only inside `pay`.
+            let payer = service::OneShotPayer {
+                wallet: tokio::sync::Mutex::new(wallet),
+                seed: &seed,
+                server: server.clone(),
+                tor: cli.tor,
+                dir: dir.clone(),
+                split: NoteSplit::new(4, 1_000_000)?,
+            };
+            let intent = SpendIntent {
+                https: target.https,
+                host: &target.host,
+                resource: &target.resource,
+                pay_to: &to,
+                amount_zats: zats,
+            };
+            let txid =
+                flow::reserve_pay_settle(&Mutex::new(guard), &payer, &intent, memo, unix_now)
+                    .await?;
+            println!("txid {txid}");
         }
         Cmd::Ledger {
             cmd: LedgerCmd::Verify,
@@ -696,7 +674,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// Clearnet unless `--tor`; with `--tor`, bootstraps Arti or fails (no fallback).
-async fn base_transport(tor: bool, dir: &Path) -> Result<Transport> {
+pub(crate) async fn base_transport(tor: bool, dir: &Path) -> Result<Transport> {
     if !tor {
         return Ok(Transport::Direct);
     }

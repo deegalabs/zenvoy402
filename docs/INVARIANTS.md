@@ -24,8 +24,8 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 | I-013 | No single payment exceeds `max_per_call_zats` or the domain's `max_price_zats`. | A4, A5 | `denies_zero_and_oversized_amounts` |
 | I-014 | Approved amounts within any rolling 24 h never exceed the global or per-domain budget. | A4 | `enforces_global_budget_across_domains_and_rolls_over`, `enforces_domain_budget`, `payment_loop_is_cut_off` |
 | I-015 | No more than `max_payments_per_minute` approvals in any rolling 60 s. | A4 | `enforces_rate_limit_then_recovers` |
-| I-016 | Approval is recorded (reservation) before any transaction is built or network accessed; unsettled reservations count. | A4 | `released_reservations_stop_counting_but_pending_ones_count`, `zenvoyd::approved_payment_without_network_is_released` |
-| I-017 | A reservation is settled at most once. | A3 | `reservations_cannot_be_settled_twice` |
+| I-016 | Approval is recorded (reservation) before any transaction is built or network accessed; unsettled reservations count. | A4 | `released_reservations_stop_counting_but_pending_ones_count`, `zenvoyd::approved_payment_without_network_is_released`, `flow::the_shared_spend_path_never_calls_the_wallet_on_a_denial`. Agent and operator payments share one reserve/pay/settle path (`flow::reserve_pay_settle`): `flow::the_shared_spend_path_settles_each_outcome_once` |
+| I-017 | A reservation is settled at most once: it is a linear token only the guard creates, consumed by `commit`/`release`, and the ledger refuses a second settlement of the same id. | A3 | `reservations_cannot_be_settled_twice`; `Reservation` doc-tests (`compile_fail`: settling twice, forging one) |
 | I-018 | Moving the clock backwards cannot reopen a budget. | A4 | `clock_rollback_does_not_reopen_budget` |
 | I-019 | Budgets survive restarts. | A3, A4 | `budget_survives_restart` |
 | I-020 | Internal operations (note splits) need a guard decision and are capped per 24 h. | A4 | `internal_operations_are_bounded` |
