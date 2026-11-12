@@ -130,6 +130,12 @@ impl From<LedgerError> for Denial {
 /// }
 /// ```
 ///
+/// ```compile_fail,E0599
+/// fn duplicate(r: zenvoy_guard::Reservation) -> (zenvoy_guard::Reservation, zenvoy_guard::Reservation) {
+///     (r.clone(), r)
+/// }
+/// ```
+///
 /// ```compile_fail,E0451
 /// fn forge() -> zenvoy_guard::Reservation {
 ///     zenvoy_guard::Reservation { id: 1, amount_zats: 1 }

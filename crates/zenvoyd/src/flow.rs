@@ -1000,13 +1000,17 @@ mod tests {
         assert_eq!(flow.gate.in_flight(), 0);
     }
 
-    /// A wallet returning a fixed outcome, counting calls (for the shared spend path).
+    /// A wallet returning a fixed outcome, recording what it was asked to pay.
     struct FixedPayer(Result<String, PayError>, AtomicUsize);
+
+    type PayCall = (String, u64, Option<String>);
+    static LAST_CALL: Mutex<Option<PayCall>> = Mutex::new(None);
 
     #[async_trait]
     impl Payer for FixedPayer {
-        async fn pay(&self, _: &str, _: u64, _: Option<String>) -> Result<String, PayError> {
+        async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, PayError> {
             self.1.fetch_add(1, Ordering::SeqCst);
+            *LAST_CALL.lock().unwrap() = Some((to.to_string(), zats, memo));
             self.0.clone()
         }
     }
@@ -1031,11 +1035,16 @@ mod tests {
 
         let paid = FixedPayer(Ok(TXID.into()), AtomicUsize::new(0));
         assert_eq!(
-            reserve_pay_settle(&g, &paid, &operator_intent(10_000), None, now).await,
+            reserve_pay_settle(&g, &paid, &operator_intent(10_000), Some("m".into()), now).await,
             Ok(Paid {
                 txid: TXID.to_string(),
                 recorded: true
             })
+        );
+        assert_eq!(
+            LAST_CALL.lock().unwrap().clone(),
+            Some((PAY_TO.to_string(), 10_000, Some("m".to_string()))),
+            "the wallet pays exactly what the guard approved"
         );
 
         let not_sent = FixedPayer(
@@ -1058,17 +1067,35 @@ mod tests {
             panic!("expected MaybeSent, got {err:?}");
         };
 
-        let gg = g.lock().unwrap();
-        assert_eq!(
-            gg.open_reservations(),
-            vec![id],
-            "only the uncertain one stays open"
-        );
-        assert_eq!(
-            gg.usage(now()).total,
-            40_000,
-            "paid + uncertain count; not-sent does not"
-        );
+        {
+            let gg = g.lock().unwrap();
+            assert_eq!(
+                gg.open_reservations(),
+                vec![id],
+                "only the uncertain one stays open"
+            );
+            assert_eq!(
+                gg.usage(now()).total,
+                40_000,
+                "paid + uncertain count; not-sent does not"
+            );
+        }
+        // The ledger records the txid the wallet returned.
+        drop(g);
+        let ledger = Ledger::open(
+            &dir.path().join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+        )
+        .unwrap();
+        let txids: Vec<&str> = ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                zenvoy_guard::Event::Commit { txid, .. } => Some(txid.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(txids, vec![TXID]);
     }
 
     #[tokio::test]
