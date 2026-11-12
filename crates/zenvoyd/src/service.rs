@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use zenvoy_guard::{Guard, ObservedSpend};
 use zenvoy_keystore::UnlockedSeed;
-use zenvoy_wallet::{broadcast, Client, NoteSplit, Transport, Wallet, WalletStatus};
+use zenvoy_wallet::{broadcast, Client, Expired, NoteSplit, Transport, Wallet, WalletStatus};
 
 use crate::flow::Payer;
 
@@ -148,12 +148,13 @@ pub async fn pay_once(
 /// ledger cross-check (issue #8).
 pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> {
     Ok(wallet
-        .outgoing_since(now.saturating_sub(86_400), now)?
+        .outgoing_since(now.saturating_sub(86_400), now, Expired::Exclude)?
         .into_iter()
         .map(|p| ObservedSpend {
             ts: p.ts,
             pay_to: p.to,
             amount_zats: p.zats,
+            txid: p.txid,
         })
         .collect())
 }

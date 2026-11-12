@@ -40,7 +40,7 @@ use zcash_protocol::{
     consensus,
     memo::{Memo, MemoBytes},
     value::Zatoshis,
-    ShieldedPool,
+    ShieldedPool, TxId,
 };
 use zip321::{Payment, TransactionRequest};
 
@@ -284,20 +284,38 @@ pub struct OutgoingPayment {
     pub ts: u64,
     pub to: String,
     pub zats: u64,
+    /// Transaction id in the usual display form (the one `build_payment` returns), if the
+    /// stored id is well formed.
+    pub txid: Option<String>,
 }
 
-/// External outputs sent by any wallet account, excluding transactions that expired unmined
-/// (they never moved funds). Self-transfers (splits, change) have a receiving account and are
-/// excluded.
+/// Which wallet transactions [`Wallet::outgoing_since`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expired {
+    /// Skip unmined transactions whose expiry height the wallet has seen pass (they never
+    /// moved funds). For budget accounting.
+    Exclude,
+    /// Report every transaction the wallet created, expired or not. For reconciliation,
+    /// where "the wallet has no row" must mean "never built" and a partially scanned chain
+    /// must not make a mined payment look expired.
+    Include,
+}
+
+/// External outputs sent by any wallet account. Self-transfers (splits, change) have a
+/// receiving account and are excluded.
 const OUTGOING_SQL: &str = "
     SELECT o.to_address,
            o.value,
-           COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER))
+           COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER)),
+           t.txid
     FROM v_tx_outputs o
     JOIN transactions t ON t.id_tx = o.transaction_id
     LEFT JOIN blocks b ON b.height = t.mined_height
     WHERE o.from_account_uuid IS NOT NULL
-      AND o.to_account_uuid IS NULL
+      AND o.to_account_uuid IS NULL";
+
+/// Appended to [`OUTGOING_SQL`] for [`Expired::Exclude`].
+const NOT_EXPIRED_SQL: &str = "
       AND NOT (t.mined_height IS NULL
                AND t.expiry_height BETWEEN 1 AND (SELECT IFNULL(MAX(height), 0) FROM blocks))";
 
@@ -391,25 +409,34 @@ impl Wallet {
         &self,
         since: u64,
         now_fallback: u64,
+        expired: Expired,
     ) -> Result<Vec<OutgoingPayment>, WalletError> {
         let conn = rusqlite::Connection::open_with_flags(
             &self.path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(db_err)?;
-        let mut stmt = conn.prepare(OUTGOING_SQL).map_err(db_err)?;
+        let sql = match expired {
+            Expired::Exclude => format!("{OUTGOING_SQL}{NOT_EXPIRED_SQL}"),
+            Expired::Include => OUTGOING_SQL.to_string(),
+        };
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (to, value, ts) = row.map_err(db_err)?;
+            let (to, value, ts, txid) = row.map_err(db_err)?;
+            let txid = txid
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .map(|b| TxId::from_bytes(b).to_string());
             let ts = ts
                 .and_then(|t| u64::try_from(t).ok())
                 .unwrap_or(now_fallback);
@@ -421,6 +448,7 @@ impl Wallet {
                 ts,
                 to: to.unwrap_or_default(),
                 zats,
+                txid,
             });
         }
         Ok(out)
@@ -781,7 +809,8 @@ mod tests {
     fn outgoing_query_matches_the_migrated_schema() {
         let dir = tempfile::tempdir().unwrap();
         let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
-        assert_eq!(w.outgoing_since(0, 1).unwrap(), vec![]);
+        assert_eq!(w.outgoing_since(0, 1, Expired::Exclude).unwrap(), vec![]);
+        assert_eq!(w.outgoing_since(0, 1, Expired::Include).unwrap(), vec![]);
     }
 
     #[test]
