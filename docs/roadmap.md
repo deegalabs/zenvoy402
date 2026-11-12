@@ -69,7 +69,7 @@ Original plan:
 
 Exit: every attack scenario fails with a logged guard/OS denial; video recorded.
 
-## Phase 5 — Post-POC
+## Phase 5 — Post-POC — engineering block ✅ CLOSED 2026-11-11
 
 Tor (Arti) on agent and lightwalletd paths, MCP thin adapter, mainnet hardening, prepaid-session model, installers, external audit, forum thread, ZCG application.
 
@@ -86,5 +86,8 @@ Progress (2026-11-11):
   - coarse wallet birthday (#7, ADR-0015);
   - Tor latency benchmark (#19, opt-in kept) and a paid payment under the systemd unit;
   - audit guide ([AUDIT.md](AUDIT.md));
-  - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan).
-- **Next:** Tor default-on decision after a latency benchmark (#19), Docker packaging (#14), installers, external audit. Forum thread and ZCG application wait for the maintainer.
+  - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan);
+  - isolated Docker Compose deployment with a CI smoke test (#14, ADR-0016); Linux is the only platform with proven isolation (#16 deferred).
+- **Open, no maintainer input needed:** IPC connection/rate limits (#21), settling reservations interrupted by shutdown (#22), a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1–#3, #17, #18).
+- **Waiting for the maintainer:** external audit, forum thread, ZCG application, mainnet go/no-go ([MAINNET-READINESS.md](MAINNET-READINESS.md)), first release tag, repository visibility (enables provenance attestation).
+- **Out of scope for now:** prepaid sessions (#23, research), installers, macOS/Windows isolation (#16).
