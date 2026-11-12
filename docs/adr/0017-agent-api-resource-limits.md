@@ -26,7 +26,7 @@ Limits are daemon constants in `ipc::LIMITS`. The agent cannot read or change th
 - The handling time of a request (a payment can take a minute) is not limited here. The handler always finishes, so the flow and guard settle a payment before any close.
 - Admission never waits, so the accept loop keeps draining connections during a flood.
 - `accept` errors (Unix) and pipe connect/create errors (Windows) are logged and retried after 100 ms. They no longer stop the API.
-- Log lines about refused or closed connections pass a throttle (one per 10 s, with a count of the suppressed ones).
+- Log lines about refused or closed connections pass a throttle: at most one per 10 s, and the next line that passes reports how many were held back. Agent- or merchant-supplied text in the payment flow's log lines (URLs, error details, hosts) is clipped to 256 bytes, so a 1 MiB request cannot inflate the log.
 
 ## Alternatives rejected
 
@@ -37,9 +37,9 @@ Limits are daemon constants in `ipc::LIMITS`. The agent cannot read or change th
 
 ## Security and privacy trade-offs
 
-- A hostile agent can still keep all 16 slots busy. It can send a cheap valid request just under every 30 s, keep reconnecting, or start slow `pay_and_fetch` calls (each still bounded by the guard). It can also spend the global request budget. The agent's other clients then see `busy` or `too_many_requests`. The daemon itself, including sync and an in-flight payment, stays responsive. The hostile agent shares the victims' OS user, so this denies service only to itself.
+- A hostile agent can still keep all 16 slots busy. It can send any non-empty line (even invalid JSON) just under every 30 s, keep reconnecting, or start slow `pay_and_fetch` calls (each still bounded by the guard). It can also spend the global request budget. Every other client allowed on the socket then sees `busy` or `too_many_requests`. That means the same agent user, or all members of the socket's group (for example `zenvoy-agents`) when the socket is 0660. The daemon itself, including sync and an in-flight payment, stays responsive. Operators who give several agents access to one socket accept that one of them can deny service to the others.
 - Refusal messages are fixed strings with `"id": null`. They carry no caps, amounts or history (I-056).
-- Peak memory per connection is bounded by the 10 MiB merchant body cap. A response holds a few copies of the body, so the worst case across 16 slots is several hundred MiB. Bounding the process memory belongs to the deployment (systemd `MemoryMax=`, container limits), not to this layer.
+- Peak memory per connection is bounded by the 10 MiB merchant body cap. A response holds a few copies of the body, so the worst case across 16 slots is several hundred MiB. Bounding the process memory belongs to the deployment (systemd `MemoryMax=`, container limits), not to this layer. The bundled systemd unit and Compose file do not set one yet (follow-up).
 
 ## Consequences
 
