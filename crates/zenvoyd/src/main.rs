@@ -25,9 +25,7 @@ mod http;
 mod ipc;
 mod service;
 
-use zenvoy_guard::{
-    Guard, Ledger, LedgerKey, Policy, ReconcileReport, SpendIntent, LEDGER_FILE, POLICY_FILE,
-};
+use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
 
@@ -304,23 +302,9 @@ async fn run(cli: Cli) -> Result<()> {
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            // Load the wallet's view of recent spends before any payment can be evaluated.
-            service::refresh_observed(&wallet, &guard)?;
-            // Settle reservations a previous process left open, from the wallet as stored on
-            // disk and before the agent API exists (issue #22). On error they stay open and
-            // keep counting (fail closed).
-            match service::reconcile_stale(&wallet, &guard, unix_now()) {
-                Ok(r) if r == ReconcileReport::default() => {}
-                Ok(r) => info!(
-                    committed = ?r.committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                    released = ?r.released,
-                    unverifiable = ?r.unverifiable,
-                    "reconciled reservations left open by a previous run"
-                ),
-                Err(e) => {
-                    warn!(error = %e, "could not reconcile stale reservations; they keep counting")
-                }
-            }
+            // Load the wallet's view of recent spends and settle reservations a previous
+            // process left open, before any payment can be evaluated (issues #8, #22).
+            service::prepare_guard(&wallet, &guard, unix_now())?;
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
@@ -388,22 +372,13 @@ async fn run(cli: Cli) -> Result<()> {
                 r = server_task => warn!(result = ?r, "agent API stopped"),
                 _ = pause_on_sigusr1(pause_guard) => {}
             }
-            // Refuse new payments and let the ones in flight settle (bounded, issue #22). The
-            // wallet task keeps running meanwhile so their broadcasts can complete.
-            let gate = &api_for_shutdown.flow.gate;
-            if !gate
-                .close_and_wait(Duration::from_secs(shutdown_wait))
-                .await
-            {
-                warn!(
-                    in_flight = gate.in_flight(),
-                    "shutdown wait expired; their reservations stay open and are reconciled at the next start"
-                );
-            }
-            // Every ledger append happens under this lock: holding it until exit means no
-            // append is cut mid-line, so the next start opens a consistent ledger.
-            let _ledger_quiet = guard_for_shutdown.lock().unwrap_or_else(|e| e.into_inner());
-            wallet_task.abort();
+            service::shutdown(
+                &api_for_shutdown.flow.gate,
+                &guard_for_shutdown,
+                Duration::from_secs(shutdown_wait),
+                wallet_task,
+            )
+            .await;
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.

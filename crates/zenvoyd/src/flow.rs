@@ -513,11 +513,15 @@ mod tests {
         }
     }
 
-    fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
-        let policy = Policy::from_toml(
+    fn policy(max_price: u64) -> Policy {
+        Policy::from_toml(
             &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
             "testnet",
-        ).unwrap();
+        ).unwrap()
+    }
+
+    fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
+        let policy = policy(max_price);
         let ledger = Ledger::create(
             &dir.join(LEDGER_FILE),
             LedgerKey::derive(&[5u8; 64]).unwrap(),
@@ -840,16 +844,80 @@ mod tests {
     // the next start can settle it.
     #[tokio::test]
     async fn shutdown_timeout_leaves_the_reservation_open_and_counting() {
-        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
-        let _task = tokio::spawn({
+        let (d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let task = tokio::spawn({
             let flow = flow.clone();
             async move { flow.pay_and_fetch(get(URL)).await }
         });
         payer.started.notified().await;
         assert!(!flow.gate.close_and_wait(Duration::from_millis(20)).await);
-        let g = flow.guard.lock().unwrap();
-        assert_eq!(g.open_reservations().len(), 1);
-        assert_eq!(g.usage(1_800_000_000).total, 50_000, "still counts");
+        let id = {
+            let g = flow.guard.lock().unwrap();
+            assert_eq!(g.usage(1_800_000_000).total, 50_000, "still counts");
+            match g.open_reservations().as_slice() {
+                [id] => *id,
+                other => panic!("expected one open reservation, got {other:?}"),
+            }
+        };
+
+        // The process exits: the payment task dies with it. The next start opens an intact
+        // ledger and settles the reservation (here the wallet never built it).
+        task.abort();
+        let _ = task.await;
+        drop(flow);
+        let ledger = Ledger::open(
+            &d.path().join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+        )
+        .expect("the ledger left by the timed-out shutdown verifies");
+        let mut next = Guard::new(policy(60_000), ledger).with_observed_spends(vec![]);
+        let later = 1_800_003_600;
+        let window = zenvoy_guard::WalletWindow {
+            since: later - 86_400,
+            spends: vec![],
+        };
+        let report = next.reconcile_stale(&window, later, later).unwrap();
+        assert_eq!(report.released, vec![id]);
+        assert!(next.open_reservations().is_empty());
+    }
+
+    // The daemon's shutdown sequence keeps the wallet task alive until the payment settles.
+    #[tokio::test]
+    async fn shutdown_stops_the_wallet_task_only_after_payments_settle() {
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        let (alive, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let wallet_task = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        });
+        let shutdown = tokio::spawn({
+            let flow = flow.clone();
+            async move {
+                crate::service::shutdown(
+                    &flow.gate,
+                    &flow.guard,
+                    Duration::from_secs(5),
+                    wallet_task,
+                )
+                .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stopped)
+                .await
+                .is_err(),
+            "wallet task must keep running while a payment is in flight"
+        );
+        payer.finish.notify_one();
+        assert!(shutdown.await.unwrap());
+        assert!(stopped.await.is_err(), "wallet task stopped after the wait");
+        assert!(task.await.unwrap().is_ok());
+        assert!(flow.guard.lock().unwrap().open_reservations().is_empty());
     }
 
     // A broadcast error does not prove the payment never left: keep counting it.

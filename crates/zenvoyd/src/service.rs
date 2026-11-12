@@ -15,7 +15,7 @@ use zenvoy_guard::{Guard, ObservedSpend, ReconcileReport, WalletWindow};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{broadcast, Client, Expired, NoteSplit, Transport, Wallet, WalletStatus};
 
-use crate::flow::{PayError, Payer};
+use crate::flow::{PayError, Payer, PaymentGate};
 
 /// The wallet window the guard cross-checks and reconciles against (24 h).
 const WINDOW_SECS: u64 = 86_400;
@@ -187,9 +187,58 @@ pub fn reconcile_stale(
     guard: &Arc<Mutex<Guard>>,
     now: u64,
 ) -> Result<ReconcileReport> {
+    // A wallet without an account was recreated (or never used): it cannot show that any
+    // payment was never built, so it settles nothing.
+    if !wallet.has_account()? {
+        warn!("wallet has no account yet; open reservations are left for a later start");
+        return Ok(ReconcileReport::default());
+    }
     let window = wallet_window(wallet, now, Expired::Include)?;
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
     Ok(g.reconcile_stale(&window, now, now)?)
+}
+
+/// Startup step before the agent API exists: load the wallet cross-check (fail closed on
+/// error), then settle reservations a previous process left open. A reconciliation error
+/// leaves them open and counting, so it is logged rather than fatal.
+pub fn prepare_guard(wallet: &Wallet, guard: &Arc<Mutex<Guard>>, now: u64) -> Result<()> {
+    refresh_observed(wallet, guard)?;
+    match reconcile_stale(wallet, guard, now) {
+        Ok(r) if r == ReconcileReport::default() => {}
+        Ok(r) => info!(
+            committed = ?r.committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            released = ?r.released,
+            unverifiable = ?r.unverifiable,
+            "reconciled reservations left open by a previous run"
+        ),
+        Err(e) => warn!(error = %e, "could not reconcile stale reservations; they keep counting"),
+    }
+    Ok(())
+}
+
+/// Shutdown sequence (issue #22): refuse new payments, wait up to `wait` for those in flight
+/// while the wallet task keeps running (their broadcasts need it), then stop the wallet task.
+/// Returns false if the wait expired; those reservations stay open for the next start.
+pub async fn shutdown(
+    gate: &PaymentGate,
+    guard: &Mutex<Guard>,
+    wait: Duration,
+    wallet_task: tokio::task::JoinHandle<()>,
+) -> bool {
+    let settled = gate.close_and_wait(wait).await;
+    if !settled {
+        warn!(
+            in_flight = gate.in_flight(),
+            "shutdown wait expired; their reservations stay open and are reconciled at the next start"
+        );
+    }
+    // Every ledger append happens under this lock and contains no await, so taking it waits
+    // out an append in progress. Later appends by tasks the runtime is about to drop still
+    // complete whole lines: the runtime finishes the poll in progress before the process
+    // exits. A hard kill (SIGKILL) has no such guarantee.
+    drop(guard.lock().unwrap_or_else(|e| e.into_inner()));
+    wallet_task.abort();
+    settled
 }
 
 /// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
@@ -283,10 +332,63 @@ mod tests {
         Guard::new(policy, ledger).with_observed_spends(vec![])
     }
 
-    // Issue #22 (c) through the daemon's wiring: a reservation left by a killed process, with
-    // no payment in the wallet database, is released at the next start.
+    // Once queued, the wallet task may have broadcast before stopping: never "not sent".
+    #[tokio::test]
+    async fn a_wallet_task_that_stops_mid_payment_is_maybe_sent() {
+        let (tx, mut rx) = mpsc::channel::<Command>(1);
+        let handle = WalletHandle { tx };
+        let task = tokio::spawn(async move {
+            // Take the payment, then stop without replying.
+            let cmd = rx.recv().await;
+            drop(cmd);
+        });
+        let err = handle.pay("utest1x", 1, None).await.unwrap_err();
+        assert!(matches!(err, PayError::MaybeSent(_)), "{err:?}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wallet_task_already_stopped_is_not_sent() {
+        let (tx, rx) = mpsc::channel::<Command>(1);
+        drop(rx);
+        let err = WalletHandle { tx }
+            .pay("utest1x", 1, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
+    }
+
     #[test]
-    fn startup_releases_a_stale_reservation_the_wallet_never_built() {
+    fn startup_preparation_reconciles_after_loading_the_cross_check() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _ = guard_at(dir.path(), true);
+        }
+        let mut g = guard_at(dir.path(), false);
+        g.clear_observed_spends();
+        let guard = Arc::new(Mutex::new(g));
+        let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        prepare_guard(&wallet, &guard, crate::unix_now()).unwrap();
+        let g = guard.lock().unwrap();
+        assert!(
+            g.check(
+                &SpendIntent {
+                    https: true,
+                    host: "api.example.com",
+                    resource: "/r",
+                    pay_to: PAY_TO,
+                    amount_zats: 1,
+                },
+                crate::unix_now()
+            )
+            .is_ok(),
+            "cross-check loaded"
+        );
+    }
+
+    // A recreated wallet database (no account) cannot prove a stale payment was never built.
+    #[test]
+    fn startup_releases_nothing_against_a_wallet_without_an_account() {
         let dir = tempfile::tempdir().unwrap();
         let now = crate::unix_now();
         let id = {
@@ -307,9 +409,9 @@ mod tests {
         let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
         let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
         let report = reconcile_stale(&wallet, &guard, now).unwrap();
-        assert_eq!(report.released, vec![id]);
+        assert!(report.released.is_empty());
         let g = guard.lock().unwrap();
-        assert!(g.open_reservations().is_empty());
-        assert_eq!(g.usage(now).total, 0);
+        assert_eq!(g.open_reservations(), vec![id]);
+        assert_eq!(g.usage(now).total, 50_000, "keeps counting");
     }
 }
