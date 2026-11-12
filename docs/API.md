@@ -19,6 +19,19 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 {"id": 1, "ok": false, "error": {"code": "<code>", "message": "<text>", "txid": "<optional>"}}
 ```
 
+### Limits
+
+The daemon protects itself from a misbehaving client. The limits are fixed in the daemon; no method reads or changes them.
+
+| Limit | Value | When exceeded |
+|---|---|---|
+| Connections served at once | 16 | the new connection gets `busy` and is closed |
+| Request line | 1 MiB | `invalid_request`, connection closed |
+| Requests per connection | 20 back to back, then 20 per second (blank lines count) | `too_many_requests`, connection closed |
+| Time to send one complete request line, or to read one response | 30 s | connection closed without a reply |
+
+Refusals carry `"id": null`. The time a request spends being handled (a payment can take a minute) does not count against the 30 s. The bundled SDKs open one connection per request, so they stay well inside these limits; on `busy`, retry after a short pause.
+
 Quick test from a shell (Linux/macOS):
 
 ```sh
@@ -100,6 +113,8 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 | `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem) | no |
+| `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |
+| `too_many_requests` | Too many requests on one connection; it is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no |
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 
