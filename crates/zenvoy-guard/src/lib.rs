@@ -154,8 +154,9 @@ pub struct ReconcileReport {
     pub committed: Vec<(u64, String)>,
     /// Reservation ids released because the wallet shows no spend that could be theirs.
     pub released: Vec<u64>,
-    /// Reservation ids left open: older than the wallet's observation window, so a spend can
-    /// be neither matched nor ruled out (fail closed; they stop counting after 24 h anyway).
+    /// Reservation ids left open because a spend can be neither matched nor ruled out: they
+    /// predate the wallet window, or the wallet lacks a payment the ledger committed in it
+    /// (fail closed; they stop counting after 24 h anyway).
     pub unverifiable: Vec<u64>,
 }
 
@@ -506,9 +507,10 @@ impl Guard {
     /// that this instance did not issue itself is matched, oldest first, against `wallet`:
     ///
     /// - a spend that could be this payment → `Commit` with its txid (the amount keeps counting);
-    /// - no such spend, and `wallet.since` is at or before the reservation time minus the
-    ///   slack → `Release`;
-    /// - no such spend, but the window does not reach that far back → left open (`unverifiable`).
+    /// - no such spend, `wallet.since` is at or before the reservation time minus the slack,
+    ///   and the wallet holds every txid the ledger committed in its window → `Release`;
+    /// - otherwise → left open (`unverifiable`): the window does not reach far enough back, or
+    ///   the wallet database is not the one the payments were built in.
     ///
     /// A spend "could be" the payment when its amount is equal, its payee is equal or unknown,
     /// it is dated no more than two hours before the reservation, it is not already recorded
@@ -529,6 +531,23 @@ impl Guard {
                 _ => None,
             })
             .collect();
+        // A wallet that lacks a payment the ledger committed inside its window is not the
+        // database (or not the whole database) the payments were built in: it cannot show
+        // that a stale payment was never built, so nothing is released against it.
+        let wallet_txids: Vec<&str> = wallet
+            .spends
+            .iter()
+            .filter_map(|s| s.txid.as_deref())
+            .collect();
+        let wallet_complete = events.iter().all(|e| match e {
+            Event::Commit { ts, txid, .. }
+                if *ts >= wallet.since.saturating_add(RECONCILE_SLACK_SECS)
+                    && txid != UNKNOWN_TXID =>
+            {
+                wallet_txids.contains(&txid.as_str())
+            }
+            _ => true,
+        });
         let mut claimed: Vec<bool> = wallet
             .spends
             .iter()
@@ -596,7 +615,9 @@ impl Guard {
                     })?;
                     report.committed.push((id, txid));
                 }
-                None if ts.saturating_sub(RECONCILE_SLACK_SECS) >= wallet.since => {
+                None if wallet_complete
+                    && ts.saturating_sub(RECONCILE_SLACK_SECS) >= wallet.since =>
+                {
                     self.ledger.append(Event::Release {
                         id,
                         ts: settle_ts,
@@ -1208,6 +1229,34 @@ max_price_zats = 100000
             g.ledger.events().last(),
             Some(Event::Commit { txid, .. }) if txid == UNKNOWN_TXID
         ));
+    }
+
+    // A wallet database that lacks a payment the ledger committed in its window (replaced,
+    // restored from the seed, or recreated) cannot prove a stale payment was never built.
+    #[test]
+    fn a_wallet_missing_a_committed_payment_releases_nothing() {
+        let (d, mut g) = guard();
+        let paid = g
+            .evaluate(&intent("data.example.org", "utest1other", 70_000), T0)
+            .unwrap();
+        g.commit(paid, "known", T0 + 5).unwrap();
+        let stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 10)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let rep = g
+            .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.unverifiable, vec![stale.id]);
+        assert_eq!(open_ids(&g), vec![stale.id]);
+
+        // The same ledger against the wallet that did record the earlier payment releases.
+        let w = window(
+            LATER,
+            vec![spent_tx(T0 + 40, "utest1other", 70_000, "known")],
+        );
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.released, vec![stale.id]);
     }
 
     #[test]
