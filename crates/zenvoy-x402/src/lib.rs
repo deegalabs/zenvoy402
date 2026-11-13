@@ -13,6 +13,12 @@ pub const HEADER_PAYMENT_SIGNATURE: &str = "PAYMENT-SIGNATURE";
 pub const HEADER_PAYMENT_RESPONSE: &str = "PAYMENT-RESPONSE";
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Largest payment proof (the encoded `PAYMENT-SIGNATURE` value) the client will send: 8 KiB.
+/// HTTP servers commonly accept about 8 KiB for a whole header line (many reject more) and some
+/// cap all headers together at 16 KiB, so a larger proof could not be delivered reliably. The
+/// client therefore decides before paying: `select_option` skips an option whose proof would
+/// exceed this. Nothing in the spec or the parser requires another number.
+pub const MAX_PAYMENT_PROOF_BYTES: usize = 8 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const MAX_NONCE_LEN: usize = 64;
 
@@ -162,7 +168,8 @@ pub fn parse_payment_required(header: &str) -> Result<PaymentRequired, X402Error
     Ok(pr)
 }
 
-/// Picks the first Zcash `exact` option that passes every client-side rule for `network`.
+/// Picks the first Zcash `exact` option that passes every client-side rule for `network`,
+/// including that its payment proof fits `MAX_PAYMENT_PROOF_BYTES`.
 pub fn select_option(
     pr: &PaymentRequired,
     network: ZcashNetwork,
@@ -172,7 +179,10 @@ pub fn select_option(
         match validate_option(raw, network) {
             Ok(mut sel) => {
                 sel.resource = pr.resource.clone();
-                return Ok(sel);
+                match check_proof_size(&sel) {
+                    Ok(()) => return Ok(sel),
+                    Err(r) => reasons.push(r),
+                }
             }
             Err(r) => reasons.push(r),
         }
@@ -183,6 +193,18 @@ pub fn select_option(
         reasons.join("; ")
     };
     Err(X402Error::NoCompatibleOption(summary))
+}
+
+/// Builds the proof with a placeholder txid of the real length through `payment_signature`
+/// (the same code path as the real proof), so the size is known before anything is paid.
+fn check_proof_size(sel: &SelectedOption) -> Result<(), String> {
+    let proof = payment_signature(sel, &"0".repeat(64)).map_err(|e| e.to_string())?;
+    if proof.len() > MAX_PAYMENT_PROOF_BYTES {
+        return Err(format!(
+            "payment proof would exceed {MAX_PAYMENT_PROOF_BYTES} bytes"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_option(raw: &Value, network: ZcashNetwork) -> Result<SelectedOption, String> {
@@ -296,6 +318,74 @@ mod tests {
             "resource": { "url": "https://api.example.com/data", "mimeType": "application/json" },
             "accepts": accepts }),
         )
+    }
+
+    /// Option whose `extra` carries `pad_len` filler bytes.
+    fn padded_opt(pad_len: usize) -> Value {
+        zcash_opt(json!({ "pad": "a".repeat(pad_len) }))
+    }
+
+    fn proof_len_of(opt: &Value) -> usize {
+        let mut sel = validate_option(opt, ZcashNetwork::Testnet).unwrap();
+        sel.resource = None;
+        payment_signature(&sel, TXID).unwrap().len()
+    }
+
+    /// Largest filler length whose proof is still within the limit (literal boundary).
+    fn largest_fitting_pad() -> usize {
+        let mut pad = 0;
+        while proof_len_of(&padded_opt(pad + 1)) <= MAX_PAYMENT_PROOF_BYTES {
+            pad += 1;
+        }
+        pad
+    }
+
+    fn select_with_resource_free_challenge(
+        accepts: Vec<Value>,
+    ) -> Result<SelectedOption, X402Error> {
+        let h = header(&json!({ "x402Version": 2, "accepts": accepts }));
+        select_option(&parse_payment_required(&h).unwrap(), ZcashNetwork::Testnet)
+    }
+
+    #[test]
+    fn option_whose_proof_is_just_under_the_limit_is_selected() {
+        let pad = largest_fitting_pad();
+        assert!(proof_len_of(&padded_opt(pad)) <= MAX_PAYMENT_PROOF_BYTES);
+        assert!(select_with_resource_free_challenge(vec![padded_opt(pad)]).is_ok());
+    }
+
+    #[test]
+    fn option_whose_proof_is_just_over_the_limit_is_refused_with_the_reason() {
+        let pad = largest_fitting_pad() + 1;
+        assert!(proof_len_of(&padded_opt(pad)) > MAX_PAYMENT_PROOF_BYTES);
+        match select_with_resource_free_challenge(vec![padded_opt(pad)]) {
+            Err(X402Error::NoCompatibleOption(r)) => {
+                assert!(r.contains("payment proof would exceed 8192 bytes"), "{r}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_normal_option_after_an_oversized_one_is_selected() {
+        let big = padded_opt(largest_fitting_pad() + 1);
+        let sel = select_with_resource_free_challenge(vec![big, zcash_opt(json!({}))]).unwrap();
+        assert_eq!(sel.raw, zcash_opt(json!({})));
+    }
+
+    #[test]
+    fn the_size_check_counts_the_resource_the_proof_carries() {
+        let pad = largest_fitting_pad();
+        let h = header(&json!({ "x402Version": 2,
+            "resource": { "url": format!("https://api.example.com/{}", "r".repeat(64)) },
+            "accepts": [padded_opt(pad)] }));
+        let pr = parse_payment_required(&h).unwrap();
+        assert!(select_option(&pr, ZcashNetwork::Testnet).is_err());
+    }
+
+    #[test]
+    fn the_proof_limit_is_eight_kib() {
+        assert_eq!(MAX_PAYMENT_PROOF_BYTES, 8192);
     }
 
     #[test]
