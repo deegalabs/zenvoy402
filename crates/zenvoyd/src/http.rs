@@ -8,19 +8,55 @@ use async_trait::async_trait;
 use crate::flow::{Fetcher, HttpRequest, HttpResponse};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
-/// Request headers the agent may not set (hop-by-hop, routing, or owned by the protocol).
-const BLOCKED_REQUEST_HEADERS: &[&str] = &[
-    "host",
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "upgrade",
-    "te",
-    "trailer",
-    "proxy-authorization",
-    "proxy-connection",
-    "keep-alive",
+/// The only request headers an agent may pass to a merchant (case-insensitive); everything else
+/// is dropped. A merchant API needs these; the rest identifies or fingerprints the agent's stack
+/// (ADR-0013 amendment, 2026-11-13). `user-agent`, `cookie`, `referer`, `origin`, `from`, `via`,
+/// `x-forwarded-*`, hop-by-hop headers and the payment headers are deliberately absent.
+const FORWARDED_REQUEST_HEADERS: &[&str] = &[
+    // Content negotiation the API may require; a fixed `*/*` is sent when the agent gives none.
+    "accept",
+    // Locale of the response body; one coarse tag, only if the agent asks for it.
+    "accept-language",
+    // Describes the request body; without it POST bodies are ambiguous to the merchant.
+    "content-type",
+    // Credentials the merchant API itself issued to this agent (not an identifier we invent).
+    "authorization",
 ];
+/// The same on clearnet and Tor, never agent-settable. No product name and no version, and not a
+/// browser string either (the TLS fingerprint would contradict it).
+const USER_AGENT: &str = "http-client";
+const DEFAULT_ACCEPT: &str = "*/*";
+const MAX_HEADER_VALUE_BYTES: usize = 2048;
+
+/// Visible ASCII plus space and tab; no CR, LF, NUL or non-ASCII; bounded; not empty.
+fn header_value_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_HEADER_VALUE_BYTES
+        && v.bytes().all(|c| c == b'\t' || (0x20..=0x7e).contains(&c))
+}
+
+/// The one rule for both fetchers: the daemon's `user-agent`, then the agent's allowlisted and
+/// valid headers (first occurrence wins; a bad value drops that header), then `accept: */*`
+/// when the agent gave none. Nothing else reaches the merchant.
+fn outgoing_headers(agent_headers: &[(String, String)]) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = vec![("user-agent", USER_AGENT.to_string())];
+    for (k, v) in agent_headers {
+        let Some(name) = FORWARDED_REQUEST_HEADERS
+            .iter()
+            .find(|a| k.eq_ignore_ascii_case(a))
+        else {
+            continue;
+        };
+        if !header_value_ok(v) || out.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        out.push((name, v.clone()));
+    }
+    if !out.iter().any(|(n, _)| *n == "accept") {
+        out.push(("accept", DEFAULT_ACCEPT.to_string()));
+    }
+    out
+}
 
 pub struct HttpsFetcher {
     client: reqwest::Client,
@@ -34,8 +70,7 @@ impl HttpsFetcher {
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(USER_AGENT);
+            .timeout(Duration::from_secs(30));
         if let Some(path) = extra_root_ca {
             let pem = std::fs::read(path)?;
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
@@ -59,10 +94,7 @@ impl Fetcher for HttpsFetcher {
             other => return Err(format!("method {other} not supported")),
         };
         let mut builder = self.client.request(method, &req.url);
-        for (k, v) in &req.headers {
-            if is_blocked_header(k) {
-                continue;
-            }
+        for (k, v) in outgoing_headers(&req.headers) {
             builder = builder.header(k, v);
         }
         if let Some(body) = &req.body {
@@ -94,14 +126,18 @@ impl Fetcher for HttpsFetcher {
     }
 }
 
-const USER_AGENT: &str = concat!("zenvoy402/", env!("CARGO_PKG_VERSION"));
 /// Merchant hosts with a remembered isolated Tor circuit; beyond this the map is reset.
 const MAX_CIRCUIT_HOSTS: usize = 256;
 
-fn is_blocked_header(name: &str) -> bool {
-    BLOCKED_REQUEST_HEADERS
-        .iter()
-        .any(|b| name.eq_ignore_ascii_case(b))
+/// Adds the request headers for the Tor path to a hyper request builder.
+fn tor_request_builder(
+    mut b: hyper::http::request::Builder,
+    agent_headers: &[(String, String)],
+) -> hyper::http::request::Builder {
+    for (k, v) in outgoing_headers(agent_headers) {
+        b = b.header(k, v);
+    }
+    b
 }
 
 /// The merchant-side fetcher selected at startup: clearnet HTTPS or Tor (ADR-0013).
@@ -208,19 +244,8 @@ impl TorFetcher {
 impl Fetcher for TorFetcher {
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
         let (uri, host, method) = plan_tor_request(req)?;
-        let headers: Vec<(String, String)> = req
-            .headers
-            .iter()
-            .filter(|(k, _)| !is_blocked_header(k))
-            .cloned()
-            .collect();
-        let set_headers = move |mut b: hyper::http::request::Builder| {
-            b = b.header("user-agent", USER_AGENT);
-            for (k, v) in &headers {
-                b = b.header(k.as_str(), v.as_str());
-            }
-            b
-        };
+        let headers = req.headers.clone();
+        let set_headers = move |b: hyper::http::request::Builder| tor_request_builder(b, &headers);
         let client = self.circuits.get(&host, || self.tor.isolated_client());
         let resp = match method {
             TorMethod::Get => {
@@ -266,6 +291,23 @@ mod tests {
     async fn tls_server(
         response: &'static [u8],
     ) -> (tempfile::TempDir, u16, tokio::task::JoinHandle<()>) {
+        let (dir, port, task, _) = tls_server_capture(response).await;
+        (dir, port, task)
+    }
+
+    type Captured = Arc<std::sync::Mutex<Vec<u8>>>;
+
+    /// Like `tls_server`, and also records the raw bytes of the last request it received.
+    async fn tls_server_capture(
+        response: &'static [u8],
+    ) -> (
+        tempfile::TempDir,
+        u16,
+        tokio::task::JoinHandle<()>,
+        Captured,
+    ) {
+        let captured: Captured = Arc::default();
+        let cap = captured.clone();
         let _ = rustls::crypto::ring::default_provider().install_default();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -299,13 +341,16 @@ mod tests {
             while let Ok((tcp, _)) = listener.accept().await {
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
                     let mut buf = [0u8; 4096];
-                    let _ = tls.read(&mut buf).await;
+                    let n = tls.read(&mut buf).await.unwrap_or(0);
+                    if let Ok(mut g) = cap.lock() {
+                        *g = buf[..n].to_vec();
+                    }
                     let _ = tls.write_all(response).await;
                     let _ = tls.shutdown().await;
                 }
             }
         });
-        (dir, port, task)
+        (dir, port, task, captured)
     }
 
     fn get(url: String) -> HttpRequest {
@@ -425,16 +470,180 @@ mod tests {
         assert!(map.clients.lock().unwrap().len() <= 2);
     }
 
-    #[test]
-    fn hop_by_hop_and_routing_headers_are_blocked() {
-        for h in [
-            "Host",
-            "connection",
-            "Transfer-Encoding",
-            "proxy-authorization",
-        ] {
-            assert!(is_blocked_header(h), "{h}");
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Lower-cased header lines (names and values) of a raw request.
+    fn lines(raw: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(raw)
+            .split("\r\n")
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .map(|l| l.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn names(raw: &[u8]) -> Vec<String> {
+        lines(raw)
+            .iter()
+            .filter_map(|l| l.split(':').next().map(str::to_string))
+            .collect()
+    }
+
+    const HOSTILE: &[(&str, &str)] = &[
+        ("x-agent-id", "agent-42"),
+        ("Cookie", "session=abc"),
+        ("Referer", "https://me.example/"),
+        ("User-Agent", "my-agent/9.9"),
+        ("Via", "1.1 proxy"),
+        ("X-Forwarded-For", "10.0.0.1"),
+        ("Origin", "https://me.example"),
+        ("From", "me@example.com"),
+        ("PAYMENT-SIGNATURE", "forged"),
+        ("X-PAYMENT", "forged"),
+    ];
+
+    #[tokio::test]
+    async fn clearnet_request_sends_only_allowlisted_headers_and_the_generic_ua() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.headers = hdrs(HOSTILE);
+        req.headers.extend(hdrs(&[
+            ("ACCEPT", "application/json"),
+            ("Accept-Language", "en"),
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer t0ken"),
+        ]));
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = cap.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        for (k, v) in HOSTILE {
+            assert!(
+                !text.contains(&v.to_ascii_lowercase()),
+                "{k} leaked: {text}"
+            );
         }
-        assert!(!is_blocked_header("accept"));
+        let l = lines(&raw);
+        assert_eq!(l.iter().filter(|x| x.starts_with("user-agent:")).count(), 1);
+        assert!(l.contains(&format!("user-agent: {USER_AGENT}")), "{l:?}");
+        for want in [
+            "accept: application/json",
+            "accept-language: en",
+            "content-type: application/json",
+            "authorization: bearer t0ken",
+        ] {
+            assert!(l.contains(&want.to_string()), "{want} missing: {l:?}");
+        }
+        assert_eq!(l.iter().filter(|x| x.starts_with("accept:")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn hostile_header_values_are_dropped_on_the_wire() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        let oversized = "a".repeat(MAX_HEADER_VALUE_BYTES + 1);
+        req.headers = vec![
+            ("Accept".into(), "text/plain\r\nX-Injected: 1".into()),
+            ("Accept-Language".into(), "fr\u{e9}".into()),
+            ("Authorization".into(), oversized),
+            ("Content-Type".into(), "bad\0value".into()),
+        ];
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = cap.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(!text.contains("x-injected"), "{text}");
+        for n in ["accept-language", "authorization", "content-type"] {
+            assert!(!names(&raw).contains(&n.to_string()), "{n}: {text}");
+        }
+    }
+
+    #[test]
+    fn tor_request_has_one_generic_ua_and_only_allowlisted_headers() {
+        let mut headers = hdrs(HOSTILE);
+        headers.extend(hdrs(&[
+            ("accept", "application/json"),
+            ("Authorization", "Bearer t0ken"),
+            ("Accept-Language", "en\r\nX-Injected: 1"),
+        ]));
+        let b = tor_request_builder(
+            hyper::http::Request::builder().uri("https://a.example/"),
+            &headers,
+        );
+        let req = b.body(()).unwrap();
+        let h = req.headers();
+        assert_eq!(h.get_all("user-agent").iter().count(), 1);
+        assert_eq!(h.get("user-agent").unwrap(), USER_AGENT);
+        assert_eq!(h.get_all("accept").iter().count(), 1);
+        assert_eq!(h.get("accept").unwrap(), "application/json");
+        assert_eq!(h.get("authorization").unwrap(), "Bearer t0ken");
+        let mut got: Vec<_> = h.keys().map(|k| k.as_str().to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["accept", "authorization", "user-agent"], "{got:?}");
+    }
+
+    #[test]
+    fn both_fetchers_send_the_same_default_headers() {
+        let b = tor_request_builder(
+            hyper::http::Request::builder().uri("https://a.example/"),
+            &[],
+        );
+        let req = b.body(()).unwrap();
+        let mut got: Vec<_> = req
+            .headers()
+            .keys()
+            .map(|k| k.as_str().to_string())
+            .collect();
+        got.sort();
+        assert_eq!(got, ["accept", "user-agent"]);
+        assert_eq!(req.headers().get("accept").unwrap(), "*/*");
+    }
+
+    #[tokio::test]
+    async fn clearnet_default_headers_match_the_tor_set() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        fetcher
+            .fetch(&get(format!("https://localhost:{port}/x")))
+            .await
+            .unwrap();
+        task.abort();
+        let raw = cap.lock().unwrap().clone();
+        let mut n = names(&raw);
+        n.retain(|x| x != "host");
+        n.sort();
+        assert_eq!(n, ["accept", "user-agent"], "{n:?}");
+        assert!(lines(&raw).contains(&"accept: */*".to_string()));
+    }
+
+    #[test]
+    fn user_agent_is_generic() {
+        let ua = USER_AGENT.to_ascii_lowercase();
+        assert!(!ua.contains("zenvoy"), "{ua}");
+        assert!(!ua.contains(env!("CARGO_PKG_VERSION")), "{ua}");
+    }
+
+    #[test]
+    fn protocol_and_hop_by_hop_headers_cannot_be_set_by_the_agent() {
+        let h = hdrs(&[
+            ("Host", "evil.example"),
+            ("connection", "upgrade"),
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "0"),
+            ("proxy-authorization", "x"),
+            ("PAYMENT-SIGNATURE", "x"),
+            ("x-payment", "x"),
+        ]);
+        let names: Vec<_> = outgoing_headers(&h).iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["user-agent", "accept"]);
     }
 }

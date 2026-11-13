@@ -53,3 +53,13 @@ Verified facts (crate sources in `~/.cargo/registry`, read 2026-11-11):
 - Wallet connections go through a `Transport` value (`Direct` or `Tor`) instead of a server string, and `zenvoyd run` passes it to the service task.
 - Revisit default-on after we benchmark Tor bootstrap and per-payment latency on the reference hardware (results/).
 - Arti releases often. Re-run `cargo deny` whenever `zcash_client_backend` is bumped (it pins the Arti version).
+
+## Amendment 2026-11-13: request headers and User-Agent (issue #37)
+
+Both merchant fetchers (clearnet and Tor) now build their headers with one function, `outgoing_headers` in `crates/zenvoyd/src/http.rs`. This replaces the earlier blocklist of hop-by-hop headers, which forwarded identity headers (`Cookie`, `Referer`, `From`, `X-Forwarded-For`, a custom `User-Agent`) and, over Tor, sent two `User-Agent` headers.
+
+- The agent may pass only `accept`, `accept-language`, `content-type` and `authorization` (case-insensitive). Everything else is dropped, including `user-agent` and the payment headers.
+- A value must be 1 to 2048 bytes of visible ASCII (space and tab allowed). A value with CR, LF, NUL or non-ASCII drops that header; the request still goes out.
+- The daemon sends one fixed `User-Agent`, `http-client`: no product name, no version, not a browser string. The agent cannot change it. If the agent sets no `accept`, `accept: */*` is sent. Clearnet and Tor therefore send the same header set.
+- Not hidden: that this is not a browser (the TLS fingerprint is rustls, HTTP/1.1 only), whether Tor is used, and any `authorization` value the agent chooses to send.
+- Not done here: a per-host operator opt-in for further headers. Revisit if a merchant needs one.
