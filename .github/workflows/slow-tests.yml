@@ -1,0 +1,30 @@
+name: Slow tests
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  keystore-work-factor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Keystore work-factor test (debug build)
+        run: |
+          set -o pipefail
+          timeout 25m cargo test -p zenvoy-keystore --test work_factor --locked -- --ignored --nocapture 2>&1 | tee slow-test.log
+          if grep -q "skipped:" slow-test.log; then
+            echo "::error::the slow test skipped itself; the behaviour was not exercised"
+            exit 1
+          fi
+          grep -q "1 passed" slow-test.log
