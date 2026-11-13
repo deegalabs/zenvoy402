@@ -164,11 +164,11 @@ fn over_price_and_plain_http_and_userinfo_are_denied() {
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let over = send(d.path(), "https://api.example.com/data", ADDR, "50001");
-    assert_refused(&over, "price cap");
+    assert_refused(&over, "exceeds this domain's price cap of 50000");
     let plain = send(d.path(), "http://api.example.com/data", ADDR, "1000");
-    assert_refused(&plain, "https");
+    assert_refused(&plain, "payments are only made for https URLs");
     let userinfo = send(d.path(), "https://api.example.com@evil.com/x", ADDR, "1000");
-    assert_refused(&userinfo, "userinfo");
+    assert_refused(&userinfo, "URLs with userinfo are not allowed");
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn kill_switch_denies_until_resumed() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert_refused(&out, "kill switch");
+    assert_refused(&out, "payments are paused by the operator (kill switch)");
     let out = zenvoyd(d.path(), &["resume"], &format!("{PASS}\n"));
     assert!(out.status.success(), "{}", stderr(&out));
     // After resume the guard approves again (then the unroutable network fails → release).
@@ -308,26 +308,11 @@ fn policy_edits_between_runs_are_recorded() {
 #[test]
 fn mainnet_requires_explicit_opt_in() {
     let d = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
-        .args([
-            "--dir",
-            d.path().to_str().unwrap(),
-            "--network",
-            "mainnet",
-            "init",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{PASS}\n{PASS}\n").as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = zenvoyd(
+        d.path(),
+        &["--network", "mainnet", "init"],
+        &format!("{PASS}\n{PASS}\n"),
+    );
     assert_refused(&out, "--allow-mainnet");
     assert!(
         !d.path().join("keystore.age").exists(),
