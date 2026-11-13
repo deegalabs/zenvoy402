@@ -811,41 +811,74 @@ mod tests {
         all
     }
 
+    /// A fixed, valid mnemonic (BIP-39 test vector), so the check below does not depend on
+    /// which words a random one happens to contain.
+    const LEAK_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    const LEAK_PASSPHRASE: &str = "zq-distinct-passphrase-7731";
+
+    fn whole_tokens(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    /// Fails when `shown` contains the whole phrase, the passphrase, or any phrase word as a
+    /// whole token.
+    fn leaks(shown: &str) -> Option<String> {
+        if shown.contains(LEAK_PHRASE) || shown.contains(LEAK_PASSPHRASE) {
+            return Some("phrase or passphrase".to_string());
+        }
+        let tokens = whole_tokens(shown);
+        LEAK_PHRASE
+            .split_whitespace()
+            .find(|w| tokens.iter().any(|t| t == w))
+            .map(str::to_string)
+    }
+
     #[test]
     fn no_error_variant_contains_the_passphrase_or_mnemonic() {
+        // Fixed messages never contain a phrase word as a whole token (checked, not assumed).
         for e in every_variant() {
             let shown = format!("{e} {e:?}");
-            for secret in ["horse", "battery", "abandon", "correct"] {
-                assert!(
-                    !shown.contains(secret),
-                    "rule: keystore errors must not contain secrets; {e:?} contains {secret:?}"
-                );
-            }
+            assert_eq!(
+                leaks(&shown),
+                None,
+                "rule: keystore errors must not contain secrets; {e:?}"
+            );
         }
-        // Real failure paths, with the real passphrase and mnemonic in play.
+        // The detector itself works.
+        assert!(leaks(&format!("failed: {LEAK_PHRASE}")).is_some());
+        assert!(leaks(&format!("failed: {LEAK_PASSPHRASE}")).is_some());
+        assert!(leaks("failed near the word Winner.").is_some());
+        // Real failure paths, with the fixed passphrase and mnemonic in play.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(KEYSTORE_FILE);
-        create(&path, &pass("correct horse battery")).unwrap();
-        let phrase = reveal_mnemonic(&path, &pass("correct horse battery")).unwrap();
+        write_with_factor_pass(&path, LEAK_PHRASE, LEAK_PASSPHRASE, 10);
         let mut bad = read_ct(&path);
         let last = bad.len() - 1;
         bad[last] ^= 1;
         std::fs::write(&path, &bad).unwrap();
         for err in [
-            unlock(&path, &pass("wrong horse battery!")).unwrap_err(),
-            unlock(&path, &pass("correct horse battery")).unwrap_err(),
+            unlock(&path, &pass("wrong-passphrase-for-test")).unwrap_err(),
+            unlock(&path, &pass(LEAK_PASSPHRASE)).unwrap_err(),
+            reveal_mnemonic(&path, &pass(LEAK_PASSPHRASE)).unwrap_err(),
         ] {
             let shown = format!("{err} {err:?}");
-            assert!(
-                !shown.contains("horse") && !phrase.split_whitespace().any(|w| shown.contains(w)),
-                "rule: keystore errors must not contain secrets; got {shown}"
-            );
+            assert_eq!(leaks(&shown), None, "got {shown}");
         }
-        let err = unlock(&path, &pass("wrong horse battery!")).unwrap_err();
+        let err = unlock(&path, &pass("wrong-passphrase-for-test")).unwrap_err();
         assert_eq!(
             err.to_string(),
             "wrong passphrase or corrupted keystore",
             "rule: the wrong-passphrase message must stay exactly as documented"
         );
+    }
+
+    fn write_with_factor_pass(path: &Path, phrase: &str, passphrase: &str, log_n: u8) {
+        let mut r = age::scrypt::Recipient::new(pass(passphrase).secret());
+        r.set_work_factor(log_n);
+        std::fs::write(path, age::encrypt(&r, phrase.as_bytes()).unwrap()).unwrap();
     }
 }
