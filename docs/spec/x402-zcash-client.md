@@ -35,6 +35,9 @@ A Zcash option is usable only if **all** hold; otherwise it is ignored, and if n
 | `payTo` | Unified Address with the network's prefix (`utest1` / `u1`); transparent and Sapling-only addresses are rejected |
 | `maxTimeoutSeconds` | 1 ≤ value ≤ 3600 |
 | header size | ≤ 16 KiB after decoding |
+| payment proof size | the encoded `PAYMENT-SIGNATURE` value (built with a placeholder txid of the real length, before paying) is ≤ 8 KiB (8192 bytes) |
+
+The client refuses an option whose payment proof would exceed 8192 bytes, and the check happens before anything is paid. 8 KiB is what HTTP servers commonly accept for a single header line (many reject more; some cap all headers together at 16 KiB), so a larger proof could not be delivered reliably. If no other option is usable, the payment is refused with `no_compatible_option`.
 
 The `payTo` and `amount` from the challenge are **never trusted on their own**: the guard (ADR-0010) checks `payTo` against the payee pinned for the request's domain and the amount against the per-call / price caps before anything is built.
 
