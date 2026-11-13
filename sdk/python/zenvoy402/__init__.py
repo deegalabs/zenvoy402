@@ -184,7 +184,12 @@ class Zenvoy:
             request["params"] = params
         response = self._send(request)
         if response.get("ok") is True:
-            return response.get("result") or {}
+            result = response.get("result")
+            if result is None:
+                return {}
+            if not isinstance(result, dict):
+                raise Unavailable("unavailable", "daemon returned a malformed result")
+            return result
         err = response.get("error") or {}
         raise _error_for(err.get("code", "unknown"), err.get("message", ""), err.get("txid"))
 

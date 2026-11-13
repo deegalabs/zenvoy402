@@ -646,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_api_version_and_network_and_nothing_else_new() {
+    fn status_key_set_is_exact() {
         let s = zenvoy_wallet::WalletStatus {
             chain_tip: 10,
             fully_scanned: 10,

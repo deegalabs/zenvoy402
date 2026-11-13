@@ -98,6 +98,17 @@ class ClientTests(unittest.TestCase):
         self.assertIsNone(s["network"])
         self.assertEqual(s["spendable_notes"], 4)
 
+    def test_status_ignores_fields_of_the_wrong_type(self):
+        r = {"api_version": 1, "network": None, "paused": False, "synced": True, "chain_tip": 1, "spendable_notes": 4}
+        s = Zenvoy("x", transport=ok(r)).status()
+        self.assertIsNone(s["api_version"])
+        self.assertIsNone(s["network"])
+
+    def test_non_object_result_raises_unavailable(self):
+        for bad in ([1, 2], "x", 7):
+            with self.assertRaises(Unavailable):
+                Zenvoy("x", transport=lambda req, bad=bad: {"id": req["id"], "ok": True, "result": bad}).status()
+
     def test_request_ids_increase(self):
         ids = []
 

@@ -107,6 +107,8 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 | `chain_tip` | Chain tip height known to the daemon. |
 | `spendable_notes` | See below. |
 
+These six keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
+
 `spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
 
 ## Error codes
