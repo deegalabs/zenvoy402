@@ -2,12 +2,14 @@
 //! network access — when the policy denies, or when the policy/ledger was tampered with.
 
 // Test-only helpers: panicking on setup failure is the desired behavior.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
 
 const PASS: &str = "integration test passphrase";
@@ -15,6 +17,28 @@ const ADDR: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkm
 // Unroutable server: any test that reaches the network fails with a connection error,
 // which the assertions below distinguish from a guard denial.
 const NO_NET: &str = "https://127.0.0.1:9";
+
+/// Upper bound for one zenvoyd invocation. A run takes 1-3 s idle and was measured at up to
+/// ~130 s per test with 64 CPU spinners on 16 cores; a hung child must fail the test as a
+/// timeout, never be read as a denial or an approval.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(600);
+/// What the CLI prints when `age` cannot unlock the keystore (every decrypt error maps to it).
+const UNLOCK_FAILED: &str = "wrong passphrase or corrupted keystore";
+/// Exit code of an `anyhow` error returned from `main`.
+const EXIT_ERROR: i32 = 1;
+
+/// The scrypt work factor recorded in the keystore header (plain text in the age format).
+fn keystore_log_n(dir: &Path) -> String {
+    std::fs::read(dir.join("keystore.age"))
+        .ok()
+        .and_then(|b| {
+            String::from_utf8_lossy(&b[..b.len().min(400)])
+                .lines()
+                .find(|l| l.starts_with("-> scrypt"))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "no keystore header".into())
+}
 
 fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
@@ -25,13 +49,61 @@ fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let pid = child.id();
     child
         .stdin
         .take()
         .unwrap()
         .write_all(stdin.as_bytes())
         .unwrap();
-    child.wait_with_output().unwrap()
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(CHILD_TIMEOUT) {
+        Ok(out) => out.unwrap(),
+        Err(_) => {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("TIMEOUT: zenvoyd {args:?} did not exit within {CHILD_TIMEOUT:?}");
+        }
+    };
+    // Every call in this file passes the right passphrase, so an unlock failure is an
+    // infrastructure fault, not a guard decision: never let it satisfy a denial assertion.
+    assert!(
+        out.status.code().is_some(),
+        "zenvoyd {args:?} was killed by a signal ({:?}): {}",
+        out.status,
+        stderr(&out)
+    );
+    assert!(
+        !stderr(&out).contains(UNLOCK_FAILED),
+        "UNLOCK FAILED with the correct passphrase for zenvoyd {args:?} ({}): {}",
+        keystore_log_n(dir),
+        stderr(&out)
+    );
+    out
+}
+
+/// Asserts a guard/CLI refusal: exit code 1 (an error from `main`), the expected reason in
+/// stderr, and proof that the network was never reached.
+fn assert_refused(out: &Output, reason: &str) {
+    let err = stderr(out);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{err}");
+    assert!(err.contains(reason), "expected {reason:?} in: {err}");
+    assert!(
+        !err.contains("lightwalletd") && !err.contains("guard approved"),
+        "refusal must come before any network access: {err}"
+    );
+}
+
+/// Asserts the guard approved and the unroutable network then failed (not a denial).
+fn assert_approved_then_network_failed(out: &Output) {
+    let err = stderr(out);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{err}");
+    assert!(
+        err.contains("guard approved") && err.contains("lightwalletd transport error"),
+        "{err}"
+    );
 }
 
 fn init(dir: &Path) {
@@ -69,12 +141,7 @@ fn default_policy_denies_everything() {
     let d = tempfile::tempdir().unwrap();
     init(d.path());
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("not in the allowlist"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "not in the allowlist");
 }
 
 #[test]
@@ -88,11 +155,7 @@ fn payee_swap_is_denied() {
         "utest1attackeraddress",
         "1000",
     );
-    assert!(
-        stderr(&out).contains("does not match the address pinned"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "does not match the address pinned");
 }
 
 #[test]
@@ -100,21 +163,12 @@ fn over_price_and_plain_http_and_userinfo_are_denied() {
     let d = tempfile::tempdir().unwrap();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
-    assert!(stderr(&send(
-        d.path(),
-        "https://api.example.com/data",
-        ADDR,
-        "50001"
-    ))
-    .contains("price cap"));
-    assert!(stderr(&send(d.path(), "http://api.example.com/data", ADDR, "1000")).contains("https"));
-    assert!(stderr(&send(
-        d.path(),
-        "https://api.example.com@evil.com/x",
-        ADDR,
-        "1000"
-    ))
-    .contains("userinfo"));
+    let over = send(d.path(), "https://api.example.com/data", ADDR, "50001");
+    assert_refused(&over, "price cap");
+    let plain = send(d.path(), "http://api.example.com/data", ADDR, "1000");
+    assert_refused(&plain, "https");
+    let userinfo = send(d.path(), "https://api.example.com@evil.com/x", ADDR, "1000");
+    assert_refused(&userinfo, "userinfo");
 }
 
 #[test]
@@ -124,7 +178,7 @@ fn approved_payment_without_network_is_released() {
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
     // Guard approved, then the (unroutable) network failed → reservation must be released.
-    assert!(!out.status.success());
+    assert_approved_then_network_failed(&out);
     let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
     assert!(
         ledger.contains("\"kind\":\"reserve\"") && ledger.contains("\"kind\":\"release\""),
@@ -139,7 +193,7 @@ fn deleted_ledger_fails_closed() {
     allow(d.path(), "api.example.com", ADDR, 50_000);
     std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(stderr(&out).contains("ledger missing"), "{}", stderr(&out));
+    assert_refused(&out, "ledger missing");
 }
 
 #[test]
@@ -147,20 +201,25 @@ fn tampered_ledger_fails_closed() {
     let d = tempfile::tempdir().unwrap();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
-    let _ = send(d.path(), "https://api.example.com/data", ADDR, "1000"); // writes reserve+release
+    // Writes reserve+release.
+    assert_approved_then_network_failed(&send(
+        d.path(),
+        "https://api.example.com/data",
+        ADDR,
+        "1000",
+    ));
     let path = d.path().join("ledger.jsonl");
     // Attacker drops the trailing "release" line? Tail truncation keeps a valid chain and only
     // makes the budget MORE conservative. Edit a middle entry instead:
-    let text = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("\"amount_zats\":1000", "\"amount_zats\":1");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let text = original.replace("\"amount_zats\":1000", "\"amount_zats\":1");
+    assert_ne!(
+        text, original,
+        "the edit must change the ledger: {original}"
+    );
     std::fs::write(&path, text).unwrap();
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(
-        stderr(&out).contains("integrity check failed"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "integrity check failed");
 }
 
 #[test]
@@ -177,11 +236,7 @@ fn forged_ledger_from_another_seed_fails_closed() {
     )
     .unwrap();
     let out = send(d1.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(
-        stderr(&out).contains("integrity check failed"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "integrity check failed");
 }
 
 #[test]
@@ -189,7 +244,7 @@ fn ledger_reset_requires_explicit_flag() {
     let d = tempfile::tempdir().unwrap();
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "reset"], &format!("{PASS}\n"));
-    assert!(!out.status.success() && stderr(&out).contains("--confirm-budget-reset"));
+    assert_refused(&out, "--confirm-budget-reset");
 }
 
 #[cfg(unix)]
@@ -205,11 +260,7 @@ fn group_writable_policy_fails_closed() {
     )
     .unwrap();
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(
-        stderr(&out).contains("writable by group or others"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "writable by group or others");
 }
 
 #[test]
@@ -224,12 +275,13 @@ fn kill_switch_denies_until_resumed() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert!(stderr(&out).contains("kill switch"), "{}", stderr(&out));
+    assert_refused(&out, "kill switch");
     let out = zenvoyd(d.path(), &["resume"], &format!("{PASS}\n"));
     assert!(out.status.success(), "{}", stderr(&out));
     // After resume the guard approves again (then the unroutable network fails → release).
     let ledger_before = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
-    let _ = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
     let ledger_after = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
     assert!(
         ledger_after.len() > ledger_before.len() && ledger_after.contains("\"kind\":\"reserve\"")
@@ -240,9 +292,11 @@ fn kill_switch_denies_until_resumed() {
 fn policy_edits_between_runs_are_recorded() {
     let d = tempfile::tempdir().unwrap();
     init(d.path());
-    let _ = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
     allow(d.path(), "api.example.com", ADDR, 50_000);
-    let _ = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
     let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
     assert_eq!(
         ledger.matches("\"kind\":\"policy_loaded\"").count(),
@@ -274,8 +328,7 @@ fn mainnet_requires_explicit_opt_in() {
         .write_all(format!("{PASS}\n{PASS}\n").as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("--allow-mainnet"), "{}", stderr(&out));
+    assert_refused(&out, "--allow-mainnet");
     assert!(
         !d.path().join("keystore.age").exists(),
         "nothing may be created without opt-in"
@@ -299,12 +352,7 @@ fn tor_refuses_a_private_merchant_ca_before_unlocking() {
         ],
         "",
     );
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("--extra-root-ca cannot be combined with --tor"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "--extra-root-ca cannot be combined with --tor");
     assert!(
         !d.path().join("tor").exists(),
         "no Tor state may be created"
@@ -318,7 +366,7 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     // A file where Arti's state directory must go: Tor cannot start.
     std::fs::write(d.path().join("tor"), "not a directory").unwrap();
     let out = zenvoyd(d.path(), &["--tor", "run", "--once"], &format!("{PASS}\n"));
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("tor:"), "{err}");
     assert!(!err.contains("daemon started"), "{err}");
@@ -345,12 +393,7 @@ fn unlock_service_refuses_a_shared_socket_directory() {
         ],
         &format!("{PASS}\n"),
     );
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("must be a 0700 directory"),
-        "{}",
-        stderr(&out)
-    );
+    assert_refused(&out, "must be a 0700 directory");
     assert!(
         !sock.exists(),
         "no socket may be created in a shared directory"
