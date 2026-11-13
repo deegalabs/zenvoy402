@@ -213,7 +213,7 @@ fn encrypt_bounded(
         age::encrypt(&recipient, phrase.as_bytes())
             .map_err(|e| KeystoreError::Encrypt(e.to_string()))
     };
-    let mut ciphertext = encrypt(explicit.map(|f| f.min(bound)))?;
+    let mut ciphertext = encrypt(explicit.map(|f| f.clamp(1, bound)))?;
     if stanza_work_factor(&ciphertext).is_none_or(|n| n > bound) {
         ciphertext = encrypt(Some(bound))?;
     }
@@ -521,6 +521,9 @@ mod tests {
         let ct = encrypt_bounded(&p, phrase, Some(30), 10).unwrap();
         assert_eq!(stanza_work_factor(&ct), Some(10));
         assert_eq!(decrypt_bounded(&ct, &p, 10).unwrap(), phrase.as_bytes());
+        // A request of 0 is raised to the minimum instead of reaching age.
+        let ct = encrypt_bounded(&p, phrase, Some(0), 10).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(1));
         // A request within the bound is kept.
         let ct = encrypt_bounded(&p, phrase, Some(9), 10).unwrap();
         assert_eq!(stanza_work_factor(&ct), Some(9));
