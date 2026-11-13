@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-11
 
+**Amendment 2026-11-13:** the latency benchmark this ADR waits for now exists ([results/1794425676-tor-latency-i7-8750H-wsl2.json](../../results/1794425676-tor-latency-i7-8750H-wsl2.json), n=5, i7-8750H under WSL2, 2026-11-11): Tor bootstrap 7,394 ms cold and 287 ms warm (median), and a sync round of 5,045 ms over Tor against 764 ms over clearnet. Tor stays opt-in ([roadmap](../roadmap.md)). It did not measure a paid x402 payment over Tor, so the default-on decision is still open (#19) and needs a new ADR that supersedes the opt-in part of this one. The decision above is otherwise unchanged.
+
 ## Context
 
 Today zenvoyd talks to the network in the clear:
