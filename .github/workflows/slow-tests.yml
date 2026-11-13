@@ -23,8 +23,9 @@ jobs:
         run: |
           set -o pipefail
           timeout 25m cargo test -p zenvoy-keystore --test work_factor --locked -- --ignored --nocapture 2>&1 | tee slow-test.log
+          # The test also panics instead of skipping in a debug build; this grep is a second guard.
           if grep -q "skipped:" slow-test.log; then
             echo "::error::the slow test skipped itself; the behaviour was not exercised"
             exit 1
           fi
-          grep -q "1 passed" slow-test.log
+          grep -q "test result: ok. 1 passed" slow-test.log
