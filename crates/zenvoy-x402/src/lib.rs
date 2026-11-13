@@ -13,12 +13,13 @@ pub const HEADER_PAYMENT_SIGNATURE: &str = "PAYMENT-SIGNATURE";
 pub const HEADER_PAYMENT_RESPONSE: &str = "PAYMENT-RESPONSE";
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// Largest payment proof (the encoded `PAYMENT-SIGNATURE` value) the client will send: 8 KiB.
-/// HTTP servers commonly accept about 8 KiB for a whole header line (many reject more) and some
-/// cap all headers together at 16 KiB, so a larger proof could not be delivered reliably. The
-/// client therefore decides before paying: `select_option` skips an option whose proof would
-/// exceed this. Nothing in the spec or the parser requires another number.
-pub const MAX_PAYMENT_PROOF_BYTES: usize = 8 * 1024;
+/// Largest payment proof (the encoded `PAYMENT-SIGNATURE` value) the client will send: 4 KiB.
+/// Common server defaults limit one header line, name included, to about 8 KiB, and some limit
+/// all request headers together to 8 KiB; 4 KiB leaves room for the header name and the other
+/// request headers. The client keeps every proof within this size: `select_option` skips an
+/// option whose proof would exceed it. (Server defaults UNVERIFIED against vendor documentation
+/// as of 2026-11-13.)
+pub const MAX_PAYMENT_PROOF_BYTES: usize = 4 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const MAX_NONCE_LEN: usize = 64;
 
@@ -360,7 +361,7 @@ mod tests {
         assert!(proof_len_of(&padded_opt(pad)) > MAX_PAYMENT_PROOF_BYTES);
         match select_with_resource_free_challenge(vec![padded_opt(pad)]) {
             Err(X402Error::NoCompatibleOption(r)) => {
-                assert!(r.contains("payment proof would exceed 8192 bytes"), "{r}")
+                assert!(r.contains("payment proof would exceed 4096 bytes"), "{r}")
             }
             other => panic!("{other:?}"),
         }
@@ -384,8 +385,25 @@ mod tests {
     }
 
     #[test]
-    fn the_proof_limit_is_eight_kib() {
-        assert_eq!(MAX_PAYMENT_PROOF_BYTES, 8192);
+    fn the_proof_limit_is_four_kib_and_the_whole_header_line_fits_an_eight_kib_line() {
+        assert_eq!(MAX_PAYMENT_PROOF_BYTES, 4096);
+        assert!(HEADER_PAYMENT_SIGNATURE.len() + 2 + MAX_PAYMENT_PROOF_BYTES + 2 <= 8190);
+    }
+
+    #[test]
+    fn large_unselected_options_do_not_count_against_the_selected_proof() {
+        let big = padded_opt(largest_fitting_pad());
+        let sel = select_with_resource_free_challenge(vec![
+            big.clone(),
+            big.clone(),
+            zcash_opt(json!({})),
+            big,
+        ]);
+        // The first option fits on its own and is selected; its proof excludes the others.
+        let sel = sel.unwrap();
+        let proof = payment_signature(&sel, TXID).unwrap();
+        assert!(proof.len() <= MAX_PAYMENT_PROOF_BYTES);
+        assert_eq!(sel.raw, padded_opt(largest_fitting_pad()));
     }
 
     #[test]
