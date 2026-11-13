@@ -20,7 +20,15 @@ cargo +nightly fuzz run policy         -- -max_total_time=60
 ```
 
 Crashing inputs land in `fuzz/artifacts/<target>/`; turn each into a regression test in the
-owning crate before fixing. `fuzz/corpus` and `fuzz/artifacts` are git-ignored. Status: the
-manifest and targets were written without a nightly toolchain available, so they were only
-type-checked (`cargo check --manifest-path fuzz/Cargo.toml` on stable), not fuzzed yet (issue #41). The IPC-line, `parse_url` and ledger targets are tracked
-separately.
+owning crate before fixing. `fuzz/corpus` and `fuzz/artifacts` are git-ignored.
+
+Status: the manifest and targets were written without a nightly toolchain available, so they
+were only type-checked (`cargo check --manifest-path fuzz/Cargo.toml` on stable) and have not
+been fuzzed yet. Targets not included yet (IPC line reader, `parse_url`, ledger open) are
+tracked in #41.
+
+Supply chain: `fuzz/` has its own lockfile, which the root `cargo deny check` in ci.yml does
+not see. The daily advisories workflow runs a second step against it
+(`cargo deny --manifest-path fuzz/Cargo.toml check advisories`, verified locally; the
+`manifest-path` input of cargo-deny-action itself has not been exercised on GitHub). Licenses,
+bans and sources are not checked for the fuzz tree.
