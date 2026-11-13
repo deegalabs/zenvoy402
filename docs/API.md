@@ -72,7 +72,7 @@ Success:
 
 `payment` is `null` when no payment was needed (non-402 response).
 
-Of the request `headers`, only `Accept`, `Accept-Language`, `Content-Type` and `Authorization` are forwarded to the merchant (values must be 1 to 2048 bytes of visible ASCII, or that header is dropped). Every other header, including `User-Agent`, is dropped; the daemon sends its own generic `User-Agent`.
+Of the request `headers`, only `Accept`, `Accept-Language`, `Content-Type` and `Authorization` are forwarded to the merchant. A value must be 1 to 2048 bytes of visible ASCII, space or tab; otherwise that occurrence is dropped. For each name the first valid occurrence is sent. If you send no `Accept`, `Accept: */*` is sent. Every other header, including `User-Agent` and any payment header, is dropped; the daemon sends its own generic `User-Agent` and its own `PAYMENT-SIGNATURE` on the paid retry.
 
 Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmation):
 
