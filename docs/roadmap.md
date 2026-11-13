@@ -4,7 +4,7 @@ Each phase ends with **evidence**, not a feeling of done. Testnet only until Pha
 
 ## Phase 0 — Ironwood spend spike (de-risk first) — ✅ DONE 2026-11-10
 
-Result: PASS — [phase0 results](research/2026-11-10-phase0-results.md). Key numbers: prove+sign ≈ 4.0 s median, broadcast → mined ≈ 36 s, memo recovered by recipient in 73 ms.
+Result: PASS — [phase0 results](research/2026-11-10-phase0-results.md). Key numbers: prove+sign ≈ 4.0 s median in a fresh process (includes the ≈ 2.1 s proving-key build; ≈ 1.8 s with a warm key, see [PROOF.md](PROOF.md)), broadcast → mined ≈ 36 s, memo recovered by recipient in 73 ms.
 
 Goal: prove the chosen wallet library can receive and **spend** from the Ironwood pool on testnet.
 
@@ -26,7 +26,7 @@ Exit: `zenvoyd` stays synced on testnet; key never appears in env, args, logs (t
 
 ## Phase 2 — Guard (policy + ledger) — ✅ DONE 2026-11-10
 
-Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, daemon auto-split). 32 unit + 9 process-level fail-closed tests. Live testnet: payments `5ed13c9d…a866` and `84feef0b…5a40` approved and committed; payee swap, unlisted domain and budget overrun denied; `ledger verify` OK. CI green on Linux/macOS/Windows since the first push.
+Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, daemon auto-split). 32 unit + 9 process-level fail-closed tests. Live testnet: payments `5ed13c9d…a866` and `84feef0b…5a40` approved and committed; payee swap, unlisted domain and budget overrun denied; `ledger verify` OK. CI green on Linux/macOS/Windows at the end of Phase 2.
 
 - Policy: per-call cap, per-resource price cap, daily budget, domain allowlist, per-domain `payTo` pinning.
 - Append-only, tamper-evident ledger; fail closed on missing/corrupt state.
@@ -38,7 +38,7 @@ Exit: guard test suite green, including deletion/corruption/replay cases.
 
 After reviewing konclave, stellar-402-spendguard and cronos-shield: operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
 
-Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md/INTEGRATION.md with copy-paste examples.
+Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md with copy-paste examples (a separate INTEGRATION.md was never written; the SDK and MCP READMEs and the quickstart cover it).
 
 ## Phase 3 — x402 client and local API — ✅ DONE 2026-11-11 (with one item moved to Phase 4)
 
@@ -56,7 +56,7 @@ Exit: pays a real CipherPay-style testnet endpoint and the mock merchant.
 
 ## Phase 4 — Isolation proof and demo — ✅ DONE 2026-11-11
 
-Result: demo merchant (`demo/merchant`, HTTPS, x402 v2 challenges with memo-bound nonces, verification by trial decryption with its viewing key only, single-use nonces/txids, hostile routes), isolated reference deployment (`demo/setup-isolation.sh`: daemon user `zenvoy`, agent user in `zenvoy-agents`, 0660 socket in a setgid dir), ledger lock + SIGUSR1 kill switch, ADR-0012. `demo/run-demo.sh` on testnet: **all 22 checks passed** ([transcript](../results/20261111T1407Z-phase4-demo-transcript.txt)) — paid end-to-end (`b8350d4f…49f2`), key/policy/ledger/process-memory access denied to the agent, payee swap and 10× price refused, replayed txid rejected by the merchant, payment loop cut by the budget, kill switch via SIGUSR1.
+Result: demo merchant (`demo/merchant`, HTTPS, x402 v2 challenges with memo-bound nonces, verification by trial decryption with its viewing key only, single-use nonces/txids, hostile routes), isolated reference deployment (`demo/setup-isolation.sh`: daemon user `zenvoy`, agent user in `zenvoy-agents`, 0660 socket in a setgid dir), ledger lock + SIGUSR1 kill switch, ADR-0012. `demo/run-demo.sh` on testnet: **all 20 checks passed** ([transcript](../results/20261111T1407Z-phase4-demo-transcript.txt)) — paid end-to-end (`b8350d4f…49f2`), key/policy/ledger/process-memory access denied to the agent, payee swap and 10× price refused, replayed txid rejected by the merchant, payment loop cut by the budget, kill switch via SIGUSR1.
 
 Not done here (issues): video recording (needs a human at the keyboard), Docker packaging (#14), systemd hardening (#15), macOS/Windows isolation runs (#16).
 
@@ -87,7 +87,7 @@ Progress (2026-11-11):
   - Tor latency benchmark (#19, opt-in kept) and a paid payment under the systemd unit;
   - audit guide ([AUDIT.md](AUDIT.md));
   - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan);
-  - isolated Docker Compose deployment with a CI smoke test (#14, ADR-0016); Linux is the only platform with proven isolation (#16 deferred).
+  - isolated Docker Compose deployment with a CI smoke test (#14, ADR-0016); Linux is the only platform with demonstrated isolation (#16 deferred).
 - **Open, no maintainer input needed:** IPC connection/rate limits (#21), settling reservations interrupted by shutdown (#22), a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1–#3, #17, #18).
 - **Waiting for the maintainer:** external audit, forum thread, ZCG application, mainnet go/no-go ([MAINNET-READINESS.md](MAINNET-READINESS.md)), first release tag, repository visibility (enables provenance attestation).
 - **Out of scope for now:** prepaid sessions (#23, research), installers, macOS/Windows isolation (#16).
