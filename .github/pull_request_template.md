@@ -6,6 +6,10 @@
 
 <!-- Tests added/changed, benchmark results file, testnet txids. "None" is a valid answer only for docs-only PRs. -->
 
+## AI use
+
+<!-- Tool, scope (code, tests, docs, PR text), who reviewed it, and which automated reviews or audits were run. "None" if no AI tool was used. -->
+
 ## Checklist
 
 - [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass
@@ -15,4 +19,4 @@
 - [ ] No `unwrap`/`expect`/`panic` in non-test code; new dependencies justified
 - [ ] Docs updated (CLAUDE.md, ADR, threat model, INVARIANTS, GLOSSARY) where behavior changed
 - [ ] Deferred work filed as issues
-- [ ] English only; Conventional Commit messages; no AI attribution trailers
+- [ ] English only; Conventional Commit messages; `Co-Authored-By` trailer on commits prepared with AI

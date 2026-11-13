@@ -17,8 +17,8 @@ Measured baseline to design against (i7-8750H, see [results/](results/) and [doc
 ## Non-negotiable project rules
 
 - **English only** for everything that enters the repo: code, comments, docs, ADRs, file/folder names, commit messages, PR titles/bodies, issues. (Conversation with the maintainer may be in Portuguese.)
-- **No AI attribution**: never add `Co-Authored-By: Claude …` or "Generated with Claude Code" to commits or PRs. Enforced in [.claude/settings.json](.claude/settings.json); do not override it.
-- **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: Dayane Bismark. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
+- **AI disclosure**: a commit prepared with the help of an AI tool carries a `Co-Authored-By:` trailer naming the AI system and its version; a commit written by hand carries none; never add a "Generated with …" line. The author is the person who directed and reviewed the work and is solely responsible for it. Pull requests state AI use (tool, scope, reviewer, automated reviews run). Detail in [CONTRIBUTING.md](CONTRIBUTING.md#ai-use); Claude Code adds the trailer by default and [.claude/settings.json](.claude/settings.json) leaves that default on, so do not override it; with any other tool, add the trailer by hand.
+- **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: the person who directed and reviewed the change, under their own identity. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Working mindset
 
