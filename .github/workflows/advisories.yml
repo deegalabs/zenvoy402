@@ -1,0 +1,27 @@
+name: Advisories
+
+# Advisories land between pushes; check the dependency trees daily (issue #41).
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Workspace
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+      # fuzz/ is its own workspace with its own lockfile, invisible to the step above.
+      - name: Fuzz crate
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check advisories
