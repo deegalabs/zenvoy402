@@ -17,7 +17,7 @@ use std::{
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::ExposeSecret;
 use tonic::transport::{Channel, ClientTlsConfig};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
@@ -454,6 +454,7 @@ impl Wallet {
             )
             .map_err(db_err)?;
         // Fail closed: if the selection cannot be made (no anchor yet, for example), report none.
+        // `LockFilter::Unfiltered` matches the payment path, which builds from the same note set.
         let spendable_notes = self
             .db
             .select_spendable_notes(
@@ -472,7 +473,10 @@ impl Wallet {
                     .filter(|n| n.note_value().is_ok_and(|v| v > min_note_value))
                     .count()
             })
-            .unwrap_or(0);
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "spendable note selection failed; reporting none");
+                0
+            });
         Ok(WalletStatus {
             chain_tip: u32::from(tip),
             fully_scanned: u32::from(summary.fully_scanned_height()),
