@@ -8,7 +8,7 @@ Everything in the repository is English: code, comments, docs, commit messages, 
 
 - **Conventional Commits**: `type(scope): summary` in the imperative, ≤ 72 chars.
   - Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `chore`, `ci`, `build`.
-  - Scopes: `keystore`, `wallet`, `guard`, `daemon`, `x402`, `ipc`, `bench`, `deps`, `license`, or omit.
+  - Scopes: `keystore`, `wallet`, `guard`, `zenvoyd`, `x402`, `ipc`, `flow`, `sdk`, `mcp`, `demo`, `deploy`, `bench`, `deps`, `license`, or omit. Use the crate or directory name; `daemon` is retired in favor of `zenvoyd`.
 - **Small and frequent**: one logical change per commit, committed as soon as it builds and its tests pass. Do not batch a phase into one commit.
 - Body explains *why*, and cites evidence (txid, test name, benchmark file) when it makes a claim.
 - **No AI attribution trailers** (`Co-Authored-By: Claude …`, "Generated with …"). This project deliberately differs from other DeegaLabs repos on this point.
