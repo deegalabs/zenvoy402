@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-10
 
+**Note 2026-11-13:** the ~4 s figure included a one-time proving-key build of ≈ 2.1 s; the per-payment proof is ≈ 1.7 s ([results/1794400688-prove-i7-8750H-wsl2.json](../../results/1794400688-prove-i7-8750H-wsl2.json), [results/README.md](../../results/README.md)).
+
 ## Context
 
 Phase 0 measured ~4 s to prove a payment, and showed that a spent note's change is unavailable until it confirms (3 confirmations for own change under the default policy). With one large note the daemon can pay once per ~1–2 minutes. Proofs cannot be precomputed (they depend on recipient, amount and anchor), so the original "note pre-allocation" idea reduces to keeping **several spendable notes**.

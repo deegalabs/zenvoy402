@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-11 (Phase 2.5):** added an operator **kill switch** (`pause` / `resume` ledger events; while paused every payment and internal operation is denied; survives restarts; `zenvoyd pause|resume` require the passphrase) and **policy-change audit** (`policy_loaded` entries carry the policy file's SHA-256 whenever it changes). Adopted from stellar-402-spendguard's `emergency_pause`. Invariants I-021 and I-023.
 
+**Amendment 2026-11-13:** the wallet cross-check named below as a future item and as "planned" is implemented (commit `102d53e`, issue #8, invariant I-034). Budgets use max(ledger, wallet-observed outgoing payments of the last 24 h) (the per-minute rate limit counts the ledger only), and `Guard::decide` refuses every spend with a ledger denial until the wallet-observed spends are loaded. The evaluation order is now: kill switch → HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → cross-check loaded → rate limit → domain budget → global budget (`crates/zenvoy-guard/src/lib.rs`, `Guard::decide`). The decision above is otherwise unchanged.
+
 ## Context
 
 Competitors enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
@@ -17,7 +19,7 @@ Competitors enforce limits with env-var policies and plain files the agent can e
 - Loaded once at start; no runtime mutation API. Rejected if group/world-writable, if fields are unknown (`deny_unknown_fields`), if caps are inconsistent, or if the network does not match.
 - Hosts must be ASCII (punycode for IDNs — blocks homographs), lowercased, no ports; URLs with userinfo are rejected.
 
-**Evaluation order** (first failure wins): HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → rate limit → domain budget → global budget. The guard runs **before** any network access or transaction build.
+**Evaluation order** (first failure wins; see the 2026-11-13 amendment for the kill switch and the cross-check gate added later): HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → rate limit → domain budget → global budget. The guard runs **before** any network access or transaction build.
 
 **Ledger** (`ledger.jsonl`): append-only JSON lines (`genesis`, `reserve`, `commit`, `release`, `internal`), each with `mac = HMAC-SHA256(key, prev_mac ‖ canonical(seq, event))`, key = HMAC-SHA256(seed, `"zenvoy402/ledger-mac/v1"`). Every append is fsynced. On open the whole chain is verified.
 - Approval appends `reserve` first; the amount counts until `release` (unsettled reservations count — crash safety).
