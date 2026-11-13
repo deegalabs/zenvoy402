@@ -309,12 +309,24 @@ fn encrypt_bounded(
         ciphertext = encrypt(Some(bound))?;
     }
     let check = Zeroizing::new(decrypt_bounded(&ciphertext, passphrase, bound)?);
-    if check.as_slice() != phrase.as_bytes() {
+    verify_round_trip(&check, phrase)?;
+    Ok(ciphertext)
+}
+
+/// Fails unless what the bounded decrypt returned is exactly the plaintext that was encrypted.
+fn verify_round_trip(decrypted: &[u8], phrase: &str) -> Result<(), KeystoreError> {
+    #[cfg(test)]
+    if tests::FORCE_MISMATCH.with(|c| c.get()) {
         return Err(KeystoreError::Encrypt(
             "round-trip check failed".to_string(),
         ));
     }
-    Ok(ciphertext)
+    if decrypted != phrase.as_bytes() {
+        return Err(KeystoreError::Encrypt(
+            "round-trip check failed".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn decrypt_bounded(
@@ -387,6 +399,11 @@ mod tests {
     thread_local! {
         /// The maximum work factor most recently passed to `decrypt_bounded` on this thread.
         pub(super) static LAST_MAX: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// Makes the round-trip comparison report a mismatch on this thread.
+        pub(super) static FORCE_MISMATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn pass(s: &str) -> Passphrase {
@@ -880,5 +897,35 @@ mod tests {
         let mut r = age::scrypt::Recipient::new(pass(passphrase).secret());
         r.set_work_factor(log_n);
         std::fs::write(path, age::encrypt(&r, phrase.as_bytes()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn creation_and_unlock_bounds_are_pinned() {
+        // A change of either value must be a deliberate edit of this test and of ADR-0008.
+        assert_eq!(
+            MIN_CREATE_WORK_FACTOR, 18,
+            "see ADR-0008 (creation minimum)"
+        );
+        assert_eq!(MAX_UNLOCK_WORK_FACTOR, 21, "see ADR-0008 (unlock bound)");
+    }
+
+    #[test]
+    fn verify_round_trip_compares_exact_bytes() {
+        assert!(verify_round_trip(b"abandon art", "abandon art").is_ok());
+        assert!(verify_round_trip(b"abandon ar", "abandon art").is_err());
+        assert!(verify_round_trip(b"", "abandon art").is_err());
+    }
+
+    #[test]
+    fn creation_writes_no_file_when_the_round_trip_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        FORCE_MISMATCH.with(|c| c.set(true));
+        let result = create(&path, &pass("correct horse battery"));
+        FORCE_MISMATCH.with(|c| c.set(false));
+        assert!(matches!(result, Err(KeystoreError::Encrypt(_))));
+        assert!(!path.exists(), "no keystore file may be written");
+        // With the check restored the same call succeeds.
+        create(&path, &pass("correct horse battery")).unwrap();
     }
 }
