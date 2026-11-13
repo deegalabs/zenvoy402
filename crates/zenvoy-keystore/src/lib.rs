@@ -34,6 +34,29 @@ const MIN_PASSPHRASE_CHARS: usize = 12;
 /// [`create`] never writes one.
 pub const MAX_UNLOCK_WORK_FACTOR: u8 = 21;
 
+/// Smallest scrypt work factor (log2 N, r = 8) that [`create`] writes in an optimized build.
+/// Memory is 128 * N * r bytes: 18 is 256 MiB. See the 2026-11-13 creation amendment to
+/// ADR-0008 for the measurements.
+pub const MIN_CREATE_WORK_FACTOR: u8 = 18;
+
+/// Whether [`create`] enforces [`MIN_CREATE_WORK_FACTOR`] in this build. A compile-time
+/// property of the binary: nothing read at run time (environment, arguments, files, IPC)
+/// can change it. Unoptimized builds keep age's benchmark-derived factor, which keeps test
+/// suites fast; every shipped artifact is an optimized build.
+const MINIMUM_APPLIES: bool = !cfg!(debug_assertions);
+
+const _: () = assert!(MIN_CREATE_WORK_FACTOR <= MAX_UNLOCK_WORK_FACTOR);
+
+/// The factor creation should use, given the one age's benchmark derived. Pure: the build
+/// profile is an input so that both branches are testable in any profile.
+fn creation_work_factor(benchmark: u8, minimum_applies: bool) -> u8 {
+    if minimum_applies {
+        benchmark.max(MIN_CREATE_WORK_FACTOR)
+    } else {
+        benchmark
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum KeystoreError {
     #[error("a keystore already exists at {0}; refusing to overwrite")]
@@ -139,7 +162,7 @@ pub fn create(path: &Path, passphrase: &Passphrase) -> Result<UnlockedSeed, Keys
     let mnemonic: Mnemonic<English> = Mnemonic::generate(Count::Words24);
     let phrase = Zeroizing::new(mnemonic.phrase().to_owned());
 
-    let ciphertext = encrypt_bounded(passphrase, &phrase, None, MAX_UNLOCK_WORK_FACTOR)?;
+    let ciphertext = encrypt_for_creation(passphrase, &phrase, MINIMUM_APPLIES)?;
     write_exclusive(path, &ciphertext)?;
 
     Ok(seed_from_mnemonic(&mnemonic))
@@ -194,6 +217,22 @@ fn stanza_work_factor(ciphertext: &[u8]) -> Option<u8> {
     let text = String::from_utf8_lossy(head);
     let line = text.lines().find(|l| l.starts_with("-> scrypt "))?;
     line.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// Encrypts the new mnemonic at [`creation_work_factor`] of age's benchmark-derived factor,
+/// never above [`MAX_UNLOCK_WORK_FACTOR`].
+fn encrypt_for_creation(
+    passphrase: &Passphrase,
+    phrase: &str,
+    minimum_applies: bool,
+) -> Result<Vec<u8>, KeystoreError> {
+    let ciphertext = encrypt_bounded(passphrase, phrase, None, MAX_UNLOCK_WORK_FACTOR)?;
+    let benchmark = stanza_work_factor(&ciphertext).unwrap_or(0);
+    let wanted = creation_work_factor(benchmark, minimum_applies);
+    if wanted > benchmark {
+        return encrypt_bounded(passphrase, phrase, Some(wanted), MAX_UNLOCK_WORK_FACTOR);
+    }
+    Ok(ciphertext)
 }
 
 /// Encrypts `phrase` so that [`decrypt_bounded`] with `bound` accepts the result. `explicit`
@@ -532,6 +571,54 @@ mod tests {
         let path = dir.path().join(KEYSTORE_FILE);
         create(&path, &p).unwrap();
         assert!(stanza_work_factor(&read_ct(&path)).unwrap() <= MAX_UNLOCK_WORK_FACTOR);
+    }
+
+    #[test]
+    fn creation_enforces_a_minimum_work_factor_when_it_applies() {
+        for benchmark in [1, 10, 13, 14, MIN_CREATE_WORK_FACTOR - 1] {
+            assert_eq!(
+                creation_work_factor(benchmark, true),
+                MIN_CREATE_WORK_FACTOR
+            );
+        }
+    }
+
+    #[test]
+    fn creation_keeps_a_factor_at_or_above_the_minimum() {
+        for benchmark in [MIN_CREATE_WORK_FACTOR, 19, 21, 40] {
+            assert_eq!(creation_work_factor(benchmark, true), benchmark);
+        }
+    }
+
+    #[test]
+    fn creation_keeps_the_benchmark_factor_when_the_minimum_does_not_apply() {
+        for benchmark in [1, 13, 14, MIN_CREATE_WORK_FACTOR, 30] {
+            assert_eq!(creation_work_factor(benchmark, false), benchmark);
+        }
+    }
+
+    #[test]
+    fn this_build_takes_the_branch_its_profile_selects() {
+        assert_eq!(MINIMUM_APPLIES, !cfg!(debug_assertions));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        create(&path, &pass("correct horse battery")).unwrap();
+        let written = stanza_work_factor(&read_ct(&path)).unwrap();
+        if MINIMUM_APPLIES {
+            assert!(written >= MIN_CREATE_WORK_FACTOR);
+        }
+        assert!(written <= MAX_UNLOCK_WORK_FACTOR);
+    }
+
+    #[test]
+    fn unlock_has_no_minimum_work_factor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        let phrase = Mnemonic::<English>::generate(Count::Words24);
+        write_with_factor(&path, phrase.phrase(), 10);
+        assert_eq!(stanza_work_factor(&read_ct(&path)), Some(10));
+        unlock(&path, &pass("correct horse battery")).unwrap();
+        reveal_mnemonic(&path, &pass("correct horse battery")).unwrap();
     }
 
     #[test]
