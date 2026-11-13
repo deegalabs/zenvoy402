@@ -1,6 +1,6 @@
 # ADR-0003: OS-level isolation between agent and payment engine
 
-- **Status:** Accepted
+- **Status:** Accepted. ADR-0018 (Proposed) would scope the "only channel" and "operator CLI" lines of the decision to the agent-facing channel.
 - **Date:** 2026-11-10
 
 ## Context

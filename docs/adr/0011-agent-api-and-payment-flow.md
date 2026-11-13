@@ -1,6 +1,6 @@
 # ADR-0011: Agent API over a local socket and the pay_and_fetch flow
 
-- **Status:** Accepted
+- **Status:** Accepted. ADR-0018 (Proposed) would scope the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
 - **Date:** 2026-11-11
 
 ## Context
