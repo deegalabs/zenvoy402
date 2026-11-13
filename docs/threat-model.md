@@ -17,6 +17,7 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | Malicious or compromised merchant | Controls the 402 challenge (amount, `payTo`, nonce), response timing |
 | Network observer / lightwalletd operator | Sees IPs, timing, broadcast origin |
 | Malicious dependency | Code execution inside the process that loads it |
+| Operator (trusted human, not an adversary; ADR-0018, proposed) | Holds the passphrase and writes the policy; acts as root or the service user today. Listed because the operator's account and whatever the operator is shown are targets: where the operator and the agent share an OS account there is no boundary between them, and anything an agent or merchant caused that reaches an operator view is untrusted input |
 
 ## Attacks and mitigations
 
