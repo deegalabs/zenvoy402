@@ -1,17 +1,28 @@
 //! CipherPay `exact` wire-format fixtures (ADR-0002, docs/spec/x402-zcash-client.md).
 //!
-//! Only fields documented in the spec are used. The spec documents the 402 challenge
-//! option, the retry payload and the settlement response; nothing else (for example the
-//! facilitator endpoints) is covered, because the repository does not document it.
-//! `accept-*` fixtures must yield a payable testnet option; `reject-*` fixtures must be
-//! refused (either at version check or at option selection).
+//! Provenance: the fixtures are derived by hand from the repository's own spec
+//! (docs/spec/x402-zcash-client.md, which cites CipherPay's `scheme_exact_zcash.md`, read
+//! 2026-11-11). They were NOT captured from a live CipherPay merchant or facilitator and do
+//! not by themselves satisfy ADR-0002's "compatibility tests against CipherPay's published
+//! format"; the `payTo` is the unit-test address, not an independent vector.
+//!
+//! Fields used: the option fields, `extra.memoBinding`, the retry payload and the
+//! settlement response, all spelled out in the spec. The challenge's top-level `error` and
+//! `resource` (`url`, `mimeType`) are not spelled out in spec section 1 (it says
+//! `resource: { ...as received... }`); they come from the x402 v2 transport spec the document
+//! cites. Nothing about facilitator endpoints is covered: the repository does not document
+//! them.
+//!
+//! `accept-*` fixtures must yield a payable testnet option. Every `reject-*` fixture differs
+//! from `accept-spec-example` in one field and must be refused for the reason in
+//! `EXPECTED_REJECTIONS`, not merely refused.
 #![allow(clippy::unwrap_used)]
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 use zenvoy_x402::{
-    parse_payment_required, parse_settlement_response, payment_signature, select_option,
+    parse_payment_required, parse_settlement_response, payment_signature, select_option, X402Error,
     ZcashNetwork,
 };
 
@@ -86,15 +97,111 @@ fn spec_example_amount_and_memo_rules() {
     assert_eq!(sel.memo().as_deref(), Some("x402:v1:nonce=Zx9_abc-123"));
 }
 
+/// Fixture file -> (expected `X402Error::UnsupportedVersion` payload, or a substring of the
+/// `NoCompatibleOption` reason). Adding a `reject-*` file requires a row here.
+const EXPECTED_REJECTIONS: &[(&str, Expect)] = &[
+    (
+        "reject-amount-decimal.json",
+        Expect::Option("amount is not a decimal integer"),
+    ),
+    (
+        "reject-amount-number-type.json",
+        Expect::Option("not a Zcash exact option"),
+    ),
+    (
+        "reject-amount-over-i64.json",
+        Expect::Option("amount out of range"),
+    ),
+    (
+        "reject-amount-plus-sign.json",
+        Expect::Option("amount is not a decimal integer"),
+    ),
+    (
+        "reject-amount-zero.json",
+        Expect::Option("amount out of range"),
+    ),
+    (
+        "reject-asset-not-zec.json",
+        Expect::Option("asset \"USDC\""),
+    ),
+    (
+        "reject-memo-binding-bad-charset.json",
+        Expect::Option("memoBinding.nonce has invalid"),
+    ),
+    (
+        "reject-memo-binding-empty-nonce.json",
+        Expect::Option("memoBinding.nonce has invalid"),
+    ),
+    (
+        "reject-memo-binding-nonce-too-long.json",
+        Expect::Option("memoBinding.nonce has invalid"),
+    ),
+    (
+        "reject-memo-binding-version-2.json",
+        Expect::Option("unsupported memoBinding version"),
+    ),
+    (
+        "reject-network-mainnet.json",
+        Expect::Option("network \"zcash:mainnet\""),
+    ),
+    (
+        "reject-payto-mainnet-prefix.json",
+        Expect::Option("payTo is not a Unified Address"),
+    ),
+    (
+        "reject-payto-sapling.json",
+        Expect::Option("payTo is not a Unified Address"),
+    ),
+    (
+        "reject-payto-transparent.json",
+        Expect::Option("payTo is not a Unified Address"),
+    ),
+    ("reject-scheme-upto.json", Expect::Option("scheme \"upto\"")),
+    (
+        "reject-timeout-too-long.json",
+        Expect::Option("maxTimeoutSeconds out of range"),
+    ),
+    (
+        "reject-timeout-zero.json",
+        Expect::Option("maxTimeoutSeconds out of range"),
+    ),
+    ("reject-version-1.json", Expect::Version(1)),
+];
+
+enum Expect {
+    Version(u64),
+    Option(&'static str),
+}
+
 #[test]
-fn rejected_fixtures_are_refused() {
+fn rejected_fixtures_are_refused_for_the_documented_reason() {
     let set = fixtures("reject-");
-    assert!(set.len() >= 15, "fixture set went missing");
-    for (name, v) in set {
-        let outcome = parse_payment_required(&header(&v))
-            .map_err(|e| e.to_string())
-            .and_then(|pr| select_option(&pr, ZcashNetwork::Testnet).map_err(|e| e.to_string()));
-        assert!(outcome.is_err(), "{name} must be refused, got {outcome:?}");
+    let names: Vec<_> = set.iter().map(|(n, _)| n.as_str()).collect();
+    let table: Vec<_> = EXPECTED_REJECTIONS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names, table,
+        "reject fixtures and the expectation table must match"
+    );
+    for ((name, v), (_, expect)) in set.iter().zip(EXPECTED_REJECTIONS) {
+        let parsed = parse_payment_required(&header(v));
+        match expect {
+            Expect::Version(want) => {
+                assert_eq!(
+                    parsed.unwrap_err(),
+                    X402Error::UnsupportedVersion(*want),
+                    "{name}"
+                );
+            }
+            Expect::Option(substr) => {
+                let pr = parsed.unwrap_or_else(|e| panic!("{name}: header must parse: {e}"));
+                match select_option(&pr, ZcashNetwork::Testnet) {
+                    Err(X402Error::NoCompatibleOption(reason)) => {
+                        assert!(reason.contains(substr), "{name}: reason {reason:?}");
+                    }
+                    other => panic!("{name}: expected NoCompatibleOption, got {other:?}"),
+                }
+            }
+        }
     }
 }
 
