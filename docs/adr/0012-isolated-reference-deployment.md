@@ -1,6 +1,6 @@
 # ADR-0012: Isolated reference deployment and demo merchant
 
-- **Status:** Accepted
+- **Status:** Accepted. ADR-0018 (Proposed) would supersede it in part: the operator principal and the rejected control socket.
 - **Date:** 2026-11-11
 
 ## Context
