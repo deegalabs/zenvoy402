@@ -121,8 +121,16 @@ test("content-type decides: valid-UTF-8 bytes labelled as a PDF stay binary; tex
   const rs = items(txt).find((i) => i.type === "resource") as Json;
   assert.ok(rs, "undecodable bytes must not be turned into U+FFFD text");
   assert.deepEqual(Buffer.from((rs.resource as Json).blob as string, "base64"), bad);
-  const latin = await paidFetch(Buffer.from("caf\xe9", "latin1"), "text/plain; charset=iso-8859-1");
-  assert.ok(items(latin).some((i) => i.type === "resource"));
+  // ASCII bytes are valid UTF-8, so only the declared charset can make these binary
+  for (const ct of ["text/plain; charset=utf-16", "text/plain; charset=iso-8859-1"]) {
+    const r = await paidFetch(Buffer.from("plain ascii"), ct);
+    assert.ok(items(r).some((i) => i.type === "resource"), ct);
+    assert.ok(!items(r).some((i) => i.type === "text" && i.text === "plain ascii"), ct);
+  }
+  for (const ct of ['text/plain; charset="UTF-8"', "text/plain; charset=utf-8;foo=bar", "text/plain;charset=US-ASCII"]) {
+    const r = await paidFetch(Buffer.from("plain ascii"), ct);
+    assert.ok(items(r).some((i) => i.type === "text" && i.text === "plain ascii"), ct);
+  }
 });
 
 test("no content-type: byte check decides; a literal U+FFFD in valid UTF-8 is still text", async () => {
@@ -168,4 +176,90 @@ test("hostile mime type is not copied into the result verbatim", async () => {
   const res = await paidFetch(Buffer.from([0, 1]), 'application/x-evil"; <script>');
   const c = items(res).find((i) => i.type === "resource") as Json;
   assert.equal((c.resource as Json).mimeType, "application/octet-stream");
+});
+
+test("empty body, BOM, svg and +json/+xml types", async () => {
+  const empty = await paidFetch(Buffer.alloc(0), "text/plain");
+  assert.deepEqual(items(empty)[1], { type: "text", text: "" });
+  assert.equal((empty.structuredContent as Json).bodyBytes, 0);
+  const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hi")]);
+  const b = await paidFetch(bom, "text/plain");
+  assert.equal(items(b)[1].text, "\ufeffhi", "BOM must be kept verbatim");
+  const svg = await paidFetch(Buffer.from("<svg/>"), "image/svg+xml");
+  assert.deepEqual(items(svg)[1], { type: "text", text: "<svg/>" });
+  for (const ct of ["application/vnd.api+json", "application/atom+xml", "application/json"]) {
+    const r = await paidFetch(Buffer.from("{}"), ct);
+    assert.equal(items(r)[1].type, "text", ct);
+  }
+});
+
+test("structuredContent has the full documented shape", async () => {
+  const res = await paidFetch(Buffer.from("hi"), "text/plain");
+  assert.deepEqual(res.structuredContent, {
+    status: 200,
+    contentType: "text/plain",
+    paid: true,
+    payment: { txid: TXID, amountZats: 50000, settlementSuccess: true },
+    bodyBytes: 2,
+    bodyDelivery: "text",
+    complete: true,
+  });
+});
+
+test("merchant content-type is bounded in metadata and structuredContent", async () => {
+  const res = await paidFetch(Buffer.from("hi"), "text/plain; x=" + "a".repeat(100_000));
+  assert.ok(JSON.stringify(res.structuredContent).length < 1000);
+  assert.ok((items(res)[0].text as string).length < 1000);
+});
+
+test("a paid body survives an unexpected non-string content_type", async () => {
+  for (const weird of [42, { a: 1 }, ["x"], true]) {
+    const z = stub({ status: 200, content_type: weird, body_base64: Buffer.from("paid text").toString("base64"), payment: { txid: TXID, amount_zats: 7, settlement_success: true } });
+    const r = (await handle(z, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } })) as Json;
+    const res = r.result as Json;
+    const all = JSON.stringify(res);
+    assert.ok(all.includes(TXID), "txid must survive");
+    assert.ok(all.includes(Buffer.from("paid text").toString("base64")) || all.includes("paid text"), "body must survive");
+    assert.ok(!all.includes("internal error in the MCP adapter"));
+  }
+});
+
+test("if building the result fails after payment, the error result still carries txid, amount and body", async () => {
+  const z = stub({});
+  let armed = true;
+  // force the normal path to throw once; the fallback must not depend on it
+  (z as unknown as { payAndFetch: unknown }).payAndFetch = async () => ({
+    status: 200,
+    get contentType(): string | null {
+      if (armed) { armed = false; throw new Error("boom"); }
+      return null;
+    },
+    body: Buffer.from("PAID"),
+    payment: { txid: TXID, amountZats: 7, settlementSuccess: true },
+  });
+  const res = (await (await import("./server.ts")).callTool(z, "pay_and_fetch", { url: "https://x/" })) as Json;
+  assert.equal(res.isError, true);
+  const all = JSON.stringify(res);
+  assert.ok(all.includes(TXID) && all.includes("7") && all.includes(Buffer.from("PAID").toString("base64")));
+  assert.match(all, /NOT|not delivered|payment happened|paid/i);
+});
+
+test("non-object JSON-RPC messages get -32600 and do not kill the adapter", async () => {
+  for (const bad of [null, 5, "x", [1]]) {
+    const r = (await handle(stub({}), bad as unknown as Json)) as Json;
+    assert.equal((r.error as Json).code, -32600);
+  }
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const done = serve(stub({}), input, output);
+  const lines: string[] = [];
+  output.on("data", (d) => lines.push(...d.toString().split("\n").filter(Boolean)));
+  input.write("null\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) + "\n");
+  await new Promise((r) => setTimeout(r, 50));
+  input.end();
+  await done;
+  const parsed = lines.map((l) => JSON.parse(l));
+  assert.equal(parsed[0].error.code, -32600);
+  assert.deepEqual(parsed.find((m) => m.id === 2).result, {});
 });
