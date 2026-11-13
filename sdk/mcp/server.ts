@@ -47,7 +47,7 @@ export const TOOLS = [
   },
   {
     name: "zenvoy_status",
-    description: "Coarse payment daemon status: paused, synced, spendable notes.",
+    description: "Coarse payment daemon status: paused, synced, spendable notes, API version and network.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];

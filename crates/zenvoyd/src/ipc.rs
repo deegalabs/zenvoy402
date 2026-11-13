@@ -28,6 +28,7 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 use zenvoy_guard::{Guard, SpendIntent};
+use zenvoy_x402::ZcashNetwork;
 
 use crate::{
     flow::{parse_url, AgentError, Flow, HttpRequest},
@@ -211,14 +212,28 @@ impl Api {
             warn!(detail = %detail, "status unavailable");
             AgentError::coarse("unavailable", "wallet status unavailable")
         })?;
-        Ok(status_json(paused, &s))
+        Ok(status_json(paused, self.flow.config.network, &s))
+    }
+}
+
+/// Version of the agent API. It changes only when a field or method is removed or changes
+/// meaning; adding a field or method does not bump it. Defined here and nowhere else.
+pub const API_VERSION: &str = "1";
+
+/// Network spelling used across the agent API, policy.toml and the CLI (not CAIP-2).
+fn network_name(n: ZcashNetwork) -> &'static str {
+    match n {
+        ZcashNetwork::Testnet => "testnet",
+        ZcashNetwork::Mainnet => "mainnet",
     }
 }
 
 /// The coarse status the agent sees. `spendable_notes` counts only notes a payment could spend
 /// now; notes still waiting for confirmations are left out (#24).
-fn status_json(paused: bool, s: &zenvoy_wallet::WalletStatus) -> Value {
+fn status_json(paused: bool, network: ZcashNetwork, s: &zenvoy_wallet::WalletStatus) -> Value {
     json!({
+        "api_version": API_VERSION,
+        "network": network_name(network),
         "paused": paused,
         "synced": s.fully_scanned >= s.chain_tip,
         "chain_tip": s.chain_tip,
@@ -624,10 +639,43 @@ mod tests {
             ironwood_notes_above_min: 4,
             ironwood_spendable_notes: 1,
         };
-        let v = status_json(false, &s);
+        let v = status_json(false, ZcashNetwork::Testnet, &s);
         assert_eq!(v["spendable_notes"], 1);
         assert_eq!(v["synced"], true);
         assert_eq!(v["paused"], false);
+    }
+
+    #[test]
+    fn status_reports_api_version_and_network_and_nothing_else_new() {
+        let s = zenvoy_wallet::WalletStatus {
+            chain_tip: 10,
+            fully_scanned: 10,
+            ironwood_spendable: 1_500_000,
+            ironwood_total: 6_000_000,
+            orchard_total: 0,
+            sapling_total: 0,
+            ironwood_notes_above_min: 4,
+            ironwood_spendable_notes: 1,
+        };
+        let t = status_json(false, ZcashNetwork::Testnet, &s);
+        assert_eq!(t["api_version"], "1");
+        assert_eq!(t["network"], "testnet");
+        let m = status_json(true, ZcashNetwork::Mainnet, &s);
+        assert_eq!(m["api_version"], "1");
+        assert_eq!(m["network"], "mainnet");
+        let mut keys: Vec<_> = t.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "api_version",
+                "chain_tip",
+                "network",
+                "paused",
+                "spendable_notes",
+                "synced"
+            ]
+        );
     }
 
     #[cfg(unix)]

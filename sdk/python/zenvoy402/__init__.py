@@ -215,5 +215,11 @@ class Zenvoy:
         return None if r.get("allowed") else r.get("code")
 
     def status(self) -> Dict[str, Any]:
-        """Coarse daemon status: paused, synced, chain_tip, spendable_notes."""
-        return self._call("status")
+        """Coarse daemon status: paused, synced, chain_tip, spendable_notes, api_version, network.
+
+        `api_version` and `network` are None when the daemon is older than API version "1"
+        and does not send them.
+        """
+        r = self._call("status")
+        v, n = r.get("api_version"), r.get("network")
+        return {**r, "api_version": v if isinstance(v, str) else None, "network": n if isinstance(n, str) else None}

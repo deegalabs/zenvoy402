@@ -72,6 +72,16 @@ test("end to end over a real socket / named pipe", async () => {
   }
 });
 
+test("status exposes api_version and network, and works against an older daemon without them", async () => {
+  const modern = await new Zenvoy("x", ok({ api_version: "1", network: "testnet", paused: false, synced: true, chain_tip: 1, spendable_notes: 4 })).status();
+  assert.equal(modern.api_version, "1");
+  assert.equal(modern.network, "testnet");
+  const old = await new Zenvoy("x", ok({ paused: false, synced: true, chain_tip: 1, spendable_notes: 4 })).status();
+  assert.equal(old.api_version, undefined);
+  assert.equal(old.network, undefined);
+  assert.equal(old.spendable_notes, 4);
+});
+
 test("unreachable daemon rejects with Unavailable", async () => {
   const missing = process.platform === "win32" ? "\\\\.\\pipe\\zenvoy-definitely-missing" : join(tmpdir(), "definitely-missing.sock");
   await assert.rejects(socketTransport(missing, 2000)({ id: 1, method: "status" }), Unavailable);

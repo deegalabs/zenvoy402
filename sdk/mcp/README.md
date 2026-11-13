@@ -10,7 +10,7 @@ Tools:
 |---|---|---|
 | `pay_and_fetch` | `url`, optional `method`, `headers`, `body` (UTF-8) | The model never supplies payee or amount — those come from the merchant's challenge and are checked against the operator's pinned payee and caps |
 | `check_payment` | `url`, `pay_to`, `amount_zats` | Dry run |
-| `zenvoy_status` | — | paused / synced / spendable notes |
+| `zenvoy_status` | — | paused / synced / spendable notes / API version / network (the last two only if the daemon sends them) |
 
 ## What `pay_and_fetch` returns
 
