@@ -110,7 +110,7 @@ The faucet solves a proof-of-work for about 30 seconds and sends **0.1 TAZ** (10
 
 Testnet blocks arrived about every 70 s during our run. From the faucet to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
 
-> Known quirk ([#24](https://github.com/deegalabs/zenvoy402/issues/24)): the agent's `status` reports `spendable_notes` before the notes are confirmed. Trust the daemon log's `ironwood_spendable` while you wait.
+> The agent's `status` counts only notes that are spendable now, so `spendable_notes` stays at 0 until the coins are confirmed.
 
 ## 5. Run the agent scenarios
 

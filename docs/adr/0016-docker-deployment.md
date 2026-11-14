@@ -24,7 +24,7 @@ The unlock must stay human (ADR-0008). Compose `environment:`, `secrets:`, and c
   2. The operator runs `docker attach`, types the passphrase, and detaches with Ctrl-P Ctrl-Q.
   3. `init` runs the same way, with `docker compose run --rm zenvoyd init`.
 - **Kill switch:** `docker kill --signal=SIGUSR1 <container>`.
-- **CI** (`deploy/docker/smoke-test.sh`, job `docker`): builds the image and checks 9 properties: non-root user, socket reachability for the agent, read-only rootfs, dropped capabilities, no passphrase in env or args, an owner-only data volume, the agent uid unable to list the data dir even when it is mounted, and the SIGUSR1 kill switch.
+- **CI** (`deploy/docker/smoke-test.sh`, job `docker`): builds the image and checks 9 properties (corrected 2026-11-13: the list was missing the keystore check): non-root user, keystore created in the data volume, socket reachability for the agent, read-only rootfs, dropped capabilities, no passphrase in env or args, an owner-only data volume, the agent uid unable to list the data dir even when it is mounted, and the SIGUSR1 kill switch.
 
 ## Alternatives rejected
 

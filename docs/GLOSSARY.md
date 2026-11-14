@@ -8,7 +8,7 @@ Terms are shared with other DeegaLabs projects where possible (e.g. stellar-402-
 | **Agent** | The AI process that asks zenvoyd to pay. Untrusted (prompt injection, hallucination). Never holds secrets. | Same as SpendGuard *agent*. |
 | **Merchant** | The seller behind an HTTP 402 paywall. Zenvoy402 is the **buyer** side. | Same term everywhere. |
 | **Buyer side / seller side** | x402 has a payer (buyer: holds spending keys, decides whether to pay) and a payee (seller: issues the challenge, verifies payment). Zenvoy402 is buyer-only; the Phase 4 mock merchant exists only for demos. | cronos-shield and CipherPay are seller side. |
-| **Spending policy** | Operator rules in `policy.toml`: per-call cap, rolling 24 h budget, rate limit, internal-ops cap, merchant allowlist. | — |
+| **Spend policy** | Operator rules in `policy.toml`: per-call cap, rolling 24 h budget, rate limit, internal-ops cap, merchant allowlist. | — |
 | **Merchant allowlist** | Allowed merchants keyed **by domain**, each with a **pinned payee address** (`pay_to`) and price cap. Deny by default. | SpendGuard allowlists payee *addresses* (it calls it a whitelist; we say allowlist). |
 | **Payee pinning** | A domain may only be paid at its configured `pay_to`; a 402 asking for another address is denied. | SpendGuard has no equivalent (trusts challenge `payTo` within its whitelist). |
 | **Per-call cap** | `max_per_call_zats`: maximum for any single payment. | SpendGuard `max_tx_value`. |
