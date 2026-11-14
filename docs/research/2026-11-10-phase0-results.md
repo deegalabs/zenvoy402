@@ -20,7 +20,7 @@ Spike code: [spikes/ironwood-spend/](../../spikes/ironwood-spend/) (throwaway, t
 | Sample 2, 100,000 zats + memo | `58c411451563c100feae48d859cec69ac8999c2f868b00234975026859a93e8d` | 4,606,187 |
 | Sample 3, 100,000 zats + memo (sent 7 s after sample 2) | `06872cd028b1e12c0374633696e81ed560fce01408b69f6445178e45c7529fc0` | 4,606,188 |
 
-Explorer: `https://testnet.zcashexplorer.app/transactions/<txid>`. Final balance 9,860,000 zats = 10,000,000 − 4 × 10,000 fee, all in Ironwood.
+Explorer: `https://testnet.zcashexplorer.app/transactions/<txid>`. Final balance 9,960,000 zats = 10,000,000 − 4 × 10,000 fee, all in Ironwood.
 
 ## Measurements
 
