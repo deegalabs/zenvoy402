@@ -211,13 +211,19 @@ impl Api {
             warn!(detail = %detail, "status unavailable");
             AgentError::coarse("unavailable", "wallet status unavailable")
         })?;
-        Ok(json!({
-            "paused": paused,
-            "synced": s.fully_scanned >= s.chain_tip,
-            "chain_tip": s.chain_tip,
-            "spendable_notes": s.ironwood_notes_above_min,
-        }))
+        Ok(status_json(paused, &s))
     }
+}
+
+/// The coarse status the agent sees. `spendable_notes` counts only notes a payment could spend
+/// now; notes still waiting for confirmations are left out (#24).
+fn status_json(paused: bool, s: &zenvoy_wallet::WalletStatus) -> Value {
+    json!({
+        "paused": paused,
+        "synced": s.fully_scanned >= s.chain_tip,
+        "chain_tip": s.chain_tip,
+        "spendable_notes": s.ironwood_spendable_notes,
+    })
 }
 
 /// What a connection hands each request line to. `Api` in production, fakes in tests.
@@ -604,6 +610,25 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reports_only_notes_spendable_now() {
+        // Four notes exist, but only one has enough confirmations (#24).
+        let s = zenvoy_wallet::WalletStatus {
+            chain_tip: 10,
+            fully_scanned: 10,
+            ironwood_spendable: 1_500_000,
+            ironwood_total: 6_000_000,
+            orchard_total: 0,
+            sapling_total: 0,
+            ironwood_notes_above_min: 4,
+            ironwood_spendable_notes: 1,
+        };
+        let v = status_json(false, &s);
+        assert_eq!(v["spendable_notes"], 1);
+        assert_eq!(v["synced"], true);
+        assert_eq!(v["paused"], false);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

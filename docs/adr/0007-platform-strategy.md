@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-11:** the reference isolation demo is a plain Linux host with two OS users (ADR-0012, `demo/setup-isolation.sh`) rather than Docker, which was not available on the development machine; the property demonstrated (OS-user separation) is the same. Docker packaging is tracked as an issue.
 
+**Amendment 2026-11-13:** Docker Compose packaging shipped (ADR-0016, #14 closed) as a second deployment, checked by a CI smoke test, not by the attack demo; the reference demo stays the Linux host of ADR-0012. OS-specific code is behind `#[cfg(...)]` blocks except for the `Fetcher` and `Payer` traits in `crates/zenvoyd/src/flow.rs`; the "behind traits" intent above was not carried out. The decision above is otherwise unchanged.
+
 ## Context
 
 Production agents mostly run on Linux servers/containers; desktop agents (MCP clients) run on macOS and Windows. No reliable share data was found, so we do not pick a single OS. The maintainer develops on Windows.

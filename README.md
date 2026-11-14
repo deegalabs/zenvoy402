@@ -1,6 +1,6 @@
 # Zenvoy402
 
-A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with shielded Zcash (Ironwood pool) — designed so that a hijacked agent, even with shell access, cannot read the spending key, raise spend limits, or redirect payments.
+A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with shielded Zcash (Ironwood pool) — designed so that a hijacked agent, even with shell access, cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments.
 
 > **Status:** pre-alpha. Paid x402 works end to end on testnet, and the isolation attack demo passes on Linux. Nothing here is audited or ready for real funds; mainnet needs an explicit `--allow-mainnet` ([readiness](docs/MAINNET-READINESS.md)).
 
@@ -8,7 +8,7 @@ A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with 
 
 | Platform | Builds and tests (CI) | OS-level isolation |
 |---|---|---|
-| Linux | yes | **Proven**: separate service user ([demo transcript](results/20261111T1407Z-phase4-demo-transcript.txt)), hardened systemd unit ([ADR-0014](docs/adr/0014-systemd-unlock.md)), Docker Compose ([deploy/docker](deploy/docker)) |
+| Linux | yes | **Demonstrated**: attack demo against a separate service user (20 checks, WSL2 Ubuntu, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (9 smoke-test checks in CI, no attack demo yet, [deploy/docker](deploy/docker)) |
 | macOS | yes | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
 | Windows | yes | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
 
@@ -20,7 +20,7 @@ Until #16 lands, use Linux (bare metal, VM or container) wherever the agent coul
 
 ## Why
 
-AI agents are untrusted actors: prompt injection and hallucination can turn them against their operator. Existing Zcash agent wallets keep keys and spend policy under the same OS user as the agent. Zenvoy402 puts them behind an OS-level boundary and proves it with attack scenarios.
+AI agents are untrusted actors: prompt injection and hallucination can turn them against their operator. The Zcash agent wallets we reviewed on 2026-11-10 keep keys and spend policy under the same OS user as the agent ([research note](docs/research/2026-11-10-competitive-analysis.md)). Zenvoy402 puts them behind an OS-level boundary and demonstrates it with attack scenarios (see the Linux row above for scope).
 
 ## Design
 

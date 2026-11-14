@@ -100,6 +100,8 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 {"id": 3, "ok": true, "result": {"paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
 ```
 
+`spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
+
 ## Error codes
 
 | Code | Meaning | Money moved? |

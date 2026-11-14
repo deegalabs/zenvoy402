@@ -12,13 +12,13 @@ Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-repl
 
 **Status (2026-11-11):** Phases 0–4 done and the Phase 5 engineering block closed (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet, the OS-isolation attack demo (results/*phase4-demo-transcript.txt), SDKs, MCP adapter, ledger cross-check (#8), mainnet opt-in, Tor (`--tor`, ADR-0013), hardened systemd unit (ADR-0014), Docker Compose (ADR-0016), audit guide ([docs/AUDIT.md](docs/AUDIT.md)) and reproducible release builds. Open engineering items: #21 (IPC limits), #22 (shutdown reservations), #19 (paid payment over Tor). External audit, forum post, ZCG grant, mainnet and the first release tag wait for the maintainer. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
 
-Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s, full-tx memo decryption 60–73 ms, constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
+Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s (n=1), full-tx memo decryption 60–73 ms (n=2), constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
 ## Non-negotiable project rules
 
 - **English only** for everything that enters the repo: code, comments, docs, ADRs, file/folder names, commit messages, PR titles/bodies, issues. (Conversation with the maintainer may be in Portuguese.)
-- **No AI attribution**: never add `Co-Authored-By: Claude …` or "Generated with Claude Code" to commits or PRs. Enforced in [.claude/settings.json](.claude/settings.json); do not override it.
-- **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: Dayane Bismark. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
+- **AI disclosure**: a commit prepared with the help of an AI tool carries a `Co-Authored-By:` trailer naming the AI system and its version; a commit written by hand carries none; never add a "Generated with …" line. The author is the person who directed and reviewed the work and is solely responsible for it. Pull requests state AI use (tool, scope, reviewer, automated reviews run). Detail in [CONTRIBUTING.md](CONTRIBUTING.md#ai-use); Claude Code adds the trailer by default and [.claude/settings.json](.claude/settings.json) leaves that default on, so do not override it; with any other tool, add the trailer by hand.
+- **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: the person who directed and reviewed the change, under their own identity. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Working mindset
 
@@ -72,7 +72,7 @@ cargo deny check                                         # licenses, advisories,
 
 [deny.toml](deny.toml) carries five reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml, Arti's rsa Marvin path a Tor client never uses, unmaintained `paste` proc macro) — re-review them whenever age, Arti or the Zcash crates are bumped; never add an exception without a reason. Arti (+234 crates, 503 → 737) arrives via `zcash_client_backend`'s `tor` feature and pins its version.
 
-Workspace lints deny `unwrap`/`expect`/`panic`/`todo`/`unsafe` in non-test code ([Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml)). Integration-test helper files need `#![allow(clippy::unwrap_used)]`. CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux/macOS/Windows build+test, fmt, clippy, cargo-deny).
+Workspace lints deny `unwrap`/`expect`/`panic`/`todo`/`unsafe` in non-test code ([Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml)). Integration-test helper files need `#![allow(clippy::unwrap_used)]`. CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux/macOS/Windows build+test, fmt, clippy, cargo-deny, SDK tests, Docker smoke test).
 
 Running the daemon (testnet, data in `~/.zenvoy/testnet`):
 
@@ -84,7 +84,7 @@ zenvoyd --tor run     # same, with lightwalletd + merchants over in-process Tor 
 zenvoyd status        # no passphrase
 zenvoyd address       # fresh Orchard-receiver UA (receives land in Ironwood)
 zenvoyd split --notes 4 --min-note-zats 1000000
-zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --zats <n> --memo "<text>"   # guard-checked; operator path until Phase 3
+zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --zats <n> --memo "<text>"   # guard-checked; operator-only manual payment
 zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
 zenvoyd ledger reset --confirm-budget-reset   # operator-only; moves old ledger aside (wallet-observed spends of the last 24 h still count, #8)
@@ -100,7 +100,7 @@ Testnet funds: `npx zcash-faucet <utest1…>` (Argon2id PoW). The Valar faucet f
 
 Implemented crates:
 - [crates/zenvoy-keystore](crates/zenvoy-keystore) — age/scrypt-encrypted mnemonic; `Passphrase`, `UnlockedSeed` (zeroizing, redacted `Debug`); exclusive 0600 file creation (ADR-0008).
-- [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
+- [crates/zenvoy-wallet](crates/zenvoy-wallet) — librustzcash wrapper: open/migrate DB, create account (birthday = tip − 100, rounded down to a 10,000-block bucket, ADR-0015), sync via in-memory block cache, status/note counts, `build_payment` / `build_split` (propose → derive USK → prove → sign), `broadcast`. No policy decisions here.
 - [crates/zenvoy-guard](crates/zenvoy-guard) — `Policy` (policy.toml), `Ledger` (HMAC-chained ledger.jsonl), `Guard::evaluate` → `Reservation` → `commit`/`release`, `authorize_internal` (ADR-0010). Pure logic + one file; time is passed in (`now`) so tests control the clock.
 - [crates/zenvoy-x402](crates/zenvoy-x402) — pure x402 v2 types + strict Zcash `exact` client profile + memo-binding extension ([docs/spec/x402-zcash-client.md](docs/spec/x402-zcash-client.md)).
 - [crates/zenvoyd](crates/zenvoyd) — operator CLI and daemon. Modules: `flow` (pay_and_fetch orchestration behind `Fetcher`/`Payer` traits — test new flow behavior there with fakes), `service` (the single task that owns the `Wallet` and seed; payments, status and sync rounds go through its `WalletHandle`), `http` (merchant fetchers: https-only reqwest, or Tor with one isolated circuit per host), `ipc` (JSON-lines socket/named-pipe server + client, ADR-0011). `open_guard` must succeed before any spend; guard decisions happen before network access.
@@ -126,7 +126,7 @@ Demo (DEMO ONLY code, never product):
 - systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
-Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks domain pin, price caps, daily budget, ledger → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
+Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks, in order, the kill switch, HTTPS, allowlist, payee pin, price caps, the wallet cross-check gate, rate limit and budgets (ADR-0010) → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
 
 ## Verified ecosystem facts (as of 2026-11-10 — re-verify if stale)
 

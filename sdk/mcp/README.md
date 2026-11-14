@@ -12,6 +12,25 @@ Tools:
 | `check_payment` | `url`, `pay_to`, `amount_zats` | Dry run |
 | `zenvoy_status` | — | paused / synced / spendable notes |
 
+## What `pay_and_fetch` returns
+
+The body is never truncated or replaced, paid or free. zenvoyd already refuses bodies over 10 MiB, so the adapter adds no size ceiling of its own. A successful result has:
+
+- `content[0]` — adapter metadata as text: HTTP status, payment (`paid N zats (txid …)` or `no payment needed`), body size, how the body was delivered, and the merchant's content-type JSON-quoted.
+- `content[1]` — the merchant's body, verbatim:
+  - `text` item when the content-type is textual (`text/*`, JSON, XML, JavaScript, YAML, `+json`/`+xml`, `image/svg+xml`, or no usable type with printable bytes), the charset is absent, UTF-8 or US-ASCII, and the bytes are valid UTF-8 (a BOM is kept as is);
+  - `image` item (base64 `data`, `mimeType`) for `image/png|jpeg|gif|webp|bmp|avif`;
+  - otherwise an embedded `resource` with a base64 `blob`, uri `zenvoy402://response-body` and the response's mime type (`application/octet-stream` if absent or malformed). Bytes that are not valid UTF-8 always take this path, even under a `text/*` type.
+- `structuredContent` — `{status, contentType, paid, payment: {txid, amountZats, settlementSuccess} | null, bodyBytes, bodyDelivery, complete}`. It is defined from MCP 2025-06-18; older clients get the same data in `content[0]`.
+
+Merchant-controlled strings appear in exactly three places: the body in `content[1]`, the `contentType` string (cut to 256 characters, JSON-quoted in `content[0]`, plain string in `structuredContent.contentType`) and the mime type on a blob or image item (only if it passes a strict type/subtype check). Nothing else from the merchant is echoed, so a body cannot forge the payment, txid or status fields.
+
+HTTP 4xx/5xx responses from the merchant are ordinary results carrying their `status`, not tool errors. If formatting a paid response fails unexpectedly, the result is `isError` and still carries the payment (amount, txid) and the whole body as a base64 blob.
+
+How a given MCP client displays `image` and `resource` items is up to the client; the bytes are all there.
+
+Errors (policy denial, payment failure, …) are `isError` text results with the error code and, when money moved, the txid.
+
 ## Configure
 
 Requires Node ≥ 22.18 and a running `zenvoyd run` (the daemon, not this adapter, holds the keys).
