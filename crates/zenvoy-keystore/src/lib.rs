@@ -224,9 +224,16 @@ fn stanza_work_factor(ciphertext: &[u8]) -> Option<u8> {
 
 /// The work factor age's benchmark derives on this host, learned without encrypting any
 /// secret: age reports it as `target` when a header asks for more work than it allows.
-fn benchmark_work_factor(passphrase: &Passphrase) -> Result<u8, KeystoreError> {
+fn benchmark_work_factor() -> Result<u8, KeystoreError> {
+    // A fixed, public passphrase: the factor does not depend on it, and nothing derived from
+    // the operator's passphrase is produced at a work factor below the one the keystore uses.
+    let secret = || SecretString::from("zenvoy benchmark probe".to_string());
     let fail = || KeystoreError::Encrypt("could not read the benchmark work factor".to_string());
-    let mut recipient = age::scrypt::Recipient::new(passphrase.secret());
+    #[cfg(test)]
+    tests::PROBE_SECRET.with(|c| {
+        *c.borrow_mut() = Some(age::secrecy::ExposeSecret::expose_secret(&secret()).to_string());
+    });
+    let mut recipient = age::scrypt::Recipient::new(secret());
     recipient.set_work_factor(1);
     let probe = age::encrypt(&recipient, b"").map_err(|e| KeystoreError::Encrypt(e.to_string()))?;
     // The probe is a text header followed by binary data: rebuild it byte for byte, with the
@@ -246,7 +253,7 @@ fn benchmark_work_factor(passphrase: &Passphrase) -> Result<u8, KeystoreError> {
     let mut forged = probe.get(..start + sep + 1).ok_or_else(fail)?.to_vec();
     forged.extend_from_slice(b"99");
     forged.extend_from_slice(probe.get(line_end..).ok_or_else(fail)?);
-    let identity = age::scrypt::Identity::new(passphrase.secret());
+    let identity = age::scrypt::Identity::new(secret());
     match age::decrypt(&identity, &forged[..]) {
         Err(age::DecryptError::ExcessiveWork { target, .. }) => Ok(target),
         _ => Err(fail()),
@@ -260,7 +267,7 @@ fn encrypt_for_creation(
     phrase: &str,
     minimum_applies: bool,
 ) -> Result<Vec<u8>, KeystoreError> {
-    let target = benchmark_work_factor(passphrase)?;
+    let target = benchmark_work_factor()?;
     encrypt_at_factor(passphrase, phrase, target, minimum_applies)
 }
 
@@ -399,6 +406,11 @@ mod tests {
     thread_local! {
         /// The maximum work factor most recently passed to `decrypt_bounded` on this thread.
         pub(super) static LAST_MAX: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// The passphrase most recently used by the benchmark probe on this thread.
+        pub(super) static PROBE_SECRET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {
@@ -680,8 +692,19 @@ mod tests {
     }
 
     #[test]
+    fn the_benchmark_probe_does_not_use_the_operators_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator = "operator passphrase 7431";
+        PROBE_SECRET.with(|c| *c.borrow_mut() = None);
+        create(&dir.path().join(KEYSTORE_FILE), &pass(operator)).unwrap();
+        let used = PROBE_SECRET.with(|c| c.borrow().clone());
+        assert!(used.is_some(), "the probe did not run");
+        assert_ne!(used.as_deref(), Some(operator));
+    }
+
+    #[test]
     fn benchmark_work_factor_is_read_without_the_mnemonic() {
-        let t = benchmark_work_factor(&pass("correct horse battery")).unwrap();
+        let t = benchmark_work_factor().unwrap();
         assert!((10..=63).contains(&t), "target {t}");
     }
 
