@@ -58,6 +58,10 @@ export interface FetchResult {
 }
 
 export interface Status {
+  /** Agent API version; absent when talking to a daemon older than API version "1". */
+  api_version?: string;
+  /** "testnet" or "mainnet"; absent on an older daemon. */
+  network?: string;
   paused: boolean;
   synced: boolean;
   chain_tip: number;
@@ -148,6 +152,10 @@ export class Zenvoy {
 
   /** Coarse daemon status. */
   async status(): Promise<Status> {
-    return (await this.call("status")) as unknown as Status;
+    const r = (await this.call("status")) as unknown as Status;
+    const out: Status = { ...r };
+    if (typeof r.api_version !== "string") delete out.api_version;
+    if (typeof r.network !== "string") delete out.network;
+    return out;
   }
 }

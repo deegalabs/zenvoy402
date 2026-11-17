@@ -72,6 +72,8 @@ Success:
 
 `payment` is `null` when no payment was needed (non-402 response).
 
+Of the request `headers`, only `Accept`, `Accept-Language`, `Content-Type` and `Authorization` are forwarded to the merchant. A value must be 1 to 2048 bytes of visible ASCII, space or tab; otherwise that occurrence is dropped. For each name the first valid occurrence is sent. If you send no `Accept`, `Accept: */*` is sent. Every other header, including `User-Agent` and any payment header, is dropped; the daemon sends its own generic `User-Agent` and its own `PAYMENT-SIGNATURE` on the paid retry.
+
 Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmation):
 
 ```json
@@ -95,8 +97,21 @@ Would a payment be allowed right now? Reserves nothing; the answer can change be
 
 ```json
 {"id": 3, "method": "status"}
-{"id": 3, "ok": true, "result": {"paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
+{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
 ```
+
+| Field | Meaning |
+|---|---|
+| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. SDKs treat it as absent on a daemon that predates it. |
+| `network` | `"testnet"` or `"mainnet"`, the spelling used by `policy.toml` and the CLI (not the CAIP-2 `zcash:testnet` of the x402 wire format). Absent on a daemon that predates it. |
+| `paused` | Operator kill switch engaged. |
+| `synced` | Wallet has scanned up to the chain tip. |
+| `chain_tip` | Chain tip height known to the daemon. |
+| `spendable_notes` | See below. |
+
+These six keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
+
+`spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
 
 ## Error codes
 

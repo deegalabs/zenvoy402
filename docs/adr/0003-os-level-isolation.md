@@ -1,7 +1,9 @@
 # ADR-0003: OS-level isolation between agent and payment engine
 
-- **Status:** Accepted
+- **Status:** Accepted. ADR-0018 (Proposed) would scope the "only channel" and "operator CLI" lines of the decision to the agent-facing channel.
 - **Date:** 2026-11-10
+
+**Amendment 2026-11-13:** the reference deployment is a Linux host with a separate service user (ADR-0012), not a Docker demo; Docker Compose arrived later as a second deployment (ADR-0016). The plan that platform-specific code lives behind traits was only partly carried out: `Fetcher` and `Payer` in `crates/zenvoyd/src/flow.rs` are traits, while IPC transport, key store and service install use `#[cfg(...)]` blocks. The decision above is otherwise unchanged.
 
 ## Context
 

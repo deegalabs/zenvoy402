@@ -428,8 +428,8 @@ async fn run(cli: Cli) -> Result<()> {
                 s.ironwood_spendable, s.ironwood_total
             );
             println!(
-                "ironwood notes > {min_note_zats} zats: {}",
-                s.ironwood_notes_above_min
+                "ironwood notes > {min_note_zats} zats: {} unspent, {} spendable now",
+                s.ironwood_notes_above_min, s.ironwood_spendable_notes
             );
             println!(
                 "orchard total:    {}\nsapling total:    {}",

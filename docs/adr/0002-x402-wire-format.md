@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-10
 
+**Amendment 2026-11-13:** "pays existing merchants from day one" is a design goal, not a tested result. Compatibility with the CipherPay `exact` format comes from reading its specification; no public CipherPay testnet endpoint existed, so the client has only been exercised against the demo merchant ([roadmap](../roadmap.md), Phase 3). The decision above is otherwise unchanged.
+
 ## Context
 
 The de facto Zcash x402 format today is CipherPay's: x402 v2 headers, `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"` (CAIP-2), amount in zatoshis, `payTo` a Unified Address, payload `{txid}`. Live merchants (CipherPay middleware) and the main buyer client (Zipher) use it; upstream spec PR x402-foundation/x402#1634 is open. It has no binding between a payment and a specific challenge: any confirmed payment of the right amount to `payTo` qualifies, and a leaked txid can be redeemed by someone else. Kage binds via a memo nonce but uses x402 v1 and a non-standard scheme.

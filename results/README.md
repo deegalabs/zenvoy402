@@ -1,10 +1,10 @@
 # Results
 
-Raw benchmark outputs. Every number quoted in docs, ADRs or posts must point to a file here (or to a txid in [../docs/PROOF.md](../docs/PROOF.md)).
+Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a file here, to a txid in [../docs/PROOF.md](../docs/PROOF.md), or to a dated research note that lists its raw samples. Single-run numbers (for example broadcast → mined ≈ 36 s, n=1) are only in the Phase 0 research note, not in a file here.
 
 ## Files
 
-`<unix-time>-<benchmark>-<label>.json` — one file per run, containing raw samples, medians and provenance (git commit, CPU model, threads, OS, build profile). Medians are recomputable from the raw `*_ms` arrays.
+`<unix-time>-<benchmark>-<label>.json` — one file per run, containing raw samples, medians and provenance (git commit (short HEAD hash; uncommitted changes are not recorded); CPU model, threads, OS, build profile). Medians are recomputable from the raw `*_ms` arrays.
 
 `*-transcript.txt`: live runs (isolation attack demo, Tor check). Each one has a header saying what it shows and what it does not.
 

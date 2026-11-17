@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-11
 
+**Amendment 2026-11-13:** the latency benchmark this ADR waits for now exists ([results/1794425676-tor-latency-i7-8750H-wsl2.json](../../results/1794425676-tor-latency-i7-8750H-wsl2.json), n=5, i7-8750H under WSL2, 2026-11-11): Tor bootstrap 7,394 ms cold and 287 ms warm (median), and a sync round of 5,045 ms over Tor against 764 ms over clearnet. Tor stays opt-in ([roadmap](../roadmap.md)). It did not measure a paid x402 payment over Tor, so the default-on decision is still open (#19) and needs a new ADR that supersedes the opt-in part of this one. The decision above is otherwise unchanged.
+
 ## Context
 
 Today zenvoyd talks to the network in the clear:
@@ -53,3 +55,14 @@ Verified facts (crate sources in `~/.cargo/registry`, read 2026-11-11):
 - Wallet connections go through a `Transport` value (`Direct` or `Tor`) instead of a server string, and `zenvoyd run` passes it to the service task.
 - Revisit default-on after we benchmark Tor bootstrap and per-payment latency on the reference hardware (results/).
 - Arti releases often. Re-run `cargo deny` whenever `zcash_client_backend` is bumped (it pins the Arti version).
+
+## Amendment 2026-11-13: request headers and User-Agent (issue #37)
+
+Both merchant fetchers (clearnet and Tor) now build their headers with one function, `outgoing_headers` in `crates/zenvoyd/src/http.rs`. This replaces the earlier blocklist of hop-by-hop headers, which forwarded identity headers (`Cookie`, `Referer`, `From`, `X-Forwarded-For`, a custom `User-Agent`) and, over Tor, sent two `User-Agent` headers.
+
+- The agent may pass only `accept`, `accept-language`, `content-type` and `authorization` (case-insensitive). Everything else is dropped, including `user-agent`, hop-by-hop headers and any payment header the agent supplies (the flow strips those first, then the fetcher drops anything off the list).
+- The daemon adds its own `PAYMENT-SIGNATURE` on the paid retry, and it passes: exactly one (a second copy fails the request), with a byte check (visible ASCII) and a 128 KiB cap. The cap is derived from the x402 parser's 16 KiB limit on a decoded challenge: the signature re-serializes the merchant's option, which can grow about 3.8 times, then base64 adds a third, so the worst case is about 83 KB. A test builds a maximum-size challenge and pays it end to end. An invalid daemon-owned value fails the request before anything is sent. The fetcher cannot tell the daemon's header from an agent's, so it relies on the flow's strip; a typed field on the request is the follow-up (#37).
+- An agent header value must be 1 to 2048 bytes of visible ASCII (space and tab allowed). A value with CR, LF, NUL, DEL or non-ASCII drops that occurrence; the request still goes out. The first valid occurrence of each name is sent; duplicates are not.
+- The daemon sends one fixed `User-Agent`, `http-client`: no product name, no version, not a browser string. The agent cannot change it. If the agent sets no `accept`, `accept: */*` is sent. Clearnet and Tor send the same header names.
+- Not hidden: that this is not a browser (the TLS fingerprint is rustls, HTTP/1.1 only); that `http-client` is itself a distinctive literal; whether Tor is used, and in part the request target, which is absolute-form over Tor and origin-form on clearnet; and any `authorization` value the agent chooses to send.
+- Not done here: a per-host operator opt-in for further headers. Revisit if a merchant needs one.
