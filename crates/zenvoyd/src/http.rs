@@ -33,16 +33,11 @@ const DAEMON_OWNED_HEADERS: &[&str] = &["payment-signature"];
 const USER_AGENT: &str = "http-client";
 const DEFAULT_ACCEPT: &str = "*/*";
 const MAX_HEADER_VALUE_BYTES: usize = 2048;
-/// Cap on the daemon-owned `PAYMENT-SIGNATURE`. It is checked after the payment is broadcast, so
-/// it must be unreachable for any challenge the x402 parser accepts. Bound: the parser takes a
-/// decoded challenge of at most 16384 bytes. The signature is base64 of the JSON
-/// `{x402Version, resource, accepted, payload}` re-serialized from parsed values, which can be
-/// longer than the input: `1e15` (4 bytes) becomes `1000000000000000.0` (18), so an array of
-/// them grows about 3.8x (5 bytes with its comma become 19). Worst case about
-/// 16384 x 3.8 = 62.3 KB of JSON plus about 150 bytes of envelope, then base64 x 4/3: about
-/// 83 KB. 128 KiB leaves a margin of about 1.6x. The test
-/// `signature_of_a_maximum_size_challenge_stays_under_the_cap` ties this to the parser's limit.
-const MAX_DAEMON_HEADER_VALUE_BYTES: usize = 128 * 1024;
+/// Cap on the daemon-owned `PAYMENT-SIGNATURE`: the largest proof the x402 client will send.
+/// `select_option` refuses, before anything is paid, an option whose proof would exceed it, using
+/// the same function that builds the real proof, so a proof that reaches this check always fits.
+/// The cap stays as the fail-closed backstop. The tests tie the two together.
+const MAX_DAEMON_HEADER_VALUE_BYTES: usize = zenvoy_x402::MAX_PAYMENT_PROOF_BYTES;
 
 /// Visible ASCII plus space and tab; no CR, LF, NUL, DEL or non-ASCII; not empty; at most `max`.
 fn header_value_ok(v: &str, max: usize) -> bool {
@@ -839,8 +834,7 @@ mod tests {
         (out, calls.load(std::sync::atomic::Ordering::SeqCst), cap)
     }
 
-    /// The parser's limit on a decoded `PAYMENT-REQUIRED` (`zenvoy-x402` `MAX_HEADER_BYTES`),
-    /// written out here on purpose: `the_parser_limit_...` below fails if it ever changes.
+    /// The parser's limit on a decoded `PAYMENT-REQUIRED` (`zenvoy-x402` `MAX_HEADER_BYTES`).
     const PARSER_DECODED_LIMIT: usize = 16384;
 
     /// A valid challenge whose decoded size is exactly `PARSER_DECODED_LIMIT` bytes, with the
@@ -874,53 +868,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_maximum_size_challenge_is_paid_and_proven_on_the_wire() {
-        for unit in ["0", "1e15"] {
-            let (out, payments, cap) =
-                paid_flow_with_challenge(vec![], max_size_challenge(unit)).await;
-            assert_eq!(out.unwrap().status, 200, "{unit}");
-            assert_eq!(payments, 1, "{unit}");
-            let reqs = cap.lock().unwrap().clone();
-            assert_eq!(reqs.len(), 2);
-            assert_eq!(payment_lines(&reqs[1]).len(), 1);
-        }
-    }
-
-    #[test]
-    fn signature_of_a_maximum_size_challenge_stays_under_the_cap() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use zenvoy_x402::{parse_payment_required, payment_signature, select_option, ZcashNetwork};
-        let mut longest = 0;
+    async fn a_maximum_size_challenge_is_refused_before_any_payment() {
         for unit in ["0", "1e15"] {
             let header = max_size_challenge(unit);
-            let decoded = STANDARD.decode(&header).unwrap();
-            assert_eq!(decoded.len(), PARSER_DECODED_LIMIT, "{unit}");
-            let pr = parse_payment_required(&header).unwrap();
-            let sel = select_option(&pr, ZcashNetwork::Testnet).unwrap();
-            let sig = payment_signature(&sel, TXID).unwrap();
-            assert!(
-                sig.len() <= MAX_DAEMON_HEADER_VALUE_BYTES,
-                "{unit}: {} bytes",
-                sig.len()
-            );
-            assert!(header_value_ok(&sig, MAX_DAEMON_HEADER_VALUE_BYTES));
-            longest = longest.max(sig.len());
+            let (out, payments, cap) = paid_flow_with_challenge(vec![], header).await;
+            assert_eq!(out.unwrap_err().code, "no_compatible_option", "{unit}");
+            assert_eq!(payments, 0, "{unit}");
+            let reqs = cap.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 1, "{unit}: only the unpaid request is sent");
+            assert!(payment_lines(&reqs[0]).is_empty());
         }
-        // The worst case is far above the old 16 KiB cap and leaves clear margin under the new one.
-        assert!(longest > 16 * 1024);
-        assert!(longest * 3 / 2 < MAX_DAEMON_HEADER_VALUE_BYTES, "{longest}");
+    }
+
+    /// A valid challenge whose option carries `pad_len` filler bytes in `extra`.
+    fn padded_challenge(pad_len: usize) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD.encode(
+            serde_json::to_vec(&serde_json::json!({ "x402Version": 2,
+                "resource": { "url": MERCHANT_URL },
+                "accepts": [{ "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
+                    "amount": "50000", "payTo": PAY_TO, "maxTimeoutSeconds": 60,
+                    "extra": { "pad": "a".repeat(pad_len) } }] }))
+            .unwrap(),
+        )
+    }
+
+    fn proof_len_for_pad(pad_len: usize) -> usize {
+        use zenvoy_x402::{parse_payment_required, payment_signature, select_option, ZcashNetwork};
+        let pr = parse_payment_required(&padded_challenge(pad_len)).unwrap();
+        match select_option(&pr, ZcashNetwork::Testnet) {
+            Ok(sel) => payment_signature(&sel, TXID).unwrap().len(),
+            // Refused: report a size over the limit.
+            Err(_) => usize::MAX,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_challenge_whose_proof_exactly_fits_the_cap_is_paid_and_proven_on_the_wire() {
+        let mut pad = 0;
+        while proof_len_for_pad(pad + 1) <= MAX_DAEMON_HEADER_VALUE_BYTES {
+            pad += 1;
+        }
+        let len = proof_len_for_pad(pad);
+        assert!(len <= MAX_DAEMON_HEADER_VALUE_BYTES && len > MAX_DAEMON_HEADER_VALUE_BYTES - 4);
+        let (out, payments, cap) = paid_flow_with_challenge(vec![], padded_challenge(pad)).await;
+        assert_eq!(out.unwrap().status, 200);
+        assert_eq!(payments, 1);
+        let reqs = cap.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(payment_lines(&reqs[1]).len(), 1);
+        // One filler byte more and the client refuses it without paying.
+        let (out, payments, cap) =
+            paid_flow_with_challenge(vec![], padded_challenge(pad + 1)).await;
+        assert_eq!(out.unwrap_err().code, "no_compatible_option");
+        assert_eq!(payments, 0);
+        assert_eq!(cap.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn the_parser_limit_the_cap_is_derived_from_has_not_changed() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let mut decoded = STANDARD.decode(max_size_challenge("0")).unwrap();
-        assert!(zenvoy_x402::parse_payment_required(&STANDARD.encode(&decoded)).is_ok());
-        decoded.push(b' ');
-        assert!(
-            zenvoy_x402::parse_payment_required(&STANDARD.encode(&decoded)).is_err(),
-            "the parser now accepts more than {PARSER_DECODED_LIMIT} bytes: re-derive the cap"
+    fn the_fetcher_cap_is_the_clients_proof_limit() {
+        assert_eq!(
+            MAX_DAEMON_HEADER_VALUE_BYTES,
+            zenvoy_x402::MAX_PAYMENT_PROOF_BYTES
         );
+        assert!(header_value_ok(
+            &"A".repeat(MAX_DAEMON_HEADER_VALUE_BYTES),
+            MAX_DAEMON_HEADER_VALUE_BYTES
+        ));
+        assert!(!header_value_ok(
+            &"A".repeat(MAX_DAEMON_HEADER_VALUE_BYTES + 1),
+            MAX_DAEMON_HEADER_VALUE_BYTES
+        ));
+        // Fail closed: the fetcher still rejects an over-cap daemon header.
+        let over = vec![(
+            "payment-signature".to_string(),
+            "A".repeat(MAX_DAEMON_HEADER_VALUE_BYTES + 1),
+        )];
+        assert!(outgoing_headers(&over).is_err());
     }
 
     fn payment_lines(raw: &[u8]) -> Vec<String> {
@@ -1064,9 +1088,9 @@ mod tests {
             let h = hdrs(&[("payment-signature", bad)]);
             assert!(outgoing_headers(&h).is_err(), "{bad:?}");
         }
-        let long = "a".repeat(128 * 1024 + 1);
+        let long = "a".repeat(MAX_DAEMON_HEADER_VALUE_BYTES + 1);
         assert!(outgoing_headers(&hdrs(&[("payment-signature", &long)])).is_err());
-        let ok = "a".repeat(128 * 1024);
+        let ok = "a".repeat(MAX_DAEMON_HEADER_VALUE_BYTES);
         assert!(outgoing_headers(&hdrs(&[("payment-signature", &ok)])).is_ok());
     }
 
