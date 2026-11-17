@@ -28,3 +28,13 @@ While the daemon runs, the seed is in process memory (needed to sign autonomousl
 ## Consequences
 
 Tests (`crates/zenvoy-keystore`, `crates/zenvoyd/tests/no_secret_leak.rs`) prove: no mnemonic in process output or other files, env vars ignored, no overwrite, 0600/0700 permissions, redacted `Debug`, `backup` refuses non-terminals.
+
+## Amendment 2026-11-13: fixed upper bound on the scrypt work factor
+
+- `unlock` now sets an explicit maximum scrypt work factor (`MAX_UNLOCK_WORK_FACTOR` = 21, log2 N with r = 8) instead of the limit age derives from a wall-clock benchmark each time it creates an identity. Whether the correct passphrase unlocks a given file is now a function of the file alone.
+- Why 21: scrypt memory is 128 * N * r bytes, so 21 is about 2 GiB and 22 about 4 GiB; neither the systemd unit nor the Compose file sets a memory limit, and 4 GiB+ risks the OOM killer. Measured on an AMD Ryzen 7 5700X3D, release build: age writes factor 18-19 (6 runs), unlock takes 630 ms at 18, 1.3 s at 19 and 5.3 s at 21 (3 runs each). 21 leaves headroom for a keystore written on hardware about 4x faster. The reference i7-8750H was not re-measured (UNVERIFIED there); it is slower, so it writes a lower factor.
+- A keystore above the bound is refused (fail closed) with a distinct error, `UnsupportedWorkFactor`, and no key derivation at the file's work factor is attempted. Decrypt errors are no longer all reported as a wrong passphrase. A structurally invalid, truncated or unsupported-format file, or a payload that fails authentication after the passphrase was accepted, is reported as malformed; failed key and header-MAC checks keep the message "wrong passphrase or corrupted keystore".
+- Any future memory limit for the service (systemd `MemoryMax=`, Compose `mem_limit`) must stay above about 2.5 GiB while the bound is 21.
+- Creation keeps age's benchmark-derived factor, capped at `MAX_UNLOCK_WORK_FACTOR`: `init` never writes a keystore that `unlock` would refuse, and decrypts the result once with the bounded identity before writing it. A fixed creation factor was not adopted because unoptimised test builds would then pay a release-sized cost on every `init`; the maintainer may revisit.
+- Evidence: unit tests in `crates/zenvoy-keystore/src/lib.rs`; `crates/zenvoy-keystore/tests/work_factor.rs` (slow, `--ignored`) unlocks a keystore written above age's benchmark-derived limit.
+- Re-review list: whenever age is bumped, re-run `cargo test -p zenvoy-keystore --test work_factor -- --ignored` in a debug build.
