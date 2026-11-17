@@ -70,7 +70,7 @@ cargo fmt --all -- --check
 cargo deny check                                         # licenses, advisories, bans, sources (deny.toml)
 ```
 
-[deny.toml](deny.toml) carries five reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml, Arti's rsa Marvin path a Tor client never uses, unmaintained `paste` proc macro) — re-review them whenever age, Arti or the Zcash crates are bumped; never add an exception without a reason. Arti (+234 crates, 503 → 737) arrives via `zcash_client_backend`'s `tor` feature and pins its version.
+[deny.toml](deny.toml) carries six reviewed advisory exceptions (age's crypto-bigint path we don't use, bundled SQLite CVE mitigated by the 0700 data dir, unmaintained basic-toml, Arti's rsa Marvin path a Tor client never uses, unmaintained `paste` proc macro, unmaintained `humantime` via Arti) — re-review them whenever age, Arti or the Zcash crates are bumped; never add an exception without a reason. Arti (+234 crates, 503 → 737) arrives via `zcash_client_backend`'s `tor` feature and pins its version.
 
 Workspace lints deny `unwrap`/`expect`/`panic`/`todo`/`unsafe` in non-test code ([Cargo.toml](Cargo.toml), [clippy.toml](clippy.toml)). Integration-test helper files need `#![allow(clippy::unwrap_used)]`. CI: [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux/macOS/Windows build+test, fmt, clippy, cargo-deny, SDK tests, Docker smoke test).
 
