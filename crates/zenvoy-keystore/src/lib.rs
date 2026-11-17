@@ -34,6 +34,32 @@ const MIN_PASSPHRASE_CHARS: usize = 12;
 /// [`create`] never writes one.
 pub const MAX_UNLOCK_WORK_FACTOR: u8 = 21;
 
+/// Smallest scrypt work factor (log2 N, r = 8) that [`create`] writes in an optimized build.
+/// Memory is 128 * N * r bytes: 18 is 256 MiB. See the 2026-11-13 creation amendment to
+/// ADR-0008 for the measurements.
+pub const MIN_CREATE_WORK_FACTOR: u8 = 18;
+
+/// Whether [`create`] enforces [`MIN_CREATE_WORK_FACTOR`] in this build. A compile-time
+/// property of the binary: nothing read at run time (environment, arguments, files, IPC)
+/// can change it. Unoptimized builds keep age's benchmark-derived factor, which keeps test
+/// suites fast; every shipped artifact is an optimized build.
+const MINIMUM_APPLIES: bool = !cfg!(debug_assertions);
+
+// A build with optimizations (no debug assertions) cannot have the minimum switched off.
+const _: () = assert!(MINIMUM_APPLIES || cfg!(debug_assertions));
+
+const _: () = assert!(MIN_CREATE_WORK_FACTOR <= MAX_UNLOCK_WORK_FACTOR);
+
+/// The factor creation should use, given the one age's benchmark derived. Pure: the build
+/// profile is an input so that both branches are testable in any profile.
+fn creation_work_factor(benchmark: u8, minimum_applies: bool) -> u8 {
+    if minimum_applies {
+        benchmark.max(MIN_CREATE_WORK_FACTOR)
+    } else {
+        benchmark
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum KeystoreError {
     #[error("a keystore already exists at {0}; refusing to overwrite")]
@@ -139,7 +165,7 @@ pub fn create(path: &Path, passphrase: &Passphrase) -> Result<UnlockedSeed, Keys
     let mnemonic: Mnemonic<English> = Mnemonic::generate(Count::Words24);
     let phrase = Zeroizing::new(mnemonic.phrase().to_owned());
 
-    let ciphertext = encrypt_bounded(passphrase, &phrase, None, MAX_UNLOCK_WORK_FACTOR)?;
+    let ciphertext = encrypt_for_creation(passphrase, &phrase, MINIMUM_APPLIES)?;
     write_exclusive(path, &ciphertext)?;
 
     Ok(seed_from_mnemonic(&mnemonic))
@@ -196,6 +222,78 @@ fn stanza_work_factor(ciphertext: &[u8]) -> Option<u8> {
     line.split_whitespace().nth(3)?.parse().ok()
 }
 
+/// The work factor age's benchmark derives on this host, learned without encrypting any
+/// secret: age reports it as `target` when a header asks for more work than it allows.
+fn benchmark_work_factor() -> Result<u8, KeystoreError> {
+    // A fixed, public passphrase: the factor does not depend on it, and nothing derived from
+    // the operator's passphrase is produced at a work factor below the one the keystore uses.
+    let secret = || SecretString::from("zenvoy benchmark probe".to_string());
+    let fail = || KeystoreError::Encrypt("could not read the benchmark work factor".to_string());
+    #[cfg(test)]
+    tests::PROBE_SECRET.with(|c| {
+        *c.borrow_mut() = Some(age::secrecy::ExposeSecret::expose_secret(&secret()).to_string());
+    });
+    let mut recipient = age::scrypt::Recipient::new(secret());
+    recipient.set_work_factor(1);
+    let probe = age::encrypt(&recipient, b"").map_err(|e| KeystoreError::Encrypt(e.to_string()))?;
+    // The probe is a text header followed by binary data: rebuild it byte for byte, with the
+    // stanza's work factor replaced by one far above any limit.
+    let marker = b"-> scrypt ";
+    let start = probe
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .ok_or_else(fail)?;
+    let line_end = probe
+        .get(start..)
+        .and_then(|rest| rest.iter().position(|b| *b == b'\n'))
+        .map(|i| start + i)
+        .ok_or_else(fail)?;
+    let line = probe.get(start..line_end).ok_or_else(fail)?;
+    let sep = line.iter().rposition(|b| *b == b' ').ok_or_else(fail)?;
+    let mut forged = probe.get(..start + sep + 1).ok_or_else(fail)?.to_vec();
+    forged.extend_from_slice(b"99");
+    forged.extend_from_slice(probe.get(line_end..).ok_or_else(fail)?);
+    let identity = age::scrypt::Identity::new(secret());
+    match age::decrypt(&identity, &forged[..]) {
+        Err(age::DecryptError::ExcessiveWork { target, .. }) => Ok(target),
+        _ => Err(fail()),
+    }
+}
+
+/// Encrypts the new mnemonic once, at [`creation_work_factor`] of age's benchmark-derived
+/// factor, never above [`MAX_UNLOCK_WORK_FACTOR`].
+fn encrypt_for_creation(
+    passphrase: &Passphrase,
+    phrase: &str,
+    minimum_applies: bool,
+) -> Result<Vec<u8>, KeystoreError> {
+    let target = benchmark_work_factor()?;
+    encrypt_at_factor(passphrase, phrase, target, minimum_applies)
+}
+
+fn encrypt_at_factor(
+    passphrase: &Passphrase,
+    phrase: &str,
+    benchmark: u8,
+    minimum_applies: bool,
+) -> Result<Vec<u8>, KeystoreError> {
+    let wanted = creation_work_factor(benchmark, minimum_applies);
+    encrypt_bounded(passphrase, phrase, Some(wanted), MAX_UNLOCK_WORK_FACTOR)
+}
+
+/// The scrypt work factor recorded in the keystore file at `path`, or `None` if the header
+/// has none. The factor is not secret: it is stored in clear in the file.
+pub fn work_factor(path: &Path) -> Result<Option<u8>, KeystoreError> {
+    if !path.exists() {
+        return Err(KeystoreError::NotFound(path.display().to_string()));
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path)?
+        .take(512)
+        .read_to_end(&mut head)?;
+    Ok(stanza_work_factor(&head))
+}
+
 /// Encrypts `phrase` so that [`decrypt_bounded`] with `bound` accepts the result. `explicit`
 /// is a requested work factor (age's benchmark-derived one when `None`); the factor is capped
 /// at `bound`, and the result is decrypted once before it is returned.
@@ -218,12 +316,24 @@ fn encrypt_bounded(
         ciphertext = encrypt(Some(bound))?;
     }
     let check = Zeroizing::new(decrypt_bounded(&ciphertext, passphrase, bound)?);
-    if check.as_slice() != phrase.as_bytes() {
+    verify_round_trip(&check, phrase)?;
+    Ok(ciphertext)
+}
+
+/// Fails unless what the bounded decrypt returned is exactly the plaintext that was encrypted.
+fn verify_round_trip(decrypted: &[u8], phrase: &str) -> Result<(), KeystoreError> {
+    #[cfg(test)]
+    if tests::FORCE_MISMATCH.with(|c| c.get()) {
         return Err(KeystoreError::Encrypt(
             "round-trip check failed".to_string(),
         ));
     }
-    Ok(ciphertext)
+    if decrypted != phrase.as_bytes() {
+        return Err(KeystoreError::Encrypt(
+            "round-trip check failed".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn decrypt_bounded(
@@ -296,6 +406,16 @@ mod tests {
     thread_local! {
         /// The maximum work factor most recently passed to `decrypt_bounded` on this thread.
         pub(super) static LAST_MAX: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// The passphrase most recently used by the benchmark probe on this thread.
+        pub(super) static PROBE_SECRET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Makes the round-trip comparison report a mismatch on this thread.
+        pub(super) static FORCE_MISMATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn pass(s: &str) -> Passphrase {
@@ -535,6 +655,104 @@ mod tests {
     }
 
     #[test]
+    fn creation_enforces_a_minimum_work_factor_when_it_applies() {
+        for benchmark in [1, 10, 13, 14, MIN_CREATE_WORK_FACTOR - 1] {
+            assert_eq!(
+                creation_work_factor(benchmark, true),
+                MIN_CREATE_WORK_FACTOR
+            );
+        }
+    }
+
+    #[test]
+    fn creation_keeps_a_factor_at_or_above_the_minimum() {
+        for benchmark in [MIN_CREATE_WORK_FACTOR, 19, 21, 40] {
+            assert_eq!(creation_work_factor(benchmark, true), benchmark);
+        }
+    }
+
+    #[test]
+    fn creation_keeps_the_benchmark_factor_when_the_minimum_does_not_apply() {
+        for benchmark in [1, 13, 14, MIN_CREATE_WORK_FACTOR, 30] {
+            assert_eq!(creation_work_factor(benchmark, false), benchmark);
+        }
+    }
+
+    #[test]
+    fn this_build_takes_the_branch_its_profile_selects() {
+        assert_eq!(MINIMUM_APPLIES, !cfg!(debug_assertions));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        create(&path, &pass("correct horse battery")).unwrap();
+        let written = stanza_work_factor(&read_ct(&path)).unwrap();
+        if MINIMUM_APPLIES {
+            assert!(written >= MIN_CREATE_WORK_FACTOR);
+        }
+        assert!(written <= MAX_UNLOCK_WORK_FACTOR);
+    }
+
+    #[test]
+    fn the_benchmark_probe_does_not_use_the_operators_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let operator = "operator passphrase 7431";
+        PROBE_SECRET.with(|c| *c.borrow_mut() = None);
+        create(&dir.path().join(KEYSTORE_FILE), &pass(operator)).unwrap();
+        let used = PROBE_SECRET.with(|c| c.borrow().clone());
+        assert!(used.is_some(), "the probe did not run");
+        assert_ne!(used.as_deref(), Some(operator));
+    }
+
+    #[test]
+    fn benchmark_work_factor_is_read_without_the_mnemonic() {
+        let t = benchmark_work_factor().unwrap();
+        assert!((10..=63).contains(&t), "target {t}");
+    }
+
+    #[test]
+    fn work_factor_reads_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        assert!(matches!(
+            work_factor(&path),
+            Err(KeystoreError::NotFound(_))
+        ));
+        write_with_factor(&path, "abandon art", 11);
+        assert_eq!(work_factor(&path).unwrap(), Some(11));
+        std::fs::write(&path, b"not a keystore").unwrap();
+        assert_eq!(work_factor(&path).unwrap(), None);
+    }
+
+    /// Optimized builds only (scrypt at the minimum takes tens of seconds unoptimized). Runs in
+    /// CI as `cargo test -p zenvoy-keystore --release`.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn creation_path_writes_at_least_the_minimum_in_this_build() {
+        let p = pass("correct horse battery");
+        // A low benchmark factor is raised, whatever this host's benchmark says.
+        let ct = encrypt_at_factor(&p, "abandon art", 10, MINIMUM_APPLIES).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(MIN_CREATE_WORK_FACTOR));
+        // The real path, with the real benchmark.
+        let ct = encrypt_for_creation(&p, "abandon art", MINIMUM_APPLIES).unwrap();
+        let n = stanza_work_factor(&ct).unwrap();
+        assert!((MIN_CREATE_WORK_FACTOR..=MAX_UNLOCK_WORK_FACTOR).contains(&n));
+        assert_eq!(
+            decrypt_bounded(&ct, &p, MAX_UNLOCK_WORK_FACTOR).unwrap(),
+            b"abandon art"
+        );
+    }
+
+    #[test]
+    fn unlock_has_no_minimum_work_factor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        let phrase = Mnemonic::<English>::generate(Count::Words24);
+        write_with_factor(&path, phrase.phrase(), 10);
+        assert_eq!(stanza_work_factor(&read_ct(&path)), Some(10));
+        unlock(&path, &pass("correct horse battery")).unwrap();
+        reveal_mnemonic(&path, &pass("correct horse battery")).unwrap();
+    }
+
+    #[test]
     fn error_mapping_table() {
         use age::DecryptError as D;
         let m = |e| map_decrypt_error(e, 21);
@@ -702,5 +920,35 @@ mod tests {
         let mut r = age::scrypt::Recipient::new(pass(passphrase).secret());
         r.set_work_factor(log_n);
         std::fs::write(path, age::encrypt(&r, phrase.as_bytes()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn creation_and_unlock_bounds_are_pinned() {
+        // A change of either value must be a deliberate edit of this test and of ADR-0008.
+        assert_eq!(
+            MIN_CREATE_WORK_FACTOR, 18,
+            "see ADR-0008 (creation minimum)"
+        );
+        assert_eq!(MAX_UNLOCK_WORK_FACTOR, 21, "see ADR-0008 (unlock bound)");
+    }
+
+    #[test]
+    fn verify_round_trip_compares_exact_bytes() {
+        assert!(verify_round_trip(b"abandon art", "abandon art").is_ok());
+        assert!(verify_round_trip(b"abandon ar", "abandon art").is_err());
+        assert!(verify_round_trip(b"", "abandon art").is_err());
+    }
+
+    #[test]
+    fn creation_writes_no_file_when_the_round_trip_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        FORCE_MISMATCH.with(|c| c.set(true));
+        let result = create(&path, &pass("correct horse battery"));
+        FORCE_MISMATCH.with(|c| c.set(false));
+        assert!(matches!(result, Err(KeystoreError::Encrypt(_))));
+        assert!(!path.exists(), "no keystore file may be written");
+        // With the check restored the same call succeeds.
+        create(&path, &pass("correct horse battery")).unwrap();
     }
 }

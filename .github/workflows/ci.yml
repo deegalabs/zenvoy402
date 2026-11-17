@@ -27,6 +27,9 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Keystore tests (release profile, minimum work factor enforced)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test -p zenvoy-keystore --release --locked
 
   lint:
     runs-on: ubuntu-latest

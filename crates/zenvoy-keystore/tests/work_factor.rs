@@ -54,6 +54,9 @@ fn unlock_accepts_any_factor_up_to_the_fixed_bound() {
     let target = benchmark_target();
     let log_n = target + 6;
     if log_n > zenvoy_keystore::MAX_UNLOCK_WORK_FACTOR {
+        if cfg!(debug_assertions) {
+            panic!("debug build with benchmark target {target}: the behaviour cannot be exercised");
+        }
         eprintln!("skipped: benchmark target {target} is too high for this build profile; use a debug build");
         return;
     }
