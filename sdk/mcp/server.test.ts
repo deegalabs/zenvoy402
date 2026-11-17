@@ -65,6 +65,18 @@ test("stdio framing: one JSON-RPC message per line", async () => {
   assert.match(parsed.find((m) => m.id === 2).result.content[0].text, /spendable_notes/);
 });
 
+test("zenvoy_status output includes api_version and network when the daemon sends them, and works without", async () => {
+  const call = (z: ReturnType<typeof stub>) =>
+    handle(z, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zenvoy_status", arguments: {} } }) as Promise<Json>;
+  const text = (r: Json) => (((r.result as Json).content as Json[])[0] as Json).text as string;
+  const modern = JSON.parse(text(await call(stub({ api_version: "1", network: "testnet", paused: false, synced: true, chain_tip: 1, spendable_notes: 4 }))));
+  assert.equal(modern.api_version, "1");
+  assert.equal(modern.network, "testnet");
+  const old = JSON.parse(text(await call(stub({ paused: false, synced: true, chain_tip: 1, spendable_notes: 4 }))));
+  assert.equal(old.spendable_notes, 4);
+  assert.ok(!("api_version" in old) && !("network" in old));
+});
+
 // --- pay_and_fetch body delivery (issue #36): paid content must never be dropped -------------
 
 const TXID = "ab".repeat(32);

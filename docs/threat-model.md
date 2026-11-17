@@ -17,6 +17,7 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | Malicious or compromised merchant | Controls the 402 challenge (amount, `payTo`, nonce), response timing |
 | Network observer / lightwalletd operator | Sees IPs, timing, broadcast origin |
 | Malicious dependency | Code execution inside the process that loads it |
+| Operator (trusted human, not an adversary; ADR-0018, proposed) | Holds the passphrase and writes the policy; acts as root or the service user today. Listed because the operator's account and whatever the operator is shown are targets: where the operator and the agent share an OS account there is no boundary between them, and anything an agent or merchant caused that reaches an operator view is untrusted input |
 
 ## Attacks and mitigations
 
@@ -33,6 +34,7 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | A9 | Secrets leaked via logs/errors/IPC | Secret types with redacting `Debug`; tests grep logs for key material | **Tested** for init/backup paths (redacted `Debug`, output scan); IPC returns coarse codes only (I-056) |
 | A10 | Supply-chain compromise | Minimal deps, `cargo deny` in CI, lockfile committed (`--locked`) | **In CI**: cargo-deny gate passing with 5 reviewed exceptions (issues #1–#3, #17, #18) |
 | A11 | Agent abuses the API (forged payment headers, huge requests, probing caps, paying arbitrary addresses) | Socket-only API with three methods; payment headers stripped; 1 MiB request cap; connection cap, per-connection and global request rate, idle timeout (#21, ADR-0017); coarse error codes; no "pay address X" method | **Tested** (I-054, I-056, I-057, I-061) + **Demo (live)**: socket `srw-rw---- zenvoy:zenvoy-agents`; agent's forged `PAYMENT-SIGNATURE` ignored during a real paid fetch |
+| A12 | Agent reaches an operator channel (shared account, socket in a directory the agent can enter, wrong mode, forged client or server) | No operator channel exists. Any future one must meet ADR-0018 (proposed) section 3: separate Unix socket in a private directory, kernel peer check against a protected uid list, closed outside the initial user namespace and in a shape with no boundary, observe/pause/tighten only | Design (no channel, no code, no test) |
 
 ## Out of scope (stated, not hidden)
 

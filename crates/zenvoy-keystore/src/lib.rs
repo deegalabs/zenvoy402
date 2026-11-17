@@ -23,6 +23,17 @@ pub const KEYSTORE_FILE: &str = "keystore.age";
 
 const MIN_PASSPHRASE_CHARS: usize = 12;
 
+/// Largest scrypt work factor (log2 N, r = 8) this crate will run when unlocking.
+///
+/// A fixed bound, so that whether the correct passphrase unlocks a file depends only on the
+/// file (age's default limit is computed at runtime; see ADR-0008). Memory is 128 * N * r
+/// bytes: 21 is about 2 GiB and takes about 5 s on the machine measured in ADR-0008 (where
+/// age writes 18-19, 0.6-1.3 s). That leaves room for a keystore written on hardware about
+/// 4x faster, while a larger value is refused instead of attempting a 4 GiB+ allocation.
+/// A keystore above the bound fails closed with [`KeystoreError::UnsupportedWorkFactor`];
+/// [`create`] never writes one.
+pub const MAX_UNLOCK_WORK_FACTOR: u8 = 21;
+
 #[derive(Debug, thiserror::Error)]
 pub enum KeystoreError {
     #[error("a keystore already exists at {0}; refusing to overwrite")]
@@ -31,6 +42,13 @@ pub enum KeystoreError {
     NotFound(String),
     #[error("wrong passphrase or corrupted keystore")]
     WrongPassphrase,
+    #[error(
+        "keystore was written with a scrypt work factor of {required}, above the supported \
+         maximum of {max}; refusing to unlock"
+    )]
+    UnsupportedWorkFactor { required: u8, max: u8 },
+    #[error("keystore file is malformed or in an unsupported format")]
+    Malformed,
     #[error("passphrase too short: at least {MIN_PASSPHRASE_CHARS} characters required")]
     WeakPassphrase,
     #[error("keystore content is not a valid mnemonic")]
@@ -121,9 +139,7 @@ pub fn create(path: &Path, passphrase: &Passphrase) -> Result<UnlockedSeed, Keys
     let mnemonic: Mnemonic<English> = Mnemonic::generate(Count::Words24);
     let phrase = Zeroizing::new(mnemonic.phrase().to_owned());
 
-    let recipient = age::scrypt::Recipient::new(passphrase.secret());
-    let ciphertext = age::encrypt(&recipient, phrase.as_bytes())
-        .map_err(|e| KeystoreError::Encrypt(e.to_string()))?;
+    let ciphertext = encrypt_bounded(passphrase, &phrase, None, MAX_UNLOCK_WORK_FACTOR)?;
     write_exclusive(path, &ciphertext)?;
 
     Ok(seed_from_mnemonic(&mnemonic))
@@ -159,16 +175,91 @@ fn decrypt_phrase(
     let mut ciphertext = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut ciphertext)?;
 
-    let identity = age::scrypt::Identity::new(passphrase.secret());
-    let mut plaintext = Zeroizing::new(
-        age::decrypt(&identity, &ciphertext).map_err(|_| KeystoreError::WrongPassphrase)?,
-    );
+    let mut plaintext = Zeroizing::new(decrypt_bounded(
+        &ciphertext,
+        passphrase,
+        MAX_UNLOCK_WORK_FACTOR,
+    )?);
     let phrase = match std::str::from_utf8(&plaintext) {
         Ok(s) => Zeroizing::new(s.to_owned()),
         Err(_) => return Err(KeystoreError::InvalidMnemonic),
     };
     plaintext.zeroize();
     Ok(phrase)
+}
+
+/// Reads the scrypt work factor from the first stanza of an age file's header.
+fn stanza_work_factor(ciphertext: &[u8]) -> Option<u8> {
+    let head = &ciphertext[..ciphertext.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let line = text.lines().find(|l| l.starts_with("-> scrypt "))?;
+    line.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// Encrypts `phrase` so that [`decrypt_bounded`] with `bound` accepts the result. `explicit`
+/// is a requested work factor (age's benchmark-derived one when `None`); the factor is capped
+/// at `bound`, and the result is decrypted once before it is returned.
+fn encrypt_bounded(
+    passphrase: &Passphrase,
+    phrase: &str,
+    explicit: Option<u8>,
+    bound: u8,
+) -> Result<Vec<u8>, KeystoreError> {
+    let encrypt = |factor: Option<u8>| {
+        let mut recipient = age::scrypt::Recipient::new(passphrase.secret());
+        if let Some(f) = factor {
+            recipient.set_work_factor(f);
+        }
+        age::encrypt(&recipient, phrase.as_bytes())
+            .map_err(|e| KeystoreError::Encrypt(e.to_string()))
+    };
+    let mut ciphertext = encrypt(explicit.map(|f| f.clamp(1, bound)))?;
+    if stanza_work_factor(&ciphertext).is_none_or(|n| n > bound) {
+        ciphertext = encrypt(Some(bound))?;
+    }
+    let check = Zeroizing::new(decrypt_bounded(&ciphertext, passphrase, bound)?);
+    if check.as_slice() != phrase.as_bytes() {
+        return Err(KeystoreError::Encrypt(
+            "round-trip check failed".to_string(),
+        ));
+    }
+    Ok(ciphertext)
+}
+
+fn decrypt_bounded(
+    ciphertext: &[u8],
+    passphrase: &Passphrase,
+    max_work_factor: u8,
+) -> Result<Vec<u8>, KeystoreError> {
+    #[cfg(test)]
+    tests::LAST_MAX.with(|c| c.set(Some(max_work_factor)));
+    let mut identity = age::scrypt::Identity::new(passphrase.secret());
+    identity.set_max_work_factor(max_work_factor);
+    age::decrypt(&identity, ciphertext).map_err(|e| map_decrypt_error(e, max_work_factor))
+}
+
+/// Maps an age decryption error to what actually happened. Only the variants that age
+/// reports for a failed key or MAC check mean "wrong passphrase" (a corrupted header looks
+/// the same by design); structural problems and the work-factor bound are reported apart.
+fn map_decrypt_error(e: age::DecryptError, max_work_factor: u8) -> KeystoreError {
+    use age::DecryptError as D;
+    match e {
+        D::ExcessiveWork { required, .. } => KeystoreError::UnsupportedWorkFactor {
+            required,
+            max: max_work_factor,
+        },
+        D::InvalidHeader | D::UnknownFormat => KeystoreError::Malformed,
+        D::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            KeystoreError::Malformed
+        }
+        D::Io(io) => KeystoreError::Io(io),
+        _ => KeystoreError::WrongPassphrase,
+    }
 }
 
 fn seed_from_mnemonic(mnemonic: &Mnemonic<English>) -> UnlockedSeed {
@@ -201,6 +292,11 @@ fn write_exclusive(path: &Path, data: &[u8]) -> Result<(), KeystoreError> {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
+
+    thread_local! {
+        /// The maximum work factor most recently passed to `decrypt_bounded` on this thread.
+        pub(super) static LAST_MAX: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    }
 
     fn pass(s: &str) -> Passphrase {
         Passphrase::new(s.to_string())
@@ -291,5 +387,320 @@ mod tests {
         create(&path, &pass("correct horse battery")).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    fn write_with_factor(path: &Path, phrase: &str, log_n: u8) {
+        let mut r = age::scrypt::Recipient::new(pass("correct horse battery").secret());
+        r.set_work_factor(log_n);
+        std::fs::write(path, age::encrypt(&r, phrase.as_bytes()).unwrap()).unwrap();
+    }
+
+    fn read_ct(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn existing_format_keystore_still_unlocks() {
+        // A keystore as written by age at a modest factor, independent of `create`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        let phrase = Mnemonic::<English>::generate(Count::Words24)
+            .phrase()
+            .to_owned();
+        write_with_factor(&path, &phrase, 12);
+        let revealed = reveal_mnemonic(&path, &pass("correct horse battery")).unwrap();
+        assert_eq!(revealed.as_str(), phrase);
+    }
+
+    #[test]
+    fn work_factor_above_the_bound_is_refused_with_its_own_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        let phrase = Mnemonic::<English>::generate(Count::Words24)
+            .phrase()
+            .to_owned();
+        write_with_factor(&path, &phrase, 10);
+        // Cheap and exact: the work factor is a header field that is checked before any
+        // scrypt work, so raise it past the bound by editing the header text.
+        let mut ct = read_ct(&path);
+        let at = ct.windows(7).position(|w| w == b"scrypt ").unwrap_or(0);
+        let line_end = at + ct[at..].iter().position(|b| *b == b'\n').unwrap();
+        assert_eq!(&ct[line_end - 2..line_end], b"10");
+        ct.splice(line_end - 2..line_end, *b"22");
+        assert_eq!(
+            MAX_UNLOCK_WORK_FACTOR, 21,
+            "rule: the unlock bound is 21 (ADR-0008); change the ADR with it"
+        );
+        std::fs::write(&path, &ct).unwrap();
+        let err = unlock(&path, &pass("correct horse battery")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                KeystoreError::UnsupportedWorkFactor {
+                    required: 22,
+                    max: 21
+                }
+            ),
+            "got {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("horse") && !text.contains("abandon"),
+            "rule: keystore errors must not contain secrets"
+        );
+        // The wrong passphrase does not change which error is reported for this file.
+        let err = unlock(&path, &pass("wrong horse battery!")).unwrap_err();
+        assert!(matches!(err, KeystoreError::UnsupportedWorkFactor { .. }));
+    }
+
+    #[test]
+    fn bound_is_checked_against_the_given_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        write_with_factor(&path, "x", 11);
+        let ct = read_ct(&path);
+        let p = pass("correct horse battery");
+        assert!(
+            decrypt_bounded(&ct, &p, 11).is_ok(),
+            "rule: a factor equal to the bound is accepted"
+        );
+        // age's own limit is at least 14 on any host (its benchmark starts at 10, plus 4), so
+        // if the explicit bound call is removed this file is accepted and the test fails.
+        assert!(
+            matches!(
+                decrypt_bounded(&ct, &p, 10),
+                Err(KeystoreError::UnsupportedWorkFactor {
+                    required: 11,
+                    max: 10
+                })
+            ),
+            "rule: a factor above the explicit bound is refused whatever the host benchmark says"
+        );
+    }
+
+    #[test]
+    fn corrupted_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        create(&path, &pass("correct horse battery")).unwrap();
+        let good = read_ct(&path);
+        let p = pass("correct horse battery");
+
+        std::fs::write(&path, b"not an age file at all").unwrap();
+        assert!(matches!(unlock(&path, &p), Err(KeystoreError::Malformed)));
+
+        // Payload damaged after the header authenticated: reported as malformed.
+        let mut flipped = good.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        std::fs::write(&path, &flipped).unwrap();
+        assert!(matches!(unlock(&path, &p), Err(KeystoreError::Malformed)));
+
+        // Truncated in the payload and in the header.
+        std::fs::write(&path, &good[..good.len() - 8]).unwrap();
+        assert!(matches!(unlock(&path, &p), Err(KeystoreError::Malformed)));
+        std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+        assert!(matches!(unlock(&path, &p), Err(KeystoreError::Malformed)));
+
+        // The wrong passphrase on a damaged payload still fails the key check first.
+        std::fs::write(&path, &flipped).unwrap();
+        assert!(matches!(
+            unlock(&path, &pass("wrong horse battery!")),
+            Err(KeystoreError::WrongPassphrase)
+        ));
+    }
+
+    #[test]
+    fn create_never_writes_above_the_unlock_bound() {
+        let p = pass("correct horse battery");
+        let phrase = "abandon art";
+        // age's own benchmark-derived factor (14 in unoptimised builds) exceeds a bound of 10.
+        let ct = encrypt_bounded(&p, phrase, None, 10).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(10));
+        // An explicit request above the bound is capped as well.
+        let ct = encrypt_bounded(&p, phrase, Some(30), 10).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(10));
+        assert_eq!(decrypt_bounded(&ct, &p, 10).unwrap(), phrase.as_bytes());
+        // A request of 0 is raised to the minimum instead of reaching age.
+        let ct = encrypt_bounded(&p, phrase, Some(0), 10).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(1));
+        // A request within the bound is kept.
+        let ct = encrypt_bounded(&p, phrase, Some(9), 10).unwrap();
+        assert_eq!(stanza_work_factor(&ct), Some(9));
+        // What `create` writes is within the public bound.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        create(&path, &p).unwrap();
+        assert!(stanza_work_factor(&read_ct(&path)).unwrap() <= MAX_UNLOCK_WORK_FACTOR);
+    }
+
+    #[test]
+    fn error_mapping_table() {
+        use age::DecryptError as D;
+        let m = |e| map_decrypt_error(e, 21);
+        assert!(matches!(
+            m(D::DecryptionFailed),
+            KeystoreError::WrongPassphrase
+        ));
+        assert!(matches!(
+            m(D::KeyDecryptionFailed),
+            KeystoreError::WrongPassphrase
+        ));
+        assert!(matches!(
+            m(D::NoMatchingKeys),
+            KeystoreError::WrongPassphrase
+        ));
+        assert!(matches!(m(D::InvalidMac), KeystoreError::WrongPassphrase));
+        assert!(matches!(m(D::InvalidHeader), KeystoreError::Malformed));
+        assert!(matches!(m(D::UnknownFormat), KeystoreError::Malformed));
+        let io = |k| D::Io(std::io::Error::new(k, "x"));
+        assert!(matches!(
+            m(io(std::io::ErrorKind::InvalidData)),
+            KeystoreError::Malformed
+        ));
+        assert!(matches!(
+            m(io(std::io::ErrorKind::UnexpectedEof)),
+            KeystoreError::Malformed
+        ));
+        assert!(matches!(
+            m(io(std::io::ErrorKind::PermissionDenied)),
+            KeystoreError::Io(_)
+        ));
+        assert!(matches!(
+            m(D::ExcessiveWork {
+                required: 30,
+                target: 18
+            }),
+            KeystoreError::UnsupportedWorkFactor {
+                required: 30,
+                max: 21
+            }
+        ));
+    }
+
+    #[test]
+    fn public_unlock_path_uses_exactly_the_fixed_bound() {
+        // Independent of the host's benchmark: records what the public path passes down.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        create(&path, &pass("correct horse battery")).unwrap();
+        for f in [
+            |p: &Path| unlock(p, &pass("correct horse battery")).map(|_| ()),
+            |p: &Path| reveal_mnemonic(p, &pass("correct horse battery")).map(|_| ()),
+        ] {
+            LAST_MAX.with(|c| c.set(None));
+            f(&path).unwrap();
+            assert_eq!(
+                LAST_MAX.with(|c| c.get()),
+                Some(MAX_UNLOCK_WORK_FACTOR),
+                "rule: every unlock path must bound scrypt at MAX_UNLOCK_WORK_FACTOR, \
+                 not at a benchmark-derived limit"
+            );
+        }
+    }
+
+    /// Every variant, built from non-secret inputs. The exhaustive match below stops
+    /// compiling when a variant is added, so the leak test cannot silently miss it.
+    fn every_variant() -> Vec<KeystoreError> {
+        fn exhaustive(e: &KeystoreError) {
+            match e {
+                KeystoreError::AlreadyExists(_)
+                | KeystoreError::NotFound(_)
+                | KeystoreError::WrongPassphrase
+                | KeystoreError::UnsupportedWorkFactor { .. }
+                | KeystoreError::Malformed
+                | KeystoreError::WeakPassphrase
+                | KeystoreError::InvalidMnemonic
+                | KeystoreError::Encrypt(_)
+                | KeystoreError::Io(_) => {}
+            }
+        }
+        let all = vec![
+            KeystoreError::AlreadyExists("/data/keystore.age".into()),
+            KeystoreError::NotFound("/data/keystore.age".into()),
+            KeystoreError::WrongPassphrase,
+            KeystoreError::UnsupportedWorkFactor {
+                required: 22,
+                max: 21,
+            },
+            KeystoreError::Malformed,
+            KeystoreError::WeakPassphrase,
+            KeystoreError::InvalidMnemonic,
+            KeystoreError::Encrypt("round-trip check failed".into()),
+            KeystoreError::Io(std::io::Error::other("disk full")),
+        ];
+        all.iter().for_each(exhaustive);
+        all
+    }
+
+    /// A fixed, valid mnemonic (BIP-39 test vector), so the check below does not depend on
+    /// which words a random one happens to contain.
+    const LEAK_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    const LEAK_PASSPHRASE: &str = "zq-distinct-passphrase-7731";
+
+    fn whole_tokens(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    /// Fails when `shown` contains the whole phrase, the passphrase, or any phrase word as a
+    /// whole token.
+    fn leaks(shown: &str) -> Option<String> {
+        if shown.contains(LEAK_PHRASE) || shown.contains(LEAK_PASSPHRASE) {
+            return Some("phrase or passphrase".to_string());
+        }
+        let tokens = whole_tokens(shown);
+        LEAK_PHRASE
+            .split_whitespace()
+            .find(|w| tokens.iter().any(|t| t == w))
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn no_error_variant_contains_the_passphrase_or_mnemonic() {
+        // Fixed messages never contain a phrase word as a whole token (checked, not assumed).
+        for e in every_variant() {
+            let shown = format!("{e} {e:?}");
+            assert_eq!(
+                leaks(&shown),
+                None,
+                "rule: keystore errors must not contain secrets; {e:?}"
+            );
+        }
+        // The detector itself works.
+        assert!(leaks(&format!("failed: {LEAK_PHRASE}")).is_some());
+        assert!(leaks(&format!("failed: {LEAK_PASSPHRASE}")).is_some());
+        assert!(leaks("failed near the word Winner.").is_some());
+        // Real failure paths, with the fixed passphrase and mnemonic in play.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        write_with_factor_pass(&path, LEAK_PHRASE, LEAK_PASSPHRASE, 10);
+        let mut bad = read_ct(&path);
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        for err in [
+            unlock(&path, &pass("wrong-passphrase-for-test")).unwrap_err(),
+            unlock(&path, &pass(LEAK_PASSPHRASE)).unwrap_err(),
+            reveal_mnemonic(&path, &pass(LEAK_PASSPHRASE)).unwrap_err(),
+        ] {
+            let shown = format!("{err} {err:?}");
+            assert_eq!(leaks(&shown), None, "got {shown}");
+        }
+        let err = unlock(&path, &pass("wrong-passphrase-for-test")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "wrong passphrase or corrupted keystore",
+            "rule: the wrong-passphrase message must stay exactly as documented"
+        );
+    }
+
+    fn write_with_factor_pass(path: &Path, phrase: &str, passphrase: &str, log_n: u8) {
+        let mut r = age::scrypt::Recipient::new(pass(passphrase).secret());
+        r.set_work_factor(log_n);
+        std::fs::write(path, age::encrypt(&r, phrase.as_bytes()).unwrap()).unwrap();
     }
 }
