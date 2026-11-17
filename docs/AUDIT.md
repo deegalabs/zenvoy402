@@ -23,7 +23,7 @@ The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](I
 | SDKs / MCP adapter | `sdk/` | ~800 (Py/TS) | Light | Thin clients of the socket API. They hold no secrets and are part of the untrusted side |
 | Benchmarks, demo merchant, spikes | `crates/zenvoy-bench`, `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |
 
-Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the five reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
+Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the six reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
 
 ## 3. Trust boundaries
 
@@ -98,7 +98,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 - **Tor fingerprinting:** a constant generic User-Agent (`http-client`), a new TLS connection per request, and the daemon's 15 s sync cadence reveals its uptime (ADR-0013, #19).
 - **The anonymity set of the birthday bucket** is limited to wallets that bucket identically (ADR-0015).
 - **Merchant trust:** a merchant can take the payment and refuse to serve. x402 has no escrow. The memo nonce binds a payment to one challenge; it does not force delivery.
-- **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18.
+- **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste, humantime via Arti): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18, #66.
 - **Single account; no seed-restore flow** yet. When one is added, it must not ask for an exact birthday (ADR-0015).
 - `unlock-service` reads the effective uid from the owner of `/proc/self` (std has no safe `getuid`, and `unsafe` is denied). Reviewers may want to confirm this is sound in containers and user namespaces.
 

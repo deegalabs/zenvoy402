@@ -23,6 +23,10 @@ ignore = [
   { id = "RUSTSEC-2023-0071", reason = "private-key decryption path unused by a Tor client; no fixed rsa release" },
   # paste unmaintained (compile-time proc macro, no known vulnerability), via fs-mistrust -> pwd-grp.
   { id = "RUSTSEC-2024-0436", reason = "unmaintained proc macro, no known vulnerability; transitive via Arti" },
+  # humantime unmaintained (it wraps chrono, which is unmaintained), via arti-client and
+  # humantime-serde (Tor configuration and directory parsing). No known vulnerability, no
+  # patched release; chrono is not in our tree. Tracked in #66. Reviewed 2026-11-17.
+  { id = "RUSTSEC-2026-0542", reason = "unmaintained, no known vulnerability; transitive via Arti" },
 ]
 
 [licenses]
