@@ -8,19 +8,84 @@ use async_trait::async_trait;
 use crate::flow::{Fetcher, HttpRequest, HttpResponse};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
-/// Request headers the agent may not set (hop-by-hop, routing, or owned by the protocol).
-const BLOCKED_REQUEST_HEADERS: &[&str] = &[
-    "host",
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "upgrade",
-    "te",
-    "trailer",
-    "proxy-authorization",
-    "proxy-connection",
-    "keep-alive",
+/// The only request headers an agent may pass to a merchant (case-insensitive); everything else
+/// is dropped. A merchant API needs these; the rest identifies or fingerprints the agent's stack
+/// (ADR-0013 amendment, 2026-11-13). The agent's `user-agent`, `cookie`, `referer`, `origin`, `from`, `via`,
+/// `x-forwarded-*`, hop-by-hop headers and the payment headers are deliberately absent.
+const FORWARDED_REQUEST_HEADERS: &[&str] = &[
+    // Content negotiation the API may require; a fixed `*/*` is sent when the agent gives none.
+    "accept",
+    // Language of the response body; only sent if the agent asks for it.
+    "accept-language",
+    // Describes the request body; without it POST bodies are ambiguous to the merchant.
+    "content-type",
+    // Credentials the merchant API itself issued to this agent (not an identifier we invent).
+    "authorization",
 ];
+/// Headers the daemon's own payment flow adds to a request (`flow.rs` adds `PAYMENT-SIGNATURE`
+/// on the paid retry and nothing else). They are not agent-settable: the flow strips the agent's
+/// copies before the request reaches a fetcher, so whatever arrives here is the daemon's. A typed
+/// field on `HttpRequest` would make that structural; it waits for `flow.rs` to be free (#37).
+const DAEMON_OWNED_HEADERS: &[&str] = &["payment-signature"];
+/// The same on clearnet and Tor, never agent-settable. No product name and no version, and not a
+/// browser string either (the TLS fingerprint would contradict it). Still distinctive as a
+/// literal; it narrows nothing to a release, but it is not a common value.
+const USER_AGENT: &str = "http-client";
+const DEFAULT_ACCEPT: &str = "*/*";
+const MAX_HEADER_VALUE_BYTES: usize = 2048;
+/// Cap on the daemon-owned `PAYMENT-SIGNATURE`. It is checked after the payment is broadcast, so
+/// it must be unreachable for any challenge the x402 parser accepts. Bound: the parser takes a
+/// decoded challenge of at most 16384 bytes. The signature is base64 of the JSON
+/// `{x402Version, resource, accepted, payload}` re-serialized from parsed values, which can be
+/// longer than the input: `1e15` (4 bytes) becomes `1000000000000000.0` (18), so an array of
+/// them grows about 3.8x (5 bytes with its comma become 19). Worst case about
+/// 16384 x 3.8 = 62.3 KB of JSON plus about 150 bytes of envelope, then base64 x 4/3: about
+/// 83 KB. 128 KiB leaves a margin of about 1.6x. The test
+/// `signature_of_a_maximum_size_challenge_stays_under_the_cap` ties this to the parser's limit.
+const MAX_DAEMON_HEADER_VALUE_BYTES: usize = 128 * 1024;
+
+/// Visible ASCII plus space and tab; no CR, LF, NUL, DEL or non-ASCII; not empty; at most `max`.
+fn header_value_ok(v: &str, max: usize) -> bool {
+    !v.is_empty() && v.len() <= max && v.bytes().all(|c| c == b'\t' || (0x20..=0x7e).contains(&c))
+}
+
+/// The one rule for both fetchers, in this order: the fixed `user-agent`; the daemon-owned
+/// headers (exactly one of each, more than one is an error; an invalid value is an error, never a silent
+/// drop, because paying and then presenting no proof is the failure to avoid); the agent's
+/// allowlisted headers (the first valid occurrence of each name is sent, a bad value drops only
+/// that occurrence); `accept: */*` when the agent gave none. Nothing else reaches the merchant.
+fn outgoing_headers(headers: &[(String, String)]) -> Result<Vec<(&'static str, String)>, String> {
+    let mut out: Vec<(&'static str, String)> = vec![("user-agent", USER_AGENT.to_string())];
+    for name in DAEMON_OWNED_HEADERS {
+        let mut copies = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        if let Some((_, v)) = copies.next() {
+            if copies.next().is_some() {
+                // The flow adds exactly one; a second means the agent's copy got past its strip.
+                return Err(format!("more than one {name} header; request not sent"));
+            }
+            if !header_value_ok(v, MAX_DAEMON_HEADER_VALUE_BYTES) {
+                return Err(format!("invalid {name} header value; request not sent"));
+            }
+            out.push((name, v.clone()));
+        }
+    }
+    for (k, v) in headers {
+        let Some(name) = FORWARDED_REQUEST_HEADERS
+            .iter()
+            .find(|a| k.eq_ignore_ascii_case(a))
+        else {
+            continue;
+        };
+        if !header_value_ok(v, MAX_HEADER_VALUE_BYTES) || out.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        out.push((name, v.clone()));
+    }
+    if !out.iter().any(|(n, _)| *n == "accept") {
+        out.push(("accept", DEFAULT_ACCEPT.to_string()));
+    }
+    Ok(out)
+}
 
 pub struct HttpsFetcher {
     client: reqwest::Client,
@@ -34,8 +99,7 @@ impl HttpsFetcher {
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(USER_AGENT);
+            .timeout(Duration::from_secs(30));
         if let Some(path) = extra_root_ca {
             let pem = std::fs::read(path)?;
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
@@ -59,10 +123,7 @@ impl Fetcher for HttpsFetcher {
             other => return Err(format!("method {other} not supported")),
         };
         let mut builder = self.client.request(method, &req.url);
-        for (k, v) in &req.headers {
-            if is_blocked_header(k) {
-                continue;
-            }
+        for (k, v) in outgoing_headers(&req.headers)? {
             builder = builder.header(k, v);
         }
         if let Some(body) = &req.body {
@@ -94,14 +155,18 @@ impl Fetcher for HttpsFetcher {
     }
 }
 
-const USER_AGENT: &str = concat!("zenvoy402/", env!("CARGO_PKG_VERSION"));
 /// Merchant hosts with a remembered isolated Tor circuit; beyond this the map is reset.
 const MAX_CIRCUIT_HOSTS: usize = 256;
 
-fn is_blocked_header(name: &str) -> bool {
-    BLOCKED_REQUEST_HEADERS
-        .iter()
-        .any(|b| name.eq_ignore_ascii_case(b))
+/// Adds the already-validated `outgoing_headers` to a hyper request builder (Tor path).
+fn apply_headers(
+    mut b: hyper::http::request::Builder,
+    headers: &[(&'static str, String)],
+) -> hyper::http::request::Builder {
+    for (k, v) in headers {
+        b = b.header(*k, v.as_str());
+    }
+    b
 }
 
 /// The merchant-side fetcher selected at startup: clearnet HTTPS or Tor (ADR-0013).
@@ -208,19 +273,8 @@ impl TorFetcher {
 impl Fetcher for TorFetcher {
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
         let (uri, host, method) = plan_tor_request(req)?;
-        let headers: Vec<(String, String)> = req
-            .headers
-            .iter()
-            .filter(|(k, _)| !is_blocked_header(k))
-            .cloned()
-            .collect();
-        let set_headers = move |mut b: hyper::http::request::Builder| {
-            b = b.header("user-agent", USER_AGENT);
-            for (k, v) in &headers {
-                b = b.header(k.as_str(), v.as_str());
-            }
-            b
-        };
+        let headers = outgoing_headers(&req.headers)?;
+        let set_headers = move |b: hyper::http::request::Builder| apply_headers(b, &headers);
         let client = self.circuits.get(&host, || self.tor.isolated_client());
         let resp = match method {
             TorMethod::Get => {
@@ -259,6 +313,7 @@ impl Fetcher for TorFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flow::Payer;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -266,6 +321,67 @@ mod tests {
     async fn tls_server(
         response: &'static [u8],
     ) -> (tempfile::TempDir, u16, tokio::task::JoinHandle<()>) {
+        let (dir, port, task, _) = tls_server_capture(response).await;
+        (dir, port, task)
+    }
+
+    /// Raw bytes of every request the test server received, oldest first.
+    type Captured = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    fn last(cap: &Captured) -> Vec<u8> {
+        cap.lock().unwrap().last().cloned().unwrap_or_default()
+    }
+
+    /// Like `tls_server`, and also records the raw bytes of each request it received.
+    async fn tls_server_capture(
+        response: &'static [u8],
+    ) -> (
+        tempfile::TempDir,
+        u16,
+        tokio::task::JoinHandle<()>,
+        Captured,
+    ) {
+        tls_server_dyn(Arc::new(move |_| response.to_vec())).await
+    }
+
+    type Responder = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+    /// Reads one whole request: headers up to the blank line, then `content-length` body bytes.
+    async fn read_request<S: AsyncReadExt + Unpin>(tls: &mut S) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tls.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return buf;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + want {
+                return buf;
+            }
+        }
+    }
+
+    /// TLS test server whose answer is computed from the raw request bytes.
+    async fn tls_server_dyn(
+        respond: Responder,
+    ) -> (
+        tempfile::TempDir,
+        u16,
+        tokio::task::JoinHandle<()>,
+        Captured,
+    ) {
+        let captured: Captured = Arc::default();
+        let cap = captured.clone();
         let _ = rustls::crypto::ring::default_provider().install_default();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -298,14 +414,17 @@ mod tests {
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
-                    let mut buf = [0u8; 4096];
-                    let _ = tls.read(&mut buf).await;
-                    let _ = tls.write_all(response).await;
+                    let req = read_request(&mut tls).await;
+                    let response = respond(&req);
+                    if let Ok(mut g) = cap.lock() {
+                        g.push(req);
+                    }
+                    let _ = tls.write_all(&response).await;
                     let _ = tls.shutdown().await;
                 }
             }
         });
-        (dir, port, task)
+        (dir, port, task, captured)
     }
 
     fn get(url: String) -> HttpRequest {
@@ -425,16 +544,601 @@ mod tests {
         assert!(map.clients.lock().unwrap().len() <= 2);
     }
 
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    /// What the Tor path would put on the request: the same two steps `TorFetcher::fetch` runs.
+    fn tor_request_builder(
+        b: hyper::http::request::Builder,
+        headers: &[(String, String)],
+    ) -> hyper::http::request::Builder {
+        apply_headers(b, &outgoing_headers(headers).unwrap())
+    }
+
+    fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Lower-cased header lines (names and values) of a raw request.
+    fn lines(raw: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(raw)
+            .split("\r\n")
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .map(|l| l.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn names(raw: &[u8]) -> Vec<String> {
+        lines(raw)
+            .iter()
+            .filter_map(|l| l.split(':').next().map(str::to_string))
+            .collect()
+    }
+
+    const HOSTILE: &[(&str, &str)] = &[
+        ("x-agent-id", "agent-42"),
+        ("Cookie", "session=abc"),
+        ("Referer", "https://me.example/"),
+        ("User-Agent", "my-agent/9.9"),
+        ("Via", "1.1 proxy"),
+        ("X-Forwarded-For", "10.0.0.1"),
+        ("Origin", "https://me.example"),
+        ("From", "me@example.com"),
+        ("X-PAYMENT", "forged"),
+        ("Accept-Encoding", "x-enc-probe"),
+        ("Cache-Control", "x-cc-probe"),
+        ("If-None-Match", "x-etag-probe"),
+        ("X-Request-Id", "x-rid-probe"),
+        ("DNT", "x-dnt-probe"),
+        ("Pragma", "x-pragma-probe"),
+    ];
+
+    #[tokio::test]
+    async fn clearnet_request_sends_only_allowlisted_headers_and_the_generic_ua() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.headers = hdrs(HOSTILE);
+        req.headers.extend(hdrs(&[
+            ("ACCEPT", "application/json"),
+            ("Accept-Language", "en"),
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer t0ken"),
+        ]));
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        for (k, v) in HOSTILE {
+            assert!(
+                !text.contains(&v.to_ascii_lowercase()),
+                "{k} leaked: {text}"
+            );
+        }
+        let l = lines(&raw);
+        assert_eq!(l.iter().filter(|x| x.starts_with("user-agent:")).count(), 1);
+        assert!(l.contains(&format!("user-agent: {USER_AGENT}")), "{l:?}");
+        for want in [
+            "accept: application/json",
+            "accept-language: en",
+            "content-type: application/json",
+            "authorization: bearer t0ken",
+        ] {
+            assert!(l.contains(&want.to_string()), "{want} missing: {l:?}");
+        }
+        assert_eq!(l.iter().filter(|x| x.starts_with("accept:")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn hostile_header_values_are_dropped_on_the_wire() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        let oversized = "a".repeat(2049);
+        req.headers = vec![
+            ("Accept".into(), "text/plain\r\nX-Injected: 1".into()),
+            ("Accept-Language".into(), "fr\u{e9}".into()),
+            ("Authorization".into(), oversized),
+            ("Content-Type".into(), "bad\0value".into()),
+        ];
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(!text.contains("x-injected"), "{text}");
+        for n in ["accept-language", "authorization", "content-type"] {
+            assert!(!names(&raw).contains(&n.to_string()), "{n}: {text}");
+        }
+    }
+
+    #[test]
+    fn tor_request_has_one_generic_ua_and_only_allowlisted_headers() {
+        let mut headers = hdrs(HOSTILE);
+        headers.extend(hdrs(&[
+            ("accept", "application/json"),
+            ("Authorization", "Bearer t0ken"),
+            ("Accept-Language", "en\r\nX-Injected: 1"),
+        ]));
+        let b = tor_request_builder(
+            hyper::http::Request::builder().uri("https://a.example/"),
+            &headers,
+        );
+        let req = b.body(()).unwrap();
+        let h = req.headers();
+        assert_eq!(h.get_all("user-agent").iter().count(), 1);
+        assert_eq!(h.get("user-agent").unwrap(), USER_AGENT);
+        assert_eq!(h.get_all("accept").iter().count(), 1);
+        assert_eq!(h.get("accept").unwrap(), "application/json");
+        assert_eq!(h.get("authorization").unwrap(), "Bearer t0ken");
+        let mut got: Vec<_> = h.keys().map(|k| k.as_str().to_string()).collect();
+        got.sort();
+        assert_eq!(got, ["accept", "authorization", "user-agent"], "{got:?}");
+    }
+
+    #[test]
+    fn both_fetchers_send_the_same_default_headers() {
+        let b = tor_request_builder(
+            hyper::http::Request::builder().uri("https://a.example/"),
+            &[],
+        );
+        let req = b.body(()).unwrap();
+        let mut got: Vec<_> = req
+            .headers()
+            .keys()
+            .map(|k| k.as_str().to_string())
+            .collect();
+        got.sort();
+        assert_eq!(got, ["accept", "user-agent"]);
+        assert_eq!(req.headers().get("accept").unwrap(), "*/*");
+    }
+
+    #[tokio::test]
+    async fn clearnet_default_headers_match_the_tor_set() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        fetcher
+            .fetch(&get(format!("https://localhost:{port}/x")))
+            .await
+            .unwrap();
+        task.abort();
+        let raw = last(&cap);
+        let mut n = names(&raw);
+        n.retain(|x| x != "host");
+        n.sort();
+        assert_eq!(n, ["accept", "user-agent"], "{n:?}");
+        assert!(!names(&raw).contains(&"accept-encoding".to_string()));
+        assert!(lines(&raw).contains(&"accept: */*".to_string()));
+    }
+
+    #[test]
+    fn user_agent_has_no_product_name_and_no_version() {
+        let ua = USER_AGENT.to_ascii_lowercase();
+        assert!(!ua.contains("zenvoy"), "{ua}");
+        assert!(!ua.contains(env!("CARGO_PKG_VERSION")), "{ua}");
+    }
+
+    // ---- Real Flow + real HttpsFetcher against the local TLS server (the paid retry) ----
+
+    const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
+    const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const MERCHANT_URL: &str = "https://api.example.com/report";
+
+    /// Sends what the flow asks for to the local test server instead of `api.example.com`
+    /// (the guard rejects URLs with ports), through the real `HttpsFetcher`.
+    struct ToLocal {
+        inner: HttpsFetcher,
+        port: u16,
+    }
+
+    #[async_trait]
+    impl Fetcher for ToLocal {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            let mut r = req.clone();
+            r.url = r
+                .url
+                .replace("api.example.com", &format!("localhost:{}", self.port));
+            self.inner.fetch(&r).await
+        }
+    }
+
+    struct CountingPayer(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl Payer for CountingPayer {
+        async fn pay(
+            &self,
+            _to: &str,
+            _zats: u64,
+            _memo: Option<String>,
+        ) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(TXID.into())
+        }
+    }
+
+    fn challenge_header() -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD.encode(
+            serde_json::to_vec(&serde_json::json!({ "x402Version": 2,
+                "resource": { "url": MERCHANT_URL },
+                "accepts": [{ "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
+                    "amount": "50000", "payTo": PAY_TO, "maxTimeoutSeconds": 60, "extra": {} }] }))
+            .unwrap(),
+        )
+    }
+
+    /// 402 + challenge unless the request carries a `payment-signature` header, then 200.
+    fn merchant_responder(ch: String) -> Responder {
+        Arc::new(move |req: &[u8]| {
+            let text = String::from_utf8_lossy(req).to_ascii_lowercase();
+            if text.contains("\r\npayment-signature:") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+            } else {
+                format!("HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {ch}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+            }
+        })
+    }
+
+    async fn paid_flow_against_local_merchant(
+        agent_headers: Vec<(String, String)>,
+    ) -> (
+        Result<crate::flow::FetchOutcome, crate::flow::AgentError>,
+        usize,
+        Captured,
+    ) {
+        paid_flow_with_challenge(agent_headers, challenge_header()).await
+    }
+
+    async fn paid_flow_with_challenge(
+        agent_headers: Vec<(String, String)>,
+        challenge: String,
+    ) -> (
+        Result<crate::flow::FetchOutcome, crate::flow::AgentError>,
+        usize,
+        Captured,
+    ) {
+        use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, LEDGER_FILE};
+        let (dir, port, task, cap) = tls_server_dyn(merchant_responder(challenge)).await;
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let gdir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::create(
+            &gdir.path().join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flow = crate::flow::Flow {
+            fetcher: ToLocal {
+                inner: HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap(),
+                port,
+            },
+            payer: CountingPayer(calls.clone()),
+            guard: Arc::new(std::sync::Mutex::new(
+                Guard::new(policy, ledger).with_observed_spends(vec![]),
+            )),
+            pending: Default::default(),
+            config: crate::flow::FlowConfig {
+                network: zenvoy_x402::ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(200),
+                retry_interval: Duration::from_millis(5),
+            },
+            now: || 1_800_000_000,
+        };
+        let mut req = get(MERCHANT_URL.into());
+        req.headers = agent_headers;
+        let out = flow.pay_and_fetch(req).await;
+        task.abort();
+        (out, calls.load(std::sync::atomic::Ordering::SeqCst), cap)
+    }
+
+    /// The parser's limit on a decoded `PAYMENT-REQUIRED` (`zenvoy-x402` `MAX_HEADER_BYTES`),
+    /// written out here on purpose: `the_parser_limit_...` below fails if it ever changes.
+    const PARSER_DECODED_LIMIT: usize = 16384;
+
+    /// A valid challenge whose decoded size is exactly `PARSER_DECODED_LIMIT` bytes, with the
+    /// padding inside the option's `extra`. `unit` is the repeated array element: a plain
+    /// string-ish number (`0`) or `1e15`, which `serde_json` re-serializes as
+    /// `1000000000000000.0` (the worst growth on re-serialization).
+    fn max_size_challenge(unit: &str) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let build = |pad: &str| {
+            format!(
+                r#"{{"x402Version":2,"resource":{{"url":"{MERCHANT_URL}"}},"accepts":[{{"scheme":"exact","network":"zcash:testnet","asset":"ZEC","amount":"50000","payTo":"{PAY_TO}","maxTimeoutSeconds":60,"extra":{{"pad":[{pad}]}}}}]}}"#
+            )
+        };
+        let base = build("").len();
+        let n = (PARSER_DECODED_LIMIT - base + 1) / (unit.len() + 1);
+        let mut pad = vec![unit; n].join(",");
+        let mut json = build(&pad);
+        while json.len() < PARSER_DECODED_LIMIT {
+            pad.push_str(",0");
+            json = build(&pad);
+        }
+        while json.len() > PARSER_DECODED_LIMIT {
+            pad.truncate(pad.len() - 2);
+            json = build(&pad);
+        }
+        // Trailing whitespace is valid JSON and closes an odd gap of one byte.
+        while json.len() < PARSER_DECODED_LIMIT {
+            json.push(' ');
+        }
+        STANDARD.encode(json)
+    }
+
+    #[tokio::test]
+    async fn a_maximum_size_challenge_is_paid_and_proven_on_the_wire() {
+        for unit in ["0", "1e15"] {
+            let (out, payments, cap) =
+                paid_flow_with_challenge(vec![], max_size_challenge(unit)).await;
+            assert_eq!(out.unwrap().status, 200, "{unit}");
+            assert_eq!(payments, 1, "{unit}");
+            let reqs = cap.lock().unwrap().clone();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(payment_lines(&reqs[1]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn signature_of_a_maximum_size_challenge_stays_under_the_cap() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use zenvoy_x402::{parse_payment_required, payment_signature, select_option, ZcashNetwork};
+        let mut longest = 0;
+        for unit in ["0", "1e15"] {
+            let header = max_size_challenge(unit);
+            let decoded = STANDARD.decode(&header).unwrap();
+            assert_eq!(decoded.len(), PARSER_DECODED_LIMIT, "{unit}");
+            let pr = parse_payment_required(&header).unwrap();
+            let sel = select_option(&pr, ZcashNetwork::Testnet).unwrap();
+            let sig = payment_signature(&sel, TXID).unwrap();
+            assert!(
+                sig.len() <= MAX_DAEMON_HEADER_VALUE_BYTES,
+                "{unit}: {} bytes",
+                sig.len()
+            );
+            assert!(header_value_ok(&sig, MAX_DAEMON_HEADER_VALUE_BYTES));
+            longest = longest.max(sig.len());
+        }
+        // The worst case is far above the old 16 KiB cap and leaves clear margin under the new one.
+        assert!(longest > 16 * 1024);
+        assert!(longest * 3 / 2 < MAX_DAEMON_HEADER_VALUE_BYTES, "{longest}");
+    }
+
+    #[test]
+    fn the_parser_limit_the_cap_is_derived_from_has_not_changed() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut decoded = STANDARD.decode(max_size_challenge("0")).unwrap();
+        assert!(zenvoy_x402::parse_payment_required(&STANDARD.encode(&decoded)).is_ok());
+        decoded.push(b' ');
+        assert!(
+            zenvoy_x402::parse_payment_required(&STANDARD.encode(&decoded)).is_err(),
+            "the parser now accepts more than {PARSER_DECODED_LIMIT} bytes: re-derive the cap"
+        );
+    }
+
+    fn payment_lines(raw: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(raw);
+        text.split("\r\n")
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .filter(|l| l.to_ascii_lowercase().starts_with("payment-signature:"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn paid_retry_carries_the_daemons_payment_signature_on_the_wire() {
+        let (out, payments, cap) = paid_flow_against_local_merchant(vec![]).await;
+        let out = out.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(payments, 1);
+        let reqs = cap.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "one unpaid request, one paid retry");
+        assert!(payment_lines(&reqs[0]).is_empty());
+        assert_eq!(payment_lines(&reqs[1]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_supplied_payment_headers_never_reach_the_wire_only_the_daemons_do() {
+        let (out, payments, cap) = paid_flow_against_local_merchant(
+            [
+                ("PAYMENT-SIGNATURE", "forged-by-agent"),
+                ("payment-signature", "forged-again"),
+                ("X-PAYMENT", "forged-x"),
+                ("payment-response", "forged-r"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        )
+        .await;
+        assert_eq!(out.unwrap().status, 200);
+        assert_eq!(payments, 1);
+        let reqs = cap.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        for r in &reqs {
+            let t = String::from_utf8_lossy(r).to_ascii_lowercase();
+            assert!(!t.contains("forged"), "{t}");
+            assert!(!t.contains("x-payment"), "{t}");
+        }
+        assert!(payment_lines(&reqs[0]).is_empty());
+        let lines = payment_lines(&reqs[1]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let value = lines[0].split_once(':').unwrap().1.trim();
+        let decoded: serde_json::Value =
+            serde_json::from_slice(&STANDARD.decode(value).unwrap()).unwrap();
+        assert_eq!(decoded["payload"]["txid"], TXID);
+    }
+
+    #[test]
+    fn tor_builder_carries_the_daemons_payment_signature_and_nothing_else_protocol() {
+        let b = tor_request_builder(
+            hyper::http::Request::builder().uri("https://a.example/"),
+            &hdrs(&[("payment-signature", "daemon-value")]),
+        );
+        let req = b.body(()).unwrap();
+        assert_eq!(req.headers().get_all("payment-signature").iter().count(), 1);
+        assert_eq!(
+            req.headers().get("payment-signature").unwrap(),
+            "daemon-value"
+        );
+        assert!(req.headers().get("x-payment").is_none());
+    }
+
+    fn names_of(h: &[(String, String)]) -> Vec<&'static str> {
+        outgoing_headers(h)
+            .unwrap()
+            .iter()
+            .map(|(n, _)| *n)
+            .collect()
+    }
+
+    fn val(h: &[(String, String)], name: &str) -> Option<String> {
+        outgoing_headers(h)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v)
+    }
+
+    /// I-092: hop-by-hop and routing headers are never forwarded, whatever the case.
     #[test]
     fn hop_by_hop_and_routing_headers_are_blocked() {
-        for h in [
-            "Host",
-            "connection",
-            "Transfer-Encoding",
-            "proxy-authorization",
+        let h = hdrs(&[
+            ("Host", "evil.example"),
+            ("connection", "upgrade"),
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "0"),
+            ("TE", "trailers"),
+            ("Upgrade", "websocket"),
+            ("Trailer", "x"),
+            ("Keep-Alive", "1"),
+            ("proxy-authorization", "x"),
+            ("Proxy-Connection", "keep-alive"),
+            ("x-payment", "x"),
+        ]);
+        assert_eq!(names_of(&h), ["user-agent", "accept"]);
+    }
+
+    #[test]
+    fn the_agent_allowlist_is_exactly_these_four_headers() {
+        assert_eq!(
+            FORWARDED_REQUEST_HEADERS,
+            ["accept", "accept-language", "content-type", "authorization"]
+        );
+        assert_eq!(DAEMON_OWNED_HEADERS, ["payment-signature"]);
+    }
+
+    #[test]
+    fn daemon_owned_payment_signature_passes_once_and_an_invalid_one_is_an_error() {
+        let one = outgoing_headers(&hdrs(&[("Payment-Signature", "abc=")])).unwrap();
+        let sigs: Vec<_> = one
+            .iter()
+            .filter(|(n, _)| *n == "payment-signature")
+            .collect();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].1, "abc=");
+        // Two copies mean the flow's strip was bypassed: fail closed, whichever comes first.
+        for pair in [
+            [
+                ("Payment-Signature", "abc="),
+                ("payment-signature", "second"),
+            ],
+            [
+                ("payment-signature", "second"),
+                ("Payment-Signature", "abc="),
+            ],
         ] {
-            assert!(is_blocked_header(h), "{h}");
+            let err = outgoing_headers(&hdrs(&pair)).unwrap_err();
+            assert!(err.contains("more than one"), "{err}");
         }
-        assert!(!is_blocked_header("accept"));
+        for bad in ["", "a\r\nX: 1", "caf\u{e9}", "a\0b", "a\x7fb"] {
+            let h = hdrs(&[("payment-signature", bad)]);
+            assert!(outgoing_headers(&h).is_err(), "{bad:?}");
+        }
+        let long = "a".repeat(128 * 1024 + 1);
+        assert!(outgoing_headers(&hdrs(&[("payment-signature", &long)])).is_err());
+        let ok = "a".repeat(128 * 1024);
+        assert!(outgoing_headers(&hdrs(&[("payment-signature", &ok)])).is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_daemon_payment_signature_fails_the_request_before_any_traffic() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.headers = hdrs(&[("payment-signature", "bad\r\nvalue")]);
+        assert!(fetcher.fetch(&req).await.is_err());
+        task.abort();
+        assert!(cap.lock().unwrap().is_empty(), "nothing may be sent");
+    }
+
+    #[test]
+    fn first_valid_occurrence_of_an_allowlisted_header_wins_and_duplicates_are_not_forwarded() {
+        let h = hdrs(&[
+            ("Accept", "bad\r\nvalue"),
+            ("accept", "text/plain"),
+            ("ACCEPT", "text/html"),
+            ("authorization", "Bearer one"),
+            ("Authorization", "Bearer two"),
+        ]);
+        let out = outgoing_headers(&h).unwrap();
+        for n in ["accept", "authorization"] {
+            assert_eq!(out.iter().filter(|(k, _)| *k == n).count(), 1, "{n}");
+        }
+        assert_eq!(val(&h, "accept").as_deref(), Some("text/plain"));
+        assert_eq!(val(&h, "authorization").as_deref(), Some("Bearer one"));
+    }
+
+    #[test]
+    fn header_value_rules_at_the_boundaries() {
+        let one = |v: &str| val(&hdrs(&[("authorization", v)]), "authorization");
+        assert_eq!(one(""), None, "empty");
+        assert_eq!(one("a\x7fb"), None, "DEL");
+        assert_eq!(one("a\tb").as_deref(), Some("a\tb"), "TAB");
+        assert_eq!(one("a b").as_deref(), Some("a b"), "space");
+        assert_eq!(one("a\nb"), None, "LF");
+        assert_eq!(one("a\rb"), None, "CR");
+        assert_eq!(one("a\0b"), None, "NUL");
+        assert_eq!(one("caf\u{e9}"), None, "non-ASCII");
+        assert_eq!(one(&"a".repeat(2048)).map(|v| v.len()), Some(2048));
+        assert_eq!(one(&"a".repeat(2049)), None);
+    }
+
+    #[tokio::test]
+    async fn post_with_content_type_and_body_is_sent_whole() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.method = "POST".into();
+        req.headers = hdrs(&[
+            ("Content-Type", "application/json"),
+            ("Cookie", "s=1"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+        ]);
+        req.body = Some(b"{\"q\":1}".to_vec());
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        let l = lines(&raw);
+        assert!(
+            l.contains(&"content-type: application/json".to_string()),
+            "{l:?}"
+        );
+        assert!(
+            l.contains(&"accept-language: en-us,en;q=0.9".to_string()),
+            "{l:?}"
+        );
+        assert!(!names(&raw).contains(&"cookie".to_string()));
+        assert!(!names(&raw).contains(&"accept-encoding".to_string()));
+        assert!(raw.ends_with(b"{\"q\":1}"), "body sent whole");
     }
 }
