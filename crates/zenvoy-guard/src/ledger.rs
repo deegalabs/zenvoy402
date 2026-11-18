@@ -17,8 +17,8 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 pub const LEDGER_FILE: &str = "ledger.jsonl";
-/// The format this binary writes and the newest it reads (ADR-0020). A ledger whose genesis
-/// carries no `format` is format 1 (everything written before ADR-0020) and still opens.
+/// The format this binary writes and the newest it reads (ADR-0021). A ledger whose genesis
+/// carries no `format` is format 1 (everything written before ADR-0021) and still opens.
 pub const LEDGER_FORMAT: u32 = 2;
 const KEY_LABEL: &[u8] = b"zenvoy402/ledger-mac/v1";
 
@@ -88,7 +88,7 @@ impl std::fmt::Debug for LedgerKey {
 pub enum Event {
     Genesis {
         created_at: u64,
-        /// The ledger format (ADR-0020). Absent on ledgers written before that ADR (format 1).
+        /// The ledger format (ADR-0021). Absent on ledgers written before that ADR (format 1).
         /// A binary from before the ADR refuses a ledger that carries it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<u32>,

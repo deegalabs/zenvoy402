@@ -1,4 +1,4 @@
-# ADR-0020: Ledger format version and recovery paths
+# ADR-0021: Ledger format version and recovery paths
 
 - **Status:** Accepted
 - **Date:** 2026-11-18
@@ -24,7 +24,7 @@ ADR-0010 made the spend ledger an append-only HMAC chain and said only the opera
 
 - **Automatic tail repair at daemon start.** A crash is the benign cause, but an automatic truncate would also hide an attacker's partial edit of the last line; making the operator run one command costs a restart and keeps a human in the decision.
 - **A version in every line.** It would change every MAC and make format 1 ledgers unreadable without a conversion pass.
-- **Checkpoint/rotation.** The ledger still only grows (bounded per minute by ADR-0017 and I-112). A checkpoint entry would need a rule for carrying open reservations and the 24 h usage across the cut and a decision on what the chain's first MAC is; none of that is settled here. Tracked as a separate item.
+- **Checkpoint/rotation.** The ledger still only grows (bounded per minute by ADR-0017 and I-112). A checkpoint entry would need a rule for carrying open reservations and the 24 h usage across the cut and a decision on what the chain's first MAC is; none of that is settled here. Tracked separately: see the checkpoint issue.
 
 ## Consequences
 
