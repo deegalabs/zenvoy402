@@ -65,7 +65,7 @@ grep -nE '(busybox|alpine|debian|ubuntu|rust|distroless)[^ ]*:[^ @]*( |$)' deplo
   && fail "smoke-test.sh: image tag without a digest" || pass "smoke test images pinned by digest"
 
 # The socket directory stays setgid 2750 (ZV-B6-2).
-grep -q 'chmod 2750 /out/run-zenvoy' deploy/docker/Dockerfile && pass "socket directory is 2750" || fail "Dockerfile: socket directory mode is not 2750"
+grep -q 'chmod 2750 /out/run/zenvoy' deploy/docker/Dockerfile && pass "socket directory is 2750" || fail "Dockerfile: socket directory mode is not 2750"
 
 # The build context excludes secrets in any directory (ZV-A14-9).
 for pat in '**/*.age' '**/*.sqlite' '**/*pass*' '.env'; do

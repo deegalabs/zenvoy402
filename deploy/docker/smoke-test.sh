@@ -6,13 +6,14 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 bash deploy/docker/lint.sh
 LOGF=$(mktemp)
+ERRF=$(mktemp)
 C="docker compose -f deploy/docker/compose.yaml"
 PASS="ci smoke passphrase $(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 DATA_VOL=zenvoy402_zenvoy-data
 fail() { echo "FAIL  $*"; $C logs --no-color 2>/dev/null | tail -30; exit 1; }
 pass() { echo "PASS  $*"; }
 cleanup() { docker rm -f zenvoyd-smoke >/dev/null 2>&1 || true; $C --profile agent down -v >/dev/null 2>&1 || true; }
-trap 'cleanup; rm -f "$LOGF"' EXIT
+trap 'cleanup; rm -f "$LOGF" "$ERRF"' EXIT
 
 [ "$(docker inspect zenvoyd-local:dev --format '{{.Config.User}}')" = "10499:10499" ] \
   && pass "image runs as 10499:10499 (non-root)" || fail "image user"
@@ -23,26 +24,32 @@ printf '%s\n%s\n' "$PASS" "$PASS" | $C --profile operator run -T --name operator
 docker rm -f operator-smoke >/dev/null
 pass "keystore created in the data volume"
 
+BUSYBOX=busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+docker pull -q "$BUSYBOX" >/dev/null
+echo "socket dir: $(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" stat -c '%a %u:%g' /s)  data dir: $(docker run --rm -v "$DATA_VOL":/d "$BUSYBOX" stat -c '%a %u:%g' /d)"
+[ "$(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" stat -c '%a %u:%g' /s)" = "2750 10499:10500" ] \
+  && pass "socket directory is setgid 2750, owner 10499, group 10500" || fail "socket directory mode or owner"
+
 printf '%s\n' "$PASS" | $C run -T --rm --name zenvoyd-smoke zenvoyd > "$LOGF" 2>&1 &
+out=""
 ok=""
 for _ in $(seq 1 90); do
-  if out=$($C --profile agent run --rm -T agent status 2>/dev/null) && echo "$out" | grep -q '"ok": *true'; then ok=1; break; fi
+  if out=$($C --profile agent run --rm -T agent status 2>"$ERRF") && echo "$out" | grep -q '"ok": *true'; then ok=1; break; fi
   sleep 2
 done
-[ -n "$ok" ] && pass "agent container reaches the daemon over the shared socket" || { cat "$LOGF"; fail "agent status"; }
+[ -n "$ok" ] && pass "agent container reaches the daemon over the shared socket" || {
+  echo "--- last agent stdout: ${out:-<none>}"; echo "--- last agent stderr:"; cat "$ERRF"
+  echo "--- socket: $(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" ls -ln /s 2>&1)"
+  echo "--- daemon output:"; cat "$LOGF"; fail "agent status"; }
 
 [ "$(docker inspect zenvoyd-smoke --format '{{.HostConfig.ReadonlyRootfs}}')" = "true" ] && pass "read-only root filesystem" || fail "rootfs writable"
 docker inspect zenvoyd-smoke --format '{{json .HostConfig.CapDrop}}' | grep -q ALL && pass "all capabilities dropped" || fail "capabilities"
 docker inspect zenvoyd-smoke --format '{{json .Config.Env}} {{json .Args}}' | grep -qF "$PASS" && fail "passphrase in env/args" || pass "passphrase not in container env or args"
 
-BUSYBOX=busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
-docker pull -q "$BUSYBOX" >/dev/null
 BAD=$(docker run --rm -v "$DATA_VOL":/data "$BUSYBOX" find /data -mindepth 1 -perm /0077)
 [ -z "$BAD" ] && pass "every file in the data volume is owner-only" || fail "group/world bits: $BAD"
 BADGRP=$(docker run --rm -v "$DATA_VOL":/data "$BUSYBOX" find /data -mindepth 1 -group 10500)
 [ -z "$BADGRP" ] && pass "no file in the data volume belongs to the agents group" || fail "agents group owns: $BADGRP"
-[ "$(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" stat -c %a /s)" = 2750 ] \
-  && pass "socket directory is setgid 2750" || fail "socket directory mode"
 docker run --rm --user 10001:10500 -v "$DATA_VOL":/data "$BUSYBOX" ls /data/testnet >/dev/null 2>&1 \
   && fail "agent uid can list the data dir" || pass "agent uid cannot list the data dir even when mounted"
 

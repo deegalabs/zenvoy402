@@ -11,13 +11,15 @@ WORKDIR /src
 COPY . .
 # rust-toolchain.toml pins the exact compiler; rustup installs it here.
 RUN rustup show && cargo build --release --locked -p zenvoyd
-# Mount points with the ownership named volumes inherit on first use.
-RUN mkdir -p /out/data /out/run-zenvoy && chmod 0700 /out/data && chmod 2750 /out/run-zenvoy
+# Mount points with the ownership and mode named volumes inherit on first use. Owner and mode are set
+# here and copied as one tree: `COPY --chown` of a directory drops its mode (setgid included), so the
+# socket directory would lose the group that lets the agents reach the socket.
+RUN mkdir -p /out/data /out/run/zenvoy && chmod 0700 /out/data && chmod 2750 /out/run/zenvoy \
+ && chown 10499:10499 /out/data && chown 10499:10500 /out/run/zenvoy
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /src/target/release/zenvoyd /usr/local/bin/zenvoyd
-COPY --from=build --chown=10499:10499 /out/data /data
-COPY --from=build --chown=10499:10500 /out/run-zenvoy /run/zenvoy
+COPY --from=build /out/ /
 USER 10499:10499
 ENTRYPOINT ["/usr/local/bin/zenvoyd", "--log-json", "--dir", "/data/testnet", "--socket", "/run/zenvoy/zenvoyd.sock"]
 CMD ["run", "--socket-mode", "660"]
