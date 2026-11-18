@@ -78,11 +78,15 @@ Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmati
 
 ```json
 {"id": 7, "ok": false, "error": {"code": "not_accepted",
-  "message": "payment broadcast but not yet accepted by the merchant; retry the same request later (it will not pay again)",
+  "message": "payment broadcast but not yet accepted by the merchant; retry the same request later (the daemon reuses the payment while it remembers it)",
   "txid": "5ed13c9d…a866"}}
 ```
 
-Repeating the same request for the same challenge reuses that txid — it never pays twice.
+Repeating the same request (same method, URL and payee, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
+
+Only a 2xx answer to the paid request completes a call. Any other answer (a redirect, 4xx, 5xx) is also `not_accepted` with the `txid`, and the payment stays pending. A request other than GET or HEAD is sent with the payment at most twice.
+
+Before any request, the daemon checks that the host is listed in the operator's allowlist and that payments are not paused; otherwise the call fails with `merchant_not_allowed` or `paused` and nothing is fetched. A host given as an IP address is `invalid_request`.
 
 ### `check`
 
@@ -120,14 +124,14 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 | `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no |
-| `merchant_not_allowed` | Domain not in the operator's allowlist | no |
+| `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no |
 | `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no |
 | `price_not_allowed` | Amount above the operator's caps (or zero) | no |
 | `rate_limited` | Too many payments in the last minute | no |
 | `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling | no |
-| `paused` | Operator kill switch engaged | no |
-| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start | no |
-| `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
+| `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no |
+| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe |
+| `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, or answering with an error status) — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
 | `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |

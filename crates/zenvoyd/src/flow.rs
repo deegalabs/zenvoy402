@@ -86,15 +86,22 @@ pub enum PayError {
     NotSent(String),
     /// Failed at or after broadcast (or the wallet task stopped mid-payment): the payment may
     /// be on the network, so the reservation stays open and keeps counting until startup
-    /// reconciliation settles it against the wallet (issue #22).
-    MaybeSent(String),
+    /// reconciliation settles it against the wallet (issue #22). `txid` is the transaction's
+    /// id when one exists (a broadcast that failed), so the agent can be handed it and the
+    /// flow can remember it; `None` when the wallet task stopped and the id is unknown.
+    MaybeSent {
+        txid: Option<String>,
+        detail: String,
+    },
 }
 
 impl fmt::Display for PayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PayError::NotSent(d) => write!(f, "payment not sent: {d}"),
-            PayError::MaybeSent(d) => write!(f, "payment may have been sent: {d}"),
+            PayError::MaybeSent { detail, .. } => {
+                write!(f, "payment may have been sent: {detail}")
+            }
         }
     }
 }
@@ -133,7 +140,11 @@ pub enum SpendError {
     NotSent(String),
     /// The payment may have been sent; reservation `id` stays open and counting until startup
     /// reconciliation settles it (fail closed, issue #22).
-    MaybeSent { id: u64, detail: String },
+    MaybeSent {
+        id: u64,
+        txid: Option<String>,
+        detail: String,
+    },
 }
 
 impl fmt::Display for SpendError {
@@ -141,7 +152,7 @@ impl fmt::Display for SpendError {
         match self {
             SpendError::Denied(d) => write!(f, "{d}"),
             SpendError::NotSent(d) => write!(f, "payment not sent: {d}"),
-            SpendError::MaybeSent { id, detail } => write!(
+            SpendError::MaybeSent { id, detail, .. } => write!(
                 f,
                 "payment may have been sent: {detail}; reservation {id} stays open until reconciled"
             ),
@@ -207,11 +218,11 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
             }
             Err(SpendError::NotSent(detail))
         }
-        Err(PayError::MaybeSent(detail)) => {
+        Err(PayError::MaybeSent { txid, detail }) => {
             // Fail closed: never release what may have left; reconciliation settles it.
             warn!(detail = %clip(&detail), id, "payment outcome unknown; reservation stays open until reconciled");
             drop(reservation);
-            Err(SpendError::MaybeSent { id, detail })
+            Err(SpendError::MaybeSent { id, txid, detail })
         }
     }
 }
@@ -315,24 +326,67 @@ pub struct FlowConfig {
     pub retry_interval: Duration,
 }
 
-/// Payments broadcast but not yet accepted, keyed by URL + challenge option, so a retried
-/// `pay_and_fetch` for the same challenge reuses the txid instead of paying twice.
+/// A payment broadcast (or possibly broadcast) whose content the merchant has not delivered.
+#[derive(Clone)]
+struct Pending {
+    txid: String,
+    amount_zats: u64,
+    /// The proof built for the challenge that was paid, sent again as it is. `None` only if it
+    /// could not be built (an invalid txid); a later call then rebuilds it and fails the same way.
+    signature: Option<String>,
+    expires: Instant,
+}
+
+/// Payments broadcast but not yet accepted, found by what was asked and who is paid
+/// (method, URL and payee; not the challenge bytes or the price, which a merchant may change
+/// with every challenge), so a retried `pay_and_fetch` reuses the transaction instead of paying
+/// again. Held in memory: a daemon restart forgets them, and so does their expiry
+/// (`max_timeout_seconds` + the retry window). One lock per key serializes the stretch from
+/// the lookup to the entry being written, so two identical calls never both pay.
 #[derive(Default)]
-pub struct PendingPayments(Mutex<HashMap<String, (String, u64, Instant)>>);
+pub struct PendingPayments {
+    entries: Mutex<HashMap<String, Pending>>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
 
 impl PendingPayments {
-    fn get(&self, key: &str) -> Option<(String, u64)> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (_, _, exp)| *exp > Instant::now());
-        map.get(key).map(|(t, a, _)| (t.clone(), *a))
+    fn get(&self, key: &str) -> Option<Pending> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, p| p.expires > Instant::now());
+        map.get(key).cloned()
     }
-    fn put(&self, key: String, txid: String, amount: u64, ttl: Duration) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key, (txid, amount, Instant::now() + ttl));
+    fn put(&self, key: String, pending: Pending) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key, pending);
     }
     fn remove(&self, key: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
+    /// Waits for, then holds, the lock of `key`. Locks nobody holds or waits for are dropped
+    /// here, so the table stays as small as the number of calls in flight.
+    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+            locks.entry(key.to_string()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+}
+
+/// What identifies a payment across calls: the method, the URL and the payee. Not the price,
+/// which a merchant may quote differently with every challenge; the proof of the original
+/// payment (with its own amount) is what is sent again.
+fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> String {
+    format!(
+        "{}\n{}\n{}",
+        req.method.to_ascii_uppercase(),
+        req.url,
+        option.pay_to,
+    )
 }
 
 pub struct Flow<F: Fetcher, P: Payer> {
@@ -390,6 +444,17 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "only https URLs are supported",
             ));
         }
+        // The daemon contacts only hosts the operator listed, and only while payments are not
+        // paused: the guard says so before any request leaves (ADR-0011). Nothing is
+        // recorded, so this cannot be used to grow the ledger.
+        self.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_allowed(&target.host)
+            .map_err(|d| {
+                warn!(detail = %clip(&d.to_string()), host = %clip(&target.host), "request refused before any network access");
+                AgentError::new(d.code(), "the request was refused by the operator's policy")
+            })?;
         // The agent may not inject protocol headers; we own the payment conversation.
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case(HEADER_PAYMENT_SIGNATURE)
@@ -422,26 +487,42 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
 
-        let key = format!("{}\n{}", req.url, option.raw);
-        let (txid, amount) = match self.pending.get(&key) {
+        let key = pending_key(&req, &option);
+        // Held from the lookup until the payment is on record: a second identical call waits
+        // here and then finds it.
+        let key_lock = self.pending.lock(&key).await;
+        let pending = match self.pending.get(&key) {
             Some(prev) => {
-                info!(txid = %prev.0, "reusing pending payment for identical challenge");
+                info!(txid = %prev.txid, "reusing pending payment for the same request");
                 prev
             }
-            None => {
-                let txid = self.pay(&target, &option).await?;
-                let ttl = Duration::from_secs(option.max_timeout_seconds) + self.config.max_wait;
-                self.pending
-                    .put(key.clone(), txid.clone(), option.amount_zats, ttl);
-                (txid, option.amount_zats)
-            }
+            None => match self.pay(&target, &option).await {
+                Ok(txid) => self.remember(&key, &option, txid),
+                Err(e) => {
+                    // The payment may have gone out and its id is known: keep it.
+                    if let Some(txid) = &e.txid {
+                        self.remember(&key, &option, txid.clone());
+                    }
+                    return Err(e);
+                }
+            },
         };
+        drop(key_lock);
+        let Pending {
+            txid,
+            amount_zats: amount,
+            signature,
+            ..
+        } = pending;
 
-        let signature = payment_signature(&option, &txid).map_err(|_| AgentError {
-            code: "payment_failed",
-            message: "invalid txid".into(),
-            txid: Some(txid.clone()),
-        })?;
+        let signature = match signature {
+            Some(s) => s,
+            None => payment_signature(&option, &txid).map_err(|_| AgentError {
+                code: "payment_failed",
+                message: "invalid txid".into(),
+                txid: Some(txid.clone()),
+            })?,
+        };
         let mut paid_req = req.clone();
         paid_req
             .headers
@@ -449,12 +530,22 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
         let wait = Duration::from_secs(option.max_timeout_seconds).min(self.config.max_wait);
         let deadline = Instant::now() + wait;
+        // A request that may change something at the merchant is not resent every interval:
+        // with the payment it goes out at most twice. A GET or HEAD is polled until the deadline.
+        let max_sends: usize = if matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+        {
+            usize::MAX
+        } else {
+            2
+        };
+        let mut sends = 0usize;
         loop {
+            sends += 1;
             let resp = self.fetch(&paid_req).await.map_err(|mut e| {
                 e.txid = Some(txid.clone());
                 e
             })?;
-            if resp.status != 402 {
+            if (200..300).contains(&resp.status) {
                 self.pending.remove(&key);
                 let settlement = resp
                     .header(HEADER_PAYMENT_RESPONSE)
@@ -470,16 +561,41 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                     }),
                 ));
             }
-            if Instant::now() >= deadline {
+            if resp.status != 402 {
+                // Not the content and not "pay first": the payment stays pending, so the
+                // same request later reuses it instead of paying again.
+                warn!(txid = %txid, status = resp.status, "merchant answered the paid request with an error");
+                return Err(AgentError {
+                    code: "not_accepted",
+                    message: "payment broadcast but the merchant did not deliver the content; retry the same request later (the daemon reuses the payment while it remembers it)".into(),
+                    txid: Some(txid),
+                });
+            }
+            if Instant::now() >= deadline || sends >= max_sends {
                 warn!(txid = %txid, "merchant did not accept the payment before the deadline");
                 return Err(AgentError {
                     code: "not_accepted",
-                    message: "payment broadcast but not yet accepted by the merchant; retry the same request later (it will not pay again)".into(),
+                    message: "payment broadcast but not yet accepted by the merchant; retry the same request later (the daemon reuses the payment while it remembers it)".into(),
                     txid: Some(txid),
                 });
             }
             tokio::time::sleep(self.config.retry_interval).await;
         }
+    }
+
+    /// Records a payment as pending for the same request, with the proof for the challenge
+    /// that was paid, and returns the entry.
+    fn remember(&self, key: &str, option: &zenvoy_x402::SelectedOption, txid: String) -> Pending {
+        let pending = Pending {
+            signature: payment_signature(option, &txid).ok(),
+            txid,
+            amount_zats: option.amount_zats,
+            expires: Instant::now()
+                + Duration::from_secs(option.max_timeout_seconds)
+                + self.config.max_wait,
+        };
+        self.pending.put(key.to_string(), pending.clone());
+        pending
     }
 
     async fn pay(
@@ -509,7 +625,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "payment_failed",
                 "the wallet could not make the payment",
             )),
-            Err(SpendError::MaybeSent { .. }) => Err(AgentError::new(
+            // The wallet could not confirm it. When its id is known the agent gets it and the
+            // flow remembers it, so retrying the same request does not pay again.
+            Err(SpendError::MaybeSent { txid: Some(txid), .. }) => Err(AgentError {
+                code: "payment_failed",
+                message: "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request later and the daemon reuses it".into(),
+                txid: Some(txid),
+            }),
+            Err(SpendError::MaybeSent { txid: None, .. }) => Err(AgentError::new(
                 "payment_failed",
                 "the wallet could not confirm the payment",
             )),
@@ -585,11 +708,44 @@ mod tests {
         accept_after: usize,
         paid_requests: AtomicUsize,
         seen_signatures: Mutex<Vec<String>>,
+        /// Every request, paid or not.
+        fetches: AtomicUsize,
+        /// When set, each 402 carries a fresh memo-binding nonce (as the demo merchant does).
+        rotate_nonce: AtomicBool,
+        /// When set, each 402 asks for one zat more than the previous one.
+        rotate_price: AtomicBool,
+        issued: AtomicUsize,
+        /// When set, paid requests are answered with this status and no content.
+        paid_status: Mutex<Option<u16>>,
+        /// When set, replaces `challenge` from now on.
+        challenge_override: Mutex<Option<String>>,
+    }
+
+    impl FakeMerchant {
+        fn next_challenge(&self) -> String {
+            if self.rotate_price.load(Ordering::SeqCst) {
+                let n = self.issued.fetch_add(1, Ordering::SeqCst);
+                return challenge(PAY_TO, &(50_000 + n).to_string(), json!({}));
+            }
+            if self.rotate_nonce.load(Ordering::SeqCst) {
+                let n = self.issued.fetch_add(1, Ordering::SeqCst);
+                return challenge(
+                    PAY_TO,
+                    "50000",
+                    json!({ "memoBinding": { "version": 1, "nonce": format!("n{n}") } }),
+                );
+            }
+            match self.challenge_override.lock().unwrap().clone() {
+                Some(c) => c,
+                None => self.challenge.clone(),
+            }
+        }
     }
 
     #[async_trait]
     impl Fetcher for Arc<FakeMerchant> {
         async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
             match req
                 .headers
                 .iter()
@@ -597,12 +753,19 @@ mod tests {
             {
                 None => Ok(HttpResponse {
                     status: 402,
-                    headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.challenge.clone())],
+                    headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.next_challenge())],
                     body: vec![],
                 }),
                 Some((_, sig)) => {
                     self.seen_signatures.lock().unwrap().push(sig.clone());
                     let n = self.paid_requests.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(status) = *self.paid_status.lock().unwrap() {
+                        return Ok(HttpResponse {
+                            status,
+                            headers: vec![],
+                            body: b"not the content".to_vec(),
+                        });
+                    }
                     if n >= self.accept_after {
                         Ok(HttpResponse {
                             status: 200,
@@ -612,7 +775,7 @@ mod tests {
                     } else {
                         Ok(HttpResponse {
                             status: 402,
-                            headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.challenge.clone())],
+                            headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.next_challenge())],
                             body: vec![],
                         })
                     }
@@ -682,6 +845,12 @@ mod tests {
             accept_after,
             paid_requests: AtomicUsize::new(0),
             seen_signatures: Mutex::new(vec![]),
+            fetches: AtomicUsize::new(0),
+            rotate_nonce: AtomicBool::new(false),
+            rotate_price: AtomicBool::new(false),
+            issued: AtomicUsize::new(0),
+            paid_status: Mutex::new(None),
+            challenge_override: Mutex::new(None),
         });
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
@@ -711,6 +880,14 @@ mod tests {
             method: "GET".into(),
             headers: vec![],
             body: None,
+        }
+    }
+
+    fn post(url: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            body: Some(b"{\"q\":1}".to_vec()),
+            ..get(url)
         }
     }
 
@@ -1085,7 +1262,10 @@ mod tests {
     // A broadcast error does not prove the payment never left: keep counting it.
     #[tokio::test]
     async fn an_uncertain_payment_failure_keeps_the_reservation_open() {
-        let (_d, payer, flow) = slow_setup(Err(PayError::MaybeSent("broadcast timed out".into())));
+        let (_d, payer, flow) = slow_setup(Err(PayError::MaybeSent {
+            txid: None,
+            detail: "broadcast timed out".into(),
+        }));
         let task = tokio::spawn({
             let flow = flow.clone();
             async move { flow.pay_and_fetch(get(URL)).await }
@@ -1168,7 +1348,10 @@ mod tests {
             Err(SpendError::NotSent("no funds".into()))
         );
 
-        let maybe = FixedPayer::new(Err(PayError::MaybeSent("timeout".into())));
+        let maybe = FixedPayer::new(Err(PayError::MaybeSent {
+            txid: None,
+            detail: "timeout".into(),
+        }));
         let err = reserve_pay_settle(&g, &maybe, &operator_intent(30_000), None, now)
             .await
             .unwrap_err();
@@ -1331,7 +1514,7 @@ mod tests {
         let detail = format!("{MARK}{}{}", forged, "b".repeat(4096));
         let failing = FixedPayer::new(Err(PayError::NotSent(detail.clone())));
         let _ = reserve_pay_settle(&g, &failing, &operator_intent(1_000), None, now).await;
-        let uncertain = FixedPayer::new(Err(PayError::MaybeSent(detail)));
+        let uncertain = FixedPayer::new(Err(PayError::MaybeSent { txid: None, detail }));
         let _ = reserve_pay_settle(&g, &uncertain, &operator_intent(1_000), None, now).await;
 
         let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
@@ -1360,5 +1543,313 @@ mod tests {
             !text.lines().any(|l| l.starts_with("2026-11-12T00:00:00Z")),
             "a supplied newline forged a log line"
         );
+    }
+
+    // ZV-SEC-M1: the daemon makes no request for an agent before the guard has said the host
+    // may be used at all (kill switch off, valid name, in the allowlist).
+    #[tokio::test]
+    async fn a_host_outside_the_allowlist_gets_no_request() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        for url in [
+            "https://other.example.com/x",
+            "https://api.example.com:8443/x",
+            "https://api.example.com.evil.test/x",
+            "https://[::1]/x",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert!(
+                matches!(err.code, "merchant_not_allowed" | "invalid_request"),
+                "{url}: {err:?}"
+            );
+        }
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            0,
+            "no request was made"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        // The pre-check records nothing: an agent cannot grow the ledger with it.
+        assert_eq!(flow.guard.lock().unwrap().usage(1_800_000_000).total, 0);
+    }
+
+    #[tokio::test]
+    async fn a_paused_daemon_makes_no_request() {
+        let (_d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        flow.guard
+            .lock()
+            .unwrap()
+            .pause("test", 1_800_000_000)
+            .unwrap();
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "paused");
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    // An address literal is never a merchant name, even if a policy lists one.
+    #[tokio::test]
+    async fn an_ip_literal_host_gets_no_request_even_when_listed() {
+        let (_d, merchant, _payer, mut flow) =
+            setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"127.0.0.1\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let ledger = Ledger::create(
+            &dir.path().join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        flow.guard = Arc::new(Mutex::new(
+            Guard::new(policy, ledger).with_observed_spends(vec![]),
+        ));
+        for url in [
+            "https://127.0.0.1/x",
+            "https://127.1/x",
+            "https://2130706433/x",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{url}");
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    // ZV-SEC-M2: a merchant that issues a fresh nonce with every challenge is paid once, not
+    // once per call: the pending payment is found by request and payee, not by challenge
+    // bytes, and the original proof is sent again.
+    #[tokio::test]
+    async fn a_rotating_nonce_merchant_is_paid_once_across_calls() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        merchant.rotate_nonce.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let sigs = merchant.seen_signatures.lock().unwrap();
+        assert!(
+            sigs.windows(2).all(|w| w[0] == w[1]),
+            "the proof of the original payment is reused"
+        );
+    }
+
+    // A merchant that quotes a slightly different amount with every challenge is still asked
+    // for one payment per request: the amount is not part of what identifies it.
+    #[tokio::test]
+    async fn a_merchant_that_changes_its_price_is_paid_once_across_calls() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        merchant.rotate_price.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let sigs = merchant.seen_signatures.lock().unwrap();
+        assert!(
+            sigs.windows(2).all(|w| w[0] == w[1]),
+            "the proof of the original payment, with its original amount, is reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_payee_or_method_is_a_different_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(get(URL)).await;
+        let _ = flow.pay_and_fetch(post(URL)).await;
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2, "method differs");
+        let other = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        *merchant.challenge_override.lock().unwrap() = Some(challenge(other, "50000", json!({})));
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(
+            err.code, "payee_mismatch",
+            "a new payee is never paid or reused"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A wallet that takes a while to pay, so two calls overlap.
+    struct YieldingPayer(AtomicUsize);
+
+    #[async_trait]
+    impl Payer for Arc<YieldingPayer> {
+        async fn pay(
+            &self,
+            _: &str,
+            _: u64,
+            _: Option<String>,
+            _: u64,
+        ) -> Result<String, PayError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(TXID.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_calls_pay_once() {
+        // The merchant needs a few paid requests before it accepts, so the first call is still
+        // pending when the second one looks for it (a call that completed has consumed its
+        // payment: an identical request after that is a new purchase).
+        let (_d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 3, false, 60_000);
+        let payer = Arc::new(YieldingPayer(AtomicUsize::new(0)));
+        let flow = Flow {
+            fetcher: merchant,
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        let (a, b) = tokio::join!(flow.pay_and_fetch(get(URL)), flow.pay_and_fetch(get(URL)));
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(payer.0.load(Ordering::SeqCst), 1);
+        assert_eq!(flow.gate.in_flight(), 0);
+    }
+
+    // ZV-PH-1: only a 2xx answer to the paid request completes the call. Any other answer
+    // keeps the payment pending, so a retry of the same request reuses it.
+    #[tokio::test]
+    async fn a_failing_answer_to_the_paid_request_is_not_a_completion() {
+        for status in [302u16, 400, 404, 409, 429, 431, 500, 503] {
+            let (_d, merchant, payer, flow) =
+                setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+            *merchant.paid_status.lock().unwrap() = Some(status);
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted", "{status}");
+            assert_eq!(err.txid.as_deref(), Some(TXID), "{status}");
+            assert!(!err.message.contains(&status.to_string()), "{status}");
+
+            *merchant.paid_status.lock().unwrap() = None;
+            let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+            assert_eq!(out.status, 200, "{status}");
+            assert_eq!(out.payment.unwrap().txid, TXID);
+            assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_2xx_answer_completes_and_clears_the_pending_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        *merchant.paid_status.lock().unwrap() = Some(204);
+        let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(out.status, 204);
+        let _ = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            2,
+            "a completed payment is not reused"
+        );
+    }
+
+    // ZV-REV-7: a request that may change something is sent with the payment at most twice,
+    // however long the merchant takes; a GET keeps polling until the deadline.
+    #[tokio::test]
+    async fn a_non_idempotent_request_is_not_resent_every_interval() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert!(
+            merchant.paid_requests.load(Ordering::SeqCst) <= 2,
+            "{} paid requests",
+            merchant.paid_requests.load(Ordering::SeqCst)
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // ZV-PS-3.3: a pending payment is offered again only for a challenge this client would
+    // accept today: a fresh challenge whose proof would be too large is refused, and nothing
+    // is paid or sent.
+    #[tokio::test]
+    async fn a_pending_payment_is_not_reused_for_a_challenge_that_is_too_large() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        let paid_before = merchant.paid_requests.load(Ordering::SeqCst);
+
+        let huge = STANDARD.encode(
+            serde_json::to_vec(&json!({ "x402Version": 2,
+                "resource": { "url": format!("{URL}/{}", "r".repeat(5_000)) },
+                "accepts": [{ "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
+                    "amount": "50000", "payTo": PAY_TO, "maxTimeoutSeconds": 60, "extra": {} }] }))
+            .unwrap(),
+        );
+        *merchant.challenge_override.lock().unwrap() = Some(huge);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "no_compatible_option");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), paid_before);
+    }
+
+    // ZV-SEC-M5: a payment whose outcome is uncertain but whose transaction id is known
+    // returns that id to the agent and is remembered, so a retry does not pay again.
+    #[tokio::test]
+    async fn an_uncertain_payment_returns_its_txid_and_is_not_paid_again() {
+        let (_d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        merchant.rotate_nonce.store(true, Ordering::SeqCst);
+        let flow = Flow {
+            fetcher: merchant,
+            payer: FixedPayer::new(Err(PayError::MaybeSent {
+                txid: Some(TXID.into()),
+                detail: "broadcast timed out".into(),
+            })),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert!(
+            !err.message.contains("timed out"),
+            "wallet detail stays in the log"
+        );
+        {
+            let g = flow.guard.lock().unwrap();
+            assert_eq!(g.open_reservations().len(), 1, "still counting");
+            assert_eq!(g.usage(1_800_000_000).total, 50_000 + CEILING);
+        }
+        let again = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(again.code, "not_accepted");
+        assert_eq!(again.txid.as_deref(), Some(TXID));
+        assert_eq!(flow.payer.1.load(Ordering::SeqCst), 1, "not paid again");
+    }
+
+    // Without a known txid there is nothing to hand over or remember.
+    #[tokio::test]
+    async fn an_uncertain_payment_without_a_txid_returns_none() {
+        let (_d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = Flow {
+            fetcher: merchant,
+            payer: FixedPayer::new(Err(PayError::MaybeSent {
+                txid: None,
+                detail: "wallet task stopped".into(),
+            })),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!((err.code, err.txid), ("payment_failed", None));
     }
 }

@@ -12,7 +12,7 @@ try:
 except PolicyDenied as e:
     print("refused by policy:", e.code)          # no money moved
 except NotAccepted as e:
-    print("paid, merchant not done yet:", e.txid) # retry later; it will not pay twice
+    print("paid, merchant not done yet:", e.txid) # retry later; the daemon reuses the payment while it remembers it
 ```
 
 As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code` on errors. Never give the agent anything else.

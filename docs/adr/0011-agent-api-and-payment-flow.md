@@ -18,9 +18,9 @@ ADR-0006 chose a local API as the primary interface (no MITM proxy) with the dae
 
 There is deliberately **no** method to unlock, change policy, pause/resume, export keys, or pay an arbitrary address: those exist only as operator CLI commands requiring the passphrase.
 
-**Flow** (`crates/zenvoyd/src/flow.rs`): https only → fetch → if 402, parse `PAYMENT-REQUIRED` (x402 v2) → select a Zcash `exact` option under the strict client profile (docs/spec/x402-zcash-client.md) → **guard evaluates and reserves** (payee pin, price caps, budgets, rate limit, kill switch) → wallet pays (memo `x402:v1:nonce=…` when the merchant uses memo binding) → commit → retry with `PAYMENT-SIGNATURE` every 5 s until a non-402 or `min(maxTimeoutSeconds, --max-wait)`.
+**Flow** (`crates/zenvoyd/src/flow.rs`): https only → fetch → if 402, parse `PAYMENT-REQUIRED` (x402 v2) → select a Zcash `exact` option under the strict client profile (docs/spec/x402-zcash-client.md) → **guard evaluates and reserves** (payee pin, price caps, budgets, rate limit, kill switch) → wallet pays (memo `x402:v1:nonce=…` when the merchant uses memo binding) → commit → retry with `PAYMENT-SIGNATURE` every 5 s while the merchant answers 402, until a 2xx or `min(maxTimeoutSeconds, --max-wait)` (amended 2026-11-18 below).
 - Agent-supplied `PAYMENT-SIGNATURE` / `X-PAYMENT` headers are stripped; hop-by-hop headers are dropped; redirects are not followed; responses are capped at 10 MiB with a 30 s timeout.
-- **Idempotency:** a broadcast-but-unaccepted payment is cached by URL + exact challenge option; repeating the call reuses the txid instead of paying again. The entry is dropped once the merchant accepts.
+- **Idempotency:** a broadcast-but-unaccepted payment is cached by method + URL + payee + price (see the 2026-11-18 amendment below); repeating the call reuses the txid instead of paying again. The entry is dropped once the merchant accepts.
 - A wallet failure releases the reservation; a successful broadcast commits it.
 
 **Errors.** The agent receives `{code, message, txid?}` with stable coarse codes (`invalid_request`, `unsupported_challenge`, `no_compatible_option`, `merchant_not_allowed`, `payee_mismatch`, `price_not_allowed`, `rate_limited`, `budget_exhausted`, `paused`, `payment_failed`, `not_accepted`, `fetch_failed`, `unavailable`). Caps, amounts left, balances and parser details go only to operator logs. `txid` is included whenever money already moved.
@@ -42,3 +42,24 @@ There is deliberately **no** method to unlock, change policy, pause/resume, expo
 ## Consequences
 
 Paid end-to-end against a merchant needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — built in Phase 4 (mock merchant). Phase 3 evidence: 14 x402 profile tests, 10 offline flow tests (including payee swap, inflated price, header injection, double-pay on retry, wallet failure), IPC framing test, and a live testnet session (status, check allowed/denied, free fetch passthrough, http refusal).
+
+## Amendment 2026-11-18: host check before any request, pending payments by request, uncertain outcomes (issues #29, #57, #22)
+
+Three rules of the flow change; the wire format and the agent methods do not. The agent API gains no field; its behaviour changes in the ways listed under "What changes for the agent".
+
+1. **The guard speaks first.** "The guard runs before any network access" was true of payments only: the flow fetched the agent's URL, method, headers and body before any guard call. Now `Flow::pay_and_fetch` calls `Guard::host_allowed(host)` after parsing the URL and before the first request. It answers from state alone and writes nothing (no reservation, no ledger entry, so an agent cannot grow the ledger with it): the kill switch must be off, the host must be a valid name that is not an address literal (a dotted quad, a shortened or numeric form such as `127.1` or `2130706433`, or any name whose last label is all digits or a `0x` number), and the normalized name must be in `policy.domains`. The refusal carries the guard's coarse code (`paused`, `merchant_not_allowed`, `invalid_request`). `Guard::evaluate` still decides every payment after the challenge is known, and the same address-literal rule applies there.
+2. **A pending payment is found by the request, not by the challenge or the price.** The cache of payments broadcast but not yet accepted is keyed by method, URL and payee. Neither the challenge bytes nor the price are part of the key because a merchant may change them with every challenge (the demo merchant issues a fresh memo-binding nonce each time; a merchant that quotes in another currency may change the amount), which made every retry a new payment. The guard still approves any new payment against the price of the challenge in front of it. The proof built for the paid challenge (with its own amount) is stored and sent again unchanged, so the merchant sees the transaction it was paid with; the fresh challenge is still parsed and must still select a valid option (a challenge the client would refuse today is refused even when a payment is pending). One lock per key is held from the lookup until the entry is written, so two overlapping identical calls cannot both pay; a call that arrives after another completed has nothing to reuse and is a new purchase. The body is not part of the key; the daemon sends GET and POST only.
+3. **What completes a call.** Only a 2xx answer to the paid request completes it and clears the pending entry. A 402 is retried until the deadline (GET and HEAD) as before; any other status (3xx, 4xx, 5xx) returns `not_accepted` with the txid and keeps the entry, so the same request later reuses the payment. A request other than GET or HEAD is sent with the payment at most twice, so a POST is not delivered once per retry interval.
+4. **An uncertain outcome carries its txid.** `PayError::MaybeSent` and `SpendError::MaybeSent` carry the transaction id when the broadcast failed after the transaction existed (`None` when the wallet task stopped and the id is unknown). The agent receives `payment_failed` with that `txid`, the flow remembers it as a pending payment, and the reservation stays open and counting until reconciled, as before.
+
+### What changes for the agent
+
+- A request to a host outside the allowlist, or while payments are paused, now fails with `merchant_not_allowed` / `paused` instead of being fetched (free fetches of listed hosts are unchanged).
+- A non-2xx answer to the paid request is `not_accepted` with the `txid`, not a success.
+- `payment_failed` can carry a `txid` when the outcome was uncertain.
+
+### Trade-offs and what is not done
+
+- Pending payments live in memory. A daemon restart, or the entry's expiry (`maxTimeoutSeconds` plus the retry window), forgets them, and a retry then pays again, within the budgets. Persisting them needs a place for the request URL; it is left open.
+- The pre-check names hosts, not addresses: it does not resolve DNS, so a listed name that resolves to a loopback, private or link-local address is not refused here. The reference unit does not set `IPAddressDeny=`. Both remain open.
+- The reuse after an uncertain outcome sends a proof for a transaction the network may never have seen; the merchant then answers 402 until the deadline and the call ends with `not_accepted`.
