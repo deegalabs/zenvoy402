@@ -748,6 +748,7 @@ mod tests {
             _to: &str,
             _zats: u64,
             _memo: Option<String>,
+            _max_fee_zats: u64,
         ) -> Result<String, String> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(TXID.into())

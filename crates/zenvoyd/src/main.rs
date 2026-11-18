@@ -505,6 +505,7 @@ async fn run(cli: Cli) -> Result<()> {
                     zats,
                     memo.as_deref(),
                     NoteSplit::new(4, 1_000_000)?,
+                    guard.policy().max_fee_zats,
                 )
                 .await
             }

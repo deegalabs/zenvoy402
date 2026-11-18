@@ -81,6 +81,10 @@ pub enum WalletError {
     Build(String),
     #[error("broadcast rejected by lightwalletd (code {code}): {message}")]
     Broadcast { code: i32, message: String },
+    #[error(
+        "the network fee of this payment ({fee} zats) is above the policy ceiling of {max} zats"
+    )]
+    FeeAboveCeiling { fee: u64, max: u64 },
     #[error("invalid note management parameters: {0}")]
     InvalidSplit(&'static str),
     #[error("recipient must be a Unified Address with an Orchard receiver (payments land in Ironwood); transparent and Sapling-only addresses are refused")]
@@ -289,6 +293,9 @@ pub struct OutgoingPayment {
     pub ts: u64,
     pub to: String,
     pub zats: u64,
+    /// Network fee of the transaction, when the wallet recorded it. A transaction with several
+    /// external outputs repeats its fee on each of them (over-counting, the safe direction).
+    pub fee_zats: Option<u64>,
 }
 
 /// External outputs sent by any wallet account, excluding transactions that expired unmined
@@ -297,6 +304,7 @@ pub struct OutgoingPayment {
 const OUTGOING_SQL: &str = "
     SELECT o.to_address,
            o.value,
+           t.fee,
            COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER))
     FROM v_tx_outputs o
     JOIN transactions t ON t.id_tx = o.transaction_id
@@ -409,12 +417,13 @@ impl Wallet {
                     r.get::<_, Option<String>>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
                 ))
             })
             .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
-            let (to, value, ts) = row.map_err(db_err)?;
+            let (to, value, fee, ts) = row.map_err(db_err)?;
             let ts = ts
                 .and_then(|t| u64::try_from(t).ok())
                 .unwrap_or(now_fallback);
@@ -426,6 +435,7 @@ impl Wallet {
                 ts,
                 to: to.unwrap_or_default(),
                 zats,
+                fee_zats: fee.and_then(|f| u64::try_from(f).ok()),
             });
         }
         Ok(out)
@@ -489,7 +499,8 @@ impl Wallet {
         })
     }
 
-    /// Builds (proposes, proves, signs) a payment. Change is split per `split`.
+    /// Builds (proposes, proves, signs) a payment. Change is split per `split`. The proposal's
+    /// network fee must not exceed `max_fee_zats`; this is checked before proving or signing.
     pub fn build_payment(
         &mut self,
         seed: &UnlockedSeed,
@@ -497,6 +508,7 @@ impl Wallet {
         amount_zats: u64,
         memo: Option<&str>,
         split: NoteSplit,
+        max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
         // ADR-0001 / I-041: never pay to transparent or Sapling-only recipients, whatever the
         // caller. Checked before anything touches the wallet.
@@ -514,7 +526,7 @@ impl Wallet {
             .map_err(|_| WalletError::InvalidAddress)?;
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split)
+        self.build(seed, request, split, Some(max_fee_zats))
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
@@ -537,7 +549,7 @@ impl Wallet {
         let payment = Payment::without_memo(address, Zatoshis::const_from_u64(1_000));
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split)
+        self.build(seed, request, split, None)
     }
 
     fn build(
@@ -545,6 +557,7 @@ impl Wallet {
         seed: &UnlockedSeed,
         request: TransactionRequest,
         split: NoteSplit,
+        max_fee_zats: Option<u64>,
     ) -> Result<Vec<BuiltTx>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
@@ -578,6 +591,17 @@ impl Wallet {
             None,
         )
         .map_err(|e| WalletError::Proposal(e.to_string()))?;
+
+        if let Some(max) = max_fee_zats {
+            let fee = proposal
+                .steps()
+                .iter()
+                .try_fold(Zatoshis::ZERO, |acc, step| {
+                    acc + step.balance().fee_required()
+                })
+                .ok_or_else(|| WalletError::Proposal("fee overflow".into()))?;
+            ensure_fee_within(fee.into_u64(), max)?;
+        }
 
         // Derive the spending key only now, and drop it as soon as the build returns.
         let usk = UnifiedSpendingKey::from_seed(
@@ -628,6 +652,14 @@ impl Wallet {
         }
         Ok(built)
     }
+}
+
+/// Fails closed when a proposed fee is above the ceiling the guard accounted for.
+fn ensure_fee_within(fee: u64, max: u64) -> Result<(), WalletError> {
+    if fee > max {
+        return Err(WalletError::FeeAboveCeiling { fee, max });
+    }
+    Ok(())
 }
 
 /// Builds the post-NU6.3 (Ironwood) proving key into zcash_primitives' process-wide cache.
@@ -753,15 +785,28 @@ mod tests {
         for to in [&sapling_only, &transparent] {
             assert!(
                 matches!(
-                    w.build_payment(&seed, to, 1_000, None, split),
+                    w.build_payment(&seed, to, 1_000, None, split, 20_000),
                     Err(WalletError::UnshieldedRecipient)
                 ),
                 "{to} must be refused"
             );
         }
         assert!(matches!(
-            w.build_payment(&seed, "not-an-address", 1_000, None, split),
+            w.build_payment(&seed, "not-an-address", 1_000, None, split, 20_000),
             Err(WalletError::InvalidAddress)
+        ));
+    }
+
+    #[test]
+    fn a_fee_above_the_ceiling_is_refused_and_the_ceiling_itself_is_allowed() {
+        assert!(ensure_fee_within(10_000, 20_000).is_ok());
+        assert!(ensure_fee_within(20_000, 20_000).is_ok());
+        assert!(matches!(
+            ensure_fee_within(20_001, 20_000),
+            Err(WalletError::FeeAboveCeiling {
+                fee: 20_001,
+                max: 20_000
+            })
         ));
     }
 

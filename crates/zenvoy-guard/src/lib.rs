@@ -694,7 +694,10 @@ max_price_zats = 100000
     fn released_reservations_stop_counting_but_pending_ones_count() {
         let (_d, mut g) = guard();
         let r1 = g
-            .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), T0)
+            .evaluate(
+                &intent("data.example.org", "utest1other", 100_000 - FEE),
+                T0,
+            )
             .unwrap();
         let _pending = g
             .evaluate(
@@ -1009,7 +1012,10 @@ max_price_zats = 100000
         );
         // Another domain still has global headroom (150k of 300k used).
         assert!(g
-            .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), T0 + 10)
+            .evaluate(
+                &intent("data.example.org", "utest1other", 100_000 - FEE),
+                T0 + 10
+            )
             .is_ok());
     }
 
@@ -1027,7 +1033,10 @@ max_price_zats = 100000
         ]);
         let u = g.usage(T0 + 60);
         assert_eq!(u.total, 50_000 + FEE, "max of the two views, not their sum");
-        assert_eq!(u.per_host, vec![("api.example.com".to_string(), 50_000 + FEE)]);
+        assert_eq!(
+            u.per_host,
+            vec![("api.example.com".to_string(), 50_000 + FEE)]
+        );
     }
 
     #[test]

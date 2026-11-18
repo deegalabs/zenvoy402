@@ -22,6 +22,7 @@ enum Command {
         to: String,
         zats: u64,
         memo: Option<String>,
+        max_fee_zats: u64,
         reply: oneshot::Sender<Result<String, String>>,
     },
     Status {
@@ -48,13 +49,20 @@ impl WalletHandle {
 
 #[async_trait]
 impl Payer for WalletHandle {
-    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, String> {
+    async fn pay(
+        &self,
+        to: &str,
+        zats: u64,
+        memo: Option<String>,
+        max_fee_zats: u64,
+    ) -> Result<String, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Pay {
                 to: to.to_string(),
                 zats,
                 memo,
+                max_fee_zats,
                 reply,
             })
             .await
@@ -98,8 +106,8 @@ pub fn spawn(
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     None => break,
-                    Some(Command::Pay { to, zats, memo, reply }) => {
-                        let res = pay_once(&mut wallet, &config.lightwalletd, &seed, &to, zats, memo.as_deref(), config.split)
+                    Some(Command::Pay { to, zats, memo, max_fee_zats, reply }) => {
+                        let res = pay_once(&mut wallet, &config.lightwalletd, &seed, &to, zats, memo.as_deref(), config.split, max_fee_zats)
                             .await
                             .map_err(|e| e.to_string());
                         let _ = reply.send(res);
@@ -130,11 +138,14 @@ pub async fn pay_once(
     zats: u64,
     memo: Option<&str>,
     split: NoteSplit,
+    max_fee_zats: u64,
 ) -> Result<String> {
     let mut client = lightwalletd.connect().await?;
     wallet.sync(&mut client).await?;
     // Proving is CPU-bound (~1.7 s); keep it off the async worker's cooperative budget.
-    let txs = tokio::task::block_in_place(|| wallet.build_payment(seed, to, zats, memo, split))?;
+    let txs = tokio::task::block_in_place(|| {
+        wallet.build_payment(seed, to, zats, memo, split, max_fee_zats)
+    })?;
     let tx = match txs.as_slice() {
         [single] => single,
         _ => bail!("multi-transaction proposals are not supported"),
@@ -153,7 +164,8 @@ pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> 
         .map(|p| ObservedSpend {
             ts: p.ts,
             pay_to: p.to,
-            amount_zats: p.zats,
+            // Value plus fee: the wallet's real outflow, the same measure the guard reserves.
+            amount_zats: p.zats.saturating_add(p.fee_zats.unwrap_or(0)),
         })
         .collect())
 }
