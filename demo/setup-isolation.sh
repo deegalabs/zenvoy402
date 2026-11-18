@@ -38,9 +38,22 @@ DATA=/var/lib/zenvoy/testnet
 MERCHANT=/var/lib/zenvoy-merchant
 HOST=api.zenvoy-demo.test
 
-getent group zenvoy-agents >/dev/null || groupadd --system zenvoy-agents
-id zenvoy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy
-id agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
+# Build-source checks first, before anything is created.
+check_trusted_path "$SRC_TARGET/zenvoyd" || exit 1
+check_trusted_path "$SRC_TARGET/zenvoy-demo-merchant" || exit 1
+
+# Account checks need the accounts to exist. If one refuses, what this run created stays; say so.
+CREATED=""
+on_exit() {
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ -n "$CREATED" ]; then
+    echo "NOTE: this run created:$CREATED. Nothing else was installed. To undo: userdel -r agent; userdel zenvoy; groupdel zenvoy-agents (only the ones listed)." >&2
+  fi
+}
+trap on_exit EXIT
+getent group zenvoy-agents >/dev/null || { groupadd --system zenvoy-agents; CREATED="$CREATED group:zenvoy-agents"; }
+id zenvoy >/dev/null 2>&1 || { useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy; CREATED="$CREATED user:zenvoy"; }
+id agent >/dev/null 2>&1 || { useradd --create-home --shell /bin/bash agent; CREATED="$CREATED user:agent"; }
 usermod -aG zenvoy-agents agent
 preconditions_report agent || exit 1
 

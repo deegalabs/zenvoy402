@@ -80,7 +80,7 @@ for s in /var/run/docker.sock /run/containerd/containerd.sock /run/podman/podman
   if [ -e "$s" ] && as_agent test -w "$s"; then echo "refusing: the agent account can write $s" >&2; exit 1; fi
 done
 if ! as_agent sh -c 'for f in /dev/input/event*; do [ -r "$f" ] && exit 1; done; exit 0'; then echo "refusing: the agent account can read input devices" >&2; exit 1; fi
-if as_agent sh -c 'ls /var/log/journal/*/ >/dev/null 2>&1'; then echo "refusing: the agent account can read the system journal" >&2; exit 1; fi
+if ! as_agent sh -c "$(journal_probe_script)" sh /var/log/journal /run/log/journal; then echo "refusing: the agent account can read the system journal" >&2; exit 1; fi
 echo "  CHECK        the agent cannot use container runtime sockets, input devices or the system journal"
 
 umask 077

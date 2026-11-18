@@ -25,9 +25,10 @@ bad_groups() {
 agent_sudo_rules() {
   local user="$1" out groups g conf="${DOAS_CONF:-/etc/doas.conf}"
   if command -v sudo >/dev/null 2>&1; then
-    out="$(sudo -n -l -U "$user" 2>&1 < /dev/null || true)"
-    if grep -q "may run the following" <<<"$out"; then
-      echo "refusing: sudo grants account '$user' rules" >&2; return 1
+    # Fail closed: only the explicit "not allowed" answer (in the C locale) passes.
+    out="$(LC_ALL=C LANGUAGE= sudo -n -l -U "$user" 2>&1 < /dev/null || true)"
+    if grep -q "may run the following" <<<"$out" || ! grep -q "is not allowed to run sudo" <<<"$out"; then
+      echo "refusing: sudo grants account '$user' rules or its answer was not understood: $(head -c 200 <<<"$out" | tr '\n' ' ')" >&2; return 1
     fi
   fi
   if [ -r "$conf" ]; then
@@ -84,7 +85,7 @@ check_not_operator() {
   uid="$(id -u "$user" 2>/dev/null)" || { echo "refusing: account '$user' does not exist" >&2; return 1; }
   if [ "$uid" = "$op" ]; then echo "refusing: '$user' is the operator's account" >&2; return 1; fi
   if [ "$op" != 0 ]; then
-    opname="$(id -nu "$op" 2>/dev/null)" || return 0
+    opname="$(id -nu "$op" 2>/dev/null)" || { echo "NOT CHECKED: operator uid $op has no account name, so its membership in '$AGENTS_GROUP' was not verified" >&2; return 2; }
     if grep -qw -- "$AGENTS_GROUP" <<<"$(id -nG "$opname")"; then
       echo "refusing: the operator account '$opname' is a member of '$AGENTS_GROUP'" >&2; return 1
     fi
@@ -108,6 +109,12 @@ check_all_agents() {
     seen="$seen $m"
   done
   return 0
+}
+
+# journal_probe_script : sh code, run as the agent with directories as arguments. Exits 1 if the
+# agent can read any journal file there (listing a directory is allowed by default and is not a leak).
+journal_probe_script() {
+  printf '%s' 'for d; do for f in "$d"/*/*.journal "$d"/*/*.journal~; do [ -r "$f" ] && exit 1; done; done; exit 0'
 }
 
 # is_wsl: true on WSL, where the claim is not made (#32).

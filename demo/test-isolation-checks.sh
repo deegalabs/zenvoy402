@@ -40,6 +40,28 @@ rm "$T/bin/sudo"
 printf 'permit nopass nobody as root\n' > "$T/doas.conf"
 expect_fail "a doas rule for the account is refused" env DOAS_CONF="$T/doas.conf" bash -c ". '${LIB:-$HERE/lib-isolation-checks.sh}'; agent_sudo_rules nobody"
 
+# ZV-B7-10: fail closed on any sudo answer that is not the explicit "not allowed"
+L2="${LIB:-$HERE/lib-isolation-checks.sh}"
+printf '#!/bin/sh\necho "O usuario agent pode executar os seguintes comandos em host:"\n' > "$T/bin/sudo"; chmod +x "$T/bin/sudo"
+expect_fail "a translated sudo rule listing is refused" env PATH="$T/bin:$PATH" bash -c ". '$L2'; agent_sudo_rules nobody"
+printf '#!/bin/sh\necho "sudo: parse error in /etc/sudoers.d/x"\n' > "$T/bin/sudo"
+expect_fail "an unexpected sudo answer is refused" env PATH="$T/bin:$PATH" bash -c ". '$L2'; agent_sudo_rules nobody"
+printf '#!/bin/sh\necho "$LC_ALL" > "%s/locale"; echo "User agent is not allowed to run sudo on host."\n' "$T" > "$T/bin/sudo"
+expect_ok "the explicit not-allowed answer passes" env PATH="$T/bin:$PATH" LC_ALL=pt_BR.UTF-8 bash -c ". '$L2'; agent_sudo_rules nobody"
+[ "$(cat "$T/locale" 2>/dev/null)" = C ] && ok "sudo is asked in the C locale" || bad "sudo locale"
+rm "$T/bin/sudo"
+
+# ZV-B7-11: journal probe tests file readability, not directory listing
+mkdir -p "$T/j/abc"; chmod 2755 "$T/j" "$T/j/abc"
+echo x > "$T/j/abc/system.journal"; chmod 000 "$T/j/abc/system.journal"
+expect_ok "listable journal directory with unreadable files passes" sh -c "$(journal_probe_script)" sh "$T/j"
+chmod 644 "$T/j/abc/system.journal"
+expect_fail "a readable journal file is refused" sh -c "$(journal_probe_script)" sh "$T/j"
+expect_ok "absent journal directories pass" sh -c "$(journal_probe_script)" sh "$T/none"
+
+# ZV-B7-13: an operator uid with no account name is NOT CHECKED
+expect_rc "operator uid without a name is NOT CHECKED (2)" 2 check_not_operator nobody 4242424
+
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
 [ "$(LOGINUID_FILE="$T/loginuid" operator_uid)" = 1000 ] && ok "operator uid from login uid" || bad "operator uid from login uid"

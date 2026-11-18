@@ -199,4 +199,4 @@ The script logs go to a fresh 0700 directory under `/var/log` (printed at the st
 
 ## Clean up
 
-Stop the daemon (`Ctrl+C`), then run `rm -rf ~/.zenvoy-playground`. The testnet coins in it are lost, but they are free. To give them back first, use `npx zcash-faucet --donate`. Remove the hosts entry with `sed -i '/api.zenvoy-demo.test/d' /etc/hosts` if you like.
+Stop the daemon (`Ctrl+C`), then run `rm -rf ~/.zenvoy-playground`. The testnet coins in it are lost, but they are free. To give them back first, use `npx zcash-faucet@1.2.1 --donate` on another machine (the faucet needs only the address). Remove the hosts entry with `sed -i '/api.zenvoy-demo.test/d' /etc/hosts` if you like.
