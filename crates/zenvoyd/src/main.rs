@@ -450,17 +450,28 @@ async fn run(cli: Cli) -> Result<()> {
             let mut wallet = Wallet::open(&dir, cli.network)?;
             let max_fee_zats = guard.policy().max_fee_zats;
             guard.set_observed_spends(service::observed_spends(&wallet, unix_now(), max_fee_zats)?);
-            // The split's fee ceiling counts against the budget; the wallet enforces it too.
-            guard.authorize_internal("operator split", max_fee_zats, unix_now())?;
             let lwd = service::Lightwalletd {
                 server: server.clone(),
                 transport: base_transport(cli.tor, &dir).await?,
             };
-            let mut client = lwd.connect().await?;
-            wallet.sync(&mut client).await?;
-            for tx in
-                wallet.build_split(&seed, NoteSplit::new(notes, min_note_zats)?, max_fee_zats)?
-            {
+            // The split's fee ceiling counts against the budget; the wallet enforces it too.
+            let authorization =
+                guard.authorize_internal("operator split", max_fee_zats, unix_now())?;
+            // Everything up to the built transactions: a failure here sends nothing, so the
+            // split's fee ceiling is given back to the budget.
+            let built: Result<_> = async {
+                let mut client = lwd.connect().await?;
+                wallet.sync(&mut client).await?;
+                let txs = wallet.build_split(
+                    &seed,
+                    NoteSplit::new(notes, min_note_zats)?,
+                    max_fee_zats,
+                )?;
+                Ok((client, txs))
+            }
+            .await;
+            let (mut client, txs) = service::settle_split_build(&mut guard, authorization, built)?;
+            for tx in txs {
                 let ms = broadcast(&mut client, &tx).await?;
                 println!(
                     "split txid {} (prove+sign {} ms, broadcast {} ms)",

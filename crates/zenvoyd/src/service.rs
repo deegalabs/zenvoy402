@@ -206,6 +206,25 @@ pub fn refresh_observed(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()
     }
 }
 
+/// Settles the guard's authorization of a note split after the build step. A split that failed
+/// to build produced nothing that can leave the wallet, so its fee ceiling is given back (a
+/// failing split would otherwise consume the budget every round, for 24 h). Call this only for
+/// the build step: once a transaction exists and is being broadcast the outcome can be
+/// ambiguous and the authorization stays.
+pub fn settle_split_build<T, E: std::fmt::Display>(
+    guard: &mut Guard,
+    authorization: u64,
+    built: Result<T, E>,
+) -> Result<T, E> {
+    if let Err(e) = &built {
+        let reason = format!("split not built: {e}");
+        if let Err(denial) = guard.release_internal(authorization, &reason, crate::unix_now()) {
+            warn!(%denial, "could not release a failed split's authorization");
+        }
+    }
+    built
+}
+
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
 pub async fn round(
     wallet: &mut Wallet,
@@ -244,13 +263,17 @@ pub async fn round(
         );
         // Even self-transfers need a guard decision: bounded per 24h, and their fee ceiling is
         // counted against the budget. The wallet enforces the same ceiling.
-        let max_fee_zats = {
+        let (max_fee_zats, authorization) = {
             let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
             let ceiling = g.policy().max_fee_zats;
-            g.authorize_internal("auto split", ceiling, crate::unix_now())?;
-            ceiling
+            let id = g.authorize_internal("auto split", ceiling, crate::unix_now())?;
+            (ceiling, id)
         };
-        let txs = tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats))?;
+        let built = tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats));
+        let txs = {
+            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            settle_split_build(&mut g, authorization, built)?
+        };
         for tx in txs {
             broadcast(&mut client, &tx).await?;
             info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
@@ -262,6 +285,40 @@ pub async fn round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenvoy_guard::{Ledger, LedgerKey, Policy, LEDGER_FILE};
+
+    fn split_guard() -> (tempfile::TempDir, Guard) {
+        let policy = Policy::from_toml(
+            "network = \"testnet\"\nmax_per_call_zats = 1000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\nmax_fee_zats = 25000\nmax_internal_per_day = 24\n",
+            "testnet",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, crate::unix_now()).unwrap();
+        (dir, Guard::new(policy, ledger).with_observed_spends(vec![]))
+    }
+
+    /// A split that fails to build gives its ceiling back; one that was built keeps it.
+    #[test]
+    fn a_split_that_fails_to_build_does_not_keep_its_budget() {
+        let (_d, mut g) = split_guard();
+        for _ in 0..10 {
+            let id = g
+                .authorize_internal("auto split", 25_000, crate::unix_now())
+                .unwrap();
+            let r: Result<(), String> = settle_split_build(&mut g, id, Err("proposal".into()));
+            assert!(r.is_err());
+        }
+        assert_eq!(g.usage(crate::unix_now()).total, 0);
+        let id = g
+            .authorize_internal("auto split", 25_000, crate::unix_now())
+            .unwrap();
+        let r: Result<u8, String> = settle_split_build(&mut g, id, Ok(7));
+        assert_eq!(r, Ok(7));
+        assert_eq!(g.usage(crate::unix_now()).total, 25_000);
+    }
 
     fn outgoing(fee_zats: Option<u64>) -> OutgoingPayment {
         OutgoingPayment {
