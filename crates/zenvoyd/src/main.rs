@@ -191,6 +191,9 @@ enum AgentCmd {
 enum LedgerCmd {
     /// Verify the ledger's integrity chain and print 24h usage.
     Verify,
+    /// Remove an incomplete last line left by a crash during a write (the ledger is verified
+    /// first; a line that fails verification is never repaired). Requires the passphrase.
+    Repair,
     /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
     /// still count against budgets). Requires the passphrase and an explicit flag.
     Reset {
@@ -580,13 +583,32 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let path = dir.join(LEDGER_FILE);
-            if path.exists() {
-                let backup = dir.join(format!("{LEDGER_FILE}.{}.bak", unix_now()));
-                std::fs::rename(&path, &backup)?;
-                warn!(backup = %backup.display(), "previous ledger moved aside");
+            let backup = dir.join(format!("{LEDGER_FILE}.{}.bak", unix_now()));
+            // The lock is taken before anything moves: a running daemon makes this fail.
+            let (_ledger, report) = Ledger::reset(&path, &backup, ledger_key(&seed)?, unix_now())?;
+            if let Some(b) = &report.backup {
+                warn!(backup = %b.display(), "previous ledger moved aside");
             }
-            Ledger::create(&path, ledger_key(&seed)?, unix_now())?;
+            if let Some(reason) = &report.carried_pause {
+                warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
+            }
             warn!("new spend ledger created by operator; budget history reset");
+        }
+        Cmd::Ledger {
+            cmd: LedgerCmd::Repair,
+        } => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let removed = Ledger::repair_tail(&dir.join(LEDGER_FILE), ledger_key(&seed)?)?;
+            if removed == 0 {
+                println!("ledger was whole; nothing removed");
+            } else {
+                warn!(
+                    bytes = removed,
+                    "incomplete last line removed from the ledger"
+                );
+                println!("removed an incomplete last line ({removed} bytes)");
+            }
         }
         Cmd::Pause { reason } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
@@ -776,17 +798,44 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
             PathBuf::from(home).join(".zenvoy").join(net)
         }
     };
-    create_private_dir(&dir).with_context(|| format!("creating data dir {}", dir.display()))?;
+    // `unlock-service` runs as root over the service user's directory by design (ADR-0014).
+    let owner_must_match = !matches!(cli.cmd, Cmd::UnlockService { .. });
+    create_private_dir(&dir, owner_must_match)
+        .with_context(|| format!("creating data dir {}", dir.display()))?;
     Ok(dir)
 }
 
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+#[cfg(unix)]
+/// Operator commands act as the data directory's owner: another uid (root included) could read
+/// the keystore it unlocks or rewrite the directory's mode, and would leave files the service
+/// user cannot open. Run them as the service user (`sudo -u zenvoy zenvoyd ...`).
+fn check_dir_owner(dir: &Path, dir_uid: u32, my_uid: u32) -> std::io::Result<()> {
+    if dir_uid == my_uid {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} is owned by another user (uid {dir_uid}, you are uid {my_uid}); run operator commands as the data directory's owner, e.g. `sudo -u zenvoy zenvoyd ...`",
+            dir.display()
+        ),
+    ))
+}
+
+fn create_private_dir(dir: &std::path::Path, owner_must_match: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if owner_must_match {
+            let uid = std::fs::metadata(dir)?.uid();
+            let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
+            check_dir_owner(dir, uid, me)?;
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = owner_must_match;
     Ok(())
 }
 
@@ -893,4 +942,17 @@ fn read_passphrase(prompt: &str) -> Result<Passphrase> {
 
 fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
     zenvoy_keystore::passphrases_match(a, b)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_dir_owned_by_another_uid_is_refused_with_the_way_out() {
+        let err = check_dir_owner(Path::new("/var/lib/zenvoy/testnet"), 998, 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("sudo -u zenvoy"), "{err}");
+        assert!(check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+    }
 }

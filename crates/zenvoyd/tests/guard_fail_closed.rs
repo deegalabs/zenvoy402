@@ -253,6 +253,98 @@ fn ledger_reset_requires_explicit_flag() {
     assert_refused(&out, "--confirm-budget-reset");
 }
 
+fn backups(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".bak"))
+        .collect()
+}
+
+#[test]
+fn ledger_reset_refuses_while_the_ledger_is_in_use_and_moves_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let before = std::fs::read(d.path().join("ledger.jsonl")).unwrap();
+    // What a running daemon holds: the exclusive lock on <ledger>.lock.
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.path().join("ledger.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert_refused(&out, "in use by another zenvoyd process");
+    assert_eq!(
+        std::fs::read(d.path().join("ledger.jsonl")).unwrap(),
+        before,
+        "the live ledger must stay where it is"
+    );
+    assert!(backups(d.path()).is_empty());
+}
+
+#[test]
+fn ledger_reset_keeps_an_engaged_kill_switch() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let out = zenvoyd(
+        d.path(),
+        &["pause", "--reason", "drill"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(backups(d.path()).len(), 1);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "payments are paused by the operator (kill switch)");
+}
+
+#[test]
+fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let path = d.path().join("ledger.jsonl");
+    let whole = std::fs::read(&path).unwrap();
+    let mut cut = whole.clone();
+    cut.extend_from_slice(b"{\"seq\":1,\"event\":{\"kind\":\"res");
+    std::fs::write(&path, &cut).unwrap();
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "incomplete last line");
+    assert_eq!(std::fs::read(&path).unwrap(), cut, "nothing repairs itself");
+    let out = zenvoyd(d.path(), &["ledger", "repair"], &format!("{PASS}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
+    assert_approved_then_network_failed(&send(
+        d.path(),
+        "https://api.example.com/data",
+        ADDR,
+        "1000",
+    ));
+}
+
+#[test]
+fn ledger_repair_refuses_a_tampered_ledger() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let path = d.path().join("ledger.jsonl");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"kind\":\"genesis\"", "\"kind\":\"genesis\",\"x\":1");
+    std::fs::write(&path, text).unwrap();
+    let out = zenvoyd(d.path(), &["ledger", "repair"], &format!("{PASS}\n"));
+    assert_refused(&out, "integrity check failed");
+}
+
 #[cfg(unix)]
 #[test]
 fn group_writable_policy_fails_closed() {
