@@ -211,14 +211,24 @@ pub async fn pay_once(
             ))
         }
     };
-    let ms = broadcast(&mut client, tx)
-        .await
-        .map_err(|e| PayError::MaybeSent {
-            txid: Some(tx.txid.clone()),
-            detail: e.to_string(),
-        })?;
+    let ms = transmit(&tx.txid, async || broadcast(&mut client, tx).await).await?;
     info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
+}
+
+/// The step that hands a built transaction to the network. Every failure here is
+/// [`PayError::MaybeSent`], with the transaction's id: the node may have relayed the
+/// transaction before the error (a timeout, a dropped connection, an error code that says
+/// otherwise), so the reservation must stay open and the id must reach the caller. `send` is
+/// the broadcast, injectable so the classification is tested without a network.
+async fn transmit<E: std::fmt::Display>(
+    txid: &str,
+    send: impl AsyncFnOnce() -> Result<Duration, E>,
+) -> Result<Duration, PayError> {
+    send().await.map_err(|e| PayError::MaybeSent {
+        txid: Some(txid.to_string()),
+        detail: e.to_string(),
+    })
 }
 
 /// One of the wallet's recorded outgoing payments as the guard's cross-check sees it: the
@@ -791,5 +801,31 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
+    }
+
+    // ZV-STK-1: a failure of the broadcast never means "not sent", whatever the error says.
+    #[tokio::test]
+    async fn a_broadcast_failure_is_maybe_sent_with_the_txid() {
+        for detail in [
+            "deadline has elapsed",
+            "connection reset",
+            "rejected: code 1",
+        ] {
+            let err = transmit("aa11", async || Err::<Duration, _>(detail))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PayError::MaybeSent {
+                    txid: Some("aa11".into()),
+                    detail: detail.into()
+                }
+            );
+        }
+        let took = Duration::from_millis(7);
+        assert_eq!(
+            transmit("aa11", async || Ok::<_, String>(took)).await,
+            Ok(took)
+        );
     }
 }
