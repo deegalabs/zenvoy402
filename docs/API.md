@@ -86,7 +86,7 @@ Repeating the same request for the same challenge reuses that txid — it never 
 
 ### `check`
 
-Would a payment be allowed right now? Reserves nothing; the answer can change before a real payment.
+Would a payment be allowed right now? Reserves nothing; the answer can change before a real payment. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
 
 ```json
 {"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}
@@ -124,9 +124,9 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 | `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no |
 | `price_not_allowed` | Amount above the operator's caps (or zero) | no |
 | `rate_limited` | Too many payments in the last minute | no |
-| `budget_exhausted` | 24 h budget (global or per merchant) exhausted | no |
+| `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling | no |
 | `paused` | Operator kill switch engaged | no |
-| `payment_failed` | The wallet could not build/broadcast the payment (reservation released) | no |
+| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling (reservation released) | no |
 | `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem) | no |

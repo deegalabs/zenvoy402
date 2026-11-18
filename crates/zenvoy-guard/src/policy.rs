@@ -48,9 +48,24 @@ pub struct Policy {
     /// Maximum internal self-transfers (note splits) per rolling 24 h; bounds fee drain.
     #[serde(default = "default_internal_per_day")]
     pub max_internal_per_day: u32,
+    /// Ceiling for the network fee of one transaction (payment or note split). Each approval
+    /// counts the price plus this amount against the budgets, a note split counts this amount,
+    /// and the wallet refuses to build a transaction whose fee is higher (ADR-0019). The most a
+    /// payment can take out of the wallet is `max_per_call_zats + max_fee_zats`.
+    #[serde(default = "default_max_fee")]
+    pub max_fee_zats: u64,
     /// Allowlisted domains keyed by lowercase ASCII host name.
     #[serde(default)]
     pub domains: BTreeMap<String, DomainRule>,
+}
+
+/// The fee ceiling applied when `policy.toml` has no `max_fee_zats`: 5,000 zats (the ZIP 317
+/// marginal fee) times 5 logical actions, the shape of a payment or note split whose change is
+/// divided into 4 notes (4 change outputs + 1 payment output). ADR-0019 has the arithmetic.
+pub const DEFAULT_MAX_FEE_ZATS: u64 = 25_000;
+
+fn default_max_fee() -> u64 {
+    DEFAULT_MAX_FEE_ZATS
 }
 
 fn default_internal_per_day() -> u32 {
@@ -60,7 +75,12 @@ fn default_internal_per_day() -> u32 {
 impl Policy {
     pub fn from_toml(text: &str, expected_network: &str) -> Result<Self, PolicyError> {
         let policy: Policy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
-        policy.validate(expected_network)?;
+        // A policy written before `max_fee_zats` existed gets the default; say so when that
+        // default is what makes the policy invalid.
+        let fee_key_present = toml::from_str::<toml::Table>(text)
+            .map(|t| t.contains_key("max_fee_zats"))
+            .unwrap_or(true);
+        policy.validate(expected_network, fee_key_present)?;
         Ok(policy)
     }
 
@@ -94,7 +114,7 @@ impl Policy {
         Ok((policy, hex::encode(Sha256::digest(&bytes))))
     }
 
-    fn validate(&self, expected_network: &str) -> Result<(), PolicyError> {
+    fn validate(&self, expected_network: &str, fee_key_present: bool) -> Result<(), PolicyError> {
         let invalid = |m: String| Err(PolicyError::Invalid(m));
         if self.network != expected_network {
             return invalid(format!(
@@ -110,6 +130,17 @@ impl Policy {
         }
         if self.max_payments_per_minute == 0 {
             return invalid("max_payments_per_minute must be greater than zero".into());
+        }
+        if self.max_fee_zats == 0 || self.max_fee_zats > self.daily_budget_zats {
+            return invalid(if fee_key_present {
+                "max_fee_zats must be in 1..=daily_budget_zats".into()
+            } else {
+                format!(
+                    "max_fee_zats is missing from the policy file, so its default of \
+                     {DEFAULT_MAX_FEE_ZATS} zats applies, which is above daily_budget_zats; \
+                     add max_fee_zats = <ceiling in 1..=daily_budget_zats> (ADR-0019)"
+                )
+            });
         }
         for (host, rule) in &self.domains {
             if normalize_host(host).as_deref() != Some(host.as_str()) {
@@ -148,6 +179,10 @@ impl Policy {
              daily_budget_zats = 1000000\n\
              max_payments_per_minute = 10\n\
              max_internal_per_day = 24\n\
+             # Network-fee ceiling per transaction. A payment counts price + this against the\n\
+             # budgets, a note split counts this; the wallet refuses to build above it.\n\
+             # 25000 = 5 actions x 5000 (a 4-way change split). Must be in 1..=daily_budget_zats.\n\
+             max_fee_zats = {DEFAULT_MAX_FEE_ZATS}\n\
              \n\
              # [domains.\"api.example.com\"]\n\
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
