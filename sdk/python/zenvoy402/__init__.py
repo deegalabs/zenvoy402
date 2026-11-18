@@ -215,7 +215,9 @@ class Zenvoy:
         )
 
     def check(self, url: str, pay_to: str, amount_zats: int) -> Optional[str]:
-        """Dry run. Returns None if allowed now, else the denial code. Reserves nothing."""
+        """Dry run for a payment a merchant just asked for. Returns None if allowed now, else the
+        denial code (`no_challenge` for a host, payee and amount no recent challenge contained).
+        Reserves nothing."""
         r = self._call("check", {"url": url, "pay_to": pay_to, "amount_zats": amount_zats})
         return None if r.get("allowed") else r.get("code")
 

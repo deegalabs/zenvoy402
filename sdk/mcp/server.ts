@@ -33,7 +33,7 @@ export const TOOLS = [
   },
   {
     name: "check_payment",
-    description: "Ask whether a payment of amount_zats to pay_to for url would be allowed right now. Pays and reserves nothing.",
+    description: "Ask whether the payment a merchant just asked for (its host, pay_to and amount_zats from a 402 challenge the daemon saw in the last ten minutes) would be allowed right now. Any other values answer no_challenge. Pays and reserves nothing.",
     inputSchema: {
       type: "object",
       properties: {

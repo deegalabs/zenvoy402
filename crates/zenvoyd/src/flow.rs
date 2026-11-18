@@ -487,6 +487,17 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
 
+        // Remembered so `check` can answer about this challenge and no other.
+        self.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_challenge(
+                &target.host,
+                &option.pay_to,
+                option.amount_zats,
+                (self.now)(),
+            );
+
         let key = pending_key(&req, &option);
         // Held from the lookup until the payment is on record: a second identical call waits
         // here and then finds it.
@@ -956,6 +967,28 @@ mod tests {
             1,
             "identical challenge must not be paid twice"
         );
+    }
+
+    #[tokio::test]
+    async fn a_challenge_seen_is_the_only_thing_check_answers_about() {
+        let (_d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 0, false, 60_000);
+        let i = SpendIntent {
+            https: true,
+            host: "api.example.com",
+            resource: "/data",
+            pay_to: PAY_TO,
+            amount_zats: 50_000,
+        };
+        let seen = |f: &Flow<_, _>| {
+            f.guard
+                .lock()
+                .unwrap()
+                .check_challenge(&i, 1_800_000_000)
+                .is_some()
+        };
+        assert!(!seen(&flow));
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert!(seen(&flow));
     }
 
     #[tokio::test]

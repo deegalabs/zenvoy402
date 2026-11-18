@@ -127,6 +127,9 @@ pub enum Event {
         ts: u64,
         host: String,
         code: String,
+        /// Denials since the previous written one that were not written (the per-minute cap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed: Option<u64>,
     },
 }
 

@@ -170,7 +170,7 @@ impl Api {
         }))
     }
 
-    /// Dry run: would a payment of `amount_zats` to `pay_to` for `url` be allowed now?
+    /// Dry run for a payment a merchant has just asked for (a `402` seen by this daemon).
     fn check(&self, p: &Value) -> Result<Value, AgentError> {
         let url = p
             .get("url")
@@ -186,20 +186,13 @@ impl Api {
             .ok_or_else(|| AgentError::coarse("invalid_request", "missing amount_zats"))?;
         let target = parse_url(url).map_err(|m| AgentError::coarse("invalid_request", m))?;
         let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        let verdict = guard.check(
-            &SpendIntent {
-                https: target.https,
-                host: &target.host,
-                resource: &target.resource,
-                pay_to,
-                amount_zats: amount,
-            },
+        Ok(check_verdict(
+            &guard,
+            &target,
+            pay_to,
+            amount,
             crate::unix_now(),
-        );
-        Ok(match verdict {
-            Ok(()) => json!({ "allowed": true }),
-            Err(d) => json!({ "allowed": false, "code": d.code() }),
-        })
+        ))
     }
 
     async fn status(&self) -> Result<Value, AgentError> {
@@ -259,6 +252,29 @@ impl AgentError {
             message: message.into(),
             txid: None,
         }
+    }
+}
+
+/// The answer to `check`: the verdict a payment would get, but only for a payee and a price a
+/// merchant has just asked for; `no_challenge` for anything else, alike for every host.
+fn check_verdict(
+    guard: &Guard,
+    target: &crate::flow::UrlTarget,
+    pay_to: &str,
+    amount: u64,
+    now: u64,
+) -> Value {
+    let intent = SpendIntent {
+        https: target.https,
+        host: &target.host,
+        resource: &target.resource,
+        pay_to,
+        amount_zats: amount,
+    };
+    match guard.check_challenge(&intent, now) {
+        Some(Ok(())) => json!({ "allowed": true }),
+        Some(Err(d)) => json!({ "allowed": false, "code": d.code() }),
+        None => json!({ "allowed": false, "code": "no_challenge" }),
     }
 }
 
@@ -625,6 +641,63 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PAY_TO: &str = "utest1merchant";
+
+    fn guard_with_cap(dir: &Path, cap: u64) -> Guard {
+        let policy = zenvoy_guard::Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 1000000\ndaily_budget_zats = 5000000\nmax_payments_per_minute = 10\nmax_fee_zats = 10000\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {cap}\n"),
+            "testnet",
+        )
+        .unwrap();
+        let ledger = zenvoy_guard::Ledger::create(
+            &dir.join(zenvoy_guard::LEDGER_FILE),
+            zenvoy_guard::LedgerKey::derive(&[5u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        Guard::new(policy, ledger).with_observed_spends(vec![])
+    }
+
+    /// Bisects the largest amount `check` allows for a pinned payee (what the agent can learn
+    /// without any challenge). `None` when the answers never change with the amount.
+    fn bisect_cap(guard: &Guard) -> Option<u64> {
+        let target = parse_url("https://api.example.com/x").unwrap();
+        let allowed = |amount: u64| {
+            check_verdict(guard, &target, PAY_TO, amount, 1_800_000_000)["allowed"] == true
+        };
+        if !allowed(1) || allowed(1_000_000) {
+            return None;
+        }
+        let (mut lo, mut hi) = (1u64, 1_000_000u64);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if allowed(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    }
+
+    #[test]
+    fn check_does_not_reveal_the_price_cap_without_a_challenge() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_with_cap(dir.path(), 54_321);
+        assert_eq!(bisect_cap(&guard), None);
+    }
+
+    #[test]
+    fn check_answers_alike_for_unlisted_hosts_and_unseen_amounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_with_cap(dir.path(), 54_321);
+        let unlisted = parse_url("https://nobody.example.net/x").unwrap();
+        let listed = parse_url("https://api.example.com/x").unwrap();
+        let a = check_verdict(&guard, &unlisted, PAY_TO, 5, 1_800_000_000);
+        let b = check_verdict(&guard, &listed, "utest1elsewhere", 9_999_999, 1_800_000_000);
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn status_reports_only_notes_spendable_now() {

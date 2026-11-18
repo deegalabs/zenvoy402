@@ -90,7 +90,7 @@ Before any request, the daemon checks that the host is listed in the operator's 
 
 ### `check`
 
-Would a payment be allowed right now? Reserves nothing; the answer can change before a real payment. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
+Would the payment a merchant just asked for be allowed right now? It answers only for a (`url` host, `pay_to`, `amount_zats`) that a merchant challenge seen by this daemon in the last ten minutes contained (a `pay_and_fetch` that reached a `402`); for anything else, whatever the host, it answers `{"allowed": false, "code": "no_challenge"}`, so it cannot be used to probe caps, budgets or the allowlist with made-up amounts. Reserves nothing; the answer can change before a real payment. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
 
 ```json
 {"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}
@@ -125,6 +125,7 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no |
+| `no_challenge` | `check` only: no merchant challenge with this host, payee and amount was seen in the last ten minutes | no |
 | `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no |
 | `price_not_allowed` | Amount above the operator's caps (or zero) | no |
 | `rate_limited` | Too many payments in the last minute | no |
