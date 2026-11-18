@@ -73,8 +73,10 @@ impl Payer for WalletHandle {
             .await
             .map_err(|_| PayError::NotSent("wallet task stopped".into()))?;
         // Once queued, the wallet task may have broadcast before it stopped.
-        rx.await
-            .map_err(|_| PayError::MaybeSent("wallet task stopped during the payment".into()))?
+        rx.await.map_err(|_| PayError::MaybeSent {
+            txid: None,
+            detail: "wallet task stopped during the payment".into(),
+        })?
     }
 }
 
@@ -211,7 +213,10 @@ pub async fn pay_once(
     };
     let ms = broadcast(&mut client, tx)
         .await
-        .map_err(|e| PayError::MaybeSent(e.to_string()))?;
+        .map_err(|e| PayError::MaybeSent {
+            txid: Some(tx.txid.clone()),
+            detail: e.to_string(),
+        })?;
     info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
 }
@@ -645,7 +650,7 @@ mod tests {
             drop(cmd);
         });
         let err = handle.pay("utest1x", 1, None, CEILING).await.unwrap_err();
-        assert!(matches!(err, PayError::MaybeSent(_)), "{err:?}");
+        assert!(matches!(err, PayError::MaybeSent { .. }), "{err:?}");
         task.await.unwrap();
     }
 
