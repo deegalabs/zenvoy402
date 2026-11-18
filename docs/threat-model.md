@@ -36,6 +36,13 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 | A11 | Agent abuses the API (forged payment headers, huge requests, probing caps, paying arbitrary addresses) | Socket-only API with three methods; payment headers stripped; no request leaves for a host outside the allowlist or while paused (I-108; a listed name that resolves to a private address is not checked); 1 MiB request cap; connection cap, per-connection and global request rate, idle timeout (#21, ADR-0017); coarse error codes; no "pay address X" method | **Tested** (I-054, I-056, I-057, I-061) + **Demo (live)**: socket `srw-rw---- zenvoy:zenvoy-agents`; agent's forged `PAYMENT-SIGNATURE` ignored during a real paid fetch |
 | A12 | Agent reaches an operator channel (shared account, socket in a directory the agent can enter, wrong mode, forged client or server) | No operator channel exists. Any future one must meet ADR-0018 (proposed) section 3: separate Unix socket in a private directory, kernel peer check against a protected uid list, closed outside the initial user namespace and in a shape with no boundary, observe/pause/tighten only | Design (no channel, no code, no test) |
 
+## Accepted residuals of the payment flow (2026-11-18)
+
+Each is stated with its bound; each has a follow-up issue (number to be added when filed).
+
+- **Network-level refusal of listed hosts (ADR-0011 amendment, I-108).** The daemon contacts only names the operator listed, and refuses address literals, but it does not check where a listed name resolves, and the reference unit sets no `IPAddressDeny=`. Bound: only names in `policy.toml`, which the agent cannot change, are ever contacted; a listed name that resolves to a loopback, private or link-local address is reached. Follow-up issue: refuse such resolutions in the fetcher and restrict addresses in the unit.
+- **Pending payments are kept in memory only (ADR-0011 amendment, I-053).** A daemon restart, or the expiry of the entry (`maxTimeoutSeconds` plus the retry window), forgets a payment the merchant has not yet honored, and the next identical request pays again. Bound: every such payment is a new guard decision and counts against the per-call cap, the rate limit and the global and per-domain budgets (price plus the fee ceiling); nothing is paid outside them. Follow-up issue: persist pending payments.
+
 ## Out of scope (stated, not hidden)
 
 - Agent running as **root/Administrator** on the same host: OS isolation cannot hold. Documentation must tell operators to run agents unprivileged.
