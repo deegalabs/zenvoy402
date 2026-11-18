@@ -25,7 +25,9 @@ mod http;
 mod ipc;
 mod service;
 
-use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE, POLICY_FILE};
+use zenvoy_guard::{
+    Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
+};
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
 
@@ -601,15 +603,21 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let removed = Ledger::repair_tail(&dir.join(LEDGER_FILE), ledger_key(&seed)?)?;
-            if removed == 0 {
-                println!("ledger was whole; nothing removed");
-            } else {
-                warn!(
-                    bytes = removed,
-                    "incomplete last line removed from the ledger"
-                );
-                println!("removed an incomplete last line ({removed} bytes)");
+            match Ledger::repair_tail(&dir.join(LEDGER_FILE), ledger_key(&seed)?)? {
+                Repair::Whole => println!("ledger was whole; nothing changed"),
+                Repair::Completed(kind) => {
+                    warn!(
+                        kind,
+                        "last ledger entry was complete and valid; its newline was restored"
+                    );
+                    println!(
+                        "the last line was a complete, valid `{kind}` entry missing only its newline: it was kept, nothing was removed"
+                    );
+                }
+                Repair::Truncated { bytes } => {
+                    warn!(bytes, "incomplete last line removed from the ledger");
+                    println!("removed an incomplete last line ({bytes} bytes)");
+                }
             }
         }
         Cmd::Pause { reason } => {
@@ -911,11 +919,11 @@ fn unlock_service(pass: &Passphrase, unit: &str, socket: &Path, timeout: Duratio
     Ok(())
 }
 
-/// The effective uid: `/proc/self` is owned by it (std has no safe getuid).
+/// The effective uid, from the OS (not from procfs, which macOS lacks and a non-dumpable
+/// process sees as root's).
 #[cfg(unix)]
 fn current_uid() -> Result<u32> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::metadata("/proc/self")?.uid())
+    Ok(rustix::process::geteuid().as_raw())
 }
 
 #[cfg(not(unix))]

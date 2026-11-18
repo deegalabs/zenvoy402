@@ -44,6 +44,10 @@ pub enum LedgerError {
          refusing to pay: upgrade zenvoyd, never edit the ledger"
     )]
     UnsupportedFormat { found: u32, supported: u32 },
+    #[error(
+        "spend ledger write failed earlier in this process; refusing further writes until zenvoyd is restarted (then `zenvoyd ledger repair` if it asks)"
+    )]
+    Poisoned,
     #[error("spend ledger I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("spend ledger serialization error: {0}")]
@@ -151,6 +155,21 @@ pub enum Event {
 }
 
 impl Event {
+    /// The entry's kind, as written in the file.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Event::Genesis { .. } => "genesis",
+            Event::Reserve { .. } => "reserve",
+            Event::Commit { .. } => "commit",
+            Event::Release { .. } => "release",
+            Event::Internal { .. } => "internal",
+            Event::Pause { .. } => "pause",
+            Event::Resume { .. } => "resume",
+            Event::PolicyLoaded { .. } => "policy_loaded",
+            Event::Denied { .. } => "denied",
+        }
+    }
+
     pub fn ts(&self) -> u64 {
         match self {
             Event::Genesis { created_at, .. } => *created_at,
@@ -185,6 +204,9 @@ pub struct Ledger {
     key: LedgerKey,
     events: Vec<Event>,
     last_mac: [u8; 32],
+    /// Set when an append failed part-way: the file may hold bytes this value does not know
+    /// about, so no later append may land after them (ZV-B4R-2).
+    poisoned: bool,
     /// Exclusive advisory lock on `<ledger>.lock`, held for the lifetime of this value so two
     /// processes can never append to (and fork) the same HMAC chain.
     _lock: std::fs::File,
@@ -224,6 +246,21 @@ struct Loaded {
     torn_bytes: usize,
     /// Length of the verified part (up to and including the last newline).
     complete_len: usize,
+    /// The incomplete last line when it is, in fact, a whole entry that verifies as the next
+    /// one and only lacks its newline.
+    tail_event: Option<Event>,
+}
+
+/// What `Ledger::repair_tail` did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Repair {
+    /// Nothing followed the last newline.
+    Whole,
+    /// The last line was a whole, valid entry missing only its newline: the newline was added
+    /// and nothing was removed. Carries the entry's kind.
+    Completed(&'static str),
+    /// An incomplete last line was removed.
+    Truncated { bytes: usize },
 }
 
 impl Ledger {
@@ -258,6 +295,7 @@ impl Ledger {
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            poisoned: false,
             _lock: lock,
         };
         ledger.append(Event::Genesis {
@@ -279,14 +317,15 @@ impl Ledger {
         Ok(loaded.ledger)
     }
 
-    /// Operator recovery: verifies every complete line, then removes an incomplete last line
-    /// (an append that was cut short; its event was never acknowledged to a caller). Returns
-    /// the number of bytes removed (0 when the ledger was whole). A complete line that fails
-    /// verification is never repaired: that is tampering, not a crash.
-    pub fn repair_tail(path: &Path, key: LedgerKey) -> Result<usize, LedgerError> {
+    /// Operator recovery after a write was cut short. Verifies every complete line first (a
+    /// complete line that fails verification is tampering, never repaired). Then: a last line
+    /// that is a whole, valid next entry missing only its newline is completed (it was written
+    /// by the key holder, so it is kept); anything else after the last newline is truncated (an
+    /// append that never finished was never acknowledged to a caller).
+    pub fn repair_tail(path: &Path, key: LedgerKey) -> Result<Repair, LedgerError> {
         let loaded = Self::load(path, key)?;
         if loaded.torn_bytes == 0 {
-            return Ok(0);
+            return Ok(Repair::Whole);
         }
         if loaded.complete_len == 0 {
             return Err(LedgerError::Tampered {
@@ -294,16 +333,28 @@ impl Ledger {
                 reason: "no complete entry to keep (use `zenvoyd ledger reset`)".into(),
             });
         }
+        if let Some(event) = &loaded.tail_event {
+            let mut f = OpenOptions::new().append(true).open(path)?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            return Ok(Repair::Completed(event.kind()));
+        }
         let f = OpenOptions::new().write(true).open(path)?;
         f.set_len(loaded.complete_len as u64)?;
         f.sync_all()?;
-        Ok(loaded.torn_bytes)
+        Ok(Repair::Truncated {
+            bytes: loaded.torn_bytes,
+        })
     }
 
     /// Operator reset: takes the lock first (so a running daemon makes this fail with
-    /// [`LedgerError::Locked`] before anything moves), moves the old ledger to `backup`, and
-    /// starts a new one. An engaged kill switch is carried over; when the old ledger cannot be
-    /// read the new one starts paused, because it cannot be shown that it was not.
+    /// [`LedgerError::Locked`] before anything moves) and starts a new ledger. An engaged kill
+    /// switch is carried over; when the old ledger is missing, empty, ends in an incomplete
+    /// line or cannot be verified, the new one starts paused, because it cannot be shown that
+    /// the old one was not paused. The new ledger (genesis and pause) is written and synced
+    /// under a temporary name first, then the old one is moved to `backup` and the new one
+    /// renamed into place: a failure never leaves an unpaused ledger behind (at worst none,
+    /// which refuses to pay).
     pub fn reset(
         path: &Path,
         backup: &Path,
@@ -311,27 +362,50 @@ impl Ledger {
         now: u64,
     ) -> Result<(Self, ResetReport), LedgerError> {
         let lock = acquire_lock(path)?;
-        let mut report = ResetReport {
-            backup: None,
-            carried_pause: None,
-        };
-        if path.exists() {
+        let old_exists = path.exists();
+        if old_exists && backup.exists() {
+            return Err(LedgerError::AlreadyExists(backup.display().to_string()));
+        }
+        let carried_pause = if old_exists {
             let old_key = LedgerKey(Zeroizing::new(*key.0));
-            report.carried_pause = match Self::load_locked(path, old_key) {
+            match Self::load_locked(path, old_key) {
+                Ok(l) if l.ledger.events.is_empty() => {
+                    Some("ledger reset: the previous ledger had no complete entry".into())
+                }
+                Ok(l) if l.torn_bytes > 0 => Some(l.ledger.pause_reason().map_or_else(
+                    || "ledger reset: the previous ledger ended in an incomplete line".into(),
+                    str::to_owned,
+                )),
                 Ok(l) => l.ledger.pause_reason().map(str::to_owned),
                 Err(LedgerError::Io(e)) => return Err(LedgerError::Io(e)),
                 Err(_) => Some("ledger reset: the previous ledger could not be verified".into()),
-            };
-            std::fs::rename(path, backup)?;
-            report.backup = Some(backup.to_path_buf());
+            }
+        } else {
+            Some("ledger reset: there was no previous ledger".into())
+        };
+        let tmp = path.with_extension("new");
+        // Leftover of an earlier failed reset: safe to replace, the lock is held.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(LedgerError::Io(e)),
         }
-        let mut ledger = Self::create_locked(path, key, now, lock, Some(LEDGER_FORMAT))?;
-        if let Some(reason) = &report.carried_pause {
+        let mut ledger = Self::create_locked(&tmp, key, now, lock, Some(LEDGER_FORMAT))?;
+        if let Some(reason) = &carried_pause {
             ledger.append(Event::Pause {
                 ts: now,
                 reason: reason.clone(),
             })?;
         }
+        if old_exists {
+            std::fs::rename(path, backup)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        ledger.path = path.to_path_buf();
+        let report = ResetReport {
+            backup: old_exists.then(|| backup.to_path_buf()),
+            carried_pause,
+        };
         Ok((ledger, report))
     }
 
@@ -374,6 +448,7 @@ impl Ledger {
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            poisoned: false,
             _lock: lock,
         };
         for (i, raw) in data[..complete_len]
@@ -381,28 +456,14 @@ impl Ledger {
             .enumerate()
         {
             let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-            let line_no = i + 1;
-            let tampered = |reason: &str| LedgerError::Tampered {
-                line: line_no,
-                reason: reason.into(),
-            };
-            let parsed: Line =
-                serde_json::from_slice(raw).map_err(|_| tampered("unparseable entry"))?;
-            if parsed.seq != i as u64 {
-                return Err(tampered("sequence gap or reordering"));
-            }
-            if i == 0 && !matches!(parsed.event, Event::Genesis { .. }) {
-                return Err(tampered("first entry is not genesis"));
-            }
-            if i > 0 && matches!(parsed.event, Event::Genesis { .. }) {
-                return Err(tampered("unexpected genesis"));
-            }
-            let expected = ledger.compute_mac(parsed.seq, &parsed.event)?;
-            let given = hex::decode(&parsed.mac).map_err(|_| tampered("bad mac encoding"))?;
-            if !constant_time_eq(&expected, &given) {
-                return Err(tampered("MAC mismatch (edited, forged, or wrong key)"));
-            }
-            if let Event::Genesis { format, .. } = &parsed.event {
+            let (event, mac) =
+                ledger
+                    .check_line(i as u64, raw)
+                    .map_err(|reason| LedgerError::Tampered {
+                        line: i + 1,
+                        reason: reason.into(),
+                    })?;
+            if let Event::Genesis { format, .. } = &event {
                 // After the MAC: only the key holder can write a genesis that says this.
                 let found = format.unwrap_or(1);
                 if found > LEDGER_FORMAT {
@@ -412,9 +473,18 @@ impl Ledger {
                     });
                 }
             }
-            ledger.last_mac = expected;
-            ledger.events.push(parsed.event);
+            ledger.last_mac = mac;
+            ledger.events.push(event);
         }
+        let tail_event = if torn_bytes > 0 && !ledger.events.is_empty() {
+            let tail = &data[complete_len..];
+            ledger
+                .check_line(ledger.events.len() as u64, tail)
+                .ok()
+                .map(|(event, _)| event)
+        } else {
+            None
+        };
         if ledger.events.is_empty() && torn_bytes == 0 {
             return Err(LedgerError::Tampered {
                 line: 0,
@@ -425,7 +495,30 @@ impl Ledger {
             ledger,
             torn_bytes,
             complete_len,
+            tail_event,
         })
+    }
+
+    /// Parses and verifies one line as entry number `seq` on top of the entries already loaded.
+    fn check_line(&self, seq: u64, raw: &[u8]) -> Result<(Event, [u8; 32]), &'static str> {
+        let parsed: Line = serde_json::from_slice(raw).map_err(|_| "unparseable entry")?;
+        if parsed.seq != seq {
+            return Err("sequence gap or reordering");
+        }
+        match (seq, &parsed.event) {
+            (0, Event::Genesis { .. }) => {}
+            (0, _) => return Err("first entry is not genesis"),
+            (_, Event::Genesis { .. }) => return Err("unexpected genesis"),
+            _ => {}
+        }
+        let expected = self
+            .compute_mac(parsed.seq, &parsed.event)
+            .map_err(|_| "could not compute the MAC")?;
+        let given = hex::decode(&parsed.mac).map_err(|_| "bad mac encoding")?;
+        if !constant_time_eq(&expected, &given) {
+            return Err("MAC mismatch (edited, forged, or wrong key)");
+        }
+        Ok((parsed.event, expected))
     }
 
     pub fn events(&self) -> &[Event] {
@@ -442,6 +535,9 @@ impl Ledger {
 
     /// Appends one event, fsyncing before returning.
     pub fn append(&mut self, event: Event) -> Result<(), LedgerError> {
+        if self.poisoned {
+            return Err(LedgerError::Poisoned);
+        }
         let seq = self.events.len() as u64;
         let mac = self.compute_mac(seq, &event)?;
         let line = Line {
@@ -461,8 +557,16 @@ impl Ledger {
                 }
                 _ => LedgerError::Io(e),
             })?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
+        let old_len = f.metadata()?.len();
+        if let Err(e) = write_and_sync(&mut f, text.as_bytes()) {
+            // Part of the line (or all of it, unsynced) may be in the file. Cut back to what
+            // this value knows when possible, and refuse every later write either way: after
+            // a restart the file is whole, or ends in an incomplete line `ledger repair` fixes.
+            let _ = f.set_len(old_len);
+            let _ = f.sync_all();
+            self.poisoned = true;
+            return Err(LedgerError::Io(e));
+        }
         self.last_mac = mac;
         self.events.push(event);
         Ok(())
@@ -477,6 +581,45 @@ impl Ledger {
         let mut out = [0u8; 32];
         out.copy_from_slice(&mac.finalize().into_bytes());
         Ok(out)
+    }
+}
+
+#[cfg(not(test))]
+fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Test builds can make the write fail the way a full disk does (see `Fail`).
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Fail {
+    /// Half the line reaches the file, then the write errors.
+    Partial,
+    /// The whole line is written, then the fsync errors.
+    SyncError,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    match FAIL.with(std::cell::Cell::take) {
+        Some(Fail::Partial) => {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("injected: disk full"))
+        }
+        Some(Fail::SyncError) => {
+            f.write_all(bytes)?;
+            Err(std::io::Error::other("injected: fsync failed"))
+        }
+        None => {
+            f.write_all(bytes)?;
+            f.sync_all()
+        }
     }
 }
 
@@ -676,17 +819,20 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"{\"seq\":4,\"ev").unwrap();
-        assert_eq!(Ledger::repair_tail(&path, key()).unwrap(), 12);
+        assert_eq!(
+            Ledger::repair_tail(&path, key()).unwrap(),
+            Repair::Truncated { bytes: 12 }
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let mut l = Ledger::open(&path, key()).unwrap();
         l.append(reserve(4, 1)).unwrap();
         drop(l);
         assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 5);
-        assert_eq!(Ledger::repair_tail(&path, key()).unwrap(), 0);
+        assert_eq!(Ledger::repair_tail(&path, key()).unwrap(), Repair::Whole);
     }
 
     #[test]
-    fn a_valid_last_line_without_its_newline_is_treated_as_incomplete() {
+    fn a_valid_last_line_without_its_newline_is_incomplete_and_repair_keeps_it() {
         let (_d, path) = setup();
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.pop();
@@ -695,8 +841,65 @@ mod tests {
             Ledger::open(&path, key()),
             Err(LedgerError::TornTail { .. })
         ));
-        Ledger::repair_tail(&path, key()).unwrap();
-        assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 3);
+        assert_eq!(
+            Ledger::repair_tail(&path, key()).unwrap(),
+            Repair::Completed("reserve")
+        );
+        assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 4);
+    }
+
+    #[test]
+    fn repair_does_not_drop_a_pause_that_only_lacks_its_newline() {
+        let (_d, path) = setup();
+        let mut l = Ledger::open(&path, key()).unwrap();
+        l.append(Event::Pause {
+            ts: 2000,
+            reason: "stop".into(),
+        })
+        .unwrap();
+        drop(l);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.pop();
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            Ledger::repair_tail(&path, key()).unwrap(),
+            Repair::Completed("pause")
+        );
+        assert_eq!(
+            Ledger::open(&path, key()).unwrap().pause_reason(),
+            Some("stop")
+        );
+    }
+
+    #[test]
+    fn a_last_line_that_ends_in_a_newline_but_does_not_parse_is_tampering_not_a_torn_tail() {
+        let (_d, path) = setup();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"garbage\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Tampered { line: 5, .. })
+        ));
+        assert!(matches!(
+            Ledger::repair_tail(&path, key()),
+            Err(LedgerError::Tampered { line: 5, .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_newline_terminated_last_line_with_a_bad_mac_is_tampering() {
+        let (_d, path) = setup();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().last().unwrap().to_string();
+        let edited = text.replace(&last, &last.replace("700", "701"));
+        std::fs::write(&path, &edited).unwrap();
+        assert!(matches!(
+            Ledger::repair_tail(&path, key()),
+            Err(LedgerError::Tampered { line: 4, .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[test]
@@ -779,6 +982,102 @@ mod tests {
         let (l, report) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
         assert!(report.carried_pause.is_some());
         assert!(l.pause_reason().is_some());
+    }
+
+    #[test]
+    fn after_a_failed_append_the_ledger_refuses_more_writes_and_stays_recoverable() {
+        for fail in [Fail::Partial, Fail::SyncError] {
+            let (_d, path) = setup();
+            let mut l = Ledger::open(&path, key()).unwrap();
+            FAIL.with(|c| c.set(Some(fail)));
+            assert!(l.append(reserve(4, 1)).is_err());
+            // The next write must not land after leftover bytes (or repeat a sequence number).
+            assert!(l.append(reserve(5, 2)).is_err());
+            drop(l);
+            match Ledger::open(&path, key()) {
+                Ok(l) => assert_eq!(l.events().len(), 4),
+                Err(LedgerError::TornTail { .. }) => {
+                    Ledger::repair_tail(&path, key()).unwrap();
+                    assert!(Ledger::open(&path, key()).is_ok());
+                }
+                Err(e) => panic!("must stay recoverable, got {e:?}"),
+            }
+        }
+    }
+
+    fn paused_ledger(dir: &Path) -> PathBuf {
+        let path = dir.join(LEDGER_FILE);
+        let mut l = Ledger::create(&path, key(), 1000).unwrap();
+        l.append(Event::Pause {
+            ts: 1001,
+            reason: "stop".into(),
+        })
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn reset_of_a_missing_or_bytes_without_newline_ledger_starts_paused() {
+        for content in [None, Some(&b"x"[..]), Some(&b""[..])] {
+            let d = tempfile::tempdir().unwrap();
+            let path = paused_ledger(d.path());
+            match content {
+                None => std::fs::remove_file(&path).unwrap(),
+                Some(b) => std::fs::write(&path, b).unwrap(),
+            }
+            let (l, report) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
+            assert!(report.carried_pause.is_some(), "{content:?}");
+            assert!(l.pause_reason().is_some(), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn reset_of_a_ledger_ending_in_an_incomplete_line_starts_paused() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(LEDGER_FILE);
+        let mut l = Ledger::create(&path, key(), 1000).unwrap();
+        l.append(Event::Pause {
+            ts: 1001,
+            reason: "stop".into(),
+        })
+        .unwrap();
+        l.append(Event::Resume { ts: 1002 }).unwrap();
+        drop(l);
+        // The unverified tail could be a pause: the new ledger must not assume it is not.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"seq\":3").unwrap();
+        let (l, _) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
+        assert!(l.pause_reason().is_some());
+    }
+
+    #[test]
+    fn a_failed_reset_leaves_the_old_ledger_in_place_and_no_unpaused_one() {
+        let d = tempfile::tempdir().unwrap();
+        let path = paused_ledger(d.path());
+        let backup = d.path().join("b");
+        FAIL.with(|c| c.set(Some(Fail::Partial)));
+        assert!(Ledger::reset(&path, &backup, key(), 3000).is_err());
+        assert!(!backup.exists());
+        assert_eq!(
+            Ledger::open(&path, key()).unwrap().pause_reason(),
+            Some("stop")
+        );
+        // A leftover temporary file does not stop the next attempt.
+        let (l, _) = Ledger::reset(&path, &backup, key(), 3001).unwrap();
+        assert_eq!(l.pause_reason(), Some("stop"));
+    }
+
+    #[test]
+    fn reset_never_overwrites_an_existing_backup() {
+        let (d, path) = setup();
+        let backup = d.path().join("b");
+        std::fs::write(&backup, b"older history").unwrap();
+        assert!(matches!(
+            Ledger::reset(&path, &backup, key(), 3000),
+            Err(LedgerError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"older history");
+        assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 4);
     }
 
     #[test]

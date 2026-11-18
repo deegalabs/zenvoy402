@@ -29,6 +29,11 @@ zcash_client_backend.workspace = true
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 http-body-util = "0.1"
 
+# The effective uid for the data-directory owner check and unlock-service, in safe Rust and
+# without procfs (macOS has none). Already in the tree through tempfile; `process` adds no crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 zenvoy-wallet = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

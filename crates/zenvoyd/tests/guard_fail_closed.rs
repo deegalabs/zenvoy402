@@ -345,6 +345,80 @@ fn ledger_repair_refuses_a_tampered_ledger() {
     assert_refused(&out, "integrity check failed");
 }
 
+/// True when `/` is owned by the user running the tests (root in a container): the next tests
+/// need a directory somebody else owns, and must not run where chmod on it would succeed.
+#[cfg(unix)]
+fn root_dir_is_ours() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let d = tempfile::tempdir().unwrap();
+    std::fs::metadata("/").unwrap().uid() == std::fs::metadata(d.path()).unwrap().uid()
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_commands_refuse_a_data_dir_owned_by_another_user() {
+    if root_dir_is_ours() {
+        eprintln!("skipped: running as the owner of /");
+        return;
+    }
+    let out = zenvoyd(Path::new("/"), &["status"], "");
+    assert_refused(&out, "is owned by another user");
+    let out = zenvoyd(Path::new("/"), &["policy-check"], "");
+    assert_refused(&out, "is owned by another user");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_agent_client_and_unlock_service_are_exempt_from_the_owner_check() {
+    if root_dir_is_ours() {
+        eprintln!("skipped: running as the owner of /");
+        return;
+    }
+    let out = zenvoyd(
+        Path::new("/"),
+        &["--socket", "/nonexistent/zenvoy.sock", "agent", "status"],
+        "",
+    );
+    assert!(
+        !stderr(&out).contains("owned by another user"),
+        "{}",
+        stderr(&out)
+    );
+    // unlock-service runs as root over the service user's directory (ADR-0014): it is not
+    // refused by the check (here it then fails for another reason).
+    let out = zenvoyd(Path::new("/"), &["unlock-service"], &format!("{PASS}\n"));
+    assert!(
+        !stderr(&out).contains("owned by another user"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let out = zenvoyd(
+        d.path(),
+        &["pause", "--reason", "drill"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let path = d.path().join("ledger.jsonl");
+    let mut text = std::fs::read(&path).unwrap();
+    assert_eq!(text.pop(), Some(b'\n'));
+    std::fs::write(&path, &text).unwrap();
+    let out = zenvoyd(d.path(), &["ledger", "repair"], &format!("{PASS}\n"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("kept, nothing was removed"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    text.push(b'\n');
+    assert_eq!(std::fs::read(&path).unwrap(), text);
+}
+
 #[cfg(unix)]
 #[test]
 fn group_writable_policy_fails_closed() {
