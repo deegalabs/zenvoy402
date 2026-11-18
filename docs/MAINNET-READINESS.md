@@ -15,6 +15,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Deployment | Linux has a hardened systemd unit with a human unlock (ADR-0014) and a Docker Compose deployment checked in CI (ADR-0016). There are no macOS/Windows isolation equivalents. | #16 |
 | Supply chain | Six advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
+| Reservations | Automatic release of an interrupted reservation needs one more condition before mainnet (ADR-0019 amendment of 2026-11-18). | #75 |
 
 ## What is already in place
 

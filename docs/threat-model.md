@@ -38,10 +38,10 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 
 ## Accepted residuals of the payment flow (2026-11-18)
 
-Each is stated with its bound; each has a follow-up issue (number to be added when filed).
+Each is stated with its bound; each has a follow-up issue (#73 and #74).
 
-- **Network-level refusal of listed hosts (ADR-0011 amendment, I-108).** The daemon contacts only names the operator listed, and refuses address literals, but it does not check where a listed name resolves, and the reference unit sets no `IPAddressDeny=`. Bound: only names in `policy.toml`, which the agent cannot change, are ever contacted; a listed name that resolves to a loopback, private or link-local address is reached. Follow-up issue: refuse such resolutions in the fetcher and restrict addresses in the unit.
-- **Pending payments are kept in memory only (ADR-0011 amendment, I-053).** A daemon restart, or the expiry of the entry (`maxTimeoutSeconds` plus the retry window), forgets a payment the merchant has not yet honored, and the next identical request pays again. Bound: every such payment is a new guard decision and counts against the per-call cap, the rate limit and the global and per-domain budgets (price plus the fee ceiling); nothing is paid outside them. Follow-up issue: persist pending payments.
+- **Network-level refusal of listed hosts (ADR-0011 amendment, I-108).** The daemon contacts only names the operator listed, and refuses address literals, but it does not check where a listed name resolves, and the reference unit sets no `IPAddressDeny=`. Bound: only names in `policy.toml`, which the agent cannot change, are ever contacted; a listed name that resolves to a loopback, private or link-local address is reached. Follow-up issue: refuse such resolutions in the fetcher and restrict addresses in the unit. Follow-up: #73.
+- **Pending payments are kept in memory only (ADR-0011 amendment, I-053).** A daemon restart, or the expiry of the entry (`maxTimeoutSeconds` plus the retry window), forgets a payment the merchant has not yet honored, and the next identical request pays again. Bound: every such payment is a new guard decision and counts against the per-call cap, the rate limit and the global and per-domain budgets (price plus the fee ceiling); nothing is paid outside them. Follow-up issue: persist pending payments. The expiry window comes from the merchant's `maxTimeoutSeconds`, bounded by the daemon's retry window. Follow-up: #74.
 
 ## Out of scope (stated, not hidden)
 
