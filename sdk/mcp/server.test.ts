@@ -38,7 +38,7 @@ test("policy denials become tool errors with the code, and txid when money moved
   assert.equal((denied.result as Json).isError, true);
   assert.match((((denied.result as Json).content as Json[])[0].text as string), /payee_mismatch/);
   const pending = (await handle(stubErr("not_accepted", "cd".repeat(32)), { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } })) as Json;
-  assert.match((((pending.result as Json).content as Json[])[0].text as string), /cdcd.*will not pay again/);
+  assert.match((((pending.result as Json).content as Json[])[0].text as string), /cdcd.*reuses it/);
 });
 
 test("unknown methods error, notifications get no reply", async () => {

@@ -176,7 +176,7 @@ export async function callTool(z: Zenvoy, name: string, args: Json): Promise<Jso
     return textResult(`unknown tool ${name}`, true);
   } catch (e) {
     if (e instanceof ZenvoyError) {
-      const txid = e.txid ? ` (txid ${e.txid} — money moved; retrying the same request will not pay again)` : "";
+      const txid = e.txid ? ` (txid ${e.txid} — the payment was made or may have been; retrying the same request reuses it while the daemon remembers it)` : "";
       return textResult(`${e.code}: ${e.message}${txid}`, true);
     }
     return textResult("internal error in the MCP adapter", true);

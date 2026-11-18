@@ -50,7 +50,7 @@ Inputs an attacker controls:
    - In `crates/zenvoy-guard/src/lib.rs`, `Guard::decide` checks, in order: kill switch, HTTPS, host normalization, allowlist, payee pin, non-zero amount, per-call cap, per-resource cap, the wallet cross-check gate (I-034), rate limit, then the domain and global budgets. `Guard::usage` takes max(ledger, wallet-observed spends plus the reservations written after the view was taken) (I-034, I-100, I-102, I-103; one definition of an open reservation, I-106). Budgets count the price plus the policy's `max_fee_zats` (`Guard::outflow`, I-095); `authorize_internal` counts a split's ceiling the same way (I-098); a split that fails to build is released (I-104). Reserve/internal entries keep the ceiling in an optional field and older entries are read with the current ceiling (`stored_outflow`, I-099, ADR-0019). Startup reconciliation commits an interrupted reservation when a wallet payment has its value and payee, whatever the fee (I-105); the wallet record reaches the guard only through `service::observed_spend`.
 2. **Untrusted merchant input.**
    - `zenvoy_x402::parse_payment_required` and `select_option`: strict network, asset, amount and address validation, plus the memo-binding rules.
-   - `flow.rs` must ignore agent-supplied payment headers (I-054) and retry without paying twice (I-053).
+   - `flow.rs` must ignore agent-supplied payment headers (I-054), ask the guard whether the host may be contacted before the first request (I-108), reuse a pending payment instead of paying again within one daemon run (I-053, in memory only) and treat only a 2xx answer to the paid request as completion (I-109).
 3. **Secrets.**
    - `zenvoy-keystore` (`create`, `unlock`, the `Passphrase` and `UnlockedSeed` types).
    - `read_passphrase` and `unlock_service` in `zenvoyd/src/main.rs`.
@@ -81,7 +81,7 @@ Inputs an attacker controls:
 | Invariant ↔ test map | [INVARIANTS.md](INVARIANTS.md) |
 | Live isolation attack demo (20/20 PASS lines, "ALL CHECKS PASSED"; `grep -cE '^\s*PASS '` on the transcript) | `results/20261111T1407Z-phase4-demo-transcript.txt` |
 | systemd unit (17 checks, exposure 1.2) and a paid payment under it | `results/20261111T1903Z-systemd-unit-transcript.txt`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` |
-| Container isolation (9 checks, CI) | `deploy/docker/smoke-test.sh`, CI job `docker` |
+| Container hardening checks (static lint + runtime smoke test, CI; not an attack demo, see ADR-0020) | `deploy/docker/lint.sh`, `deploy/docker/smoke-test.sh`, CI job `docker` |
 | Tor (sync over Tor, `IsTor=true` from a merchant fetch) | `results/20261111T1759Z-tor-live-transcript.txt` |
 | Reproducible release build (two checkouts, identical SHA-256) | `.github/workflows/release.yml`, `results/20261111T2130Z-reproducible-build.txt` |
 | On-chain txids | [PROOF.md](PROOF.md) |

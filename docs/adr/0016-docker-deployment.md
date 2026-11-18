@@ -1,6 +1,6 @@
 # ADR-0016: Docker Compose deployment with a TTY unlock
 
-- **Status:** Accepted
+- **Status:** Accepted. Amended 2026-11-18 by [ADR-0020](0020-compose-hardening.md) (image name and pull policy, operator service with no logging, log rotation, own uid/gid, digests, limits, stated Docker boundary); the text below is the original decision.
 - **Date:** 2026-11-11
 
 ## Context

@@ -26,6 +26,11 @@ secrecy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[features]
+# Offline fixtures for other crates' tests (`Wallet::fixture_account_with_payment`). Never
+# enabled in a build of the daemon: only zenvoyd's dev-dependencies turn it on.
+test-support = []
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true

@@ -73,8 +73,10 @@ impl Payer for WalletHandle {
             .await
             .map_err(|_| PayError::NotSent("wallet task stopped".into()))?;
         // Once queued, the wallet task may have broadcast before it stopped.
-        rx.await
-            .map_err(|_| PayError::MaybeSent("wallet task stopped during the payment".into()))?
+        rx.await.map_err(|_| PayError::MaybeSent {
+            txid: None,
+            detail: "wallet task stopped during the payment".into(),
+        })?
     }
 }
 
@@ -209,11 +211,24 @@ pub async fn pay_once(
             ))
         }
     };
-    let ms = broadcast(&mut client, tx)
-        .await
-        .map_err(|e| PayError::MaybeSent(e.to_string()))?;
+    let ms = transmit(&tx.txid, async || broadcast(&mut client, tx).await).await?;
     info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
+}
+
+/// The step that hands a built transaction to the network. Every failure here is
+/// [`PayError::MaybeSent`], with the transaction's id: the node may have relayed the
+/// transaction before the error (a timeout, a dropped connection, an error code that says
+/// otherwise), so the reservation must stay open and the id must reach the caller. `send` is
+/// the broadcast, injectable so the classification is tested without a network.
+async fn transmit<E: std::fmt::Display>(
+    txid: &str,
+    send: impl AsyncFnOnce() -> Result<Duration, E>,
+) -> Result<Duration, PayError> {
+    send().await.map_err(|e| PayError::MaybeSent {
+        txid: Some(txid.to_string()),
+        detail: e.to_string(),
+    })
 }
 
 /// One of the wallet's recorded outgoing payments as the guard's cross-check sees it: the
@@ -645,7 +660,7 @@ mod tests {
             drop(cmd);
         });
         let err = handle.pay("utest1x", 1, None, CEILING).await.unwrap_err();
-        assert!(matches!(err, PayError::MaybeSent(_)), "{err:?}");
+        assert!(matches!(err, PayError::MaybeSent { .. }), "{err:?}");
         task.await.unwrap();
     }
 
@@ -786,5 +801,96 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
+    }
+
+    // ZV-STK-1: a failure of the broadcast never means "not sent", whatever the error says.
+    #[tokio::test]
+    async fn a_broadcast_failure_is_maybe_sent_with_the_txid() {
+        for detail in [
+            "deadline has elapsed",
+            "connection reset",
+            "rejected: code 1",
+        ] {
+            let err = transmit("aa11", async || Err::<Duration, _>(detail))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PayError::MaybeSent {
+                    txid: Some("aa11".into()),
+                    detail: detail.into()
+                }
+            );
+        }
+        let took = Duration::from_millis(7);
+        assert_eq!(
+            transmit("aa11", async || Ok::<_, String>(took)).await,
+            Ok(took)
+        );
+    }
+
+    /// A wallet database with an account and one recorded payment (value 50,000, fee 10,000),
+    /// and a guard whose ledger holds an open reservation for the same price and payee that a
+    /// crashed process left behind.
+    fn crashed_payment_with_a_wallet_record(
+    ) -> (tempfile::TempDir, Wallet, Arc<Mutex<Guard>>, u64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let id = {
+            let mut g = guard_at(dir.path(), true);
+            g.evaluate(&intent(50_000), now - 120).unwrap().id()
+        };
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        let seed = zenvoy_keystore::create(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        wallet
+            .fixture_account_with_payment(
+                &seed,
+                &zenvoy_wallet::FixturePayment {
+                    to: PAY_TO.into(),
+                    zats: 50_000,
+                    fee_zats: Some(10_000),
+                    txid: [0xbb; 32],
+                    created_unix: now - 100,
+                },
+            )
+            .unwrap();
+        (dir, wallet, guard, id, now)
+    }
+
+    // ZV-STK-2: the real window (the wallet database read, not the pure conversion) reaches
+    // the guard with the value alone in the amount and the fee in its own field, so a crashed
+    // payment the wallet recorded is committed with its txid, never released.
+    #[test]
+    fn startup_commits_a_crashed_payment_the_wallet_recorded() {
+        let (_d, wallet, guard, id, now) = crashed_payment_with_a_wallet_record();
+        let report = reconcile_stale(&wallet, &guard, now).unwrap();
+        assert!(report.released.is_empty(), "{report:?}");
+        assert!(report.unverifiable.is_empty(), "{report:?}");
+        let [(committed, txid)] = report.committed.as_slice() else {
+            panic!("expected one commit, got {report:?}");
+        };
+        assert_eq!(*committed, id);
+        assert_eq!(
+            txid,
+            &"bb".repeat(32),
+            "the wallet's txid travels with the match"
+        );
+        assert!(guard.lock().unwrap().open_reservations().is_empty());
+    }
+
+    #[test]
+    fn the_wallet_view_carries_the_value_and_the_recorded_fee_apart() {
+        let (_d, wallet, _guard, _id, now) = crashed_payment_with_a_wallet_record();
+        let spends = observed_spends(&wallet, now, CEILING).unwrap();
+        let [s] = spends.as_slice() else {
+            panic!("expected one spend, got {spends:?}");
+        };
+        assert_eq!((s.amount_zats, s.fee_zats), (50_000, 10_000));
+        assert_eq!(s.pay_to, PAY_TO);
     }
 }

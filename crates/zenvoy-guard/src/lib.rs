@@ -119,6 +119,24 @@ impl Denial {
     }
 }
 
+/// The normalized merchant name for `host`, or `InvalidHost`. An address literal is refused
+/// (dotted quad, shortened or numeric forms such as `127.1` or `2130706433`, and anything
+/// whose last label is all digits or a `0x` number: no top-level domain looks like that),
+/// so a policy cannot send the daemon to a raw address.
+fn merchant_host(host: &str) -> Result<String, Denial> {
+    let h = normalize_host(host).ok_or(Denial::InvalidHost)?;
+    let last = h.rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit())));
+    if numeric {
+        return Err(Denial::InvalidHost);
+    }
+    Ok(h)
+}
+
 impl From<LedgerError> for Denial {
     fn from(e: LedgerError) -> Self {
         Denial::Ledger(e.to_string())
@@ -447,6 +465,23 @@ impl Guard {
         Ok(())
     }
 
+    /// Pre-network check (ADR-0011 amendment): may the daemon contact `host` at all for an
+    /// agent? True only while the kill switch is off and the host is a valid name (never an
+    /// address literal) listed in the policy. Reads state only: records nothing, reserves
+    /// nothing, so an agent cannot grow the ledger by calling it. It decides nothing about a
+    /// payment; [`Guard::evaluate`] still does, after the challenge is known.
+    pub fn host_allowed(&self, host: &str) -> Result<(), Denial> {
+        if self.is_paused() {
+            return Err(Denial::Paused);
+        }
+        let host = merchant_host(host)?;
+        if self.policy.domains.contains_key(&host) {
+            Ok(())
+        } else {
+            Err(Denial::DomainNotAllowed(host))
+        }
+    }
+
     /// Pure decision: returns the normalized host and the clamped time on approval.
     fn decide(&self, intent: &SpendIntent<'_>, now: u64) -> Result<(String, u64), Denial> {
         if self.is_paused() {
@@ -455,7 +490,7 @@ impl Guard {
         if !intent.https {
             return Err(Denial::HttpsRequired);
         }
-        let host = normalize_host(intent.host).ok_or(Denial::InvalidHost)?;
+        let host = merchant_host(intent.host)?;
         let rule = self
             .policy
             .domains
@@ -1233,6 +1268,66 @@ max_price_zats = 100000
         assert!(g
             .evaluate(&intent("api.example.com", PAY_TO, 1000), T0 + 3)
             .is_ok());
+    }
+
+    // ZV-SEC-M1: the pre-network question. It reads state only.
+    #[test]
+    fn host_allowed_is_the_kill_switch_and_the_allowlist_and_records_nothing() {
+        let (_d, mut g) = guard();
+        let events = g.ledger.events().len();
+        assert_eq!(g.host_allowed("api.example.com"), Ok(()));
+        assert_eq!(g.host_allowed("API.Example.COM."), Ok(()));
+        assert_eq!(
+            g.host_allowed("other.example.com"),
+            Err(Denial::DomainNotAllowed("other.example.com".into()))
+        );
+        for bad in [
+            "",
+            "api.example.com:443",
+            "api.example.com/x",
+            "[::1]",
+            "é.com",
+        ] {
+            assert_eq!(g.host_allowed(bad), Err(Denial::InvalidHost), "{bad:?}");
+        }
+        g.pause("incident", T0).unwrap();
+        let paused = g.ledger.events().len();
+        assert_eq!(g.host_allowed("api.example.com"), Err(Denial::Paused));
+        assert_eq!(g.host_allowed("other.example.com"), Err(Denial::Paused));
+        assert_eq!(g.ledger.events().len(), paused, "records nothing");
+        assert_eq!(paused, events + 1, "only the pause itself was recorded");
+    }
+
+    #[test]
+    fn an_address_literal_is_never_a_merchant_host() {
+        let (_d, g) = guard();
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "127.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "127.0.0.0x1",
+            "1.2.3.4.",
+        ] {
+            assert_eq!(g.host_allowed(ip), Err(Denial::InvalidHost), "{ip}");
+            assert_eq!(
+                g.check(&intent(ip, PAY_TO, 1000), T0),
+                Err(Denial::InvalidHost),
+                "{ip}"
+            );
+        }
+        // Names that merely contain digits stay valid names.
+        assert_eq!(
+            g.host_allowed("1password.example"),
+            Err(Denial::DomainNotAllowed("1password.example".into()))
+        );
+        assert_eq!(
+            g.host_allowed("api.example.com"),
+            Ok(()),
+            "a listed name is unaffected"
+        );
     }
 
     #[test]

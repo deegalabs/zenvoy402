@@ -1,15 +1,30 @@
-# Isolated zenvoyd + agent with Docker Compose (issue #14, ADR-0016). Testnet.
+# Isolated zenvoyd + agent with Docker Compose (issue #14, ADR-0016, hardening in ADR-0020). Testnet.
+#
+# READ FIRST. This boundary exists only if the agent's OS user cannot control the Docker daemon.
+# Control of Docker is root on the host. There is NO isolation when the agent runs as a user that:
+#   - is in the `docker` group, or
+#   - owns a rootless Docker daemon, or
+#   - is the logged-in user of Docker Desktop, or
+#   - can read or mount /var/run/docker.sock (never mount it into an agent container).
+# Supported agent shapes: an agent container that mounts only the `zenvoy-sock` volume, or an
+# agent on the host as a dedicated OS user with no Docker access (docs/DEPLOY-docker.md).
+# The `agent` service below is an operator check of the socket, never the way an agent calls zenvoyd.
 #
 #   docker compose -f deploy/docker/compose.yaml build
-#   docker compose -f deploy/docker/compose.yaml run --rm zenvoyd init      # passphrase twice (TTY)
+#   docker compose -f deploy/docker/compose.yaml --profile operator run --rm operator init     # passphrase twice (TTY)
 #   docker compose -f deploy/docker/compose.yaml up -d zenvoyd
-#   docker attach zenvoy402-zenvoyd-1    # type the passphrase, then detach with Ctrl-P Ctrl-Q
+#   docker attach --detach-keys="ctrl-q,ctrl-q" zenvoy402-zenvoyd-1   # type the passphrase ONCE, then detach
 #   docker compose -f deploy/docker/compose.yaml --profile agent run --rm agent status
 #
+# Mnemonic and passphrase prompts (init, backup, resume, ledger, policy-check) go through the
+# `operator` service, whose log driver is `none`: everything a TTY prints is handed to the log
+# driver, so the zenvoyd service must never be used to print a mnemonic. Do not type the passphrase
+# into an already unlocked daemon: the TTY echoes it into that log.
 # The passphrase is typed by a human into the container's TTY. It is never in `environment:`,
 # the command, a secret or a file. The daemon does not restart by itself: a human unlocks
 # every start.
 # Kill switch:  docker kill --signal=SIGUSR1 zenvoy402-zenvoyd-1
+# `docker compose down -v` DELETES the keystore and the ledger. Back up first (docs/DEPLOY-docker.md).
 
 name: zenvoy402
 
@@ -22,33 +37,77 @@ x-hardening: &hardening
   restart: "no"
   init: true                       # tini forwards SIGTERM/SIGUSR1 to zenvoyd
 
+# Container output is kept small and rotated (issue #46). Payment metadata reaches it at `info`.
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   zenvoyd:
     <<: *hardening
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    image: zenvoy402/zenvoyd:local
-    user: "65532:10500"
+    # No registry namespace and `pull_policy: build`: Compose never fetches this name from a registry.
+    image: zenvoyd-local:dev
+    pull_policy: build
+    # Own uid and own primary gid. Group 10500 (the agents) owns only the socket directory, via setgid.
+    user: "10499:10499"
     # Longer than zenvoyd's --shutdown-wait (30 s): payments in flight settle before SIGKILL (#22).
     stop_grace_period: 45s
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
+    # Unmeasured upper bound (ADR-0017 estimates several hundred MiB with 16 clients; the proving key
+    # adds to it). Raise it only after a measurement.
+    mem_limit: 2g
+    pids_limit: 256
+    logging: *logging
+    networks: [zenvoyd-net]
     volumes:
       - zenvoy-data:/data          # keystore, policy, ledger, wallet DB: daemon only
       - zenvoy-sock:/run/zenvoy    # the agent socket: the only shared object
 
-  # Example untrusted agent: another uid, in group 10500, sees only the socket volume.
+  # Operator one-shots that print or read secrets (init, backup, resume, ledger, policy-check).
+  # Never logged. Stop zenvoyd first: the ledger lock refuses a second process.
+  operator:
+    <<: *hardening
+    image: zenvoyd-local:dev
+    pull_policy: never
+    user: "10499:10499"
+    stdin_open: true
+    tty: true
+    tmpfs: ["/tmp"]
+    mem_limit: 2g
+    pids_limit: 256
+    logging:
+      driver: none
+    networks: [zenvoyd-net]
+    volumes:
+      - zenvoy-data:/data
+      - zenvoy-sock:/run/zenvoy
+    profiles: [operator]
+
+  # Example untrusted agent: another uid, in group 10500, sees only the socket volume and has no network.
   agent:
     <<: *hardening
-    image: zenvoy402/zenvoyd:local
+    image: zenvoyd-local:dev
+    pull_policy: never
     user: "10001:10500"
     entrypoint: ["/usr/local/bin/zenvoyd", "--socket", "/run/zenvoy/zenvoyd.sock", "agent"]
     command: ["status"]
+    network_mode: none
+    mem_limit: 256m
+    pids_limit: 64
+    logging: *logging
     volumes:
       - zenvoy-sock:/run/zenvoy
     profiles: [agent]
+
+networks:
+  zenvoyd-net: {}
 
 volumes:
   zenvoy-data: {}
