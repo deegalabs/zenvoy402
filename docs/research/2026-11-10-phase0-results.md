@@ -20,14 +20,14 @@ Spike code: [spikes/ironwood-spend/](../../spikes/ironwood-spend/) (throwaway, t
 | Sample 2, 100,000 zats + memo | `58c411451563c100feae48d859cec69ac8999c2f868b00234975026859a93e8d` | 4,606,187 |
 | Sample 3, 100,000 zats + memo (sent 7 s after sample 2) | `06872cd028b1e12c0374633696e81ed560fce01408b69f6445178e45c7529fc0` | 4,606,188 |
 
-Explorer: `https://testnet.zcashexplorer.app/transactions/<txid>`. Final balance 9,960,000 zats = 10,000,000 − 4 × 10,000 fee, all in Ironwood.
+Explorer: the link originally given here no longer answers (HTTP 403 on 2026-11-18, 404 on 2026-11-12); see [PROOF.md](../PROOF.md). Final balance 9,960,000 zats = 10,000,000 − 4 × 10,000 fee, all in Ironwood.
 
 ## Measurements
 
 | Metric | Samples | Result |
 |---|---|---|
 | Proposal (note selection, fees) | 7, 7, 7, 8 ms | ~7 ms |
-| **Prove + sign (create_proposed_transactions)** | 4001, 4341, 4070, 3905 ms | **median ≈ 4.04 s** |
+| **Prove + sign (create_proposed_transactions)** | 4001, 4341, 4070, 3905 ms | **median ≈ 4.04 s** (fresh process, includes the one-time key build) |
 | Broadcast (gRPC `SendTransaction`) | 424, 427, 414, 422 ms | ~0.42 s |
 | Broadcast → mined (first spend) | 1 | ~36 s (10 s poll granularity) |
 | Recipient trial-decrypt + store of full tx | 1 | 73 ms |
@@ -39,7 +39,7 @@ Explorer: `https://testnet.zcashexplorer.app/transactions/<txid>`. Final balance
 
 1. **Ironwood spending works** in the released crates; proposals, proving, broadcast and scanning all target `ShieldedPool::Ironwood` with no code changes beyond choosing it as the fallback change pool.
 2. **Memo binding works end to end.** The recipient recovered `zenvoy402 phase0 x402:v1:nonce=7f3c9a1e5b2d4086` by trial-decrypting the full transaction (compact blocks do not carry memos; a merchant must fetch the full tx — 73 ms). Validates ADR-0002's extension mechanism.
-3. **Proving costs ~4 s, not the 1–3 s assumed in the original plan.** This is a significant part of per-payment latency; it is CPU-bound and cannot be precomputed (depends on recipient/amount/anchor). Implication: concurrency via multiple notes and possibly a proving worker pool matter more than "note pre-allocation".
+3. **Prove + sign in a fresh process takes ~4 s (note 2026-11-18: ≈ 2.1 s one-time proving-key build + ≈ 1.7 s proof, see [results/README.md](../../results/README.md)), above the 1–3 s assumed for a cold process; ≈ 1.8 s with a warm key.** This is a significant part of per-payment latency; it is CPU-bound and cannot be precomputed (depends on recipient/amount/anchor). Implication: concurrency via multiple notes and possibly a proving worker pool matter more than "note pre-allocation".
 4. **Multiple spendable notes give concurrency.** Sample 3 went out 7 s after sample 2 without waiting for confirmations because a second note was spendable. Confirms the note-splitting design (Phase 1).
 5. **NU7 block times help a lot:** ~36 s from broadcast to mined, vs ~75 s+ before NU7.
 6. **Constant transaction size (9,166 bytes)** across payments — bundle padding hides input/output counts at this shape. Worth preserving (do not disable padding).

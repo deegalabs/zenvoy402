@@ -1,6 +1,6 @@
 # Proof
 
-On-chain evidence for claims made in this repository. All transactions are on **Zcash testnet** (post-NU7). Verify at `https://testnet.zcashexplorer.app/transactions/<txid>`.
+On-chain evidence for claims made in this repository. All transactions are on **Zcash testnet** (post-NU7). Verify a txid with any testnet explorer or with lightwalletd `GetTransaction`. No explorer link is given: on 2026-11-18 `testnet.zcashexplorer.app/transactions/<txid>` and `/tx/<txid>` answered HTTP 403 (they answered 404 on 2026-11-12), and `blockexplorer.one/zcash/testnet/tx/<txid>` answered 200 for a real and for an all-zero txid, so it could not be confirmed to resolve a transaction.
 
 | Date | Claim | txid | Mined at | Source |
 |---|---|---|---|---|
