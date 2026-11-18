@@ -55,6 +55,8 @@ services:
     pull_policy: build
     # Own uid and own primary gid. Group 10500 (the agents) owns only the socket directory, via setgid.
     user: "10499:10499"
+    # Longer than zenvoyd's --shutdown-wait (30 s): payments in flight settle before SIGKILL (#22).
+    stop_grace_period: 45s
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]

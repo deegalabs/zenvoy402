@@ -93,6 +93,10 @@ enum Cmd {
         /// put the socket in a setgid directory owned by that group). World access is refused.
         #[arg(long, default_value = "600")]
         socket_mode: String,
+        /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
+        /// exiting. Unsettled reservations are reconciled at the next start (issue #22).
+        #[arg(long, default_value_t = 30)]
+        shutdown_wait: u64,
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
@@ -250,7 +254,9 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("passphrases do not match");
             }
             let seed = zenvoy_keystore::create(&keystore, &p1)?;
-            info!(path = %keystore.display(), "keystore created; run `zenvoyd backup` on a terminal to record the mnemonic");
+            let factor = zenvoy_keystore::work_factor(&keystore)?
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            info!(path = %keystore.display(), "keystore created (scrypt N=2^{factor}); run `zenvoyd backup` on a terminal to record the mnemonic");
             write_default_policy(&dir, cli.network)?;
             Ledger::create(&dir.join(LEDGER_FILE), ledger_key(&seed)?, unix_now())?;
             info!(
@@ -276,6 +282,7 @@ async fn run(cli: Cli) -> Result<()> {
             max_wait,
             extra_root_ca,
             socket_mode,
+            shutdown_wait,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
@@ -297,8 +304,9 @@ async fn run(cli: Cli) -> Result<()> {
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            // Load the wallet's view of recent spends before any payment can be evaluated.
-            service::refresh_observed(&wallet, &guard)?;
+            // Load the wallet's view of recent spends and settle reservations a previous
+            // process left open, before any payment can be evaluated (issues #8, #22).
+            service::prepare_guard(&wallet, &guard, unix_now())?;
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
@@ -328,6 +336,7 @@ async fn run(cli: Cli) -> Result<()> {
                 },
             );
             let guard_for_signal = guard.clone();
+            let guard_for_shutdown = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
                     fetcher: match &transport {
@@ -341,6 +350,7 @@ async fn run(cli: Cli) -> Result<()> {
                     payer: handle.clone(),
                     guard: guard.clone(),
                     pending: flow::PendingPayments::default(),
+                    gate: flow::PaymentGate::default(),
                     config: flow::FlowConfig {
                         network: x402_network(cli.network),
                         max_wait: Duration::from_secs(max_wait),
@@ -352,6 +362,7 @@ async fn run(cli: Cli) -> Result<()> {
                 guard,
             });
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
+            let api_for_shutdown = api.clone();
             let server_task = tokio::spawn({
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
@@ -363,7 +374,13 @@ async fn run(cli: Cli) -> Result<()> {
                 r = server_task => warn!(result = ?r, "agent API stopped"),
                 _ = pause_on_sigusr1(pause_guard) => {}
             }
-            wallet_task.abort();
+            service::shutdown(
+                &api_for_shutdown.flow.gate,
+                &guard_for_shutdown,
+                Duration::from_secs(shutdown_wait),
+                wallet_task,
+            )
+            .await;
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
@@ -494,54 +511,39 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
             let mut guard = open_guard(&dir, cli.network, &seed)?;
-            let mut wallet = Wallet::open(&dir, cli.network)?;
+            let wallet = Wallet::open(&dir, cli.network)?;
             guard.set_observed_spends(service::observed_spends(
                 &wallet,
                 unix_now(),
                 guard.policy().max_fee_zats,
             )?);
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
-            // Decide (and reserve) before touching the network or building anything.
-            let reservation = guard.evaluate(
-                &SpendIntent {
-                    https: target.https,
-                    host: &target.host,
-                    resource: &target.resource,
-                    pay_to: &to,
-                    amount_zats: zats,
-                },
-                unix_now(),
-            )?;
-            info!(id = reservation.id, zats, host = %target.host, "guard approved; reservation recorded");
-
-            // Tor bootstrap happens after the decision; a failure releases the reservation.
-            let result = async {
-                let lwd = service::Lightwalletd {
-                    server: server.clone(),
-                    transport: base_transport(cli.tor, &dir).await?,
-                };
-                service::pay_once(
-                    &mut wallet,
-                    &lwd,
-                    &seed,
-                    &to,
-                    zats,
-                    memo.as_deref(),
-                    NoteSplit::new(4, 1_000_000)?,
-                    reservation.fee_ceiling_zats,
-                )
-                .await
-            }
-            .await;
-            match result {
-                Ok(txid) => {
-                    guard.commit(reservation, &txid, unix_now())?;
-                    println!("txid {txid}");
-                }
-                Err(e) => {
-                    guard.release(reservation, &e.to_string(), unix_now())?;
-                    return Err(e);
-                }
+            // The guard decides (and reserves) before any network access; the payer connects
+            // (Tor bootstrap included) only inside `pay`.
+            let payer = service::OneShotPayer {
+                wallet: tokio::sync::Mutex::new(wallet),
+                seed: &seed,
+                server: server.clone(),
+                tor: cli.tor,
+                dir: dir.clone(),
+                split: NoteSplit::new(4, 1_000_000)?,
+            };
+            let intent = SpendIntent {
+                https: target.https,
+                host: &target.host,
+                resource: &target.resource,
+                pay_to: &to,
+                amount_zats: zats,
+            };
+            let paid =
+                flow::reserve_pay_settle(&Mutex::new(guard), &payer, &intent, memo, unix_now)
+                    .await?;
+            println!("txid {}", paid.txid);
+            if !paid.recorded {
+                bail!(
+                    "payment {} was sent but the ledger could not record it; it keeps counting and is recorded at the next `zenvoyd run`",
+                    paid.txid
+                );
             }
         }
         Cmd::Ledger {
@@ -708,7 +710,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// Clearnet unless `--tor`; with `--tor`, bootstraps Arti or fails (no fallback).
-async fn base_transport(tor: bool, dir: &Path) -> Result<Transport> {
+pub(crate) async fn base_transport(tor: bool, dir: &Path) -> Result<Transport> {
     if !tor {
         return Ok(Transport::Direct);
     }
