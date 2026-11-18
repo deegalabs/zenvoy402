@@ -90,7 +90,7 @@ Before any request, the daemon checks that the host is listed in the operator's 
 
 ### `check`
 
-Would the payment a merchant just asked for be allowed right now? It answers only for a (`url` host, `pay_to`, `amount_zats`) that a merchant challenge seen by this daemon in the last ten minutes contained (a `pay_and_fetch` that reached a `402`); for anything else, whatever the host, it answers `{"allowed": false, "code": "no_challenge"}`, so it cannot be used to probe caps, budgets or the allowlist with made-up amounts. Reserves nothing; the answer can change before a real payment. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
+Would the payment a merchant just asked for be allowed right now? It answers only for a (`url` host, `pay_to`, `amount_zats`) that a merchant challenge seen by this daemon in the last ten minutes contained (a `pay_and_fetch` that reached a `402`); for anything else, whatever the host, it answers `{"allowed": false, "code": "no_challenge"}`, so it cannot be used to probe caps, budgets or the allowlist with made-up amounts. Reserves nothing; the answer can change before a real payment. Whether the method is still worth having is tracked in issue #79. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
 
 ```json
 {"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}

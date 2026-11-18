@@ -5,7 +5,7 @@
 
 **Note 2026-11-13:** the ~4 s figure included a one-time proving-key build of ≈ 2.1 s; the per-payment proof is ≈ 1.7 s ([results/1794400688-prove-i7-8750H-wsl2.json](../../results/1794400688-prove-i7-8750H-wsl2.json), [results/README.md](../../results/README.md)). The headings "Decision (proposed)" and "Alternatives rejected (provisionally)" were shortened to "Decision" and "Alternatives rejected" because Phase 0 passed and the status is Accepted; the text under them is unchanged.
 
-**Phase 0 outcome (2026-11-10):** `zcash_client_backend` 0.25.0 / `zcash_client_sqlite` 0.23.0 completed Ironwood→Ironwood spends with memos on testnet post-NU7 (5 mined txids), recipient-side memo decryption works, proving ≈ 4.0 s median on an i7-8750H. Spending keys are passed in at spend time (`SpendingKeys::from_unified_spending_key`), not stored in the wallet DB — compatible with ADR-0003 (the DB holds viewing keys only).
+**Phase 0 outcome (2026-11-10):** `zcash_client_backend` 0.25.0 / `zcash_client_sqlite` 0.23.0 completed Ironwood→Ironwood spends with memos on testnet post-NU7 (5 mined txids), recipient-side memo decryption works, proving ≈ 4.0 s median on an i7-8750H (fresh process, includes the one-time key build). Spending keys are passed in at spend time (`SpendingKeys::from_unified_spending_key`), not stored in the wallet DB — compatible with ADR-0003 (the DB holds viewing keys only).
 
 ## Context
 

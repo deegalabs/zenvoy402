@@ -495,8 +495,9 @@ impl Guard {
     /// Records a denial in the ledger for audit. Bounded three ways so an agent cannot grow
     /// the ledger without bound: a host outside the policy is written under one fixed label
     /// (its name is the agent's text), each (host, code) is written at most once per minute,
-    /// and at most [`MAX_DENIALS_PER_MINUTE`] denials are written per minute in all. What the
-    /// cap held back is counted and written on the next denial that is recorded.
+    /// and at most [`MAX_DENIALS_PER_MINUTE`] denials are written per minute in all, except a
+    /// payee swap, which only the per-(host, code) rule bounds (one line per listed domain a
+    /// minute). What the cap held back is counted and written on the next denial that is recorded.
     fn record_denial(&mut self, host: &str, denial: &Denial, now: u64) -> Result<(), Denial> {
         if matches!(denial, Denial::Ledger(_)) {
             return Ok(());
@@ -528,7 +529,9 @@ impl Guard {
         if recent {
             return Ok(());
         }
-        if written >= MAX_DENIALS_PER_MINUTE {
+        // A payee swap is the evidence of a hostile merchant: the pair rule above already
+        // bounds it to one line per listed host per minute, so the global cap does not hold it back.
+        if written >= MAX_DENIALS_PER_MINUTE && !matches!(denial, Denial::PayToMismatch { .. }) {
             self.suppressed_denials = self.suppressed_denials.saturating_add(1);
             return Ok(());
         }
@@ -1499,16 +1502,67 @@ max_price_zats = 100000
         let (_d, mut g) = many_domains_guard(100);
         for i in 0..100 {
             let host = format!("h{i}.example.com");
-            let _ = g.evaluate(&intent(&host, "utest1attacker", 1), T0);
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
         }
         assert_eq!(denied_count(&g), MAX_DENIALS_PER_MINUTE);
         // The next minute's first denial carries how many were not written.
-        let _ = g.evaluate(&intent("h0.example.com", "utest1attacker", 1), T0 + 120);
+        let _ = g.evaluate(&intent("h0.example.com", PAY_TO, 90_000), T0 + 120);
         let last = g.ledger.events().last().cloned();
         assert!(
             matches!(last, Some(Event::Denied { suppressed: Some(n), .. }) if n as usize == 100 - MAX_DENIALS_PER_MINUTE),
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn a_payee_swap_is_recorded_even_behind_the_cap() {
+        let (_d, mut g) = many_domains_guard(30);
+        // Past the cap with price denials (amount above the per-resource price).
+        for i in 0..25 {
+            let host = format!("h{i}.example.com");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
+        }
+        assert_eq!(denied_count(&g), MAX_DENIALS_PER_MINUTE);
+        let _ = g.evaluate(&intent("h29.example.com", "utest1attacker", 1), T0 + 30);
+        assert!(g.ledger.events().iter().any(|e| matches!(e,
+            Event::Denied { host, code, .. } if host == "h29.example.com" && code == "payee_mismatch")));
+    }
+
+    #[test]
+    fn the_suppressed_count_is_written_once() {
+        let (_d, mut g) = many_domains_guard(30);
+        for i in 0..25 {
+            let host = format!("h{i}.example.com");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
+        }
+        let _ = g.evaluate(&intent("h0.example.com", PAY_TO, 90_000), T0 + 120);
+        let _ = g.evaluate(&intent("h1.example.com", PAY_TO, 90_000), T0 + 121);
+        let counts: Vec<Option<u64>> = g
+            .ledger
+            .events()
+            .iter()
+            .rev()
+            .take(2)
+            .filter_map(|e| match e {
+                Event::Denied { suppressed, .. } => Some(*suppressed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, vec![None, Some(5)]);
+    }
+
+    #[test]
+    fn check_challenge_is_bound_to_host_and_payee() {
+        let (_d, mut g) = guard();
+        g.note_challenge("api.example.com", PAY_TO, 50_000, T0);
+        let ask = |host: &str, pay_to: &'static str| {
+            g.check_challenge(&intent(host, pay_to, 50_000), T0)
+                .is_some()
+        };
+        assert!(ask("api.example.com", PAY_TO));
+        assert!(!ask("data.example.org", PAY_TO), "another host");
+        assert!(!ask("evil.example", PAY_TO), "an unlisted host");
+        assert!(!ask("api.example.com", "utest1other"), "another payee");
     }
 
     #[test]

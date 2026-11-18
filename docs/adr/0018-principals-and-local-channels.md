@@ -1,6 +1,7 @@
 # ADR-0018: Principals and local channels (agent, operator, service user)
 
 - **Status:** Proposed
+- **Update 2026-11-18:** the Compose daemon now runs as uid and gid 10499, with group 10500 owning only the setgid socket directory, and the compose.yaml line numbers changed ([ADR-0020](0020-compose-hardening.md)). Where this text says uid 65532 or cites `compose.yaml:32/37/44/48`, read the current file; the own-uid follow-up is done.
 - **Date:** 2026-11-13
 
 ## Context
