@@ -10,7 +10,7 @@ pub mod policy;
 
 use std::fmt;
 
-pub use ledger::{Event, Ledger, LedgerError, LedgerKey, LEDGER_FILE};
+pub use ledger::{Event, Ledger, LedgerError, LedgerKey, Repair, LEDGER_FILE};
 pub use policy::{
     normalize_host, DomainRule, Policy, PolicyError, DEFAULT_MAX_FEE_ZATS, POLICY_FILE,
 };

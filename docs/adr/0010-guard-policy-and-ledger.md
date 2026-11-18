@@ -25,7 +25,7 @@ Competitors enforce limits with env-var policies and plain files the agent can e
 **Ledger** (`ledger.jsonl`): append-only JSON lines (`genesis`, `reserve`, `commit`, `release`, `internal`), each with `mac = HMAC-SHA256(key, prev_mac ‖ canonical(seq, event))`, key = HMAC-SHA256(seed, `"zenvoy402/ledger-mac/v1"`). Every append is fsynced. On open the whole chain is verified.
 - Approval appends `reserve` first; the amount counts until `release` (unsettled reservations count — crash safety).
 - Missing ledger → refuse to pay. Edited, reordered, inserted, or forged entries (including a fresh ledger made with another seed) → refuse to pay.
-- Only `zenvoyd ledger reset --confirm-budget-reset` plus the passphrase creates a new ledger (old one moved aside).
+- Only `zenvoyd ledger reset --confirm-budget-reset` plus the passphrase creates a new ledger (old one moved aside). The order of operations, the carried kill switch, the format number and `ledger repair` for a cut-short last line are in ADR-0021.
 - Time is clamped to the ledger's last timestamp, so moving the clock back cannot reopen a budget.
 - Internal self-transfers (note splits) also need a guard decision and are capped per 24 h (fee-drain bound).
 
