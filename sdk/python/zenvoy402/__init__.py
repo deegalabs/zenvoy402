@@ -33,7 +33,7 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 class ZenvoyError(Exception):
-    """Base error. `code` is the stable API error code; `txid` is set when money moved."""
+    """Base error. `code` is the stable API error code; `txid` is set when money moved or may have moved."""
 
     def __init__(self, code: str, message: str, txid: Optional[str] = None):
         super().__init__(f"{code}: {message}")

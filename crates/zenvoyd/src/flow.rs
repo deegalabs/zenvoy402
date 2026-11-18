@@ -338,8 +338,8 @@ struct Pending {
 }
 
 /// Payments broadcast but not yet accepted, found by what was asked and who is paid
-/// (method, URL, payee and amount; not the challenge bytes, which a merchant may change with
-/// every challenge), so a retried `pay_and_fetch` reuses the transaction instead of paying
+/// (method, URL and payee; not the challenge bytes or the price, which a merchant may change
+/// with every challenge), so a retried `pay_and_fetch` reuses the transaction instead of paying
 /// again. Held in memory: a daemon restart forgets them, and so does their expiry
 /// (`max_timeout_seconds` + the retry window). One lock per key serializes the stretch from
 /// the lookup to the entry being written, so two identical calls never both pay.
@@ -377,14 +377,15 @@ impl PendingPayments {
     }
 }
 
-/// What identifies a payment across calls: the method, the URL, the payee and the price.
+/// What identifies a payment across calls: the method, the URL and the payee. Not the price,
+/// which a merchant may quote differently with every challenge; the proof of the original
+/// payment (with its own amount) is what is sent again.
 fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> String {
     format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}",
         req.method.to_ascii_uppercase(),
         req.url,
         option.pay_to,
-        option.amount_zats
     )
 }
 
@@ -711,6 +712,8 @@ mod tests {
         fetches: AtomicUsize,
         /// When set, each 402 carries a fresh memo-binding nonce (as the demo merchant does).
         rotate_nonce: AtomicBool,
+        /// When set, each 402 asks for one zat more than the previous one.
+        rotate_price: AtomicBool,
         issued: AtomicUsize,
         /// When set, paid requests are answered with this status and no content.
         paid_status: Mutex<Option<u16>>,
@@ -720,6 +723,10 @@ mod tests {
 
     impl FakeMerchant {
         fn next_challenge(&self) -> String {
+            if self.rotate_price.load(Ordering::SeqCst) {
+                let n = self.issued.fetch_add(1, Ordering::SeqCst);
+                return challenge(PAY_TO, &(50_000 + n).to_string(), json!({}));
+            }
             if self.rotate_nonce.load(Ordering::SeqCst) {
                 let n = self.issued.fetch_add(1, Ordering::SeqCst);
                 return challenge(
@@ -840,6 +847,7 @@ mod tests {
             seen_signatures: Mutex::new(vec![]),
             fetches: AtomicUsize::new(0),
             rotate_nonce: AtomicBool::new(false),
+            rotate_price: AtomicBool::new(false),
             issued: AtomicUsize::new(0),
             paid_status: Mutex::new(None),
             challenge_override: Mutex::new(None),
@@ -1631,16 +1639,41 @@ mod tests {
         );
     }
 
+    // A merchant that quotes a slightly different amount with every challenge is still asked
+    // for one payment per request: the amount is not part of what identifies it.
     #[tokio::test]
-    async fn a_different_payee_or_price_or_method_is_a_different_payment() {
+    async fn a_merchant_that_changes_its_price_is_paid_once_across_calls() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        merchant.rotate_price.store(true, Ordering::SeqCst);
+        for _ in 0..3 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let sigs = merchant.seen_signatures.lock().unwrap();
+        assert!(
+            sigs.windows(2).all(|w| w[0] == w[1]),
+            "the proof of the original payment, with its original amount, is reused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_payee_or_method_is_a_different_payment() {
         let (_d, merchant, payer, flow) =
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
         let _ = flow.pay_and_fetch(get(URL)).await;
         let _ = flow.pay_and_fetch(post(URL)).await;
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2, "method differs");
-        *merchant.challenge_override.lock().unwrap() = Some(challenge(PAY_TO, "40000", json!({})));
-        let _ = flow.pay_and_fetch(get(URL)).await;
-        assert_eq!(payer.calls.load(Ordering::SeqCst), 3, "price differs");
+        let other = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        *merchant.challenge_override.lock().unwrap() = Some(challenge(other, "50000", json!({})));
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(
+            err.code, "payee_mismatch",
+            "a new payee is never paid or reused"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
     }
 
     /// A wallet that takes a while to pay, so two calls overlap.
