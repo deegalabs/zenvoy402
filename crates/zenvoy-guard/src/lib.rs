@@ -495,8 +495,9 @@ impl Guard {
     /// Records a denial in the ledger for audit. Bounded three ways so an agent cannot grow
     /// the ledger without bound: a host outside the policy is written under one fixed label
     /// (its name is the agent's text), each (host, code) is written at most once per minute,
-    /// and at most [`MAX_DENIALS_PER_MINUTE`] denials are written per minute in all. What the
-    /// cap held back is counted and written on the next denial that is recorded.
+    /// and at most [`MAX_DENIALS_PER_MINUTE`] denials are written per minute in all, except a
+    /// payee swap, which only the per-(host, code) rule bounds (one line per listed domain a
+    /// minute). What the cap held back is counted and written on the next denial that is recorded.
     fn record_denial(&mut self, host: &str, denial: &Denial, now: u64) -> Result<(), Denial> {
         if matches!(denial, Denial::Ledger(_)) {
             return Ok(());
