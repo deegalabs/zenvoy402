@@ -47,11 +47,11 @@ class PolicyDenied(ZenvoyError):
 
 
 class NotAccepted(ZenvoyError):
-    """Paid, but the merchant has not accepted yet. Retry the same request later; it will not pay twice."""
+    """Paid, but the merchant has not accepted yet. Retry the same request later; the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart)."""
 
 
 class PaymentFailed(ZenvoyError):
-    """The wallet could not make the payment. No money moved."""
+    """The wallet could not make the payment. No money moved, unless `txid` is set: then the payment may have been sent, and retrying the same request reuses it."""
 
 
 class MerchantError(ZenvoyError):

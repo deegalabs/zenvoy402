@@ -11,7 +11,7 @@ try {
   console.log(r.status, r.body.toString(), r.payment);
 } catch (e) {
   if (e instanceof PolicyDenied) console.log("refused by policy:", e.code); // no money moved
-  else if (e instanceof NotAccepted) console.log("paid, retry later:", e.txid); // will not pay twice
+  else if (e instanceof NotAccepted) console.log("paid, retry later:", e.txid); // the daemon reuses the payment while it remembers it
   else throw e;
 }
 ```

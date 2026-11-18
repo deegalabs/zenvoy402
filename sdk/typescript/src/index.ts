@@ -21,9 +21,9 @@ export class ZenvoyError extends Error {
 }
 /** The operator's spending policy refused the payment. No money moved. */
 export class PolicyDenied extends ZenvoyError {}
-/** Paid, merchant has not accepted yet. Retry the same request later; it will not pay twice. */
+/** Paid, merchant has not accepted yet. Retry the same request later; the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart). */
 export class NotAccepted extends ZenvoyError {}
-/** The wallet could not make the payment. No money moved. */
+/** The wallet could not make the payment. No money moved, unless `txid` is set: then the payment may have been sent, and retrying the same request reuses it. */
 export class PaymentFailed extends ZenvoyError {}
 /** The merchant was unreachable or its challenge unusable. */
 export class MerchantError extends ZenvoyError {}

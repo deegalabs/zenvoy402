@@ -50,7 +50,7 @@ Inputs an attacker controls:
    - In `crates/zenvoy-guard/src/lib.rs`, `Guard::decide` checks, in order: kill switch, HTTPS, host normalization, allowlist, payee pin, per-call cap, per-resource cap, rate limit, then the domain and global budgets. `Guard::usage` takes max(ledger, wallet-observed spends plus the reservations written after the view was taken) (I-034, I-100, I-102, I-103; one definition of an open reservation, I-106). Budgets count the price plus the policy's `max_fee_zats` (`Guard::outflow`, I-095); `authorize_internal` counts a split's ceiling the same way (I-098); a split that fails to build is released (I-104). Reserve/internal entries keep the ceiling in an optional field and older entries are read with the current ceiling (`stored_outflow`, I-099, ADR-0019). Startup reconciliation commits an interrupted reservation when a wallet payment has its value and payee, whatever the fee (I-105); the wallet record reaches the guard only through `service::observed_spend`.
 2. **Untrusted merchant input.**
    - `zenvoy_x402::parse_payment_required` and `select_option`: strict network, asset, amount and address validation, plus the memo-binding rules.
-   - `flow.rs` must ignore agent-supplied payment headers (I-054) and retry without paying twice (I-053).
+   - `flow.rs` must ignore agent-supplied payment headers (I-054), ask the guard whether the host may be contacted before the first request (I-108), reuse a pending payment instead of paying again within one daemon run (I-053, in memory only) and treat only a 2xx answer to the paid request as completion (I-109).
 3. **Secrets.**
    - `zenvoy-keystore` (`create`, `unlock`, the `Passphrase` and `UnlockedSeed` types).
    - `read_passphrase` and `unlock_service` in `zenvoyd/src/main.rs`.
