@@ -30,7 +30,7 @@ The prompt was printed before you attached, so the screen may be empty. If the d
 
 Stop the daemon first for anything that touches the ledger: `$C stop zenvoyd`.
 
-- **Backup of the seed:** `$C --profile operator run --rm operator backup`. The terminal shows the 24 words; the operator service is never logged. Do this on a machine you trust, away from screen recording, and away from log collectors that read terminal sessions. Never run `backup` through the `zenvoyd` service. The data volume holds the encrypted keystore; copy `keystore.age` only with a one-off container, not a home-directory bind mount.
+- **Backup of the seed:** `$C --profile operator run --rm operator backup --allow-container`. `backup` refuses inside a container without that flag, which says the log driver is `none`; the operator service is never logged. Do this on a machine you trust, away from screen recording, and away from log collectors that read terminal sessions. Never run `backup` through the `zenvoyd` service. The data volume holds the encrypted keystore; copy `keystore.age` only with a one-off container, not a home-directory bind mount.
 - **Edit the policy** (the runtime image has no shell and no editor):
   ```sh
   docker run --rm -it --log-driver none --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
