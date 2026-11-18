@@ -10,14 +10,17 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zenvoy_guard::{Guard, ObservedSpend, ReconcileReport, WalletWindow};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{
     broadcast, Client, Expired, NoteSplit, OutgoingPayment, Transport, Wallet, WalletStatus,
 };
 
-use crate::flow::{PayError, Payer, PaymentGate};
+use crate::{
+    flow::{PayError, Payer, PaymentGate},
+    redact::Meta,
+};
 
 /// The wallet window the guard cross-checks and reconciles against (24 h).
 const WINDOW_SECS: u64 = 86_400;
@@ -212,7 +215,7 @@ pub async fn pay_once(
         }
     };
     let ms = transmit(&tx.txid, async || broadcast(&mut client, tx).await).await?;
-    info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
+    info!(txid = %Meta(&tx.txid), prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
 }
 
@@ -427,14 +430,19 @@ pub async fn round(
     let mut client = lightwalletd.connect().await?;
     let took = wallet.sync(&mut client).await?;
     let s = wallet.status(split.min_note_value)?;
+    // Chain heights are public; the balance and note counts are the operator's own history
+    // (one line per round), so they are debug-level and redacted by type.
     info!(
         tip = s.chain_tip,
         scanned = s.fully_scanned,
-        ironwood_spendable = s.ironwood_spendable,
-        ironwood_total = s.ironwood_total,
-        notes_above_min = s.ironwood_notes_above_min,
         sync_ms = took.as_millis() as u64,
         "synced"
+    );
+    debug!(
+        ironwood_spendable = %Meta(s.ironwood_spendable),
+        ironwood_total = %Meta(s.ironwood_total),
+        notes_above_min = %Meta(s.ironwood_notes_above_min),
+        "wallet state after sync"
     );
     refresh_observed(wallet, guard)?;
 
@@ -448,10 +456,7 @@ pub async fn round(
         .saturating_add(20_000);
     let pending_change = s.ironwood_total > s.ironwood_spendable;
     if s.ironwood_notes_above_min < target && s.ironwood_spendable >= needed && !pending_change {
-        info!(
-            have = s.ironwood_notes_above_min,
-            target, "note count below target; splitting"
-        );
+        info!(target, "note count below target; splitting");
         // Even self-transfers need a guard decision: bounded per 24h, and their fee ceiling is
         // counted against the budget. The wallet enforces the same ceiling.
         let wallet = &mut *wallet;
@@ -467,7 +472,7 @@ pub async fn round(
             },
             async |client, tx| {
                 broadcast(client, tx).await?;
-                info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
+                info!(txid = %Meta(&tx.txid), prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
                 Ok(())
             },
         )

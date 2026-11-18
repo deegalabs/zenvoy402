@@ -23,6 +23,7 @@ use zeroize::Zeroize;
 mod flow;
 mod http;
 mod ipc;
+mod redact;
 mod service;
 
 use zenvoy_guard::{
@@ -50,6 +51,11 @@ struct Cli {
     /// Emit logs as JSON.
     #[arg(long, global = true)]
     log_json: bool,
+    /// Operator only: show host, amount, payee, txid and refusal detail in logs. Off by
+    /// default: log lines then carry a short tag instead (ADR-0022). The journal or container
+    /// log is readable by more accounts than the ledger is.
+    #[arg(long, global = true)]
+    log_payment_detail: bool,
     /// Agent API endpoint (default: <dir>/zenvoyd.sock; on Windows \\.\pipe\zenvoyd-<network>).
     #[arg(long, global = true)]
     socket: Option<String>,
@@ -69,8 +75,15 @@ struct Cli {
 enum Cmd {
     /// Create the encrypted keystore (asks for a passphrase twice). Offline.
     Init,
-    /// Display the mnemonic for backup. Terminal only.
-    Backup,
+    /// Display the mnemonic for backup. Terminal only; inside a container it needs
+    /// `--allow-container` (see below).
+    Backup {
+        /// Acknowledge that this runs in a container and that the container's log driver does
+        /// not record the terminal (the Compose `operator` service uses `logging: none`).
+        /// Without it a container refuses, because a pty is sent to the log driver.
+        #[arg(long)]
+        allow_container: bool,
+    },
     /// Unlock and run the daemon: create the account if needed, sync, manage notes.
     Run {
         /// Seconds between sync rounds.
@@ -208,7 +221,11 @@ enum LedgerCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    redact::set_reveal(cli.log_payment_detail);
     init_logging(cli.log_json);
+    if cli.log_payment_detail {
+        warn!("payment detail in logs is ON (--log-payment-detail): hosts, amounts, payees and txids are written in clear");
+    }
     // Both ring and aws-lc can end up in the graph; select one explicitly.
     let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::runtime::Builder::new_multi_thread()
@@ -270,9 +287,16 @@ async fn run(cli: Cli) -> Result<()> {
                 "spend ledger created; edit policy.toml to allowlist domains (deny-all by default)"
             );
         }
-        Cmd::Backup => {
-            if !std::io::stdout().is_terminal() {
-                bail!("refusing to print the mnemonic: stdout is not a terminal");
+        Cmd::Backup { allow_container } => {
+            if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+                bail!("refusing to print the mnemonic: stdin and stdout must both be a terminal");
+            }
+            if !allow_container && in_container() {
+                bail!(
+                    "refusing to print the mnemonic inside a container: its terminal is sent to the \
+                     log driver. Run backup outside the container, or with a log driver of `none` \
+                     (the Compose `operator` service) and pass --allow-container"
+                );
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let phrase = zenvoy_keystore::reveal_mnemonic(&keystore, &pass)?;
@@ -299,6 +323,7 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
+            quiet_terminal_after_unlock();
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
             let transport = base_transport(cli.tor, &dir).await?;
@@ -931,6 +956,44 @@ fn unlock_service(_: &Passphrase, _: &str, _: &Path, _: Duration) -> Result<()> 
     bail!("unlock-service is only available on Linux with systemd")
 }
 
+/// True when the process looks like it runs in a container (Docker, Podman, systemd-nspawn
+/// and similar leave one of these markers). Best effort: a false negative only means the
+/// terminal check below is the one that applies.
+fn in_container() -> bool {
+    Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var_os("container").is_some()
+}
+
+/// Turns terminal echo off on `fd` when it is a terminal. Returns whether it changed anything.
+#[cfg(unix)]
+fn echo_off<Fd: std::os::fd::AsFd>(fd: Fd) -> std::io::Result<bool> {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+    let Ok(mut modes) = tcgetattr(&fd) else {
+        return Ok(false); // not a terminal
+    };
+    modes
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL);
+    tcsetattr(&fd, OptionalActions::Now, &modes)?;
+    Ok(true)
+}
+
+/// After unlock the daemon reads nothing from its terminal, but the line discipline would
+/// still echo whatever is typed into it (an operator who attached late and typed the
+/// passphrase again), and a container sends that echo to its log driver (ZV-A14-5). Echo goes
+/// off and one line says so.
+fn quiet_terminal_after_unlock() {
+    #[cfg(unix)]
+    match echo_off(std::io::stdin()) {
+        Ok(true) => {
+            eprintln!("unlocked; terminal echo is off, nothing more is read from this terminal")
+        }
+        Ok(false) => {}
+        Err(e) => warn!(error = %e, "could not turn terminal echo off"),
+    }
+}
+
 fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(prompt)?
@@ -952,6 +1015,45 @@ fn read_passphrase(prompt: &str) -> Result<Passphrase> {
 
 fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
     zenvoy_keystore::passphrases_match(a, b)
+}
+
+#[cfg(all(test, unix))]
+mod tty_tests {
+    use rustix::{
+        pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
+        termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions},
+    };
+
+    /// ZV-A14-5: after unlock the terminal does not echo what is typed into it.
+    #[test]
+    fn echo_is_turned_off_on_a_terminal_and_a_non_terminal_is_left_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let mut modes = tcgetattr(&slave).unwrap();
+        modes.local_modes.insert(LocalModes::ECHO);
+        tcsetattr(&slave, OptionalActions::Now, &modes).unwrap();
+        assert!(tcgetattr(&slave)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO));
+
+        assert!(super::echo_off(&slave).unwrap());
+        let after = tcgetattr(&slave).unwrap().local_modes;
+        assert!(!after.intersects(
+            LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL
+        ));
+
+        let plain = tempfile::tempfile().unwrap();
+        assert!(!super::echo_off(&plain).unwrap());
+    }
 }
 
 #[cfg(all(test, unix))]

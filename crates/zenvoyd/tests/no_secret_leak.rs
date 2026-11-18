@@ -178,3 +178,64 @@ fn data_dir_and_keystore_are_owner_only() {
         0o600
     );
 }
+
+/// A pseudo-terminal pair: (master, slave). The slave stands in for a terminal.
+#[cfg(unix)]
+fn pty() -> (std::fs::File, std::fs::File) {
+    use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+    use std::os::unix::ffi::OsStrExt;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .unwrap();
+    (std::fs::File::from(master), slave)
+}
+
+/// ZV-A14-3: a container's pty is sent to the log driver, so `backup` refuses there unless
+/// the operator acknowledges it, and it needs a terminal on stdin as well as stdout. The
+/// refusal comes before any passphrase prompt and before the keystore is read.
+#[cfg(unix)]
+#[test]
+fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
+        .status
+        .success());
+    let run = |container: bool, stdin_is_tty: bool| {
+        let (_master, slave) = pty();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zenvoyd"));
+        cmd.args(["--dir", dir.path().to_str().unwrap(), "backup"])
+            .env_remove("container")
+            .stdout(slave.try_clone().unwrap())
+            .stderr(Stdio::piped());
+        if container {
+            cmd.env("container", "podman");
+        }
+        cmd.stdin(if stdin_is_tty {
+            Stdio::from(slave)
+        } else {
+            Stdio::null()
+        });
+        cmd.output().unwrap()
+    };
+    let in_container = run(true, true);
+    assert!(!in_container.status.success());
+    let err = String::from_utf8_lossy(&in_container.stderr);
+    assert!(err.contains("inside a container"), "{err}");
+    assert!(
+        !err.contains("Keystore passphrase"),
+        "no prompt first: {err}"
+    );
+    let no_stdin_tty = run(false, false);
+    assert!(!no_stdin_tty.status.success());
+    let err = String::from_utf8_lossy(&no_stdin_tty.stderr);
+    assert!(
+        err.contains("stdin and stdout must both be a terminal"),
+        "{err}"
+    );
+}
