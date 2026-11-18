@@ -230,12 +230,14 @@ fn benchmark_work_factor() -> Result<u8, KeystoreError> {
     let secret = || SecretString::from("zenvoy benchmark probe".to_string());
     let fail = || KeystoreError::Encrypt("could not read the benchmark work factor".to_string());
     #[cfg(test)]
-    tests::PROBE_SECRET.with(|c| {
-        *c.borrow_mut() = Some(age::secrecy::ExposeSecret::expose_secret(&secret()).to_string());
-    });
+    if let Some(forced) = tests::FORCE_BENCHMARK.with(|c| c.get()) {
+        return Ok(forced);
+    }
     let mut recipient = age::scrypt::Recipient::new(secret());
     recipient.set_work_factor(1);
     let probe = age::encrypt(&recipient, b"").map_err(|e| KeystoreError::Encrypt(e.to_string()))?;
+    #[cfg(test)]
+    tests::PROBE_CIPHERTEXT.with(|c| *c.borrow_mut() = Some(probe.clone()));
     // The probe is a text header followed by binary data: rebuild it byte for byte, with the
     // stanza's work factor replaced by one far above any limit.
     let marker = b"-> scrypt ";
@@ -409,8 +411,13 @@ mod tests {
     }
 
     thread_local! {
-        /// The passphrase most recently used by the benchmark probe on this thread.
-        pub(super) static PROBE_SECRET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// The probe ciphertext most recently produced by the benchmark on this thread.
+        pub(super) static PROBE_CIPHERTEXT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Replaces the benchmark-derived work factor on this thread.
+        pub(super) static FORCE_BENCHMARK: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     }
 
     thread_local! {
@@ -692,14 +699,39 @@ mod tests {
     }
 
     #[test]
-    fn the_benchmark_probe_does_not_use_the_operators_passphrase() {
+    fn the_benchmark_probe_is_encrypted_to_the_fixed_value_not_the_operators_passphrase() {
         let dir = tempfile::tempdir().unwrap();
         let operator = "operator passphrase 7431";
-        PROBE_SECRET.with(|c| *c.borrow_mut() = None);
+        PROBE_CIPHERTEXT.with(|c| *c.borrow_mut() = None);
         create(&dir.path().join(KEYSTORE_FILE), &pass(operator)).unwrap();
-        let used = PROBE_SECRET.with(|c| c.borrow().clone());
-        assert!(used.is_some(), "the probe did not run");
-        assert_ne!(used.as_deref(), Some(operator));
+        let probe = PROBE_CIPHERTEXT
+            .with(|c| c.borrow().clone())
+            .expect("the probe did not run");
+        let open = |secret: &str| {
+            let id = age::scrypt::Identity::new(SecretString::from(secret.to_string()));
+            age::decrypt(&id, &probe[..])
+        };
+        assert!(open("zenvoy benchmark probe").is_ok());
+        assert!(
+            open(operator).is_err(),
+            "the probe opens with the operator's passphrase"
+        );
+    }
+
+    #[test]
+    fn create_applies_the_profile_floor_whatever_the_host_benchmark_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KEYSTORE_FILE);
+        FORCE_BENCHMARK.with(|c| c.set(Some(10)));
+        let created = create(&path, &pass("correct horse battery"));
+        FORCE_BENCHMARK.with(|c| c.set(None));
+        created.unwrap();
+        let expected = if MINIMUM_APPLIES {
+            MIN_CREATE_WORK_FACTOR
+        } else {
+            10
+        };
+        assert_eq!(work_factor(&path).unwrap(), Some(expected));
     }
 
     #[test]

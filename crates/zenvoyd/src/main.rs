@@ -254,7 +254,9 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("passphrases do not match");
             }
             let seed = zenvoy_keystore::create(&keystore, &p1)?;
-            info!(path = %keystore.display(), "keystore created; run `zenvoyd backup` on a terminal to record the mnemonic");
+            let factor = zenvoy_keystore::work_factor(&keystore)?
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            info!(path = %keystore.display(), "keystore created (scrypt N=2^{factor}); run `zenvoyd backup` on a terminal to record the mnemonic");
             write_default_policy(&dir, cli.network)?;
             Ledger::create(&dir.join(LEDGER_FILE), ledger_key(&seed)?, unix_now())?;
             info!(
