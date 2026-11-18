@@ -49,6 +49,7 @@ cat > "$DATA/policy.toml" <<EOF
 network = "testnet"
 max_per_call_zats = 100000
 daily_budget_zats = 100000
+max_fee_zats = 10000
 max_payments_per_minute = 10
 max_internal_per_day = 24
 

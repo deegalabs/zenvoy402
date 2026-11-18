@@ -241,13 +241,20 @@ impl Guard {
             ts: now,
             host,
             pay_to: intent.pay_to.to_string(),
-            amount_zats: intent.amount_zats,
+            // The reserved outflow: the price plus the policy's per-transaction fee ceiling.
+            amount_zats: self.outflow(intent.amount_zats),
             resource: intent.resource.to_string(),
         })?;
         Ok(Reservation {
             id,
             amount_zats: intent.amount_zats,
         })
+    }
+
+    /// Wallet outflow a payment of `amount` is accounted for: the amount plus the policy's
+    /// per-transaction fee ceiling. The wallet refuses to build above that ceiling.
+    fn outflow(&self, amount: u64) -> u64 {
+        amount.saturating_add(self.policy.max_fee_zats)
     }
 
     /// Dry run: would `evaluate` approve this intent right now? Records nothing and
@@ -304,6 +311,7 @@ impl Guard {
             return Err(Denial::PayToMismatch { host });
         }
         let amount = intent.amount_zats;
+        let outflow = self.outflow(amount);
         if amount == 0 {
             return Err(Denial::ZeroAmount);
         }
@@ -338,11 +346,11 @@ impl Guard {
                 .find(|(h, _)| *h == host)
                 .map(|(_, v)| *v)
                 .unwrap_or(0);
-            if used.saturating_add(amount) > domain_cap {
+            if used.saturating_add(outflow) > domain_cap {
                 return Err(Denial::ExceedsDomainBudget { host });
             }
         }
-        if usage.total.saturating_add(amount) > self.policy.daily_budget_zats {
+        if usage.total.saturating_add(outflow) > self.policy.daily_budget_zats {
             return Err(Denial::ExceedsDailyBudget);
         }
         Ok((host, now))
@@ -497,6 +505,8 @@ mod tests {
 
     const PAY_TO: &str = "utest1merchant";
     const T0: u64 = 1_800_000_000;
+    /// The `max_fee_zats` of the test policy: every approval also counts this much.
+    const FEE: u64 = 1;
 
     fn policy() -> Policy {
         Policy::from_toml(
@@ -507,6 +517,7 @@ max_per_call_zats = 100000
 daily_budget_zats = 300000
 max_payments_per_minute = 3
 max_internal_per_day = 2
+max_fee_zats = 1
 
 [domains."api.example.com"]
 pay_to = "{PAY_TO}"
@@ -550,7 +561,7 @@ max_price_zats = 100000
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
             .unwrap();
         g.commit(r, "txid1", T0 + 1).unwrap();
-        assert_eq!(g.usage(T0 + 2).total, 50_000);
+        assert_eq!(g.usage(T0 + 2).total, 50_000 + FEE);
     }
 
     #[test]
@@ -645,7 +656,7 @@ max_price_zats = 100000
             Err(Denial::ExceedsDomainBudget { .. })
         ));
         assert!(g
-            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 300)
+            .evaluate(&intent("api.example.com", PAY_TO, 29_000), T0 + 300)
             .is_ok());
     }
 
@@ -659,7 +670,7 @@ max_price_zats = 100000
         for i in 1..=2 {
             let r = g
                 .evaluate(
-                    &intent("data.example.org", "utest1other", 100_000),
+                    &intent("data.example.org", "utest1other", 100_000 - FEE),
                     T0 + i * 100,
                 )
                 .unwrap();
@@ -683,11 +694,11 @@ max_price_zats = 100000
     fn released_reservations_stop_counting_but_pending_ones_count() {
         let (_d, mut g) = guard();
         let r1 = g
-            .evaluate(&intent("data.example.org", "utest1other", 100_000), T0)
+            .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), T0)
             .unwrap();
         let _pending = g
             .evaluate(
-                &intent("data.example.org", "utest1other", 100_000),
+                &intent("data.example.org", "utest1other", 100_000 - FEE),
                 T0 + 100,
             )
             .unwrap();
@@ -728,7 +739,7 @@ max_price_zats = 100000
         for i in 0..3 {
             let t = T0 + DAY_SECS + i * 100;
             let r = g
-                .evaluate(&intent("data.example.org", "utest1other", 100_000), t)
+                .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), t)
                 .unwrap();
             g.commit(r, "t", t).unwrap();
         }
@@ -751,7 +762,7 @@ max_price_zats = 100000
             for i in 0..3 {
                 let r = g
                     .evaluate(
-                        &intent("data.example.org", "utest1other", 100_000),
+                        &intent("data.example.org", "utest1other", 100_000 - FEE),
                         T0 + i * 100,
                     )
                     .unwrap();
@@ -853,7 +864,7 @@ max_price_zats = 100000
             .evaluate(&intent("api.example.com", PAY_TO, 60_000), T0)
             .unwrap();
         g.commit(r, "t", T0).unwrap();
-        assert_eq!(g.usage(T0).total, 60_000);
+        assert_eq!(g.usage(T0).total, 60_000 + FEE);
     }
 
     #[test]
@@ -955,7 +966,7 @@ max_price_zats = 100000
             for i in 0..3 {
                 let t = T0 + i * 100;
                 let r = g
-                    .evaluate(&intent("data.example.org", "utest1other", 100_000), t)
+                    .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), t)
                     .unwrap();
                 g.commit(r, &format!("tx{i}"), t).unwrap();
                 observed.push(spent(t + 30, "utest1other", 100_000));
@@ -998,7 +1009,7 @@ max_price_zats = 100000
         );
         // Another domain still has global headroom (150k of 300k used).
         assert!(g
-            .evaluate(&intent("data.example.org", "utest1other", 100_000), T0 + 10)
+            .evaluate(&intent("data.example.org", "utest1other", 100_000 - FEE), T0 + 10)
             .is_ok());
     }
 
@@ -1011,12 +1022,12 @@ max_price_zats = 100000
         g.commit(r, "tx", T0).unwrap();
         // The same payment as seen by the wallet, plus an unpinned spend from a day ago.
         g.set_observed_spends(vec![
-            spent(T0 + 40, PAY_TO, 50_000),
+            spent(T0 + 40, PAY_TO, 50_000 + FEE),
             spent(T0 - DAY_SECS, "utest1elsewhere", 290_000),
         ]);
         let u = g.usage(T0 + 60);
-        assert_eq!(u.total, 50_000, "max of the two views, not their sum");
-        assert_eq!(u.per_host, vec![("api.example.com".to_string(), 50_000)]);
+        assert_eq!(u.total, 50_000 + FEE, "max of the two views, not their sum");
+        assert_eq!(u.per_host, vec![("api.example.com".to_string(), 50_000 + FEE)]);
     }
 
     #[test]

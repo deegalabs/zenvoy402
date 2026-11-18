@@ -48,9 +48,17 @@ pub struct Policy {
     /// Maximum internal self-transfers (note splits) per rolling 24 h; bounds fee drain.
     #[serde(default = "default_internal_per_day")]
     pub max_internal_per_day: u32,
+    /// Ceiling for the network fee of one payment. Each approval counts the price plus this
+    /// amount against the budgets, and the wallet refuses to build a payment whose fee is higher.
+    #[serde(default = "default_max_fee")]
+    pub max_fee_zats: u64,
     /// Allowlisted domains keyed by lowercase ASCII host name.
     #[serde(default)]
     pub domains: BTreeMap<String, DomainRule>,
+}
+
+fn default_max_fee() -> u64 {
+    20_000
 }
 
 fn default_internal_per_day() -> u32 {
@@ -111,6 +119,9 @@ impl Policy {
         if self.max_payments_per_minute == 0 {
             return invalid("max_payments_per_minute must be greater than zero".into());
         }
+        if self.max_fee_zats == 0 || self.max_fee_zats > self.daily_budget_zats {
+            return invalid("max_fee_zats must be in 1..=daily_budget_zats".into());
+        }
         for (host, rule) in &self.domains {
             if normalize_host(host).as_deref() != Some(host.as_str()) {
                 return invalid(format!(
@@ -148,6 +159,7 @@ impl Policy {
              daily_budget_zats = 1000000\n\
              max_payments_per_minute = 10\n\
              max_internal_per_day = 24\n\
+             max_fee_zats = 20000\n\
              \n\
              # [domains.\"api.example.com\"]\n\
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\

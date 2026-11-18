@@ -8,7 +8,7 @@ fn policy(global_daily: u64, dom_budget: Option<u64>, extra: &str) -> String {
     let budget = dom_budget.map_or(String::new(), |b| format!("daily_budget_zats = {b}\n"));
     format!(
         "network = \"testnet\"\nmax_per_call_zats = 100\ndaily_budget_zats = {global_daily}\n\
-         max_payments_per_minute = 1\n[domains.\"a.com\"]\npay_to = \"utest1abc\"\n\
+         max_payments_per_minute = 1\nmax_fee_zats = 1\n[domains.\"a.com\"]\npay_to = \"utest1abc\"\n\
          max_price_zats = 100\n{budget}{extra}"
     )
 }

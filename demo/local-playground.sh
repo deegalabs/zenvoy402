@@ -73,7 +73,8 @@ $MARKER
 # the agent can never change this file through the API.
 network = "testnet"
 max_per_call_zats = 100000        # no single payment above 0.001 TAZ
-daily_budget_zats = 300000        # 24 h total: six payments at the demo price
+daily_budget_zats = 300000        # 24 h total, price plus fee: five payments at the demo price
+max_fee_zats = 10000              # network fee ceiling per payment (a 2-action tx costs 10000)
 max_payments_per_minute = 10
 max_internal_per_day = 24
 

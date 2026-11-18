@@ -210,7 +210,7 @@ fn written(s: &Spec) -> Vec<&Dom> {
 
 fn render(s: &Spec) -> String {
     let mut t = format!(
-        "network = \"{}\"\nmax_per_call_zats = {}\ndaily_budget_zats = {}\nmax_payments_per_minute = {}\n",
+        "network = \"{}\"\nmax_per_call_zats = {}\ndaily_budget_zats = {}\nmax_payments_per_minute = {}\nmax_fee_zats = 1\n",
         s.network, s.per_call, s.daily, s.per_min
     );
     if let Some(i) = s.internal {
@@ -306,7 +306,7 @@ proptest! {
     #[test]
     fn unknown_keys_are_refused(key in "[a-z_]{1,20}") {
         let top = ["network", "max_per_call_zats", "daily_budget_zats",
-            "max_payments_per_minute", "max_internal_per_day", "domains"];
+            "max_payments_per_minute", "max_internal_per_day", "max_fee_zats", "domains"];
         let dom = ["pay_to", "max_price_zats", "daily_budget_zats"];
         if !top.contains(&key.as_str()) {
             let text = format!("{}{key} = 1\n", Policy::default_toml("testnet"));
