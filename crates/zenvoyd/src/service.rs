@@ -22,6 +22,40 @@ use crate::{
     redact::Meta,
 };
 
+// The log lines that carry wallet or payment values are functions of their own, so a test
+// can drive each one (the callers need a live wallet).
+
+/// A failed sync or note-management round. The error text can carry balances and fee ceilings
+/// (for example a split that lacks funds), so it is payment metadata.
+pub(crate) fn log_round_failure(e: &dyn std::fmt::Display, msg: &str) {
+    warn!(error = %Meta(e), "{msg}");
+}
+
+pub(crate) fn log_payment_sent(txid: &str, prove_sign: Duration, broadcast: Duration) {
+    info!(txid = %Meta(txid), prove_sign_ms = prove_sign.as_millis() as u64, broadcast_ms = broadcast.as_millis() as u64, "payment broadcast");
+}
+
+fn log_split_sent(txid: &str, prove_sign: Duration) {
+    info!(txid = %Meta(txid), prove_sign_ms = prove_sign.as_millis() as u64, "split broadcast");
+}
+
+/// Chain heights are public; the balance and note counts are the operator's own history (one
+/// line per round), so they are debug-level and redacted by type.
+pub(crate) fn log_synced(s: &WalletStatus, took: Duration) {
+    info!(
+        tip = s.chain_tip,
+        scanned = s.fully_scanned,
+        sync_ms = took.as_millis() as u64,
+        "synced"
+    );
+    debug!(
+        ironwood_spendable = %Meta(s.ironwood_spendable),
+        ironwood_total = %Meta(s.ironwood_total),
+        notes_above_min = %Meta(s.ironwood_notes_above_min),
+        "wallet state after sync"
+    );
+}
+
 /// The wallet window the guard cross-checks and reconciles against (24 h).
 const WINDOW_SECS: u64 = 86_400;
 
@@ -171,7 +205,7 @@ pub fn spawn(
                 },
                 _ = ticker.tick() => {
                     if let Err(e) = round(&mut wallet, &guard, &config.lightwalletd, &seed, config.split).await {
-                        warn!(error = %e, "round failed; will retry");
+                        log_round_failure(&e, "round failed; will retry");
                     }
                 }
             }
@@ -215,7 +249,7 @@ pub async fn pay_once(
         }
     };
     let ms = transmit(&tx.txid, async || broadcast(&mut client, tx).await).await?;
-    info!(txid = %Meta(&tx.txid), prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
+    log_payment_sent(&tx.txid, tx.prove_sign, ms);
     Ok(tx.txid.clone())
 }
 
@@ -430,20 +464,7 @@ pub async fn round(
     let mut client = lightwalletd.connect().await?;
     let took = wallet.sync(&mut client).await?;
     let s = wallet.status(split.min_note_value)?;
-    // Chain heights are public; the balance and note counts are the operator's own history
-    // (one line per round), so they are debug-level and redacted by type.
-    info!(
-        tip = s.chain_tip,
-        scanned = s.fully_scanned,
-        sync_ms = took.as_millis() as u64,
-        "synced"
-    );
-    debug!(
-        ironwood_spendable = %Meta(s.ironwood_spendable),
-        ironwood_total = %Meta(s.ironwood_total),
-        notes_above_min = %Meta(s.ironwood_notes_above_min),
-        "wallet state after sync"
-    );
+    log_synced(&s, took);
     refresh_observed(wallet, guard)?;
 
     if guard.lock().unwrap_or_else(|e| e.into_inner()).is_paused() {
@@ -472,7 +493,7 @@ pub async fn round(
             },
             async |client, tx| {
                 broadcast(client, tx).await?;
-                info!(txid = %Meta(&tx.txid), prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
+                log_split_sent(&tx.txid, tx.prove_sign);
                 Ok(())
             },
         )
@@ -897,5 +918,49 @@ mod tests {
         };
         assert_eq!((s.amount_zats, s.fee_zats), (50_000, 10_000));
         assert_eq!(s.pay_to, PAY_TO);
+    }
+
+    /// ZV-B5R-2, -3: the lines that carry wallet and payment values write tags, not values,
+    /// at every level: the broadcast line of every payment, the split line, the balance line
+    /// of each round and the error of a failed round (which can carry balances and fees).
+    #[test]
+    fn wallet_and_payment_log_lines_carry_no_values() {
+        use crate::redact::test_logs::{start_logs, thread_logs, without_timestamps_and_tags};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        let txid = "bb7f3c91d2e84a5600c1d9e3f4a7b2c8d5e6f1a0b9c8d7e6f5a4b3c2d1e0f9a8";
+        log_payment_sent(txid, Duration::from_millis(1700), Duration::from_millis(40));
+        log_split_sent(txid, Duration::from_millis(1700));
+        let status = WalletStatus {
+            chain_tip: 4_000_000,
+            fully_scanned: 4_000_000,
+            ironwood_spendable: 7_654_321,
+            ironwood_total: 8_765_432,
+            orchard_total: 0,
+            sapling_total: 0,
+            ironwood_notes_above_min: 9_871,
+            ironwood_spendable_notes: 3,
+        };
+        log_synced(&status, Duration::from_millis(900));
+        log_round_failure(
+            &"InsufficientFunds { available: 7654321, required: 9988776 }",
+            "round failed; will retry",
+        );
+        let logs = without_timestamps_and_tags(&thread_logs());
+        for line in [
+            "payment broadcast",
+            "split broadcast",
+            "synced",
+            "wallet state",
+            "round failed",
+        ] {
+            assert!(
+                logs.contains(line),
+                "line {line:?} was not written:\n{logs}"
+            );
+        }
+        for needle in ["bb7f3c91", "7654321", "8765432", "9871", "9988776"] {
+            assert!(!logs.contains(needle), "log carries {needle:?}:\n{logs}");
+        }
     }
 }

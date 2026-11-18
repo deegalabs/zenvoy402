@@ -202,7 +202,7 @@ impl Api {
             .unwrap_or_else(|e| e.into_inner())
             .is_paused();
         let s = self.wallet.status().await.map_err(|detail| {
-            warn!(detail = %detail, "status unavailable");
+            warn!(detail = %crate::redact::Meta(&detail), "status unavailable");
             AgentError::coarse("unavailable", "wallet status unavailable")
         })?;
         Ok(status_json(paused, self.flow.config.network, &s))

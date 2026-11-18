@@ -1497,44 +1497,7 @@ mod tests {
         assert_eq!(gg.usage(now()).total, 10_000 + CEILING);
     }
 
-    // Log output of the calling test thread. One global subscriber (set once) is used because
-    // call-site interest is process-wide: a thread-local subscriber misses events whose call
-    // sites other tests hit first. Each line goes to a buffer of the thread that wrote it
-    // (`#[tokio::test]` runs a test on one thread), so tests do not read each other's lines.
-    thread_local! {
-        static THREAD_LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    struct ThreadLog;
-
-    impl std::io::Write for ThreadLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            THREAD_LOGS.with(|l| l.borrow_mut().extend_from_slice(buf));
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Installs the shared subscriber (all levels: no line at any level may carry payment
-    /// metadata) and clears this thread's buffer.
-    fn start_logs() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_writer(|| ThreadLog)
-                .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber).unwrap();
-        });
-        THREAD_LOGS.with(|l| l.borrow_mut().clear());
-    }
-
-    fn thread_logs() -> String {
-        THREAD_LOGS.with(|l| String::from_utf8(l.borrow().clone()).unwrap())
-    }
+    use crate::redact::test_logs::{start_logs, thread_logs, without_timestamps_and_tags};
 
     // #21/ADR-0017: agent-, merchant- and wallet-supplied text reaches the log clipped and
     // escaped on the shared spend path too (it moved there from Flow::pay).
@@ -1905,7 +1868,7 @@ mod tests {
     #[tokio::test]
     async fn no_log_line_of_the_payment_paths_carries_metadata() {
         crate::redact::reveal_on_this_thread(false);
-        let secret_url = "https://api.example.com/report?token=QUERYSECRET";
+        let secret_url = "https://api.example.com/pathsecret-7/report?token=QUERYSECRET";
         start_logs();
         {
             // Paid, with the merchant needing a retry.
@@ -1930,25 +1893,7 @@ mod tests {
             );
             let _ = flow.pay_and_fetch(get(secret_url)).await;
         }
-        let raw = thread_logs();
-        // The checks look at the message and fields only: the leading timestamp and the
-        // random redaction tags are digits and hex and could contain a needle by chance.
-        let logs: String = raw
-            .lines()
-            .map(|l| {
-                let l = l.split_once("Z ").map_or(l, |(_, rest)| rest);
-                let mut out = String::new();
-                let mut rest = l;
-                while let Some(i) = rest.find("<redacted:") {
-                    out.push_str(&rest[..i]);
-                    out.push_str("<redacted>");
-                    rest = rest.get(i + "<redacted:xxxxxxxx>".len()..).unwrap_or("");
-                }
-                out.push_str(rest);
-                out
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let logs = without_timestamps_and_tags(&thread_logs());
         assert!(
             logs.contains("guard approved"),
             "the test must exercise the paying path: {logs}"
@@ -1956,6 +1901,7 @@ mod tests {
         for needle in [
             "example.com",
             "QUERYSECRET",
+            "pathsecret",
             "OTHERSECRET",
             "50000",
             "90000",

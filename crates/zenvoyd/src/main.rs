@@ -222,7 +222,7 @@ enum LedgerCmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     redact::set_reveal(cli.log_payment_detail);
-    init_logging(cli.log_json);
+    init_logging(cli.log_json, cli.log_payment_detail);
     if cli.log_payment_detail {
         warn!("payment detail in logs is ON (--log-payment-detail): hosts, amounts, payees and txids are written in clear");
     }
@@ -234,17 +234,41 @@ fn main() -> Result<()> {
         .block_on(run(cli))
 }
 
-fn init_logging(json: bool) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+/// Whether a log line from `target` at `level` may be written. The zenvoy crates pass their
+/// payment metadata through `redact::Meta`; dependencies (reqwest, hyper, tonic, Arti) do not,
+/// and at `debug` they write the host of every new connection. While payment detail is off,
+/// their lines are limited to warnings and errors whatever `RUST_LOG` says (ADR-0022).
+fn line_allowed(reveal: bool, target: &str, level: tracing::Level) -> bool {
+    reveal || target.starts_with("zenvoy") || level <= tracing::Level::WARN
+}
+
+/// The filter for the one log layer: the dependency cap, then the operator's `RUST_LOG`.
+fn layer_filter<S>(
+    reveal: bool,
+    env: tracing_subscriber::EnvFilter,
+) -> impl tracing_subscriber::layer::Filter<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::filter::{filter_fn, FilterExt};
+    filter_fn(move |m| line_allowed(reveal, m.target(), *m.level())).and(env)
+}
+
+fn init_logging(json: bool, reveal: bool) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let env = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new("info,schemerz=warn,zcash_client_backend=warn")
     });
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    let layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let registry = tracing_subscriber::registry();
     if json {
-        builder.json().init();
+        registry
+            .with(layer.json().with_filter(layer_filter(reveal, env)))
+            .init();
     } else {
-        builder.init();
+        registry
+            .with(layer.with_filter(layer_filter(reveal, env)))
+            .init();
     }
 }
 
@@ -321,9 +345,10 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
+            let echo = quiet_terminal();
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
-            quiet_terminal_after_unlock();
+            announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
             let transport = base_transport(cli.tor, &dir).await?;
@@ -351,7 +376,7 @@ async fn run(cli: Cli) -> Result<()> {
 
             if once {
                 if let Err(e) = service::round(&mut wallet, &guard, &lwd, &seed, split).await {
-                    warn!(error = %e, "round failed");
+                    service::log_round_failure(&e, "round failed");
                 }
                 return Ok(());
             }
@@ -956,43 +981,106 @@ fn unlock_service(_: &Passphrase, _: &str, _: &Path, _: Duration) -> Result<()> 
     bail!("unlock-service is only available on Linux with systemd")
 }
 
-/// True when the process looks like it runs in a container (Docker, Podman, systemd-nspawn
-/// and similar leave one of these markers). Best effort: a false negative only means the
-/// terminal check below is the one that applies.
+/// True when the process looks like it runs in a container. Markers: the files Docker and
+/// Podman create, the `container` variable (Podman, systemd-nspawn, LXC), a container runtime
+/// in PID 1's cgroup (Docker, containerd and Kubernetes, CRI-O, Podman) and an overlay root
+/// filesystem (containerd and CRI-O create neither marker file). Best effort and biased to
+/// refuse: a host with an overlay root also matches, and the operator passes
+/// `--allow-container` once they know the log driver records nothing.
 fn in_container() -> bool {
-    Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists()
-        || std::env::var_os("container").is_some()
+    container_markers(
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        std::env::var_os("container").is_some(),
+        &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
 }
 
-/// Turns terminal echo off on `fd` when it is a terminal. Returns whether it changed anything.
+fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: &str) -> bool {
+    const RUNTIMES: [&str; 5] = ["docker", "kubepods", "containerd", "libpod", "crio"];
+    let in_cgroup = cgroup.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        RUNTIMES.iter().any(|r| lower.contains(r))
+    });
+    // mountinfo: `id parent maj:min root mountpoint opts [optional...] - fstype source opts`
+    let overlay_root = mountinfo.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        let mount_point = f.nth(4);
+        let fstype = l
+            .split(" - ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next());
+        mount_point == Some("/") && fstype == Some("overlay")
+    });
+    marker_file || env_var || in_cgroup || overlay_root
+}
+
+/// Terminal echo switched off for the life of the daemon; the saved settings come back when
+/// the guard drops (normal exit, error, signal-driven shutdown).
 #[cfg(unix)]
-fn echo_off<Fd: std::os::fd::AsFd>(fd: Fd) -> std::io::Result<bool> {
+struct EchoOff(Option<rustix::termios::Termios>);
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            let _ = rustix::termios::tcsetattr(
+                std::io::stdin(),
+                rustix::termios::OptionalActions::Now,
+                &saved,
+            );
+        }
+    }
+}
+
+/// Turns terminal echo off on `fd` when it is a terminal; returns the settings it replaced.
+#[cfg(unix)]
+fn echo_off<Fd: std::os::fd::AsFd>(fd: Fd) -> std::io::Result<Option<rustix::termios::Termios>> {
     use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
-    let Ok(mut modes) = tcgetattr(&fd) else {
-        return Ok(false); // not a terminal
+    let Ok(saved) = tcgetattr(&fd) else {
+        return Ok(None); // not a terminal
     };
+    let mut modes = saved.clone();
     modes
         .local_modes
         .remove(LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL);
     tcsetattr(&fd, OptionalActions::Now, &modes)?;
-    Ok(true)
+    Ok(Some(saved))
 }
 
-/// After unlock the daemon reads nothing from its terminal, but the line discipline would
-/// still echo whatever is typed into it (an operator who attached late and typed the
-/// passphrase again), and a container sends that echo to its log driver (ZV-A14-5). Echo goes
-/// off and one line says so.
-fn quiet_terminal_after_unlock() {
-    #[cfg(unix)]
+/// After the passphrase is read the daemon reads nothing from its terminal, but the line
+/// discipline would still echo whatever is typed into it (an operator who attached late and
+/// typed the passphrase again), and a container sends that echo to its log driver
+/// (ZV-A14-5). Echo goes off right after the passphrase is read, so the key-derivation wait
+/// is covered too, and comes back when the daemon exits.
+#[cfg(unix)]
+fn quiet_terminal() -> EchoOff {
     match echo_off(std::io::stdin()) {
-        Ok(true) => {
-            eprintln!("unlocked; terminal echo is off, nothing more is read from this terminal")
+        Ok(saved) => EchoOff(saved),
+        Err(e) => {
+            warn!(error = %e, "could not turn terminal echo off");
+            EchoOff(None)
         }
-        Ok(false) => {}
-        Err(e) => warn!(error = %e, "could not turn terminal echo off"),
     }
 }
+
+#[cfg(unix)]
+fn announce_unlocked(echo: &EchoOff) {
+    if echo.0.is_some() {
+        eprintln!("unlocked; terminal echo is off until the daemon exits, nothing more is read from this terminal");
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoOff;
+
+#[cfg(not(unix))]
+fn quiet_terminal() -> EchoOff {
+    EchoOff
+}
+
+#[cfg(not(unix))]
+fn announce_unlocked(_: &EchoOff) {}
 
 fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
@@ -1015,6 +1103,93 @@ fn read_passphrase(prompt: &str) -> Result<Passphrase> {
 
 fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
     zenvoy_keystore::passphrases_match(a, b)
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+    use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+    /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
+    /// every new connection) never reaches the log, even with `RUST_LOG=debug`; the zenvoy
+    /// crates' own debug lines and dependency warnings still do. With the operator switch on,
+    /// nothing is capped.
+    #[test]
+    fn dependency_lines_are_capped_while_payment_detail_is_off() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = |reveal: bool| {
+            let buf = Buf::default();
+            let w = buf.clone();
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || w.clone())
+                .with_filter(layer_filter(
+                    reveal,
+                    tracing_subscriber::EnvFilter::new("debug"),
+                ));
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                tracing::debug!(target: "reqwest::connect", "starting new connection: https://leakhost.invalid/");
+                tracing::warn!(target: "hyper_util::client", "kept warning");
+                tracing::debug!(target: "zenvoyd::service", "own debug line");
+            });
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+        let off = capture(false);
+        assert!(!off.contains("leakhost"), "{off}");
+        assert!(
+            off.contains("kept warning") && off.contains("own debug line"),
+            "{off}"
+        );
+        assert!(capture(true).contains("leakhost"));
+    }
+
+    #[test]
+    fn container_markers_cover_docker_podman_containerd_and_overlay_roots() {
+        let none = container_markers(
+            false,
+            false,
+            "0::/\n",
+            "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+        );
+        assert!(!none);
+        assert!(container_markers(true, false, "", ""), "marker file");
+        assert!(container_markers(false, true, "", ""), "container variable");
+        assert!(
+            container_markers(false, false, "12:pids:/kubepods/burstable/pod1/abc\n", ""),
+            "kubernetes cgroup"
+        );
+        assert!(
+            container_markers(false, false, "0::/system.slice/docker-abc.scope\n", ""),
+            "docker cgroup"
+        );
+        assert!(
+            container_markers(
+                false,
+                false,
+                "0::/\n",
+                "1250 1100 0:60 / / rw,relatime - overlay overlay rw,lowerdir=/x\n"
+            ),
+            "overlay root without marker files (containerd, CRI-O)"
+        );
+        // An overlay that is not the root is not a container.
+        assert!(!container_markers(
+            false,
+            false,
+            "0::/\n",
+            "30 26 0:27 / /var/lib/x rw - overlay overlay rw\n26 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        ));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1045,14 +1220,14 @@ mod tty_tests {
             .local_modes
             .contains(LocalModes::ECHO));
 
-        assert!(super::echo_off(&slave).unwrap());
+        assert!(super::echo_off(&slave).unwrap().is_some());
         let after = tcgetattr(&slave).unwrap().local_modes;
         assert!(!after.intersects(
             LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL
         ));
 
         let plain = tempfile::tempfile().unwrap();
-        assert!(!super::echo_off(&plain).unwrap());
+        assert!(super::echo_off(&plain).unwrap().is_none());
     }
 }
 

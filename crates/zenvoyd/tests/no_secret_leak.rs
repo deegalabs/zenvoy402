@@ -239,3 +239,176 @@ fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
         "{err}"
     );
 }
+
+/// ZV-B5R-3: the production default. The binary, started without `--log-payment-detail`,
+/// writes a tag where a refusal would name the host; with the flag it names it. (The unit
+/// tests pin the switch per thread; this one proves the process starts with it off.)
+#[test]
+fn the_binary_starts_with_payment_detail_off() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
+        .status
+        .success());
+    let send = |flag: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zenvoyd"));
+        cmd.args(["--dir", dir.path().to_str().unwrap()]);
+        if flag {
+            cmd.arg("--log-payment-detail");
+        }
+        cmd.args([
+            "send",
+            "--url",
+            "https://unlisted-b5.example/pathsecret-9?token=QUERYSECRET",
+            "--to",
+            "utest1notapinnedaddress",
+            "--zats",
+            "123457",
+        ])
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{PASS}\n").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let default = send(false);
+    let line = default
+        .lines()
+        .find(|l| l.contains("guard denied payment"))
+        .unwrap_or_else(|| panic!("no denial line:\n{default}"));
+    assert!(line.contains("<redacted:"), "{line}");
+    for needle in ["unlisted-b5", "pathsecret", "QUERYSECRET", "123457"] {
+        assert!(
+            !line.contains(needle),
+            "default log line carries {needle}: {line}"
+        );
+    }
+    // RUST_LOG=debug reached the dependencies too; none of their lines names the host.
+    assert!(
+        !default
+            .lines()
+            .any(|l| l.contains("unlisted-b5") && !l.contains("Error")),
+        "{default}"
+    );
+    let detail = send(true);
+    assert!(
+        detail
+            .lines()
+            .any(|l| l.contains("guard denied payment") && l.contains("unlisted-b5.example")),
+        "{detail}"
+    );
+}
+
+/// ZV-A14-5, ZV-B5R-5: `run` turns the terminal's echo off once the passphrase is read and
+/// puts it back when the daemon exits. The daemon runs in its own session with a pseudo-
+/// terminal as its controlling terminal (as a container with `tty: true` does), against a
+/// "lightwalletd" that accepts the connection and never answers.
+#[cfg(unix)]
+#[test]
+fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
+        .status
+        .success());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let (master, slave) = pty();
+    let mut modes = tcgetattr(&slave).unwrap();
+    modes.local_modes.insert(LocalModes::ECHO);
+    tcsetattr(&slave, OptionalActions::Now, &modes).unwrap();
+
+    let mut child = Command::new("setsid")
+        .args(["--ctty", "--wait", env!("CARGO_BIN_EXE_zenvoyd")])
+        .args(["--dir", dir.path().to_str().unwrap()])
+        .args(["--server", &format!("https://127.0.0.1:{port}"), "run"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+
+    let seen = Arc::new(Mutex::new(String::new()));
+    let reader = {
+        let seen = seen.clone();
+        let mut master = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok(n) = master.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        })
+    };
+    let snapshot = || seen.lock().unwrap().clone();
+    let wait_for = |needle: &str| {
+        let t = Instant::now();
+        while !snapshot().contains(needle) {
+            assert!(
+                t.elapsed() < Duration::from_secs(90),
+                "no {needle:?} in: {:?}",
+                snapshot()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("Keystore passphrase");
+    (&master).write_all(format!("{PASS}\n").as_bytes()).unwrap();
+    wait_for("terminal echo is off");
+    assert!(
+        !tcgetattr(&slave)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO),
+        "echo is still on after unlock"
+    );
+    // Hold the connection open until the daemon is in its connect, then let it fail.
+    let t = Instant::now();
+    let mut held = vec![];
+    while held.is_empty() && t.elapsed() < Duration::from_secs(60) {
+        if let Ok((c, _)) = listener.accept() {
+            held.push(c);
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(!held.is_empty(), "the daemon never connected");
+    drop(held);
+    drop(listener);
+    let t = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            panic!("daemon did not exit; it printed {:?}", snapshot());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        tcgetattr(&slave)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO),
+        "echo was not restored on exit"
+    );
+    // The reader thread blocks on the master while the test holds the slave; it ends with
+    // the test process, so it is not joined.
+    drop(reader);
+}

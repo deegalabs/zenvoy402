@@ -106,3 +106,66 @@ mod tests {
         assert!(!At(&"shop.example", false).to_string().contains("shop"));
     }
 }
+
+/// Test support: log lines captured per test thread through one global subscriber.
+#[cfg(test)]
+pub mod test_logs {
+    // One global subscriber (set once) is used because call-site interest is process-wide: a
+    // thread-local subscriber misses events whose call sites other tests hit first. Each line
+    // goes to a buffer of the thread that wrote it (`#[tokio::test]` runs a test on one
+    // thread), so tests do not read each other's lines.
+    thread_local! {
+        static THREAD_LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            THREAD_LOGS.with(|l| l.borrow_mut().extend_from_slice(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Installs the shared subscriber (all levels: no line at any level may carry payment
+    /// metadata) and clears this thread's buffer.
+    pub fn start_logs() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(|| ThreadLog)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        THREAD_LOGS.with(|l| l.borrow_mut().clear());
+    }
+
+    pub fn thread_logs() -> String {
+        THREAD_LOGS.with(|l| String::from_utf8(l.borrow().clone()).unwrap())
+    }
+
+    /// The text of `logs` without what is random or incidental: the leading timestamp and the
+    /// redaction tags (digits and hex that could contain a needle by chance).
+    pub fn without_timestamps_and_tags(logs: &str) -> String {
+        logs.lines()
+            .map(|l| {
+                let l = l.split_once("Z ").map_or(l, |(_, rest)| rest);
+                let mut out = String::new();
+                let mut rest = l;
+                while let Some(i) = rest.find("<redacted:") {
+                    out.push_str(&rest[..i]);
+                    out.push_str("<redacted>");
+                    rest = rest.get(i + "<redacted:xxxxxxxx>".len()..).unwrap_or("");
+                }
+                out.push_str(rest);
+                out
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
