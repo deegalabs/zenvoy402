@@ -58,7 +58,7 @@ This does four things:
 4. **Writes the spend policy** and validates it:
 
    ```
-   policy OK: per-call 100000 zats, 24h budget 300000 zats, 10 payments/min, 1 allowlisted domain(s)
+   policy OK: per-call 100000 zats, 24h budget 300000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
      api.zenvoy-demo.test -> utest1… (max 60000 zats)
    ```
 
@@ -158,7 +158,7 @@ Remove it later with `claude mcp remove zenvoy402`.
 
 ## 7. Things to try as the operator
 
-- **Budget:** repeat step 2 (or ask Claude several times). The 24 h budget is 300,000 zats, so the 7th payment is refused with `budget_exhausted`.
+- **Budget:** repeat step 2 (or ask Claude several times). The 24 h budget is 300,000 zats and every payment counts its price (50,000) plus the fee ceiling (25,000) against it, so the 5th payment is refused with `budget_exhausted`. The real fee of a typical payment is lower; the ceiling is reserved anyway, so the budget is under-used by the difference (ADR-0019). A payment whose transaction would need a fee above the ceiling is refused by the wallet and the agent sees `payment_failed`; raise `max_fee_zats` in `policy.toml` if your wallet is fragmented into many notes.
 - **Kill switch:** in a third terminal, run `kill -USR1 $(pgrep -f 'zenvoyd .*run')`. Every payment is now refused with `paused`, and `status` shows `"paused": true`. To resume, stop the daemon (`Ctrl+C`), run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet resume`, and start it again.
 - **Change the policy:** stop the daemon and edit `~/.zenvoy-playground/wallet/policy.toml`. For example, lower `max_price_zats` to `40000` and watch `/premium/report` get refused. Then start the daemon again. Every policy change is recorded in the ledger.
 - **Audit trail:** with the daemon stopped, run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet ledger verify`. It checks the HMAC chain and prints the 24 h usage.
