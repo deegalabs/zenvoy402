@@ -828,4 +828,69 @@ mod tests {
             Ok(took)
         );
     }
+
+    /// A wallet database with an account and one recorded payment (value 50,000, fee 10,000),
+    /// and a guard whose ledger holds an open reservation for the same price and payee that a
+    /// crashed process left behind.
+    fn crashed_payment_with_a_wallet_record(
+    ) -> (tempfile::TempDir, Wallet, Arc<Mutex<Guard>>, u64, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let id = {
+            let mut g = guard_at(dir.path(), true);
+            g.evaluate(&intent(50_000), now - 120).unwrap().id()
+        };
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        let seed = zenvoy_keystore::create(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        wallet
+            .fixture_account_with_payment(
+                &seed,
+                &zenvoy_wallet::FixturePayment {
+                    to: PAY_TO.into(),
+                    zats: 50_000,
+                    fee_zats: Some(10_000),
+                    txid: [0xbb; 32],
+                    created_unix: now - 100,
+                },
+            )
+            .unwrap();
+        (dir, wallet, guard, id, now)
+    }
+
+    // ZV-STK-2: the real window (the wallet database read, not the pure conversion) reaches
+    // the guard with the value alone in the amount and the fee in its own field, so a crashed
+    // payment the wallet recorded is committed with its txid, never released.
+    #[test]
+    fn startup_commits_a_crashed_payment_the_wallet_recorded() {
+        let (_d, wallet, guard, id, now) = crashed_payment_with_a_wallet_record();
+        let report = reconcile_stale(&wallet, &guard, now).unwrap();
+        assert!(report.released.is_empty(), "{report:?}");
+        assert!(report.unverifiable.is_empty(), "{report:?}");
+        let [(committed, txid)] = report.committed.as_slice() else {
+            panic!("expected one commit, got {report:?}");
+        };
+        assert_eq!(*committed, id);
+        assert_eq!(
+            txid,
+            &"bb".repeat(32),
+            "the wallet's txid travels with the match"
+        );
+        assert!(guard.lock().unwrap().open_reservations().is_empty());
+    }
+
+    #[test]
+    fn the_wallet_view_carries_the_value_and_the_recorded_fee_apart() {
+        let (_d, wallet, _guard, _id, now) = crashed_payment_with_a_wallet_record();
+        let spends = observed_spends(&wallet, now, CEILING).unwrap();
+        let [s] = spends.as_slice() else {
+            panic!("expected one spend, got {spends:?}");
+        };
+        assert_eq!((s.amount_zats, s.fee_zats), (50_000, 10_000));
+        assert_eq!(s.pay_to, PAY_TO);
+    }
 }

@@ -288,6 +288,18 @@ pub struct Wallet {
     path: PathBuf,
 }
 
+/// What [`Wallet::fixture_account_with_payment`] records.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+pub struct FixturePayment {
+    pub to: String,
+    pub zats: u64,
+    pub fee_zats: Option<u64>,
+    pub txid: [u8; 32],
+    /// When the wallet created the transaction (unix seconds, UTC).
+    pub created_unix: u64,
+}
+
 /// A payment this wallet sent to someone else, as recorded in its own database (sent notes are
 /// also recovered from the chain via the OVK on rescan).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +395,50 @@ impl Wallet {
             .create_account("zenvoy", seed.as_secret(), &birthday, None)
             .map_err(db_err)?;
         info!(birthday = birthday_height, tip, "wallet account created");
+        Ok(())
+    }
+
+    /// Test fixture (feature `test-support`): creates the account offline at a fixed birthday
+    /// and records one payment to someone else as the wallet database would hold it after
+    /// building it, with the transaction's fee when one is given.
+    #[cfg(feature = "test-support")]
+    pub fn fixture_account_with_payment(
+        &mut self,
+        seed: &UnlockedSeed,
+        payment: &FixturePayment,
+    ) -> Result<(), WalletError> {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        self.db
+            .create_account("fixture", seed.as_secret(), &birthday, None)
+            .map_err(db_err)?;
+        let conn = rusqlite::Connection::open(&self.path).map_err(db_err)?;
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+            .map_err(db_err)?;
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, created, fee, expiry_height, min_observed_height)
+             VALUES (1, ?1, datetime(?2, 'unixepoch'), ?3, 5000000, 1)",
+            rusqlite::params![
+                payment.txid.to_vec(),
+                payment.created_unix as i64,
+                payment.fee_zats.map(|f| f as i64)
+            ],
+        )
+        .map_err(db_err)?;
+        conn.execute(
+            "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                     from_account_id, to_address, value)
+             VALUES (1, 3, 0, ?1, ?2, ?3)",
+            rusqlite::params![account_id, payment.to, payment.zats as i64],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
