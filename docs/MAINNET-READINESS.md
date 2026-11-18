@@ -16,6 +16,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Supply chain | Six advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66 |
 | Clock | A forward clock jump of 24 hours reopens the daily budget; only a backward jump is clamped. A chain-time sanity floor and an alert are needed. | #78 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
+| Reservations | Automatic release of an interrupted reservation needs one more condition before mainnet (ADR-0019 amendment of 2026-11-18). | #75 |
 
 ## What is already in place
 
