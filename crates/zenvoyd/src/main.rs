@@ -455,31 +455,34 @@ async fn run(cli: Cli) -> Result<()> {
                 transport: base_transport(cli.tor, &dir).await?,
             };
             // The split's fee ceiling counts against the budget; the wallet enforces it too.
-            let authorization =
-                guard.authorize_internal("operator split", max_fee_zats, unix_now())?;
-            // Everything up to the built transactions: a failure here sends nothing, so the
-            // split's fee ceiling is given back to the budget.
-            let built: Result<_> = async {
-                let mut client = lwd.connect().await?;
-                wallet.sync(&mut client).await?;
-                let txs = wallet.build_split(
-                    &seed,
-                    NoteSplit::new(notes, min_note_zats)?,
-                    max_fee_zats,
-                )?;
-                Ok((client, txs))
-            }
-            .await;
-            let (mut client, txs) = service::settle_split_build(&mut guard, authorization, built)?;
-            for tx in txs {
-                let ms = broadcast(&mut client, &tx).await?;
-                println!(
-                    "split txid {} (prove+sign {} ms, broadcast {} ms)",
-                    tx.txid,
-                    tx.prove_sign.as_millis(),
-                    ms.as_millis()
-                );
-            }
+            // Everything up to the built transactions: a failure there sends nothing, so the
+            // ceiling is given back to the budget.
+            let guard = Mutex::new(guard);
+            service::authorize_build_and_send_split(
+                &guard,
+                "operator split",
+                async |max_fee_zats| {
+                    let mut client = lwd.connect().await?;
+                    wallet.sync(&mut client).await?;
+                    let txs = wallet.build_split(
+                        &seed,
+                        NoteSplit::new(notes, min_note_zats)?,
+                        max_fee_zats,
+                    )?;
+                    Ok((client, txs))
+                },
+                async |client, tx| {
+                    let ms = broadcast(client, tx).await?;
+                    println!(
+                        "split txid {} (prove+sign {} ms, broadcast {} ms)",
+                        tx.txid,
+                        tx.prove_sign.as_millis(),
+                        ms.as_millis()
+                    );
+                    Ok(())
+                },
+            )
+            .await?;
         }
         Cmd::Send {
             url,

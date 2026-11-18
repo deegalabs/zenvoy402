@@ -225,6 +225,33 @@ pub fn settle_split_build<T, E: std::fmt::Display>(
     built
 }
 
+/// The guarded path of a note split, shared by the daemon round and the operator command:
+/// the guard authorizes the fee ceiling, `build` produces the transactions (and whatever the
+/// broadcast needs), the authorization is settled with [`settle_split_build`], then each
+/// transaction is handed to `send`. A failure of `send` never releases the authorization.
+pub async fn authorize_build_and_send_split<C, T>(
+    guard: &Mutex<Guard>,
+    purpose: &str,
+    build: impl AsyncFnOnce(u64) -> Result<(C, Vec<T>)>,
+    mut send: impl AsyncFnMut(&mut C, &T) -> Result<()>,
+) -> Result<()> {
+    let (max_fee_zats, authorization) = {
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        let ceiling = g.policy().max_fee_zats;
+        let id = g.authorize_internal(purpose, ceiling, crate::unix_now())?;
+        (ceiling, id)
+    };
+    let built = build(max_fee_zats).await;
+    let (mut carrier, txs) = {
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        settle_split_build(&mut g, authorization, built)?
+    };
+    for tx in txs {
+        send(&mut carrier, &tx).await?;
+    }
+    Ok(())
+}
+
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
 pub async fn round(
     wallet: &mut Wallet,
@@ -263,21 +290,22 @@ pub async fn round(
         );
         // Even self-transfers need a guard decision: bounded per 24h, and their fee ceiling is
         // counted against the budget. The wallet enforces the same ceiling.
-        let (max_fee_zats, authorization) = {
-            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-            let ceiling = g.policy().max_fee_zats;
-            let id = g.authorize_internal("auto split", ceiling, crate::unix_now())?;
-            (ceiling, id)
-        };
-        let built = tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats));
-        let txs = {
-            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-            settle_split_build(&mut g, authorization, built)?
-        };
-        for tx in txs {
-            broadcast(&mut client, &tx).await?;
-            info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
-        }
+        let wallet = &mut *wallet;
+        authorize_build_and_send_split(
+            guard,
+            "auto split",
+            async move |max_fee_zats| {
+                let txs =
+                    tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats))?;
+                Ok((client, txs))
+            },
+            async |client, tx| {
+                broadcast(client, tx).await?;
+                info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
+                Ok(())
+            },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -318,6 +346,66 @@ mod tests {
         let r: Result<u8, String> = settle_split_build(&mut g, id, Ok(7));
         assert_eq!(r, Ok(7));
         assert_eq!(g.usage(crate::unix_now()).total, 25_000);
+    }
+
+    fn total(g: &Mutex<Guard>) -> u64 {
+        g.lock().unwrap().usage(crate::unix_now()).total
+    }
+
+    /// The guarded split path with fakes: a build that fails gives the ceiling back and sends
+    /// nothing.
+    #[tokio::test]
+    async fn the_split_path_gives_the_ceiling_back_when_the_build_fails() {
+        let (_d, g) = split_guard();
+        let guard = Mutex::new(g);
+        let sent = std::cell::Cell::new(0u32);
+
+        let r = authorize_build_and_send_split(
+            &guard,
+            "test split",
+            async |_| -> Result<((), Vec<u8>)> { bail!("proposal failed") },
+            async |_: &mut (), _: &u8| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_eq!(sent.get(), 0);
+        assert_eq!(
+            total(&guard),
+            0,
+            "a failed build must give the ceiling back"
+        );
+    }
+
+    /// A send that fails after the build keeps the ceiling, whatever the error.
+    #[tokio::test]
+    async fn the_split_path_keeps_the_ceiling_when_the_broadcast_fails() {
+        let (_d, g) = split_guard();
+        let guard = Mutex::new(g);
+        let sent = std::cell::Cell::new(0u32);
+
+        let r = authorize_build_and_send_split(
+            &guard,
+            "test split",
+            async |ceiling| {
+                assert_eq!(ceiling, 25_000);
+                Ok(((), vec![1u8, 2]))
+            },
+            async |_: &mut (), _: &u8| -> Result<()> {
+                sent.set(sent.get() + 1);
+                bail!("broadcast failed after the relay accepted it")
+            },
+        )
+        .await;
+        assert!(r.is_err());
+        assert_eq!(sent.get(), 1);
+        assert_eq!(
+            total(&guard),
+            25_000,
+            "a failed broadcast must keep the ceiling"
+        );
     }
 
     fn outgoing(fee_zats: Option<u64>) -> OutgoingPayment {
