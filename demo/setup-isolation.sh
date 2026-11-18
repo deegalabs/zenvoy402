@@ -48,7 +48,8 @@ cat > "$DATA/policy.toml" <<EOF
 # Demo policy: one merchant, pinned payee, small caps.
 network = "testnet"
 max_per_call_zats = 100000
-daily_budget_zats = 100000
+daily_budget_zats = 150000          # price plus fee ceiling per payment is 75000: two paid responses, then budget_exhausted
+max_fee_zats = 25000
 max_payments_per_minute = 10
 max_internal_per_day = 24
 

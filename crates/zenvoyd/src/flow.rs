@@ -77,8 +77,15 @@ pub trait Fetcher: Send + Sync {
 
 #[async_trait]
 pub trait Payer: Send + Sync {
-    /// Builds, proves and broadcasts a payment; returns the txid.
-    async fn pay(&self, to: &str, zats: u64, memo: Option<String>) -> Result<String, String>;
+    /// Builds, proves and broadcasts a payment; returns the txid. Fails without building when
+    /// the network fee would exceed `max_fee_zats`.
+    async fn pay(
+        &self,
+        to: &str,
+        zats: u64,
+        memo: Option<String>,
+        max_fee_zats: u64,
+    ) -> Result<String, String>;
 }
 
 /// Agent-facing error: `code` is stable and coarse; `message` is safe to show the agent.
@@ -315,10 +322,15 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "payment refused by the operator's spending policy",
             )
         })?;
-
         match self
             .payer
-            .pay(&option.pay_to, option.amount_zats, option.memo())
+            .pay(
+                &option.pay_to,
+                option.amount_zats,
+                option.memo(),
+                // The ceiling the reservation accounted for; the wallet enforces the same one.
+                reservation.fee_ceiling_zats,
+            )
             .await
         {
             Ok(txid) => {
@@ -447,13 +459,21 @@ mod tests {
     struct FakePayer {
         calls: AtomicUsize,
         memos: Mutex<Vec<Option<String>>>,
+        fee_ceilings: Mutex<Vec<u64>>,
         fail: bool,
     }
 
     #[async_trait]
     impl Payer for Arc<FakePayer> {
-        async fn pay(&self, _to: &str, _zats: u64, memo: Option<String>) -> Result<String, String> {
+        async fn pay(
+            &self,
+            _to: &str,
+            _zats: u64,
+            memo: Option<String>,
+            max_fee_zats: u64,
+        ) -> Result<String, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.fee_ceilings.lock().unwrap().push(max_fee_zats);
             self.memos.lock().unwrap().push(memo);
             if self.fail {
                 Err("insufficient funds".into())
@@ -465,7 +485,7 @@ mod tests {
 
     fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
         let policy = Policy::from_toml(
-            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
             "testnet",
         ).unwrap();
         let ledger = Ledger::create(
@@ -497,6 +517,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
             fail,
         });
         let flow = Flow {
@@ -558,6 +579,21 @@ mod tests {
         assert_eq!(out.status, 200);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 3);
+    }
+
+    /// The wallet is given exactly the fee ceiling the reservation accounted for (the policy's
+    /// `max_fee_zats`, 12345 in this fixture): not zero, not unbounded.
+    #[tokio::test]
+    async fn the_payer_is_given_the_fee_ceiling_the_reservation_accounted_for() {
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(*payer.fee_ceilings.lock().unwrap(), vec![12_345]);
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(
+            g.usage(1_800_000_000).total,
+            50_000 + 12_345,
+            "the same ceiling is what the budget counted"
+        );
     }
 
     #[tokio::test]
@@ -638,6 +674,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
         let flow = Flow {
