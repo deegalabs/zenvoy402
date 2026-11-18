@@ -129,7 +129,7 @@ cmd_address() {
   echo
   echo "    $addr"
   echo
-  note "Run (any machine with Node.js):  npx zcash-faucet $addr"
+  note "Run (on another machine with Node.js, pin a version you have looked at):  npx zcash-faucet@<pinned-version> $addr"
   note "It solves a proof-of-work and sends 0.1 TAZ in about a minute. The daemon sees the coins"
   note "after a block or two, splits them into 4 notes, and payments work once that split is mined."
 }

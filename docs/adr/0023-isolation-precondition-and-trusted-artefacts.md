@@ -6,17 +6,18 @@
 
 ## Context
 
-The isolation claim (ADR-0003, ADR-0012, ADR-0014, ADR-0016, ADR-0020) was written as "an agent with shell access cannot ...". The tests and the demo support it for one adversary: a separate, unprivileged account on a Linux host. The text did not say what makes that account separate. A reader could take the claim to cover an agent that runs in the operator's own login account, in an account that can become root, or an agent that influences the files the operator installs and runs as root. Those are deployment conditions, not properties of the code.
+The isolation claim (ADR-0003, ADR-0012, ADR-0014, ADR-0016, ADR-0020) was written as "an agent with shell access cannot ...". The tests and the demo support it for one adversary: a separate, unprivileged account on a Linux host. The text did not say what makes that account separate. A reader could take the claim to cover deployments that do not meet the conditions below. Those are deployment conditions, not properties of the code.
 
 ## Decision
 
-1. **The claim carries its precondition wherever it appears.** The precondition, as a deployment requirement:
-   - The agent runs under its own account. It is not root, not the account the operator uses for ceremonies (`init`, `backup`, `unlock-service`, policy edits, `sudo`), and not a member of a group that reaches root or the daemon's logs: `sudo`, `wheel`, `admin`, `docker`, `lxd`, `lxc`, `disk`, `adm`, `systemd-journal`.
-   - Ceremonies run from a login the agent cannot read or write: its terminal and multiplexer sessions, shell startup files and `PATH` entries are outside the agent's reach.
-   - The trusted artefacts (daemon and merchant binaries, the systemd unit and its drop-ins, the demo scripts) are built and installed from a tree that only root can write, not from a checkout, `target/` or `~/.cargo` the agent can write.
+1. **The claim carries its requirement wherever it appears.** The requirement:
+   - The agent runs under its own account, separate from the account the operator uses for ceremonies, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs. A group-name list is a signal, not the definition: the scripts refuse the groups `sudo`, `wheel`, `admin`, `docker`, `dockerroot`, `lxd`, `lxc`, `incus`, `incus-admin`, `libvirt`, `disk`, `adm`, `systemd-journal`, `input`, `staff` and `root`, and also check sudo and doas rules and, in `run-demo.sh`, probe what the agent can reach.
+   - Ceremonies run from a login the agent cannot read or write.
+   - The daemon, unit and scripts are installed from a tree that only root can write.
    - The host is a native Linux machine. The demo transcript was recorded on WSL2 and the claim is not made for WSL (#32).
-2. **The demo scripts refuse what is checkably false.** `demo/lib-isolation-checks.sh`, used by `setup-isolation.sh` and `run-demo.sh`, refuses: a non-root caller; an agent account that is uid 0, shares the invoking operator's uid or is in a listed group; a binary source that is not root-owned and free of group/other write bits along its whole resolved path. It prints the SHA-256 of what it installs and warns on WSL. `run-demo.sh` also checks `/usr/local/bin/zenvoyd` the same way.
-3. **Agent probes in the demo run from `/`,** in a new session without a controlling terminal, with an empty environment, stdin from `/dev/null` and Python in isolated mode, so nothing in the caller's directory, home or terminal is used. Demo logs go to a fresh 0700 directory under `/var/log`.
+2. **The demo scripts refuse what is checkably false.** `demo/lib-isolation-checks.sh`, used by `setup-isolation.sh` and `run-demo.sh`, refuses: a non-root caller; scripts, library or binary sources that are not root-owned and free of group/other write bits along the whole resolved path (the scripts check their own location inline before sourcing the library); an agent account, or any member of `zenvoy-agents`, that is uid 0, has sudo or doas rules, or is in a listed group; the operator's account as agent or as a member of `zenvoy-agents`. The operator is identified by login uid, then by the variables sudo, pkexec and doas set. When the operator cannot be identified the item prints `NOT CHECKED`, never a pass. The hash printed and the file installed are the same resolved file. Warns on WSL.
+3. **Precondition lines are not PASS lines.** They print `CHECK` or `NOT CHECKED`, so the PASS count of the attack demo stays the count of attack checks.
+4. **Probes run in a clean environment.** Demo logs go to a fresh 0700 directory under `/var/log`.
 
 ## Rejected
 
@@ -25,7 +26,7 @@ The isolation claim (ADR-0003, ADR-0012, ADR-0014, ADR-0016, ADR-0020) was writt
 
 ## Security trade-off
 
-The checks are a guard against honest mistakes, not against an agent that already controls the operator's session: such an agent can edit the scripts. They also cannot see network-level or kernel-level paths to root. The precondition stays the actual control; a PASS from the demo is evidence only for a deployment that meets it.
+The checks are a guard against honest mistakes, not against an agent that already controls the operator's session: such an agent can edit the scripts. They also cannot see network-level or kernel-level paths to root. The precondition stays the actual control; a PASS from the demo is evidence only for a deployment that meets it. The checks consult sudo and doas rules and a few resources; they cannot enumerate every path to root.
 
 ## Consequences
 

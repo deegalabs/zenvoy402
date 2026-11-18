@@ -13,7 +13,20 @@
 #   WALLET_SRC   optional existing zenvoyd testnet data dir to migrate (keystore, wallet, ledger)
 set -euo pipefail
 
-. "$(dirname "$(readlink -f "$0")")/lib-isolation-checks.sh"
+# Trust the scripts themselves before sourcing anything: this directory, this file and the
+# library must be root-owned and not group/other-writable up to / (ADR-0023). Inline on purpose.
+_HERE="$(dirname "$(readlink -f "$0")")"
+for _f in "$_HERE" "$_HERE/$(basename "$0")" "$_HERE/lib-isolation-checks.sh"; do
+  _p="$(readlink -f -- "$_f")" || exit 1
+  while :; do
+    if [ "$(stat -c %u -- "$_p")" != 0 ] || [ $(( 8#$(stat -c %a -- "$_p") & 8#022 )) -ne 0 ]; then
+      echo "refusing: $_p is not root-owned or is writable by group or other; run this script from a root-owned clone" >&2; exit 1
+    fi
+    [ "$_p" = / ] && break
+    _p="$(dirname -- "$_p")"
+  done
+done
+. "$_HERE/lib-isolation-checks.sh"
 [ "$(id -u)" = 0 ] || { echo "refusing: run as root" >&2; exit 1; }
 if is_wsl; then
   echo "WARNING: WSL detected. This demo was recorded on WSL2, where the isolation claim is not made (#32); do not read a PASS here as evidence for a deployment." >&2
@@ -29,8 +42,7 @@ getent group zenvoy-agents >/dev/null || groupadd --system zenvoy-agents
 id zenvoy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy
 id agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
 usermod -aG zenvoy-agents agent
-# The agent account must not reach root or the daemon's logs, and must not be the operator's account.
-check_agent_account agent "${SUDO_UID:-}" || exit 1
+preconditions_report agent || exit 1
 
 install_trusted "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd || exit 1
 install_trusted "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant || exit 1
@@ -47,8 +59,8 @@ chown -R zenvoy:zenvoy /var/lib/zenvoy
 chmod 0700 /var/lib/zenvoy "$DATA"
 
 install -d -m 0700 "$MERCHANT"
-[ -e "$MERCHANT/merchant.ufvk" ] || zenvoy-demo-merchant --dir "$MERCHANT" init >/dev/null
-[ -e "$MERCHANT/cert.pem" ] || zenvoy-demo-merchant --dir "$MERCHANT" cert --host "$HOST" >/dev/null
+[ -e "$MERCHANT/merchant.ufvk" ] || /usr/local/bin/zenvoy-demo-merchant --dir "$MERCHANT" init >/dev/null
+[ -e "$MERCHANT/cert.pem" ] || /usr/local/bin/zenvoy-demo-merchant --dir "$MERCHANT" cert --host "$HOST" >/dev/null
 install -d -m 0755 /etc/zenvoy
 install -m 0644 "$MERCHANT/ca.pem" /etc/zenvoy/demo-ca.pem
 grep -q " $HOST\$" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
