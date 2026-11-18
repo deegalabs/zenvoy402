@@ -562,8 +562,13 @@ impl Ledger {
             // Part of the line (or all of it, unsynced) may be in the file. Cut back to what
             // this value knows when possible, and refuse every later write either way: after
             // a restart the file is whole, or ends in an incomplete line `ledger repair` fixes.
-            let _ = f.set_len(old_len);
-            let _ = f.sync_all();
+            // Through a second handle that is not append-only: on Windows an append-only
+            // handle lacks the right to truncate, and the cut-back would silently never happen.
+            drop(f);
+            if let Ok(g) = OpenOptions::new().write(true).open(&self.path) {
+                let _ = g.set_len(old_len);
+                let _ = g.sync_all();
+            }
             self.poisoned = true;
             return Err(LedgerError::Io(e));
         }
