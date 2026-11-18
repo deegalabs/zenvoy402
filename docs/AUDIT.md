@@ -81,7 +81,7 @@ Inputs an attacker controls:
 | Invariant ↔ test map | [INVARIANTS.md](INVARIANTS.md) |
 | Live isolation attack demo (22/22) | `results/20261111T1407Z-phase4-demo-transcript.txt` |
 | systemd unit (17 checks, exposure 1.2) and a paid payment under it | `results/20261111T1903Z-systemd-unit-transcript.txt`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` |
-| Container isolation (9 checks, CI) | `deploy/docker/smoke-test.sh`, CI job `docker` |
+| Container hardening checks (static lint + runtime smoke test, CI; not an attack demo, see ADR-0020) | `deploy/docker/lint.sh`, `deploy/docker/smoke-test.sh`, CI job `docker` |
 | Tor (sync over Tor, `IsTor=true` from a merchant fetch) | `results/20261111T1759Z-tor-live-transcript.txt` |
 | Reproducible release build (two checkouts, identical SHA-256) | `.github/workflows/release.yml`, `results/20261111T2130Z-reproducible-build.txt` |
 | On-chain txids | [PROOF.md](PROOF.md) |

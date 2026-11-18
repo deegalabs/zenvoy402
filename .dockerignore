@@ -8,6 +8,12 @@ docs/
 sdk/
 **/node_modules/
 **/__pycache__/
-*.sqlite
-*.sqlite-*
-*.age
+**/*.age
+**/*.sqlite
+**/*.sqlite-*
+**/*pass*
+.env
+.env.*
+**/.env
+**/.env.*
+demo/**/data

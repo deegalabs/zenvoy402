@@ -8,7 +8,7 @@ A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with 
 
 | Platform | Builds and tests (CI) | OS-level isolation |
 |---|---|---|
-| Linux | yes | **Demonstrated**: attack demo against a separate service user (20 checks, WSL2 Ubuntu, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (9 smoke-test checks in CI, no attack demo yet, [deploy/docker](deploy/docker)) |
+| Linux | yes | **Demonstrated**: attack demo against a separate service user (20 checks, WSL2 Ubuntu, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (container hardening checks in CI, no attack demo yet; holds only if the agent cannot reach Docker, [guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
 | macOS | yes | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
 | Windows | yes | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
 
