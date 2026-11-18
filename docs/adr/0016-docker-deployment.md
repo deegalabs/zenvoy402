@@ -3,7 +3,7 @@
 - **Status:** Accepted. Amended 2026-11-18 by [ADR-0020](0020-compose-hardening.md) (image name and pull policy, operator service with no logging, log rotation, own uid/gid, digests, limits, stated Docker boundary); the text below is the original decision.
 - **Date:** 2026-11-11
 
-**Amendment 2026-11-18 ([ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md)):** the isolation described here holds only under a deployment precondition: the agent account is not root, not the operator's login account and in none of the groups sudo, wheel, docker, lxd, disk, adm, systemd-journal; the artefacts are installed from a tree only root can write; the host is native Linux, not WSL. The decision above is otherwise unchanged.
+**Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). The decision above is otherwise unchanged.
 
 ## Context
 

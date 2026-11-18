@@ -8,7 +8,7 @@ zenvoyd pays HTTP 402 (x402 v2) paywalls with shielded Zcash (Ironwood pool) on 
 
 > An agent running as a different OS user, with shell access, cannot read the spending key, change the spend policy, reset the spend ledger, or redirect payments.
 
-The claim holds under a deployment precondition ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)): the agent account is not root, not the operator's login account, and in none of the groups `sudo`, `wheel`, `docker`, `lxd`, `disk`, `adm`, `systemd-journal`; the binaries and the unit are installed from a tree only root can write; the host is native Linux. Reviewers should treat a deployment that fails any of these as outside the claim. `zenvoyd doctor` does not exist yet (#34); `demo/lib-isolation-checks.sh` refuses the checkable parts in the demo scripts only.
+The claim holds under a deployment requirement ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. Treat a deployment that fails any part as outside the claim. `zenvoyd doctor` does not exist yet (#34). The demo scripts refuse the checkable parts: an agent account that is root, has sudo or doas rules, is in a group that reaches root or the logs, or is the operator's account (they print NOT CHECKED when the operator cannot be identified); a binary source, or the scripts themselves, not root-owned or writable by group or other along the path. They do not check where the operator typed the ceremonies.
 
 The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](INVARIANTS.md) maps every numbered guarantee (I-xxx) to the tests or live transcripts behind it. Anything marked UNTESTED there is a design goal, not a claim.
 
@@ -82,7 +82,7 @@ Inputs an attacker controls:
 |---|---|
 | Unit, integration and adversarial tests (288 Rust test functions in `crates/`, plus 43 SDK/MCP test cases: 13 Python, 30 TypeScript; counted with grep for `#[test]`, `#[tokio::test]`, `def test_` and `it(`/`test(` at commit aaf77c7, not a run count) | `cargo test --workspace`; SDK commands in `.github/workflows/ci.yml` |
 | Invariant ↔ test map | [INVARIANTS.md](INVARIANTS.md) |
-| Live isolation attack demo (20/20 PASS lines, "ALL CHECKS PASSED"; `grep -cE '^\s*PASS '` on the transcript; recorded on WSL2 before the precondition checks existed, so the transcript has no native-Linux run, #32) | `results/20261111T1407Z-phase4-demo-transcript.txt` |
+| Live isolation attack demo (20/20 PASS lines, "ALL CHECKS PASSED"; `grep -cE '^\s*PASS '` on the transcript; recorded on WSL2 before the precondition checks existed, so the transcript has no native-Linux run, #32; the precondition lines of newer runs print CHECK or NOT CHECKED, so the PASS count stays the attack-check count) | `results/20261111T1407Z-phase4-demo-transcript.txt` |
 | systemd unit (17 checks, exposure 1.2) and a paid payment under it | `results/20261111T1903Z-systemd-unit-transcript.txt`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` |
 | Container hardening checks (static lint + runtime smoke test, CI; not an attack demo, see ADR-0020) | `deploy/docker/lint.sh`, `deploy/docker/smoke-test.sh`, CI job `docker` |
 | Tor (sync over Tor, `IsTor=true` from a merchant fetch) | `results/20261111T1759Z-tor-live-transcript.txt` |
@@ -109,7 +109,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 ## 7. Reproducing
 
 - **Build and test:** see "Commands" in the repository's CLAUDE.md. The reference platform is Linux. WSL2 Ubuntu builds and runs the daemon, but the isolation claim is not made for it (#32). The toolchain is pinned by `rust-toolchain.toml`.
-- **Live isolation demo:** `demo/setup-isolation.sh` + `demo/run-demo.sh` (root, testnet, from a root-owned clone and a login that is not the agent's; they refuse otherwise, ADR-0023). They need a funded wallet (`npx zcash-faucet <utest1…>`).
+- **Live isolation demo:** `demo/setup-isolation.sh` + `demo/run-demo.sh` (root, testnet, from a root-owned clone and a login that is not the agent's; the scripts refuse to run from a location that is not root-owned and refuse what they can check, ADR-0023). They need a funded wallet (`npx zcash-faucet@<pinned-version> <utest1…>`, run on another machine).
 - **systemd:** `deploy/systemd/zenvoyd.service`. **Containers:** `deploy/docker/` (the smoke test runs unattended).
 - **Testnet only.** Mainnet requires `--allow-mainnet`, and [MAINNET-READINESS.md](MAINNET-READINESS.md) lists why it is not ready.
 

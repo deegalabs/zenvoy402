@@ -27,7 +27,7 @@ When the agent fetches a paid URL, zenvoyd reads the challenge and checks it aga
 
 The reference platform is Linux. On Windows, use **WSL2 with Ubuntu**; its default user is root, which the playground needs (it listens on port 443 and edits `/etc/hosts`).
 
-> **Testnet and throwaway only.** This guide does things you must never do with real value: it runs everything as root, pipes a downloaded installer into a shell as root, runs unpinned third-party code (the faucet) next to an unlocked wallet, runs the MCP adapter as root and keeps a passphrase in a file. The one-user playground has no isolation by design. The isolation claim holds only under the deployment precondition in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md): the agent runs under its own account that is not root, not your login account and in none of the groups `sudo`, `wheel`, `docker`, `lxd`, `disk`, `adm`, `systemd-journal`, and the binaries are installed from a tree only root can write. WSL2 is fine for trying the playground; the isolation demo's PASS lines are not evidence for a WSL deployment (#32).
+> **Testnet and throwaway only.** Never use real value with this guide: the playground runs as one user with no isolation by design, several steps run as root, and the faucet is third-party code (pin its version, run it on another machine). The isolation claim holds only under the deployment requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. WSL2 is fine for trying the playground; the isolation demo's PASS lines are not evidence for a WSL deployment (#32).
 
 In Ubuntu (WSL or native), as root:
 
@@ -172,7 +172,7 @@ Remove it later with `claude mcp remove zenvoy402`.
 
 The playground runs everything as one user, so a hijacked agent here *could* read the files. The project's claim is about the isolated deployment, where the daemon runs as a separate OS user and the agent can reach only the socket. To see that claim tested:
 
-Build from a clone that only root can write (for example `git clone … /root/zenvoy402-src`, built as root into `/root/zenvoy-target`), not from your working checkout or any `target/` the agent can write. Run both scripts from a root login that is not the agent's account. They refuse a source that is not root-owned or is group/other-writable anywhere up the path, print the SHA-256 of what they install, and refuse an agent account that is uid 0, your uid or in a group that reaches root or the logs.
+Build from a clone that only root can write (for example `git clone … /root/zenvoy402-src`, built as root into `/root/zenvoy-target`), not from your working checkout or any `target/` the agent can write. Run both scripts from that clone (`cd /root/zenvoy402-src`) in a root login that is not the agent's account. They refuse to run when the scripts or the build source are not root-owned or are group/other-writable anywhere up the path, print the SHA-256 of what they install, and refuse an agent account that is root, has sudo or doas rules, is in a group that reaches root or the logs, or is your account. When they cannot tell who the operator is (a direct root login) they print NOT CHECKED for that item; the agent must not be your account.
 
 ```sh
 SRC_TARGET=/root/zenvoy-target/release bash demo/setup-isolation.sh
@@ -182,7 +182,7 @@ PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh
 
 The script logs go to a fresh 0700 directory under `/var/log` (printed at the start). Do not copy a wallet that holds real value into the demo (`WALLET_SRC`). Do not run the isolation demo on WSL expecting evidence for the claim.
 
-`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every check prints PASS or FAIL; the reference run is in [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
+`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every attack check prints PASS or FAIL (20 in the reference run; the precondition lines print CHECK or NOT CHECKED and are not counted); the reference run is in [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
 
 ## Troubleshooting
 

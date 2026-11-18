@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-13:** the reference deployment is a Linux host with a separate service user (ADR-0012), not a Docker demo; Docker Compose arrived later as a second deployment (ADR-0016). The plan that platform-specific code lives behind traits was only partly carried out: `Fetcher` and `Payer` in `crates/zenvoyd/src/flow.rs` are traits, while IPC transport, key store and service install use `#[cfg(...)]` blocks. The decision above is otherwise unchanged.
 
+**Amendment 2026-11-18:** the claim holds only under the deployment requirement in [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md).
+
 ## Context
 
 Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access. Every working competitor (Zipher, Kage) keeps the seed/passphrase and spend policy under the agent's OS user (env vars, editable files, deletable ledgers), so a prompt-injected agent can steal funds or lift limits. This is the product's differentiator.
