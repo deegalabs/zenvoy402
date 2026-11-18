@@ -22,8 +22,14 @@ const NO_NET: &str = "https://127.0.0.1:9";
 /// ~130 s per test with 64 CPU spinners on 16 cores; a hung child must fail the test as a
 /// timeout, never be read as a denial or an approval.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(600);
-/// What the CLI prints when `age` cannot unlock the keystore (every decrypt error maps to it).
-const UNLOCK_FAILED: &str = "wrong passphrase or corrupted keystore";
+/// What the CLI prints when the keystore cannot be unlocked with the right passphrase: a
+/// decrypt failure, a malformed file, a work factor above the unlock bound, or an I/O error.
+const UNLOCK_FAILED: [&str; 4] = [
+    "wrong passphrase or corrupted keystore",
+    "keystore file is malformed",
+    "work factor",
+    "keystore I/O error",
+];
 /// Exit code of an `anyhow` error returned from `main`.
 const EXIT_ERROR: i32 = 1;
 
@@ -76,7 +82,7 @@ fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
         stderr(&out)
     );
     assert!(
-        !stderr(&out).contains(UNLOCK_FAILED),
+        !UNLOCK_FAILED.iter().any(|m| stderr(&out).contains(m)),
         "UNLOCK FAILED with the correct passphrase for zenvoyd {args:?} ({}): {}",
         keystore_log_n(dir),
         stderr(&out)
