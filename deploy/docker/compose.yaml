@@ -30,6 +30,8 @@ services:
       dockerfile: deploy/docker/Dockerfile
     image: zenvoy402/zenvoyd:local
     user: "65532:10500"
+    # Longer than zenvoyd's --shutdown-wait (30 s): payments in flight settle before SIGKILL (#22).
+    stop_grace_period: 45s
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
