@@ -126,10 +126,10 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 | `rate_limited` | Too many payments in the last minute | no |
 | `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling | no |
 | `paused` | Operator kill switch engaged | no |
-| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling (reservation released) | no |
+| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start | no |
 | `not_accepted` | Paid, merchant has not accepted yet — retry later; `txid` included | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
-| `unavailable` | Daemon state unavailable (e.g. ledger problem) | no |
+| `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
 | `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |
 | `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no |
 

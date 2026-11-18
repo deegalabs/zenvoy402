@@ -749,7 +749,7 @@ mod tests {
             _zats: u64,
             _memo: Option<String>,
             _max_fee_zats: u64,
-        ) -> Result<String, String> {
+        ) -> Result<String, crate::flow::PayError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(TXID.into())
         }
@@ -821,6 +821,7 @@ mod tests {
                 Guard::new(policy, ledger).with_observed_spends(vec![]),
             )),
             pending: Default::default(),
+            gate: Default::default(),
             config: crate::flow::FlowConfig {
                 network: zenvoy_x402::ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(200),

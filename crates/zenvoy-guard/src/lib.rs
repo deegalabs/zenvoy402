@@ -17,6 +17,11 @@ pub use policy::{
 
 const DAY_SECS: u64 = 86_400;
 const MINUTE_SECS: u64 = 60;
+/// How far before its reservation a wallet spend may be dated and still match it: a mined
+/// spend carries the miner's block time, which can trail the local clock.
+const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
+/// Recorded as the txid when a matching wallet spend has no known txid.
+const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";
 
 /// What the caller wants to pay for. Fields come from the 402 challenge and the request URL.
 #[derive(Debug, Clone)]
@@ -121,15 +126,55 @@ impl From<LedgerError> for Denial {
 }
 
 /// Proof that a payment was approved; must be settled with [`Guard::commit`] or [`Guard::release`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// An affine token: only the guard creates one and settling it consumes it, so the compiler
+/// rejects a second settlement or a forged reservation. Dropping one unsettled leaves its
+/// ledger entry open, which keeps counting until reconciliation (the safe direction).
+///
+/// ```compile_fail,E0382
+/// fn settle_twice(g: &mut zenvoy_guard::Guard, r: zenvoy_guard::Reservation) {
+///     let _ = g.commit(r, "tx", 0);
+///     let _ = g.release(r, "again", 0);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// fn duplicate(r: zenvoy_guard::Reservation) -> (zenvoy_guard::Reservation, zenvoy_guard::Reservation) {
+///     (r.clone(), r)
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// fn forge() -> zenvoy_guard::Reservation {
+///     zenvoy_guard::Reservation { id: 1, amount_zats: 1 }
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 #[must_use = "a reservation must be committed or released"]
 pub struct Reservation {
-    pub id: u64,
+    id: u64,
     /// The price of the payment (what the merchant is paid).
-    pub amount_zats: u64,
+    amount_zats: u64,
     /// The network-fee ceiling reserved on top of the price. The wallet must refuse to build a
     /// payment whose fee is above it.
-    pub fee_ceiling_zats: u64,
+    fee_ceiling_zats: u64,
+}
+
+impl Reservation {
+    /// Ledger id of the `Reserve` entry.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The price of the payment (what the merchant is paid).
+    pub fn amount_zats(&self) -> u64 {
+        self.amount_zats
+    }
+
+    /// The fee ceiling reserved on top of the price; pass the same value to the wallet.
+    pub fn fee_ceiling_zats(&self) -> u64 {
+        self.fee_ceiling_zats
+    }
 }
 
 /// An outgoing payment observed by the wallet itself (from its own sent notes, which it
@@ -144,6 +189,9 @@ pub struct ObservedSpend {
     /// The network fee of the transaction (compare with a reservation's fee ceiling). Callers
     /// pass the policy ceiling when the wallet recorded no fee, never zero.
     pub fee_zats: u64,
+    /// Transaction id as the wallet records it, when known. Lets reconciliation skip spends
+    /// the ledger already attributed to a committed reservation.
+    pub txid: Option<String>,
 }
 
 impl ObservedSpend {
@@ -171,11 +219,36 @@ struct Observation {
     marker: ObservationMarker,
 }
 
+/// The wallet's own record of the payments it built, dated at or after `since` (unix
+/// seconds), taken in one query so the window always travels with the data it covers.
+/// For reconciliation it must include unmined transactions the wallet considers expired.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WalletWindow {
+    pub since: u64,
+    pub spends: Vec<ObservedSpend>,
+}
+
+/// Outcome of [`Guard::reconcile_stale`]: how each stale reservation was settled.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Reservation ids committed against a matching wallet spend, with the txid recorded.
+    pub committed: Vec<(u64, String)>,
+    /// Reservation ids released because the wallet shows no spend that could be theirs.
+    pub released: Vec<u64>,
+    /// Reservation ids left open because a spend can be neither matched nor ruled out: they
+    /// predate the wallet window, or the wallet lacks a payment the ledger committed in it
+    /// (fail closed; they stop counting after 24 h anyway).
+    pub unverifiable: Vec<u64>,
+}
+
 pub struct Guard {
     policy: Policy,
     ledger: Ledger,
     /// `None` until the wallet cross-check is loaded; payments are refused until then.
     observed: Option<Observation>,
+    /// Reservations this instance issued and has not settled: their payments may still be
+    /// in flight, so [`Guard::reconcile_stale`] never touches them.
+    in_flight: Vec<u64>,
 }
 
 impl Guard {
@@ -185,6 +258,7 @@ impl Guard {
             policy,
             ledger,
             observed: None,
+            in_flight: Vec::new(),
         }
     }
 
@@ -202,22 +276,15 @@ impl Guard {
     /// of the view (never hidden by it), and so are the reservations still open at this
     /// moment (their payment may be queued behind the wallet read).
     pub fn observation_marker(&self) -> ObservationMarker {
-        let events = self.ledger.events();
         let day_start = self.ledger.last_ts().saturating_sub(DAY_SECS);
-        let open = events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Reserve { id, ts, .. } if *ts > day_start => Some(*id),
-                _ => None,
-            })
-            .filter(|id| {
-                !events.iter().any(|e| {
-                    matches!(e, Event::Commit { id: i, .. } | Event::Release { id: i, .. } if i == id)
-                })
-            })
+        let open = self
+            .open_reserves()
+            .into_iter()
+            .filter(|(_, ts)| *ts > day_start)
+            .map(|(id, _)| id)
             .collect();
         ObservationMarker {
-            ledger_len: events.len(),
+            ledger_len: self.ledger.events().len(),
             open,
         }
     }
@@ -325,6 +392,7 @@ impl Guard {
             resource: intent.resource.to_string(),
             fee_ceiling_zats: Some(self.policy.max_fee_zats),
         })?;
+        self.in_flight.push(id);
         Ok(Reservation {
             id,
             amount_zats: intent.amount_zats,
@@ -452,6 +520,7 @@ impl Guard {
             ts,
             txid: txid.to_string(),
         })?;
+        self.in_flight.retain(|id| *id != r.id);
         Ok(())
     }
 
@@ -464,6 +533,7 @@ impl Guard {
             ts,
             reason: reason.to_string(),
         })?;
+        self.in_flight.retain(|id| *id != r.id);
         Ok(())
     }
 
@@ -634,15 +704,161 @@ impl Guard {
         (all, unseen)
     }
 
-    fn ensure_open(&self, id: u64) -> Result<(), Denial> {
+    /// Settles reservations left open by a process that stopped between `evaluate` and
+    /// `commit`/`release` (issue #22). Every open reservation dated before `stale_before`
+    /// that this instance did not issue itself is matched, oldest first, against `wallet`:
+    ///
+    /// - a spend that could be this payment → `Commit` with its txid (the amount keeps counting);
+    /// - no such spend, `wallet.since` is at or before the reservation time minus the slack,
+    ///   and the wallet holds every txid the ledger committed in its window → `Release`;
+    /// - otherwise → left open (`unverifiable`): the window does not reach far enough back, or
+    ///   the wallet database is not the one the payments were built in.
+    ///
+    /// A spend "could be" the payment when its amount is equal, its payee is equal or unknown,
+    /// it is dated no more than two hours before the reservation, it is not already recorded
+    /// by a `Commit` (by txid), and no other reservation claimed it. Exact-payee matches are
+    /// assigned before unknown-payee ones. Ambiguity therefore commits, never releases (fail
+    /// closed). Runs while paused: it records the past and authorizes nothing.
+    pub fn reconcile_stale(
+        &mut self,
+        wallet: &WalletWindow,
+        stale_before: u64,
+        now: u64,
+    ) -> Result<ReconcileReport, Denial> {
         let events = self.ledger.events();
-        let reserved = events
+        let committed_txids: Vec<&str> = events
             .iter()
-            .any(|e| matches!(e, Event::Reserve { id: rid, .. } if *rid == id));
-        let settled = events
+            .filter_map(|e| match e {
+                Event::Commit { txid, .. } => Some(txid.as_str()),
+                _ => None,
+            })
+            .collect();
+        // A wallet that lacks a payment the ledger committed inside its window is not the
+        // database (or not the whole database) the payments were built in: it cannot show
+        // that a stale payment was never built, so nothing is released against it.
+        let wallet_txids: Vec<&str> = wallet
+            .spends
             .iter()
-            .any(|e| matches!(e, Event::Commit { id: rid, .. } | Event::Release { id: rid, .. } if *rid == id));
-        if reserved && !settled {
+            .filter_map(|s| s.txid.as_deref())
+            .collect();
+        let wallet_complete = events.iter().all(|e| match e {
+            Event::Commit { ts, txid, .. }
+                if *ts >= wallet.since.saturating_add(RECONCILE_SLACK_SECS)
+                    && txid != UNKNOWN_TXID =>
+            {
+                wallet_txids.contains(&txid.as_str())
+            }
+            _ => true,
+        });
+        let mut claimed: Vec<bool> = wallet
+            .spends
+            .iter()
+            .map(|s| {
+                s.txid
+                    .as_deref()
+                    .is_some_and(|t| committed_txids.contains(&t))
+            })
+            .collect();
+        let stale: Vec<(u64, u64, String, u64)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reserve {
+                    id,
+                    ts,
+                    pay_to,
+                    amount_zats,
+                    ..
+                } if *ts < stale_before => Some((*id, *ts, pay_to.clone(), *amount_zats)),
+                _ => None,
+            })
+            .filter(|(id, ..)| !self.in_flight.contains(id) && self.ensure_open(*id).is_ok())
+            .collect();
+
+        // Two passes so an unknown-payee spend is only used once exact matches are assigned.
+        let mut matched: Vec<Option<usize>> = vec![None; stale.len()];
+        for exact in [true, false] {
+            for (slot, (_, ts, pay_to, amount)) in matched.iter_mut().zip(&stale) {
+                if slot.is_some() {
+                    continue;
+                }
+                let earliest = ts.saturating_sub(RECONCILE_SLACK_SECS);
+                let found = wallet.spends.iter().enumerate().position(|(i, s)| {
+                    !claimed.get(i).copied().unwrap_or(true)
+                        && s.amount_zats == *amount
+                        && if exact {
+                            s.pay_to == *pay_to
+                        } else {
+                            s.pay_to.is_empty()
+                        }
+                        && s.ts >= earliest
+                });
+                if let Some(i) = found {
+                    if let Some(c) = claimed.get_mut(i) {
+                        *c = true;
+                    }
+                    *slot = Some(i);
+                }
+            }
+        }
+
+        let mut report = ReconcileReport::default();
+        for ((id, ts, ..), slot) in stale.into_iter().zip(matched) {
+            let settle_ts = now.max(self.ledger.last_ts());
+            match slot.and_then(|i| wallet.spends.get(i)) {
+                Some(spend) => {
+                    let txid = spend
+                        .txid
+                        .clone()
+                        .unwrap_or_else(|| UNKNOWN_TXID.to_string());
+                    self.ledger.append(Event::Commit {
+                        id,
+                        ts: settle_ts,
+                        txid: txid.clone(),
+                    })?;
+                    report.committed.push((id, txid));
+                }
+                None if wallet_complete
+                    && ts.saturating_sub(RECONCILE_SLACK_SECS) >= wallet.since =>
+                {
+                    self.ledger.append(Event::Release {
+                        id,
+                        ts: settle_ts,
+                        reason: "reconciled: no matching wallet spend".to_string(),
+                    })?;
+                    report.released.push(id);
+                }
+                None => report.unverifiable.push(id),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Ids of reservations not yet committed or released, oldest first.
+    pub fn open_reservations(&self) -> Vec<u64> {
+        self.open_reserves().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// The one definition of an open reservation: a payment `Reserve` with neither a `Commit`
+    /// nor a `Release`, as `(id, ts)`, oldest first. `Internal` entries are never open in this
+    /// sense (a split is settled only by the build step, never by reconciliation).
+    fn open_reserves(&self) -> Vec<(u64, u64)> {
+        let events = self.ledger.events();
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reserve { id, ts, .. } => Some((*id, *ts)),
+                _ => None,
+            })
+            .filter(|(id, _)| {
+                !events.iter().any(|e| {
+                    matches!(e, Event::Commit { id: i, .. } | Event::Release { id: i, .. } if i == id)
+                })
+            })
+            .collect()
+    }
+
+    fn ensure_open(&self, id: u64) -> Result<(), Denial> {
+        if self.open_reserves().iter().any(|(open, _)| *open == id) {
             Ok(())
         } else {
             Err(Denial::UnknownReservation(id))
@@ -896,8 +1112,19 @@ max_price_zats = 100000
         let r = g
             .evaluate(&intent("api.example.com", PAY_TO, 1000), T0)
             .unwrap();
+        let id = r.id;
         g.commit(r, "t", T0).unwrap();
-        assert_eq!(g.release(r, "x", T0), Err(Denial::UnknownReservation(r.id)));
+        // Outside this crate a second settlement does not compile (see `Reservation`); the
+        // ledger check still refuses a copy made here.
+        let copy = Reservation {
+            id,
+            amount_zats: 1000,
+            fee_ceiling_zats: FEE,
+        };
+        assert_eq!(
+            g.release(copy, "x", T0),
+            Err(Denial::UnknownReservation(id))
+        );
         assert_eq!(
             g.commit(
                 Reservation {
@@ -978,8 +1205,8 @@ max_price_zats = 100000
         let mut approved = 0u64;
         for i in 0..1000 {
             if let Ok(r) = g.evaluate(&intent("api.example.com", PAY_TO, 60_000), T0 + i * 30) {
-                g.commit(r, "t", T0 + i * 30).unwrap();
                 approved += r.amount_zats;
+                g.commit(r, "t", T0 + i * 30).unwrap();
             }
         }
         assert!(
@@ -1120,7 +1347,413 @@ max_price_zats = 100000
             pay_to: pay_to.to_string(),
             amount_zats,
             fee_zats: FEE,
+            txid: None,
         }
+    }
+
+    fn spent_tx(ts: u64, pay_to: &str, amount_zats: u64, txid: &str) -> ObservedSpend {
+        ObservedSpend {
+            txid: Some(txid.to_string()),
+            ..spent(ts, pay_to, amount_zats)
+        }
+    }
+
+    fn open_ids(g: &Guard) -> Vec<u64> {
+        g.open_reservations()
+    }
+
+    /// A new process on the same ledger, as after a crash or kill: the previous process's
+    /// open reservations are now stale.
+    fn restarted(d: &tempfile::TempDir, g: Guard) -> Guard {
+        drop(g);
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::open(&d.path().join(LEDGER_FILE), key).unwrap();
+        Guard::new(policy(), ledger).with_observed_spends(vec![])
+    }
+
+    /// The wallet's view over the 24 h before `now`.
+    fn window(now: u64, spends: Vec<ObservedSpend>) -> WalletWindow {
+        WalletWindow {
+            since: now - DAY_SECS,
+            spends,
+        }
+    }
+
+    const LATER: u64 = T0 + 3_600;
+    const SLACK: u64 = RECONCILE_SLACK_SECS;
+
+    /// Reserves `amount` to api.example.com at `ts` in a process that then dies.
+    fn one_stale(amount: u64, ts: u64) -> (tempfile::TempDir, Guard, Reservation) {
+        let (d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, amount), ts)
+            .unwrap();
+        let g = restarted(&d, g);
+        (d, g, r)
+    }
+
+    // Issue #22 (b): a reservation left open by a killed daemon whose payment the wallet did
+    // build is committed with the wallet's txid and keeps counting.
+    #[test]
+    fn stale_reservation_with_matching_wallet_spend_is_committed() {
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "aa11")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(r.id, "aa11".to_string())]);
+        assert!(rep.released.is_empty() && rep.unverifiable.is_empty());
+        assert!(matches!(
+            g.ledger.events().last(),
+            Some(Event::Commit { id, txid, .. }) if *id == r.id && txid == "aa11"
+        ));
+        assert_eq!(
+            g.usage(LATER).total,
+            50_000 + FEE,
+            "a committed payment keeps counting"
+        );
+    }
+
+    /// A wallet-observed payment with an explicit fee.
+    fn spent_fee(
+        ts: u64,
+        pay_to: &str,
+        amount_zats: u64,
+        txid: &str,
+        fee_zats: u64,
+    ) -> ObservedSpend {
+        ObservedSpend {
+            fee_zats,
+            ..spent_tx(ts, pay_to, amount_zats, txid)
+        }
+    }
+
+    // ADR-0019 (b): reconciliation matches by payee, price and time. The fee, whatever it is
+    // next to the reservation's ceiling, never excludes a match: fewer matches would release
+    // payments that were made.
+    #[test]
+    fn the_fee_never_excludes_a_reconciliation_match() {
+        for fee in [0, 1, FEE, FEE + 1, 10 * FEE] {
+            let (_d, mut g, r) = one_stale(50_000, T0);
+            let w = window(LATER, vec![spent_fee(T0 + 40, PAY_TO, 50_000, "f1", fee)]);
+            let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+            assert_eq!(rep.committed, vec![(r.id, "f1".to_string())], "fee {fee}");
+            assert!(rep.released.is_empty(), "fee {fee}");
+        }
+    }
+
+    // A note split is settled by its build step alone: reconciliation never commits, releases
+    // or counts it as open, with an empty wallet window or with one that holds a payment of
+    // exactly the split's ceiling.
+    #[test]
+    fn reconciliation_never_touches_a_note_split_authorization() {
+        let (d, mut g) = guard();
+        let split = g.authorize_internal("auto split", FEE, T0).unwrap();
+        let g2 = restarted(&d, g);
+        let mut g = g2;
+        assert!(
+            g.open_reservations().is_empty(),
+            "a split is not a reservation"
+        );
+        let before = g.usage(LATER).total;
+        assert_eq!(before, FEE);
+        for spends in [vec![], vec![spent_tx(T0 + 40, "", FEE, "s1")]] {
+            let rep = g
+                .reconcile_stale(&window(LATER, spends), LATER, LATER)
+                .unwrap();
+            assert_eq!(rep, ReconcileReport::default());
+            assert_eq!(g.usage(LATER).total, before);
+        }
+        // It still can only be given back through its own path.
+        assert_eq!(
+            g.release(
+                Reservation {
+                    id: split,
+                    amount_zats: 0,
+                    fee_ceiling_zats: FEE
+                },
+                "x",
+                LATER
+            ),
+            Err(Denial::UnknownReservation(split))
+        );
+    }
+
+    // Issue #22 (c): no wallet spend could be this payment → it never left; budget is freed.
+    #[test]
+    fn stale_reservation_without_matching_spend_is_released() {
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let rep = g
+            .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.released, vec![r.id]);
+        assert!(rep.committed.is_empty());
+        assert!(matches!(
+            g.ledger.events().last(),
+            Some(Event::Release { id, .. }) if *id == r.id
+        ));
+        assert_eq!(g.usage(LATER).total, 0);
+    }
+
+    #[test]
+    fn spends_to_another_payee_or_of_another_amount_do_not_match() {
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let w = window(
+            LATER,
+            vec![
+                spent_tx(T0 + 40, "utest1other", 50_000, "b1"),
+                spent_tx(T0 + 40, PAY_TO, 49_999, "b2"),
+                spent_tx(T0 + 40, PAY_TO, 50_001, "b3"),
+            ],
+        );
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.released, vec![r.id]);
+    }
+
+    #[test]
+    fn a_spend_already_claimed_by_a_commit_is_not_reused() {
+        let (d, mut g) = guard();
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(paid, "c0ffee", T0 + 5).unwrap();
+        let stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 10)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "c0ffee")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.released, vec![stale.id]);
+        assert_eq!(g.usage(LATER).total, 50_000 + FEE);
+    }
+
+    // Without a txid the wallet spend cannot be tied to the earlier commit, so it may be the
+    // stale payment's: commit (over-counts for at most 24 h) rather than release.
+    #[test]
+    fn a_txid_less_spend_is_not_assumed_to_belong_to_an_earlier_commit() {
+        let (d, mut g) = guard();
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(paid, "c0ffee", T0 + 5).unwrap();
+        let stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 10)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(LATER, vec![spent(T0 + 40, PAY_TO, 50_000)]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(stale.id, UNKNOWN_TXID.to_string())]);
+        assert!(matches!(
+            g.ledger.events().last(),
+            Some(Event::Commit { txid, .. }) if txid == UNKNOWN_TXID
+        ));
+    }
+
+    // A wallet database that lacks a payment the ledger committed in its window (replaced,
+    // restored from the seed, or recreated) cannot prove a stale payment was never built.
+    #[test]
+    fn a_wallet_missing_a_committed_payment_releases_nothing() {
+        let (d, mut g) = guard();
+        let paid = g
+            .evaluate(&intent("data.example.org", "utest1other", 70_000), T0)
+            .unwrap();
+        g.commit(paid, "known", T0 + 5).unwrap();
+        let stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 10)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let rep = g
+            .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.unverifiable, vec![stale.id]);
+        assert_eq!(open_ids(&g), vec![stale.id]);
+
+        // The same ledger against the wallet that did record the earlier payment releases.
+        let w = window(
+            LATER,
+            vec![spent_tx(T0 + 40, "utest1other", 70_000, "known")],
+        );
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.released, vec![stale.id]);
+    }
+
+    #[test]
+    fn one_wallet_spend_settles_at_most_one_reservation() {
+        let (d, mut g) = guard();
+        let a = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let b = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 1)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "d1")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(a.id, "d1".to_string())]);
+        assert_eq!(rep.released, vec![b.id]);
+    }
+
+    // Fail closed: when the wallet cannot tell who a spend went to, a same-amount spend could
+    // be ours, so the reservation keeps counting.
+    #[test]
+    fn ambiguous_spends_commit_rather_than_release() {
+        let (d, mut g) = guard();
+        let a = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let b = g
+            .evaluate(&intent("data.example.org", "utest1other", 70_000), T0 + 1)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(
+            LATER,
+            vec![
+                spent_tx(T0 + 40, "", 50_000, "e1"),
+                spent_tx(T0 + 41, "utest1other", 70_000, "e2"),
+            ],
+        );
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(
+            rep.committed,
+            vec![(a.id, "e1".to_string()), (b.id, "e2".to_string())]
+        );
+        assert!(rep.released.is_empty());
+        assert_eq!(g.usage(LATER).total, 120_000 + 2 * FEE);
+    }
+
+    // An older reservation must not take an unknown-payee spend that is the only possible
+    // match of a later one when an exact match is available to it.
+    #[test]
+    fn exact_payee_matches_are_preferred_over_unknown_payee_ones() {
+        let (d, mut g) = guard();
+        let a = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let b = g
+            .evaluate(&intent("data.example.org", "utest1other", 50_000), T0 + 1)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(
+            LATER,
+            vec![
+                spent_tx(T0 + 40, "", 50_000, "unknown-payee"),
+                spent_tx(T0 + 41, PAY_TO, 50_000, "exact"),
+            ],
+        );
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(
+            rep.committed,
+            vec![
+                (a.id, "exact".to_string()),
+                (b.id, "unknown-payee".to_string())
+            ]
+        );
+        assert!(rep.released.is_empty());
+    }
+
+    #[test]
+    fn wallet_spends_match_within_the_two_hour_slack_only() {
+        // A mined spend carries the miner's block time, which can trail the local clock.
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let w = window(LATER, vec![spent_tx(T0 - SLACK, PAY_TO, 50_000, "edge")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(r.id, "edge".to_string())]);
+
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let w = window(LATER, vec![spent_tx(T0 - SLACK - 1, PAY_TO, 50_000, "old")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.released, vec![r.id]);
+    }
+
+    #[test]
+    fn fresh_reservations_are_left_alone() {
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let rep = g
+            .reconcile_stale(&window(T0 + 10, vec![]), T0, T0 + 10)
+            .unwrap();
+        assert_eq!(rep, ReconcileReport::default());
+        assert_eq!(open_ids(&g), vec![r.id]);
+    }
+
+    // A payment of this process may still be in flight; only its own flow settles it.
+    #[test]
+    fn reservations_issued_by_this_process_are_never_reconciled() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let rep = g
+            .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep, ReconcileReport::default());
+        assert_eq!(open_ids(&g), vec![r.id]);
+        g.commit(r, "tx", LATER).unwrap();
+    }
+
+    // The wallet must cover the whole span a matching spend could be dated in (reservation
+    // time minus the slack) before a missing spend can mean "never built".
+    #[test]
+    fn release_needs_the_wallet_window_to_cover_the_slack() {
+        for (since, released) in [(T0 - SLACK, true), (T0 - SLACK + 1, false), (T0, false)] {
+            let (_d, mut g, r) = one_stale(50_000, T0);
+            let w = WalletWindow {
+                since,
+                spends: vec![],
+            };
+            let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+            if released {
+                assert_eq!(rep.released, vec![r.id], "since = {since}");
+            } else {
+                assert_eq!(rep.unverifiable, vec![r.id], "since = {since}");
+                assert_eq!(open_ids(&g), vec![r.id]);
+            }
+        }
+    }
+
+    #[test]
+    fn reservations_older_than_the_wallet_window_stay_open_and_counting() {
+        let (_d, mut g, r) = one_stale(50_000, T0);
+        let now = T0 + 2 * DAY_SECS;
+        let rep = g.reconcile_stale(&window(now, vec![]), now, now).unwrap();
+        assert_eq!(rep.unverifiable, vec![r.id]);
+        assert_eq!(open_ids(&g), vec![r.id]);
+    }
+
+    #[test]
+    fn settlements_never_rewind_ledger_time() {
+        let (d, mut g) = guard();
+        let _stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.pause("x", LATER + 500).unwrap();
+        let mut g = restarted(&d, g);
+        g.reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert!(matches!(
+            g.ledger.events().last(),
+            Some(Event::Release { ts, .. }) if *ts == LATER + 500
+        ));
+    }
+
+    #[test]
+    fn reconciliation_runs_while_paused_and_is_idempotent_across_restart() {
+        let (d, mut g) = guard();
+        let a = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let b = g
+            .evaluate(&intent("api.example.com", PAY_TO, 20_000), T0 + 1)
+            .unwrap();
+        g.pause("operator", T0 + 2).unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "g1")]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(a.id, "g1".to_string())]);
+        assert_eq!(rep.released, vec![b.id]);
+
+        let mut g = restarted(&d, g);
+        assert!(open_ids(&g).is_empty());
+        let rep = g.reconcile_stale(&w, LATER + 1, LATER + 1).unwrap();
+        assert_eq!(rep, ReconcileReport::default());
+        assert_eq!(g.usage(LATER + 1).total, 50_000 + FEE);
     }
 
     #[test]

@@ -295,7 +295,7 @@ fn a_new_reservation_keeps_its_own_ceiling_when_the_policy_changes_later() {
         let mut g = Guard::new(policy(30_000), Ledger::create(&path, key(), T0).unwrap())
             .with_observed_spends(vec![]);
         let r = g.evaluate(&intent(1000), T0 + 1).unwrap();
-        assert_eq!((r.amount_zats, r.fee_ceiling_zats), (1000, 30_000));
+        assert_eq!((r.amount_zats(), r.fee_ceiling_zats()), (1000, 30_000));
     }
     assert!(std::fs::read_to_string(&path)
         .unwrap()
@@ -312,6 +312,7 @@ fn spend(ts: u64, value: u64, fee: u64) -> ObservedSpend {
         pay_to: PAY_TO.into(),
         amount_zats: value,
         fee_zats: fee,
+        txid: None,
     }
 }
 
@@ -440,8 +441,8 @@ fn only_an_unsettled_internal_authorization_can_be_released() {
     let r = g.evaluate(&intent(1000), T0).unwrap();
     // A payment reservation is not an internal entry.
     assert_eq!(
-        g.release_internal(r.id, "x", T0),
-        Err(Denial::UnknownReservation(r.id))
+        g.release_internal(r.id(), "x", T0),
+        Err(Denial::UnknownReservation(r.id()))
     );
     let id = g.authorize_internal("split", 25_000, T0 + 1).unwrap();
     g.release_internal(id, "x", T0 + 1).unwrap();

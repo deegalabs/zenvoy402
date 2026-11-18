@@ -7,17 +7,20 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use zenvoy_guard::{Guard, ObservedSpend};
+use zenvoy_guard::{Guard, ObservedSpend, ReconcileReport, WalletWindow};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{
-    broadcast, Client, NoteSplit, OutgoingPayment, Transport, Wallet, WalletStatus,
+    broadcast, Client, Expired, NoteSplit, OutgoingPayment, Transport, Wallet, WalletStatus,
 };
 
-use crate::flow::Payer;
+use crate::flow::{PayError, Payer, PaymentGate};
+
+/// The wallet window the guard cross-checks and reconciles against (24 h).
+const WINDOW_SECS: u64 = 86_400;
 
 enum Command {
     Pay {
@@ -25,7 +28,7 @@ enum Command {
         zats: u64,
         memo: Option<String>,
         max_fee_zats: u64,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<String, PayError>>,
     },
     Status {
         reply: oneshot::Sender<Result<WalletStatus, String>>,
@@ -57,7 +60,7 @@ impl Payer for WalletHandle {
         zats: u64,
         memo: Option<String>,
         max_fee_zats: u64,
-    ) -> Result<String, String> {
+    ) -> Result<String, PayError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Command::Pay {
@@ -68,8 +71,52 @@ impl Payer for WalletHandle {
                 reply,
             })
             .await
-            .map_err(|_| "wallet task stopped".to_string())?;
-        rx.await.map_err(|_| "wallet task stopped".to_string())?
+            .map_err(|_| PayError::NotSent("wallet task stopped".into()))?;
+        // Once queued, the wallet task may have broadcast before it stopped.
+        rx.await
+            .map_err(|_| PayError::MaybeSent("wallet task stopped during the payment".into()))?
+    }
+}
+
+/// Payer for one-shot operator commands (`send`): it connects to lightwalletd, bootstrapping
+/// Tor if asked, only when `pay` is called, i.e. after the guard has decided.
+pub struct OneShotPayer<'a> {
+    pub wallet: tokio::sync::Mutex<Wallet>,
+    pub seed: &'a UnlockedSeed,
+    pub server: String,
+    pub tor: bool,
+    pub dir: std::path::PathBuf,
+    pub split: NoteSplit,
+}
+
+#[async_trait]
+impl Payer for OneShotPayer<'_> {
+    async fn pay(
+        &self,
+        to: &str,
+        zats: u64,
+        memo: Option<String>,
+        max_fee_zats: u64,
+    ) -> Result<String, PayError> {
+        let transport = crate::base_transport(self.tor, &self.dir)
+            .await
+            .map_err(|e| PayError::NotSent(e.to_string()))?;
+        let lwd = Lightwalletd {
+            server: self.server.clone(),
+            transport,
+        };
+        let mut wallet = self.wallet.lock().await;
+        pay_once(
+            &mut wallet,
+            &lwd,
+            self.seed,
+            to,
+            zats,
+            memo.as_deref(),
+            self.split,
+            max_fee_zats,
+        )
+        .await
     }
 }
 
@@ -110,8 +157,7 @@ pub fn spawn(
                     None => break,
                     Some(Command::Pay { to, zats, memo, max_fee_zats, reply }) => {
                         let res = pay_once(&mut wallet, &config.lightwalletd, &seed, &to, zats, memo.as_deref(), config.split, max_fee_zats)
-                            .await
-                            .map_err(|e| e.to_string());
+                            .await;
                         let _ = reply.send(res);
                     }
                     Some(Command::Status { reply }) => {
@@ -131,7 +177,9 @@ pub fn spawn(
 }
 
 /// Builds, proves and broadcasts one payment; returns the txid. Callers must have obtained a
-/// guard reservation first.
+/// guard reservation first. Errors before broadcast are [`PayError::NotSent`] (among them a
+/// fee above `max_fee_zats`, refused before the key is derived); a broadcast error is
+/// [`PayError::MaybeSent`] (the node may have relayed it before failing).
 #[allow(clippy::too_many_arguments)] // one call site per spend path; a params struct would widen the diff
 pub async fn pay_once(
     wallet: &mut Wallet,
@@ -142,18 +190,28 @@ pub async fn pay_once(
     memo: Option<&str>,
     split: NoteSplit,
     max_fee_zats: u64,
-) -> Result<String> {
-    let mut client = lightwalletd.connect().await?;
-    wallet.sync(&mut client).await?;
+) -> Result<String, PayError> {
+    let not_sent = |e: &dyn std::fmt::Display| PayError::NotSent(e.to_string());
+    let mut client = lightwalletd.connect().await.map_err(|e| not_sent(&e))?;
+    wallet.sync(&mut client).await.map_err(|e| not_sent(&e))?;
     // Proving is CPU-bound (~1.7 s); keep it off the async worker's cooperative budget.
+    // Every error up to here, `FeeAboveCeiling` included, happens before a transaction
+    // exists: "not sent".
     let txs = tokio::task::block_in_place(|| {
         wallet.build_payment(seed, to, zats, memo, split, max_fee_zats)
-    })?;
+    })
+    .map_err(|e| not_sent(&e))?;
     let tx = match txs.as_slice() {
         [single] => single,
-        _ => bail!("multi-transaction proposals are not supported"),
+        _ => {
+            return Err(PayError::NotSent(
+                "multi-transaction proposals are not supported".into(),
+            ))
+        }
     };
-    let ms = broadcast(&mut client, tx).await?;
+    let ms = broadcast(&mut client, tx)
+        .await
+        .map_err(|e| PayError::MaybeSent(e.to_string()))?;
     info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, broadcast_ms = ms.as_millis() as u64, "payment broadcast");
     Ok(tx.txid.clone())
 }
@@ -161,12 +219,15 @@ pub async fn pay_once(
 /// One of the wallet's recorded outgoing payments as the guard's cross-check sees it: the
 /// value and the fee apart, so each is compared with its own counterpart. A payment for which
 /// the wallet recorded no fee counts the policy's ceiling (`fallback_fee_zats`), never zero.
+/// This is the only conversion from a wallet record to the guard's view: the cross-check and
+/// the reconciliation window both go through it.
 pub fn observed_spend(p: OutgoingPayment, fallback_fee_zats: u64) -> ObservedSpend {
     ObservedSpend {
         ts: p.ts,
         pay_to: p.to,
         amount_zats: p.zats,
         fee_zats: p.fee_zats.unwrap_or(fallback_fee_zats),
+        txid: p.txid,
     }
 }
 
@@ -177,11 +238,99 @@ pub fn observed_spends(
     now: u64,
     fallback_fee_zats: u64,
 ) -> Result<Vec<ObservedSpend>> {
-    Ok(wallet
-        .outgoing_since(now.saturating_sub(86_400), now)?
-        .into_iter()
-        .map(|p| observed_spend(p, fallback_fee_zats))
-        .collect())
+    Ok(wallet_window(wallet, now, Expired::Exclude, fallback_fee_zats)?.spends)
+}
+
+fn wallet_window(
+    wallet: &Wallet,
+    now: u64,
+    expired: Expired,
+    fallback_fee_zats: u64,
+) -> Result<WalletWindow> {
+    let since = now.saturating_sub(WINDOW_SECS);
+    let payments = wallet.outgoing_since(since, now, expired)?;
+    Ok(window_of(since, payments, fallback_fee_zats))
+}
+
+/// The guard's window over `payments`, each converted by [`observed_spend`].
+fn window_of(since: u64, payments: Vec<OutgoingPayment>, fallback_fee_zats: u64) -> WalletWindow {
+    WalletWindow {
+        since,
+        spends: payments
+            .into_iter()
+            .map(|p| observed_spend(p, fallback_fee_zats))
+            .collect(),
+    }
+}
+
+/// Settles reservations a previous process left open (issue #22). Call at startup, before
+/// any payment can be evaluated, with the wallet as stored on disk (before syncing): every
+/// transaction the wallet built is recorded there before broadcast, and expired ones are
+/// included so a partial scan cannot make a sent payment look absent. Only payment
+/// reservations are settled here; a note split's authorization is settled by its build step
+/// alone.
+pub fn reconcile_stale(
+    wallet: &Wallet,
+    guard: &Arc<Mutex<Guard>>,
+    now: u64,
+) -> Result<ReconcileReport> {
+    // A wallet without an account was recreated (or never used): it cannot show that any
+    // payment was never built, so it settles nothing.
+    if !wallet.has_account()? {
+        warn!("wallet has no account yet; open reservations are left for a later start");
+        return Ok(ReconcileReport::default());
+    }
+    let fallback_fee = guard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .policy()
+        .max_fee_zats;
+    let window = wallet_window(wallet, now, Expired::Include, fallback_fee)?;
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(g.reconcile_stale(&window, now, now)?)
+}
+
+/// Startup step before the agent API exists: load the wallet cross-check (fail closed on
+/// error), then settle reservations a previous process left open. A reconciliation error
+/// leaves them open and counting, so it is logged rather than fatal.
+pub fn prepare_guard(wallet: &Wallet, guard: &Arc<Mutex<Guard>>, now: u64) -> Result<()> {
+    refresh_observed(wallet, guard)?;
+    match reconcile_stale(wallet, guard, now) {
+        Ok(r) if r == ReconcileReport::default() => {}
+        Ok(r) => info!(
+            committed = ?r.committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            released = ?r.released,
+            unverifiable = ?r.unverifiable,
+            "reconciled reservations left open by a previous run"
+        ),
+        Err(e) => warn!(error = %e, "could not reconcile stale reservations; they keep counting"),
+    }
+    Ok(())
+}
+
+/// Shutdown sequence (issue #22): refuse new payments, wait up to `wait` for those in flight
+/// while the wallet task keeps running (their broadcasts need it), then stop the wallet task.
+/// Returns false if the wait expired; those reservations stay open for the next start.
+pub async fn shutdown(
+    gate: &PaymentGate,
+    guard: &Mutex<Guard>,
+    wait: Duration,
+    wallet_task: tokio::task::JoinHandle<()>,
+) -> bool {
+    let settled = gate.close_and_wait(wait).await;
+    if !settled {
+        warn!(
+            in_flight = gate.in_flight(),
+            "shutdown wait expired; their reservations stay open and are reconciled at the next start"
+        );
+    }
+    // Every ledger append happens under this lock and contains no await, so taking it waits
+    // out an append in progress. Later appends by tasks the runtime is about to drop still
+    // complete whole lines: the runtime finishes the poll in progress before the process
+    // exits. A hard kill (SIGKILL) has no such guarantee.
+    drop(guard.lock().unwrap_or_else(|e| e.into_inner()));
+    wallet_task.abort();
+    settled
 }
 
 /// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
@@ -294,6 +443,8 @@ pub async fn round(
         authorize_build_and_send_split(
             guard,
             "auto split",
+            // Never broadcast in the build step: a failure here releases the ceiling, and a
+            // failed broadcast must keep it (the relay may have accepted the split).
             async move |max_fee_zats| {
                 let txs =
                     tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats))?;
@@ -313,7 +464,13 @@ pub async fn round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenvoy_guard::{Ledger, LedgerKey, Policy, LEDGER_FILE};
+    use anyhow::bail;
+    use zenvoy_guard::{Ledger, LedgerKey, Policy, SpendIntent, LEDGER_FILE};
+    use zenvoy_wallet::NetworkKind;
+
+    /// The fee ceiling of the test policies.
+    const CEILING: u64 = 25_000;
+    const PAY_TO: &str = "utest1merchant";
 
     fn split_guard() -> (tempfile::TempDir, Guard) {
         let policy = Policy::from_toml(
@@ -353,7 +510,8 @@ mod tests {
     }
 
     /// The guarded split path with fakes: a build that fails gives the ceiling back and sends
-    /// nothing.
+    /// nothing. The guard has decided before the build runs (ZV-H1R-11): the ceiling is already
+    /// counted inside the build step.
     #[tokio::test]
     async fn the_split_path_gives_the_ceiling_back_when_the_build_fails() {
         let (_d, g) = split_guard();
@@ -363,7 +521,14 @@ mod tests {
         let r = authorize_build_and_send_split(
             &guard,
             "test split",
-            async |_| -> Result<((), Vec<u8>)> { bail!("proposal failed") },
+            async |_| -> Result<((), Vec<u8>)> {
+                assert_eq!(
+                    total(&guard),
+                    25_000,
+                    "the guard must have authorized before anything is built"
+                );
+                bail!("proposal failed")
+            },
             async |_: &mut (), _: &u8| {
                 sent.set(sent.get() + 1);
                 Ok(())
@@ -391,6 +556,11 @@ mod tests {
             "test split",
             async |ceiling| {
                 assert_eq!(ceiling, 25_000);
+                assert_eq!(
+                    total(&guard),
+                    25_000,
+                    "the guard must have authorized before anything is built"
+                );
                 Ok(((), vec![1u8, 2]))
             },
             async |_: &mut (), _: &u8| -> Result<()> {
@@ -414,6 +584,7 @@ mod tests {
             to: "utest1payee".into(),
             zats: 50_000,
             fee_zats,
+            txid: Some("aa11".into()),
         }
     }
 
@@ -426,6 +597,7 @@ mod tests {
         assert_eq!(s.outflow(), 60_000);
         assert_eq!(s.pay_to, "utest1payee");
         assert_eq!(s.ts, 1_800_000_000);
+        assert_eq!(s.txid.as_deref(), Some("aa11"));
     }
 
     /// A payment whose fee the wallet did not record counts the policy ceiling, not zero.
@@ -434,5 +606,185 @@ mod tests {
         let s = observed_spend(outgoing(None), 25_000);
         assert_eq!((s.amount_zats, s.fee_zats), (50_000, 25_000));
         assert_eq!(s.outflow(), 75_000);
+    }
+
+    fn guard_at(dir: &std::path::Path, create: bool) -> Guard {
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = {CEILING}\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let key = LedgerKey::derive(&[5u8; 64]).unwrap();
+        let path = dir.join(LEDGER_FILE);
+        let ledger = if create {
+            Ledger::create(&path, key, 1).unwrap()
+        } else {
+            Ledger::open(&path, key).unwrap()
+        };
+        Guard::new(policy, ledger).with_observed_spends(vec![])
+    }
+
+    fn intent(amount_zats: u64) -> SpendIntent<'static> {
+        SpendIntent {
+            https: true,
+            host: "api.example.com",
+            resource: "/r",
+            pay_to: PAY_TO,
+            amount_zats,
+        }
+    }
+
+    // Once queued, the wallet task may have broadcast before stopping: never "not sent".
+    #[tokio::test]
+    async fn a_wallet_task_that_stops_mid_payment_is_maybe_sent() {
+        let (tx, mut rx) = mpsc::channel::<Command>(1);
+        let handle = WalletHandle { tx };
+        let task = tokio::spawn(async move {
+            // Take the payment, then stop without replying.
+            let cmd = rx.recv().await;
+            drop(cmd);
+        });
+        let err = handle.pay("utest1x", 1, None, CEILING).await.unwrap_err();
+        assert!(matches!(err, PayError::MaybeSent(_)), "{err:?}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wallet_task_already_stopped_is_not_sent() {
+        let (tx, rx) = mpsc::channel::<Command>(1);
+        drop(rx);
+        let err = WalletHandle { tx }
+            .pay("utest1x", 1, None, CEILING)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
+    }
+
+    #[test]
+    fn startup_preparation_reconciles_after_loading_the_cross_check() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _ = guard_at(dir.path(), true);
+        }
+        let mut g = guard_at(dir.path(), false);
+        g.clear_observed_spends();
+        let guard = Arc::new(Mutex::new(g));
+        let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        prepare_guard(&wallet, &guard, crate::unix_now()).unwrap();
+        let g = guard.lock().unwrap();
+        assert!(
+            g.check(&intent(1), crate::unix_now()).is_ok(),
+            "cross-check loaded"
+        );
+    }
+
+    // A recreated wallet database (no account) cannot prove a stale payment was never built.
+    #[test]
+    fn startup_releases_nothing_against_a_wallet_without_an_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let id = {
+            let mut g = guard_at(dir.path(), true);
+            g.evaluate(&intent(50_000), now - 60).unwrap().id()
+        };
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let report = reconcile_stale(&wallet, &guard, now).unwrap();
+        assert!(report.released.is_empty());
+        let g = guard.lock().unwrap();
+        assert_eq!(g.open_reservations(), vec![id]);
+        assert_eq!(
+            g.usage(now).total,
+            50_000 + CEILING,
+            "keeps counting, price plus ceiling"
+        );
+    }
+
+    /// An interrupted payment (reserved, then the process died) whose wallet record has the
+    /// same value as the price, a recorded fee and a txid. Returns the reservation id, the new
+    /// process's guard and the wallet window made by the one conversion, `observed_spend`.
+    fn interrupted_then_recorded(
+        fee_zats: Option<u64>,
+    ) -> (tempfile::TempDir, u64, Guard, WalletWindow, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let id = {
+            let mut g = guard_at(dir.path(), true);
+            g.evaluate(&intent(50_000), now - 120).unwrap().id()
+        };
+        let g = guard_at(dir.path(), false);
+        let window = window_of(
+            now - WINDOW_SECS,
+            vec![OutgoingPayment {
+                ts: now - 100,
+                to: PAY_TO.into(),
+                zats: 50_000,
+                fee_zats,
+                txid: Some("bb22".into()),
+            }],
+            CEILING,
+        );
+        (dir, id, g, window, now)
+    }
+
+    /// The decisive merge test: the wallet window holds only the value in the observed amount
+    /// and the fee in its own field, so an interrupted reservation whose payment the wallet
+    /// recorded (same txid, value equal to the price, non-zero fee) is committed, never released.
+    #[test]
+    fn an_interrupted_payment_with_a_recorded_fee_is_committed_not_released() {
+        let (_d, id, mut g, window, now) = interrupted_then_recorded(Some(10_000));
+        let spend = window.spends.first().unwrap();
+        assert_eq!(
+            (spend.amount_zats, spend.fee_zats),
+            (50_000, 10_000),
+            "value and fee apart"
+        );
+        let report = g.reconcile_stale(&window, now, now).unwrap();
+        assert_eq!(report.committed, vec![(id, "bb22".to_string())]);
+        assert!(report.released.is_empty() && report.unverifiable.is_empty());
+        assert_eq!(g.usage(now).total, 50_000 + CEILING, "it keeps counting");
+    }
+
+    /// The fee never excludes a match: whatever the wallet recorded (above the ceiling, zero,
+    /// or nothing, which counts the ceiling), the payment is committed.
+    #[test]
+    fn the_recorded_fee_never_excludes_a_reconciliation_match() {
+        for fee in [Some(CEILING * 4), Some(0), Some(1), None] {
+            let (_d, id, mut g, window, now) = interrupted_then_recorded(fee);
+            let report = g.reconcile_stale(&window, now, now).unwrap();
+            assert_eq!(report.committed, vec![(id, "bb22".to_string())], "{fee:?}");
+            assert!(report.released.is_empty(), "{fee:?}");
+        }
+    }
+
+    /// Every failure before a transaction exists is "not sent" (the reservation is released),
+    /// the unreachable lightwalletd here standing for the whole stretch up to the build, where
+    /// a fee above the ceiling is refused too.
+    #[tokio::test]
+    async fn a_payment_that_fails_before_any_transaction_exists_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = zenvoy_keystore::create(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let lwd = Lightwalletd {
+            server: "http://127.0.0.1:1".into(),
+            transport: Transport::Direct,
+        };
+        let err = pay_once(
+            &mut wallet,
+            &lwd,
+            &seed,
+            "utest1x",
+            1_000,
+            None,
+            NoteSplit::new(4, 1_000_000).unwrap(),
+            CEILING,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
     }
 }
