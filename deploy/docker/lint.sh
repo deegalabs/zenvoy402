@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Static checks of the Compose deployment (ADR-0020). Needs the docker CLI with the compose plugin
+# and jq; it does not need a running Docker daemon and builds nothing. CI runs it before the smoke test.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+FILE=deploy/docker/compose.yaml
+bad=0
+fail() { echo "FAIL  $*"; bad=1; }
+pass() { echo "PASS  $*"; }
+
+CFG=$(docker compose -f "$FILE" --profile agent --profile operator config --format json)
+j() { echo "$CFG" | jq -r "$1"; }
+
+# Every service: image never fetched from a registry (ZV-A14-2), hardened, bounded, logs rotated or off.
+for s in $(j '.services|keys[]'); do
+  img=$(j ".services.\"$s\".image")
+  case "$img" in */*|*.*/*) fail "$s: image '$img' names a registry namespace";; esac
+  pp=$(j ".services.\"$s\".pull_policy")
+  case "$pp" in build|never) ;; *) fail "$s: pull_policy is '$pp', must be build or never";; esac
+  [ "$(j ".services.\"$s\".read_only")" = true ] || fail "$s: rootfs not read-only"
+  j ".services.\"$s\".cap_drop[]?" | grep -qx ALL || fail "$s: capabilities not dropped"
+  j ".services.\"$s\".security_opt[]?" | grep -qx 'no-new-privileges:true' || fail "$s: no-new-privileges missing"
+  [ "$(j ".services.\"$s\".mem_limit // \"\"")" != "" ] || fail "$s: no mem_limit"
+  [ "$(j ".services.\"$s\".pids_limit // \"\"")" != "" ] || fail "$s: no pids_limit"
+  drv=$(j ".services.\"$s\".logging.driver // \"\"")
+  case "$drv" in
+    none) ;;
+    local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size" ;;
+    *) fail "$s: log driver '$drv' (use local with max-size, or none)" ;;
+  esac
+  # No bind mounts and no Docker socket anywhere (RT2-M9, ZV-A14-1).
+  [ "$(j "[.services.\"$s\".volumes[]? | select(.type != \"volume\")] | length")" = 0 ] || fail "$s: a mount is not a named volume"
+  j ".services.\"$s\".volumes[]?.source // empty" | grep -q docker.sock && fail "$s: mounts the Docker socket"
+done
+# The operator service prints mnemonics: it must never be logged (ZV-A14-3, RT2-H4).
+[ "$(j '.services.operator.logging.driver')" = none ] && pass "operator service has log driver none" || fail "operator service is logged"
+# The example agent has no network and no data volume (ZV-A14-7, ZV-A14-1).
+[ "$(j '.services.agent.network_mode')" = none ] && pass "agent has no network" || fail "agent has a network"
+[ "$(j '[.services.agent.volumes[]?.source] | join(",")')" = zenvoy-sock ] && pass "agent mounts only the socket volume" || fail "agent mounts more than the socket volume"
+# The daemon's primary gid is not the agents' gid (ZV-A14-8).
+[ "$(j '.services.zenvoyd.user')" = "10499:10499" ] && pass "daemon runs as 10499:10499" || fail "daemon user is not 10499:10499"
+[ "$bad" = 0 ] && pass "compose services: no registry pull, hardened, bounded, rotated logs" || true
+
+# The host-agent override shares only the socket directory; the data stays a named volume (RT2-M9).
+HCFG=$(docker compose -f "$FILE" -f deploy/docker/compose.host-agent.yaml --profile operator config --format json)
+hj() { echo "$HCFG" | jq -r "$1"; }
+[ "$(hj '[.services[].volumes[]? | select(.type == "bind") | .target] | unique | join(",")')" = /run/zenvoy ] \
+  && [ "$(hj '[.services[].volumes[]? | select(.type == "bind") | .source] | unique | join(",")')" = /srv/zenvoy/sock ] \
+  && [ "$(hj '[.services.zenvoyd.volumes[] | select(.target == "/data") | .type] | join(",")')" = volume ] \
+  && pass "host-agent override bind-mounts only the socket directory" || fail "host-agent override shares more than the socket directory"
+
+# Every base image is pinned by digest (ZV-A14-6).
+grep -E '^FROM ' deploy/docker/Dockerfile | grep -vq '@sha256:[0-9a-f]\{64\}' && fail "Dockerfile: FROM without a digest" || pass "Dockerfile base images pinned by digest"
+grep -nE '(busybox|alpine|debian|ubuntu|rust|distroless)[^ ]*:[^ @]*( |$)' deploy/docker/smoke-test.sh | grep -v '@sha256:' | grep -q . \
+  && fail "smoke-test.sh: image tag without a digest" || pass "smoke test images pinned by digest"
+
+# The build context excludes secrets in any directory (ZV-A14-9).
+for pat in '**/*.age' '**/*.sqlite' '**/*pass*' '.env'; do
+  grep -qxF "$pat" .dockerignore || fail ".dockerignore lacks $pat"
+done
+[ "$bad" = 0 ] && echo "compose lint passed" || exit 1

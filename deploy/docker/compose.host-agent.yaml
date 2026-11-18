@@ -1,0 +1,18 @@
+# Override for an agent that runs on the HOST as a dedicated OS user with no Docker access
+# (RT2-M9 variant, ADR-0020). Use together with compose.yaml:
+#   docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.host-agent.yaml up -d zenvoyd
+#
+# Only the socket directory is shared with the host. The data volume stays a named volume: never
+# bind-mount the data directory into a home directory, and never mount /var/run/docker.sock.
+# Host setup (once, as root; names are examples):
+#   groupadd --gid 10500 zenvoy-agents
+#   useradd --create-home --groups zenvoy-agents zenvoy-agent      # not in the docker group
+#   install -d -o 10499 -g 10500 -m 2750 /srv/zenvoy/sock
+# The agent user then talks to /srv/zenvoy/sock/zenvoyd.sock (socket mode 660, group 10500).
+services:
+  zenvoyd:
+    volumes:
+      - /srv/zenvoy/sock:/run/zenvoy
+  operator:
+    volumes:
+      - /srv/zenvoy/sock:/run/zenvoy
