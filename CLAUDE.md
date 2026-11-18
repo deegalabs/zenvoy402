@@ -97,7 +97,7 @@ zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → res
 zenvoyd agent status | check --url … --pay-to … --zats … | fetch <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
-Testnet funds: `npx zcash-faucet@<pinned-version> <utest1…>` (run it on another machine) (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
+Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>` (run it on another machine) (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
 
 ## Architecture (see ADRs for rationale)
 

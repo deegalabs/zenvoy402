@@ -109,7 +109,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 ## 7. Reproducing
 
 - **Build and test:** see "Commands" in the repository's CLAUDE.md. The reference platform is Linux. WSL2 Ubuntu builds and runs the daemon, but the isolation claim is not made for it (#32). The toolchain is pinned by `rust-toolchain.toml`.
-- **Live isolation demo:** `demo/setup-isolation.sh` + `demo/run-demo.sh` (root, testnet, from a root-owned clone and a login that is not the agent's; the scripts refuse to run from a location that is not root-owned and refuse what they can check, ADR-0023). They need a funded wallet (`npx zcash-faucet@<pinned-version> <utest1…>`, run on another machine).
+- **Live isolation demo:** `demo/setup-isolation.sh` + `demo/run-demo.sh` (root, testnet, from a root-owned clone and a login that is not the agent's; the scripts refuse to run from a location that is not root-owned and refuse what they can check, ADR-0023). They need a funded wallet (`npx zcash-faucet@1.2.1 <utest1…>`, run on another machine).
 - **systemd:** `deploy/systemd/zenvoyd.service`. **Containers:** `deploy/docker/` (the smoke test runs unattended).
 - **Testnet only.** Mainnet requires `--allow-mainnet`, and [MAINNET-READINESS.md](MAINNET-READINESS.md) lists why it is not ready.
 

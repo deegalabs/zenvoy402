@@ -96,7 +96,7 @@ bash demo/local-playground.sh address
 It prints a `utest1…` address and the faucet command. Run that command on any machine with Node.js (Windows PowerShell is fine):
 
 ```sh
-npx zcash-faucet@<pinned-version> utest1…
+npx zcash-faucet@1.2.1 utest1…
 ```
 
 Pin an exact version you have looked at, and run it on a different machine from the wallet: it is third-party code that the project has not reviewed. The faucet needs only the address.
