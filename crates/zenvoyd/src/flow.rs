@@ -322,22 +322,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "payment refused by the operator's spending policy",
             )
         })?;
-        // The policy is immutable for the daemon's lifetime; the wallet enforces the same ceiling
-        // the reservation accounted for.
-        let max_fee_zats = self
-            .guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy()
-            .max_fee_zats;
-
         match self
             .payer
             .pay(
                 &option.pay_to,
                 option.amount_zats,
                 option.memo(),
-                max_fee_zats,
+                // The ceiling the reservation accounted for; the wallet enforces the same one.
+                reservation.fee_ceiling_zats,
             )
             .await
         {
@@ -493,7 +485,7 @@ mod tests {
 
     fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
         let policy = Policy::from_toml(
-            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {max_price}\n"),
             "testnet",
         ).unwrap();
         let ledger = Ledger::create(
@@ -570,11 +562,6 @@ mod tests {
         assert_eq!(out.payment.unwrap().txid, TXID);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            *payer.fee_ceilings.lock().unwrap(),
-            vec![20_000],
-            "the wallet is told the ceiling the reservation accounted for"
-        );
-        assert_eq!(
             payer.memos.lock().unwrap()[0].as_deref(),
             Some("x402:v1:nonce=n42")
         );
@@ -592,6 +579,21 @@ mod tests {
         assert_eq!(out.status, 200);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 3);
+    }
+
+    /// The wallet is given exactly the fee ceiling the reservation accounted for (the policy's
+    /// `max_fee_zats`, 12345 in this fixture): not zero, not unbounded.
+    #[tokio::test]
+    async fn the_payer_is_given_the_fee_ceiling_the_reservation_accounted_for() {
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(*payer.fee_ceilings.lock().unwrap(), vec![12_345]);
+        let g = flow.guard.lock().unwrap();
+        assert_eq!(
+            g.usage(1_800_000_000).total,
+            50_000 + 12_345,
+            "the same ceiling is what the budget counted"
+        );
     }
 
     #[tokio::test]

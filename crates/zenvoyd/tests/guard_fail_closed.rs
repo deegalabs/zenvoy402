@@ -210,9 +210,9 @@ fn tampered_ledger_fails_closed() {
     ));
     let path = d.path().join("ledger.jsonl");
     // Attacker drops the trailing "release" line? Tail truncation keeps a valid chain and only
-    // makes the budget MORE conservative. Edit a middle entry instead (the reserved outflow is the price plus the 20000 fee ceiling):
+    // makes the budget MORE conservative. Edit a middle entry instead:
     let original = std::fs::read_to_string(&path).unwrap();
-    let text = original.replace("\"amount_zats\":21000", "\"amount_zats\":1");
+    let text = original.replace("\"amount_zats\":1000", "\"amount_zats\":1");
     assert_ne!(
         text, original,
         "the edit must change the ledger: {original}"

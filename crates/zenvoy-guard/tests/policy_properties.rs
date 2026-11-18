@@ -1,6 +1,6 @@
 //! Property tests for policy parsing and validation (ADR-0010). Public API only.
 //! Business rules checked: a policy that parses never carries limits looser than written,
-//! its internal ordering (price <= per-call <= daily) holds, the generated default is
+//! its internal ordering (price <= per-call <= daily, fee ceiling <= daily) holds, the generated default is
 //! deny-all, unknown keys are refused, and host normalization (the allowlist key rule)
 //! cannot be used to smuggle a different host past the allowlist.
 //!
@@ -120,8 +120,13 @@ struct Spec {
     daily: u64,
     per_min: u32,
     internal: Option<u32>,
+    /// `None` leaves the key out, so the default applies.
+    fee: Option<u64>,
     domains: Vec<Dom>,
 }
+
+/// The default fee ceiling (ADR-0019), restated here on purpose.
+const DEFAULT_FEE: u64 = 25_000;
 
 fn dom(per_call: u64, daily: u64) -> impl Strategy<Value = Dom> {
     (
@@ -174,6 +179,15 @@ fn spec() -> impl Strategy<Value = Spec> {
                 Just(daily),
                 prop_oneof![14 => 1u32..60, 1 => Just(0u32)],
                 proptest::option::of(0u32..100),
+                // Around the bound `fee <= daily`: below, equal, one above, zero, and absent.
+                prop_oneof![
+                    // (absent means 25,000, which these small budgets never reach: refused)
+                    1 => Just(None),
+                    24 => (1..=daily.max(1)).prop_map(Some),
+                    1 => Just(Some(0u64)),
+                    2 => Just(Some(daily)),
+                    1 => Just(Some(daily.saturating_add(1))),
+                ],
                 prop_oneof![
                     1 => Just(Vec::new()),
                     6 => proptest::collection::vec(dom(per_call, daily), 1..4),
@@ -181,12 +195,13 @@ fn spec() -> impl Strategy<Value = Spec> {
             )
         })
         .prop_map(
-            |(network, per_call, daily, per_min, internal, domains)| Spec {
+            |(network, per_call, daily, per_min, internal, fee, domains)| Spec {
                 network,
                 per_call,
                 daily,
                 per_min,
                 internal,
+                fee,
                 domains,
             },
         )
@@ -210,9 +225,12 @@ fn written(s: &Spec) -> Vec<&Dom> {
 
 fn render(s: &Spec) -> String {
     let mut t = format!(
-        "network = \"{}\"\nmax_per_call_zats = {}\ndaily_budget_zats = {}\nmax_payments_per_minute = {}\nmax_fee_zats = 1\n",
+        "network = \"{}\"\nmax_per_call_zats = {}\ndaily_budget_zats = {}\nmax_payments_per_minute = {}\n",
         s.network, s.per_call, s.daily, s.per_min
     );
+    if let Some(f) = s.fee {
+        t += &format!("max_fee_zats = {f}\n");
+    }
     if let Some(i) = s.internal {
         t += &format!("max_internal_per_day = {i}\n");
     }
@@ -235,6 +253,8 @@ fn should_accept(s: &Spec, expected: &str) -> bool {
         || s.daily == 0
         || s.per_call > s.daily
         || s.per_min == 0
+        // The ceiling must not exceed the daily budget (a payment could never fit otherwise).
+        || !(1..=s.daily).contains(&s.fee.unwrap_or(DEFAULT_FEE))
     {
         return false;
     }
@@ -269,6 +289,8 @@ proptest! {
             prop_assert_eq!(p.daily_budget_zats, s.daily);
             prop_assert_eq!(p.max_payments_per_minute, s.per_min);
             prop_assert_eq!(p.max_internal_per_day, s.internal.unwrap_or(24));
+            prop_assert_eq!(p.max_fee_zats, s.fee.unwrap_or(DEFAULT_FEE));
+            prop_assert!(p.max_fee_zats <= p.daily_budget_zats);
             let w = written(&s);
             prop_assert_eq!(p.domains.len(), w.len());
             for d in w {

@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use zenvoy_guard::{Guard, ObservedSpend};
 use zenvoy_keystore::UnlockedSeed;
-use zenvoy_wallet::{broadcast, Client, NoteSplit, Transport, Wallet, WalletStatus};
+use zenvoy_wallet::{
+    broadcast, Client, NoteSplit, OutgoingPayment, Transport, Wallet, WalletStatus,
+};
 
 use crate::flow::Payer;
 
@@ -156,29 +158,45 @@ pub async fn pay_once(
     Ok(tx.txid.clone())
 }
 
+/// One of the wallet's recorded outgoing payments as the guard's cross-check sees it: the
+/// value and the fee apart, so each is compared with its own counterpart. A payment for which
+/// the wallet recorded no fee counts the policy's ceiling (`fallback_fee_zats`), never zero.
+pub fn observed_spend(p: OutgoingPayment, fallback_fee_zats: u64) -> ObservedSpend {
+    ObservedSpend {
+        ts: p.ts,
+        pay_to: p.to,
+        amount_zats: p.zats,
+        fee_zats: p.fee_zats.unwrap_or(fallback_fee_zats),
+    }
+}
+
 /// The wallet's own record of payments sent to others in the last 24h, for the guard's
-/// ledger cross-check (issue #8).
-pub fn observed_spends(wallet: &Wallet, now: u64) -> Result<Vec<ObservedSpend>> {
+/// ledger cross-check (issue #8). `fallback_fee_zats`: see [`observed_spend`].
+pub fn observed_spends(
+    wallet: &Wallet,
+    now: u64,
+    fallback_fee_zats: u64,
+) -> Result<Vec<ObservedSpend>> {
     Ok(wallet
         .outgoing_since(now.saturating_sub(86_400), now)?
         .into_iter()
-        .map(|p| ObservedSpend {
-            ts: p.ts,
-            pay_to: p.to,
-            // Value plus fee: the wallet's real outflow, the same measure the guard reserves.
-            amount_zats: p.zats.saturating_add(p.fee_zats.unwrap_or(0)),
-        })
+        .map(|p| observed_spend(p, fallback_fee_zats))
         .collect())
 }
 
 /// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
-/// successful refresh (fail closed).
+/// successful refresh (fail closed). The ledger position is taken before the wallet is read,
+/// so reservations made meanwhile count on top of the view (ADR-0019).
 pub fn refresh_observed(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()> {
-    let result = observed_spends(wallet, crate::unix_now());
+    let (marker, fallback_fee) = {
+        let g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        (g.observation_marker(), g.policy().max_fee_zats)
+    };
+    let result = observed_spends(wallet, crate::unix_now(), fallback_fee);
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(spends) => {
-            g.set_observed_spends(spends);
+            g.set_observed_spends_since(spends, marker);
             Ok(())
         }
         Err(e) => {
@@ -224,16 +242,52 @@ pub async fn round(
             have = s.ironwood_notes_above_min,
             target, "note count below target; splitting"
         );
-        // Even self-transfers need a guard decision (bounded per 24h to cap fee drain).
-        guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .authorize_internal("auto split", crate::unix_now())?;
-        let txs = tokio::task::block_in_place(|| wallet.build_split(seed, split))?;
+        // Even self-transfers need a guard decision: bounded per 24h, and their fee ceiling is
+        // counted against the budget. The wallet enforces the same ceiling.
+        let max_fee_zats = {
+            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            let ceiling = g.policy().max_fee_zats;
+            g.authorize_internal("auto split", ceiling, crate::unix_now())?;
+            ceiling
+        };
+        let txs = tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats))?;
         for tx in txs {
             broadcast(&mut client, &tx).await?;
             info!(txid = %tx.txid, prove_sign_ms = tx.prove_sign.as_millis() as u64, "split broadcast");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outgoing(fee_zats: Option<u64>) -> OutgoingPayment {
+        OutgoingPayment {
+            ts: 1_800_000_000,
+            to: "utest1payee".into(),
+            zats: 50_000,
+            fee_zats,
+        }
+    }
+
+    /// The cross-check carries the wallet's recorded fee next to the value, so the guard counts
+    /// what really left the wallet and can compare each with its own counterpart.
+    #[test]
+    fn the_cross_check_carries_the_wallets_value_and_recorded_fee() {
+        let s = observed_spend(outgoing(Some(10_000)), 25_000);
+        assert_eq!((s.amount_zats, s.fee_zats), (50_000, 10_000));
+        assert_eq!(s.outflow(), 60_000);
+        assert_eq!(s.pay_to, "utest1payee");
+        assert_eq!(s.ts, 1_800_000_000);
+    }
+
+    /// A payment whose fee the wallet did not record counts the policy ceiling, not zero.
+    #[test]
+    fn a_payment_without_a_recorded_fee_counts_the_ceiling() {
+        let s = observed_spend(outgoing(None), 25_000);
+        assert_eq!((s.amount_zats, s.fee_zats), (50_000, 25_000));
+        assert_eq!(s.outflow(), 75_000);
+    }
 }

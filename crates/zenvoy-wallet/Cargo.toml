@@ -30,6 +30,9 @@ tracing.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zip32 = "0.3"
+# Test-only: a transparent input lets a test build a proposal with a chosen fee. Same version
+# as the one already in the tree through zcash_client_backend (no new crate).
+zcash_transparent = "=0.11.0"
 
 [lints]
 workspace = true

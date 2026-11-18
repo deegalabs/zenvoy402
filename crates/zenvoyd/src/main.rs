@@ -447,15 +447,20 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
-            guard.authorize_internal("operator split", unix_now())?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
+            let max_fee_zats = guard.policy().max_fee_zats;
+            guard.set_observed_spends(service::observed_spends(&wallet, unix_now(), max_fee_zats)?);
+            // The split's fee ceiling counts against the budget; the wallet enforces it too.
+            guard.authorize_internal("operator split", max_fee_zats, unix_now())?;
             let lwd = service::Lightwalletd {
                 server: server.clone(),
                 transport: base_transport(cli.tor, &dir).await?,
             };
             let mut client = lwd.connect().await?;
             wallet.sync(&mut client).await?;
-            for tx in wallet.build_split(&seed, NoteSplit::new(notes, min_note_zats)?)? {
+            for tx in
+                wallet.build_split(&seed, NoteSplit::new(notes, min_note_zats)?, max_fee_zats)?
+            {
                 let ms = broadcast(&mut client, &tx).await?;
                 println!(
                     "split txid {} (prove+sign {} ms, broadcast {} ms)",
@@ -476,7 +481,11 @@ async fn run(cli: Cli) -> Result<()> {
             drop(pass);
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(&wallet, unix_now())?);
+            guard.set_observed_spends(service::observed_spends(
+                &wallet,
+                unix_now(),
+                guard.policy().max_fee_zats,
+            )?);
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
             // Decide (and reserve) before touching the network or building anything.
             let reservation = guard.evaluate(
@@ -505,7 +514,7 @@ async fn run(cli: Cli) -> Result<()> {
                     zats,
                     memo.as_deref(),
                     NoteSplit::new(4, 1_000_000)?,
-                    guard.policy().max_fee_zats,
+                    reservation.fee_ceiling_zats,
                 )
                 .await
             }
@@ -528,7 +537,11 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(&wallet, unix_now())?);
+            guard.set_observed_spends(service::observed_spends(
+                &wallet,
+                unix_now(),
+                guard.policy().max_fee_zats,
+            )?);
             let u = guard.usage(unix_now());
             println!(
                 "ledger OK; 24h usage: {} zats total (wallet observed {} zats), {} payments in the last minute",
@@ -589,9 +602,10 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
             println!(
-                "policy OK: per-call {} zats, 24h budget {} zats, {} payments/min, {} allowlisted domain(s)",
+                "policy OK: per-call {} zats, 24h budget {} zats, fee ceiling {} zats per transaction, {} payments/min, {} allowlisted domain(s)",
                 p.max_per_call_zats,
                 p.daily_budget_zats,
+                p.max_fee_zats,
                 p.max_payments_per_minute,
                 p.domains.len()
             );

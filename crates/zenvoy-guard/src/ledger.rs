@@ -81,8 +81,13 @@ pub enum Event {
         ts: u64,
         host: String,
         pay_to: String,
+        /// The price: what the merchant is paid.
         amount_zats: u64,
         resource: String,
+        /// The network-fee ceiling reserved on top of the price (ADR-0019). Absent on lines
+        /// written before that ADR; the guard then reads the policy's current ceiling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fee_ceiling_zats: Option<u64>,
     },
     Commit {
         id: u64,
@@ -98,6 +103,10 @@ pub enum Event {
         id: u64,
         ts: u64,
         purpose: String,
+        /// The fee ceiling this self-transfer is accounted for (ADR-0019). Absent on lines
+        /// written before that ADR; the guard then reads the policy's current ceiling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fee_ceiling_zats: Option<u64>,
     },
     /// Operator kill switch engaged: every payment and internal operation is denied.
     Pause {
@@ -327,6 +336,7 @@ mod tests {
             pay_to: "utest1x".into(),
             amount_zats: amount,
             resource: "/r".into(),
+            fee_ceiling_zats: None,
         }
     }
 

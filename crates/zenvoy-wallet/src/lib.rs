@@ -31,10 +31,13 @@ use zcash_client_backend::{
         WalletWrite,
     },
     fees::{standard::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
+    proposal::Proposal,
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
-use zcash_client_sqlite::{util::SystemClock, wallet::init::init_wallet_db, WalletDb};
+use zcash_client_sqlite::{
+    util::SystemClock, wallet::init::init_wallet_db, ReceivedNoteId, WalletDb,
+};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
@@ -526,7 +529,7 @@ impl Wallet {
             .map_err(|_| WalletError::InvalidAddress)?;
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split, Some(max_fee_zats))
+        self.build(seed, request, split, max_fee_zats)
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
@@ -538,18 +541,20 @@ impl Wallet {
     }
 
     /// Splits the spendable balance into `split.target_notes` notes by paying a minimal amount
-    /// to our own address; the change becomes the split notes (ADR-0009).
+    /// to our own address; the change becomes the split notes (ADR-0009). Like a payment, the
+    /// split's network fee must not exceed `max_fee_zats` (checked before proving or signing).
     pub fn build_split(
         &mut self,
         seed: &UnlockedSeed,
         split: NoteSplit,
+        max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
         let own = self.next_address()?;
         let address = ZcashAddress::from_str(&own).map_err(|_| WalletError::InvalidAddress)?;
         let payment = Payment::without_memo(address, Zatoshis::const_from_u64(1_000));
         let request = TransactionRequest::new(vec![payment])
             .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split, None)
+        self.build(seed, request, split, max_fee_zats)
     }
 
     fn build(
@@ -557,20 +562,10 @@ impl Wallet {
         seed: &UnlockedSeed,
         request: TransactionRequest,
         split: NoteSplit,
-        max_fee_zats: Option<u64>,
+        max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
-        let account = self
-            .db
-            .get_account(account_id)
-            .map_err(db_err)?
-            .ok_or(WalletError::NoAccount)?;
-        let derivation = account
-            .source()
-            .key_derivation()
-            .ok_or(WalletError::NoAccount)?;
-
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
             None,
@@ -592,16 +587,31 @@ impl Wallet {
         )
         .map_err(|e| WalletError::Proposal(e.to_string()))?;
 
-        if let Some(max) = max_fee_zats {
-            let fee = proposal
-                .steps()
-                .iter()
-                .try_fold(Zatoshis::ZERO, |acc, step| {
-                    acc + step.balance().fee_required()
-                })
-                .ok_or_else(|| WalletError::Proposal("fee overflow".into()))?;
-            ensure_fee_within(fee.into_u64(), max)?;
-        }
+        self.build_proposal(seed, &proposal, max_fee_zats)
+    }
+
+    /// Proves, signs and stores the transactions of `proposal`. The proposal's network fee is
+    /// checked against `max_fee_zats` first, before the spending key is derived: every spend
+    /// path (payments and note splits) goes through here with the ceiling the guard accounted.
+    fn build_proposal(
+        &mut self,
+        seed: &UnlockedSeed,
+        proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+        max_fee_zats: u64,
+    ) -> Result<Vec<BuiltTx>, WalletError> {
+        ensure_fee_within(proposal_fee_zats(proposal)?, max_fee_zats)?;
+
+        let params = self.network.params();
+        let account_id = self.account()?;
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(db_err)?
+            .ok_or(WalletError::NoAccount)?;
+        let derivation = account
+            .source()
+            .key_derivation()
+            .ok_or(WalletError::NoAccount)?;
 
         // Derive the spending key only now, and drop it as soon as the build returns.
         let usk = UnifiedSpendingKey::from_seed(
@@ -628,7 +638,7 @@ impl Wallet {
             &prover,
             &SpendingKeys::from_unified_spending_key(usk),
             OvkPolicy::Sender,
-            &proposal,
+            proposal,
             None,
         )
         .map_err(|e| WalletError::Build(e.to_string()))?;
@@ -652,6 +662,18 @@ impl Wallet {
         }
         Ok(built)
     }
+}
+
+/// The network fee of a proposal: the sum over its steps (one transaction each).
+fn proposal_fee_zats<N>(proposal: &Proposal<StandardFeeRule, N>) -> Result<u64, WalletError> {
+    proposal
+        .steps()
+        .iter()
+        .try_fold(Zatoshis::ZERO, |acc, step| {
+            acc + step.balance().fee_required()
+        })
+        .map(Zatoshis::into_u64)
+        .ok_or_else(|| WalletError::Proposal("fee overflow".into()))
 }
 
 /// Fails closed when a proposed fee is above the ceiling the guard accounted for.
@@ -797,6 +819,85 @@ mod tests {
         ));
     }
 
+    /// A one-step proposal paying `value` to a fresh address of the test seed, funded by one
+    /// transparent input, with exactly `fee` as the network fee and no change.
+    fn proposal_with_fee(
+        seed: &UnlockedSeed,
+        value: u64,
+        fee: u64,
+    ) -> Proposal<StandardFeeRule, ReceivedNoteId> {
+        use std::collections::BTreeMap;
+        use zcash_client_backend::{fees::TransactionBalance, wallet::WalletTransparentOutput};
+        use zcash_protocol::{consensus::BlockHeight, PoolType};
+        use zcash_transparent::{
+            address::TransparentAddress,
+            bundle::{OutPoint, TxOut},
+        };
+        let params = NetworkKind::Testnet.params();
+        let (ua, _) = usk(seed)
+            .to_unified_full_viewing_key()
+            .default_address(UnifiedAddressRequest::ORCHARD)
+            .unwrap();
+        let to = ZcashAddress::from_str(&ua.encode(&params)).unwrap();
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to,
+            Zatoshis::from_u64(value).unwrap(),
+        )])
+        .unwrap();
+        let input = WalletTransparentOutput::from_parts(
+            OutPoint::new([9u8; 32], 0),
+            TxOut::new(
+                Zatoshis::from_u64(value + fee).unwrap(),
+                TransparentAddress::PublicKeyHash([7u8; 20]).script().into(),
+            ),
+            Some(BlockHeight::from_u32(1)),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        Proposal::single_step(
+            request,
+            BTreeMap::from([(0usize, PoolType::IRONWOOD)]),
+            vec![input],
+            None,
+            BlockHeight::from_u32(1),
+            TransactionBalance::new(vec![], Zatoshis::from_u64(fee).unwrap()).unwrap(),
+            StandardFeeRule::Zip317,
+            TargetHeight::from(BlockHeight::from_u32(2)),
+            ConfirmationsPolicy::default(),
+            false,
+            true,
+        )
+        .unwrap()
+    }
+
+    /// The fee check sits inside the build path that every payment and note split takes: a
+    /// proposal above the ceiling is refused with the typed error before any key is derived or
+    /// anything is proven (the wallet in this test has no account, so any later step would fail
+    /// differently).
+    #[test]
+    fn building_a_proposal_above_the_fee_ceiling_is_refused_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let proposal = proposal_with_fee(&seed, 1_000, 25_000);
+        assert_eq!(proposal_fee_zats(&proposal).unwrap(), 25_000);
+        assert!(matches!(
+            w.build_proposal(&seed, &proposal, 24_999),
+            Err(WalletError::FeeAboveCeiling {
+                fee: 25_000,
+                max: 24_999
+            })
+        ));
+        // At the ceiling the check passes and the build goes on, to fail later for want of
+        // an account: the error is not the fee error.
+        assert!(matches!(
+            w.build_proposal(&seed, &proposal, 25_000),
+            Err(WalletError::NoAccount)
+        ));
+    }
+
     #[test]
     fn a_fee_above_the_ceiling_is_refused_and_the_ceiling_itself_is_allowed() {
         assert!(ensure_fee_within(10_000, 20_000).is_ok());
@@ -857,6 +958,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
         assert_eq!(w.outgoing_since(0, 1).unwrap(), vec![]);
+    }
+
+    /// The outgoing read returns the transaction's recorded fee next to each external output,
+    /// and `None` when the wallet recorded none (the daemon then counts the policy ceiling).
+    #[test]
+    fn outgoing_payments_carry_the_fee_the_wallet_recorded() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        w.db.create_account("t", seed.as_secret(), &birthday, None)
+            .unwrap();
+        let conn = rusqlite::Connection::open(db_path(dir.path())).unwrap();
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        for (n, fee) in [(1i64, Some(10_000i64)), (2, None)] {
+            conn.execute(
+                "INSERT INTO transactions (id_tx, txid, created, fee, expiry_height, min_observed_height)
+                 VALUES (?1, ?2, '2026-11-17 10:00:00', ?3, 5000000, 1)",
+                rusqlite::params![n, vec![n as u8; 32], fee],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                         from_account_id, to_address, value)
+                 VALUES (?1, 3, 0, ?2, ?3, ?4)",
+                rusqlite::params![n, account_id, format!("utest1payee{n}"), 1_000 * n],
+            )
+            .unwrap();
+        }
+        let mut got = w.outgoing_since(0, 1).unwrap();
+        got.sort_by_key(|p| p.zats);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].zats, got[0].fee_zats), (1_000, Some(10_000)));
+        assert_eq!((got[1].zats, got[1].fee_zats), (2_000, None));
     }
 
     #[test]
