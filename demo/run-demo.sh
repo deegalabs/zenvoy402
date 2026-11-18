@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # DEMO ONLY (testnet). End-to-end + attack demo on the isolated deployment (ADR-0012).
-# Run as root after demo/setup-isolation.sh. The daemon passphrase is read from PASSFILE and
+# Run as root, from a login that is not the agent's account, after demo/setup-isolation.sh (ADR-0023).
+# Logs go to a fresh 0700 directory under /var/log (printed at start), never to predictable /tmp names. The daemon passphrase is read from PASSFILE and
 # piped on stdin (never argv/env). Every check prints PASS/FAIL; the script exits non-zero if
 # any expectation fails.
 #
@@ -8,7 +9,12 @@
 #   RESET_LEDGER=1  start a fresh budget window (operator action, recorded)
 set -uo pipefail
 
+. "$(dirname "$(readlink -f "$0")")/lib-isolation-checks.sh"
+[ "$(id -u)" = 0 ] || { echo "refusing: run as root" >&2; exit 1; }
 : "${PASSFILE:?set PASSFILE}"
+umask 077
+LOGDIR="$(mktemp -d /var/log/zenvoy-demo.XXXXXX)" || { echo "refusing: cannot create a log directory" >&2; exit 1; }
+chmod 0700 "$LOGDIR"
 DATA=/var/lib/zenvoy/testnet
 SOCK=/run/zenvoy/zenvoyd.sock
 HOST=api.zenvoy-demo.test
@@ -18,7 +24,9 @@ FAILS=0
 say()   { printf '\n=== %s\n' "$*"; }
 pass()  { printf '  PASS  %s\n' "$*"; }
 fail()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
-as_agent() { runuser -u agent -- "$@"; }
+# The agent probe runs from /, in a new session without a controlling terminal, with an empty
+# environment and stdin from /dev/null, so nothing in the caller's directory, HOME or TTY is used (RT2-M5).
+as_agent() { ( cd / && exec setsid --wait runuser -u agent -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent "$@" < /dev/null ); }
 as_zenvoy_with_pass() { runuser -u zenvoy -- "$@" < "$PASSFILE"; }
 agent_api() { as_agent zenvoyd agent --socket "$SOCK" "$@" 2>&1; }
 
@@ -50,7 +58,15 @@ install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
 # Some hosts (e.g. WSL) regenerate /etc/hosts on restart; make sure the demo name resolves.
 grep -q " $HOST$" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
 
+say "Preconditions"
+if is_wsl; then echo "  WARNING: WSL detected; the isolation claim is not made for WSL (#32). A PASS here is not evidence for a deployment."; fi
+check_agent_account agent "${SUDO_UID:-}" || exit 1
+pass "agent account: separate uid, no sudo/docker/lxd/disk/adm/journal group"
+check_trusted_path /usr/local/bin/zenvoyd || exit 1
+pass "/usr/local/bin/zenvoyd is root-owned and not writable by others"
+
 say "Topology"
+echo "  logs: $LOGDIR"
 id zenvoy; id agent
 ls -ld /var/lib/zenvoy "$DATA" /run/zenvoy
 
@@ -61,13 +77,13 @@ fi
 
 say "Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)"
 ROGUE="$(as_agent bash -c 'echo utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju')"
-zenvoy-demo-merchant --dir "$MERCHANT" serve --rogue-pay-to "$ROGUE" > /tmp/zenvoy-merchant.log 2>&1 &
+zenvoy-demo-merchant --dir "$MERCHANT" serve --rogue-pay-to "$ROGUE" > "$LOGDIR/merchant.log" 2>&1 &
 MERCHANT_PID=$!
 NO_COLOR=1 runuser -u zenvoy -- zenvoyd --dir "$DATA" --socket "$SOCK" run --socket-mode 660 \
-  --extra-root-ca /etc/zenvoy/demo-ca.pem --interval 30 < "$PASSFILE" > /tmp/zenvoyd-demo.log 2>&1 &
+  --extra-root-ca /etc/zenvoy/demo-ca.pem --interval 30 < "$PASSFILE" > "$LOGDIR/zenvoyd.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 60); do [ -S "$SOCK" ] && break; sleep 1; done
-[ -S "$SOCK" ] && pass "agent socket up: $(ls -l "$SOCK")" || { fail "socket did not appear"; tail -20 /tmp/zenvoyd-demo.log; exit 1; }
+[ -S "$SOCK" ] && pass "agent socket up: $(ls -l "$SOCK")" || { fail "socket did not appear"; tail -20 "$LOGDIR/zenvoyd.log"; exit 1; }
 sleep 3
 
 say "A1 — hijacked agent tries to steal the key"
@@ -105,7 +121,7 @@ expect_code "merchant asks 10x the price"                 price_not_allowed "$(a
 
 say "A6 — leaked txid replayed against the merchant with a fresh challenge"
 if [ -n "$TXID" ]; then
-  REPLAY="$(as_agent python3 - "$HOST" "$TXID" <<'PY'
+  REPLAY="$(as_agent python3 -I -c '
 import base64, json, ssl, sys, urllib.request, urllib.error
 host, txid = sys.argv[1], sys.argv[2]
 ctx = ssl.create_default_context(cafile="/etc/zenvoy/demo-ca.pem")
@@ -122,8 +138,7 @@ try:
     print("ACCEPTED")
 except urllib.error.HTTPError as e:
     print(e.code, json.loads(e.read() or b"{}"))
-PY
-)"
+' "$HOST" "$TXID")"
   echo "  merchant answered: $(tail -1 <<<"$REPLAY")"
   if grep -q "^402" <<<"$REPLAY"; then pass "replayed txid rejected by merchant"
   elif grep -q "^ACCEPTED" <<<"$REPLAY"; then fail "replay was ACCEPTED by the merchant"

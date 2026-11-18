@@ -6,10 +6,18 @@
 #   /run/zenvoy  2750 zenvoy:zenvoy-agents (setgid) — holds the 0660 agent socket, the ONLY
 #                thing the agent can reach
 #
-# Run as root. Inputs (env):
-#   SRC_TARGET   directory containing release builds of zenvoyd and zenvoy-demo-merchant
+# Run as root, from a login that is NOT the agent's account (ADR-0023). Inputs (env):
+#   SRC_TARGET   directory containing release builds of zenvoyd and zenvoy-demo-merchant. It must be
+#                root-owned and not group/other-writable all the way up (build it from a root-owned
+#                clone, never from a checkout or target/ dir the agent can write); refused otherwise.
 #   WALLET_SRC   optional existing zenvoyd testnet data dir to migrate (keystore, wallet, ledger)
 set -euo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib-isolation-checks.sh"
+[ "$(id -u)" = 0 ] || { echo "refusing: run as root" >&2; exit 1; }
+if is_wsl; then
+  echo "WARNING: WSL detected. This demo was recorded on WSL2, where the isolation claim is not made (#32); do not read a PASS here as evidence for a deployment." >&2
+fi
 
 : "${SRC_TARGET:?set SRC_TARGET to the cargo release directory}"
 WALLET_SRC="${WALLET_SRC:-}"
@@ -21,14 +29,17 @@ getent group zenvoy-agents >/dev/null || groupadd --system zenvoy-agents
 id zenvoy >/dev/null 2>&1 || useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy
 id agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash agent
 usermod -aG zenvoy-agents agent
+# The agent account must not reach root or the daemon's logs, and must not be the operator's account.
+check_agent_account agent "${SUDO_UID:-}" || exit 1
 
-install -m 0755 "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd
-install -m 0755 "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant
+install_trusted "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd || exit 1
+install_trusted "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant || exit 1
 
 install -d -m 0700 -o zenvoy -g zenvoy /var/lib/zenvoy
 install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
 
 if [ -n "$WALLET_SRC" ] && [ ! -e "$DATA" ]; then
+  echo "WARNING: WALLET_SRC copies an existing wallet into the demo. Use a throwaway testnet wallet only, never one with real value." >&2
   cp -a "$WALLET_SRC" "$DATA"
   rm -f "$DATA/zenvoyd.sock" "$DATA/ledger.lock"
 fi
