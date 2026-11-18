@@ -1016,7 +1016,12 @@ fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: 
 }
 
 /// Terminal echo switched off for the life of the daemon; the saved settings come back when
-/// the guard drops (normal exit, error, signal-driven shutdown).
+/// the guard drops (normal exit, error, signal-driven shutdown). Settings are restored only
+/// while the process is in the terminal's foreground process group: `tcsetattr` from the
+/// background raises SIGTTOU and would stop the process instead of letting it exit (the
+/// daemon sent to the background with Ctrl-Z and `bg`). Unread input is discarded with them
+/// (TCSAFLUSH): the daemon never reads it, and left in the queue it would reach the shell
+/// when the daemon exits (a passphrase typed again, shown and run as a command).
 #[cfg(unix)]
 struct EchoOff(Option<rustix::termios::Termios>);
 
@@ -1024,11 +1029,14 @@ struct EchoOff(Option<rustix::termios::Termios>);
 impl Drop for EchoOff {
     fn drop(&mut self) {
         if let Some(saved) = self.0.take() {
-            let _ = rustix::termios::tcsetattr(
-                std::io::stdin(),
-                rustix::termios::OptionalActions::Now,
-                &saved,
-            );
+            let stdin = std::io::stdin();
+            if rustix::termios::tcgetpgrp(&stdin).is_ok_and(|fg| fg == rustix::process::getpgrp()) {
+                let _ = rustix::termios::tcsetattr(
+                    &stdin,
+                    rustix::termios::OptionalActions::Flush,
+                    &saved,
+                );
+            }
         }
     }
 }
@@ -1194,6 +1202,81 @@ mod hygiene_tests {
 
 #[cfg(all(test, unix))]
 mod tty_tests {
+    /// ZV-B5R-8: restoring the terminal from a process in a background process group must not
+    /// stop the process (tcsetattr from the background raises SIGTTOU). The daemon in the
+    /// background, after Ctrl-Z and `bg`, is that process.
+    ///
+    /// The test runs this binary's `bg_probe` in a shell with job control, as the background
+    /// job of a session whose controlling terminal is a pseudo-terminal, and fails if the
+    /// probe is stopped instead of finishing. Linux only (`setsid --ctty`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restoring_the_terminal_from_the_background_does_not_stop_the_process() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report");
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            "set -m; {} --exact tty_tests::bg_probe --nocapture & wait",
+            exe.display()
+        );
+        let mut shell = std::process::Command::new("setsid")
+            .args(["--ctty", "sh", "-c", &script])
+            .env("ZV_BG_PROBE", &report)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        let finished = loop {
+            if std::fs::read_to_string(&report).is_ok_and(|r| r.contains("done")) {
+                break true;
+            }
+            if t.elapsed() > Duration::from_secs(30) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let state = std::fs::read_to_string(&report).unwrap_or_default();
+        let _ = std::process::Command::new("pkill")
+            .args(["-KILL", "-s", &shell.id().to_string()])
+            .status();
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert!(finished, "the probe was stopped or hung; report: {state:?}");
+    }
+
+    /// The probe of the test above: a no-op unless the test started it. It reads the terminal
+    /// settings (allowed from the background), then drops the guard that restores them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bg_probe() {
+        use std::io::Write;
+        let Some(report) = std::env::var_os("ZV_BG_PROBE") else {
+            return;
+        };
+        let saved = tcgetattr(std::io::stdin()).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&report)
+            .unwrap();
+        writeln!(f, "restoring").unwrap();
+        drop(super::EchoOff(Some(saved)));
+        writeln!(f, "done").unwrap();
+    }
+
     use rustix::{
         pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
         termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions},

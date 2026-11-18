@@ -310,10 +310,13 @@ fn the_binary_starts_with_payment_detail_off() {
 /// ZV-A14-5, ZV-B5R-5: `run` turns the terminal's echo off once the passphrase is read and
 /// puts it back when the daemon exits. The daemon runs in its own session with a pseudo-
 /// terminal as its controlling terminal (as a container with `tty: true` does), against a
-/// "lightwalletd" that accepts the connection and never answers.
-#[cfg(unix)]
+/// "lightwalletd" that accepts the connection and never answers. A line typed after unlock
+/// is discarded on exit (it would otherwise reach the shell). Linux only: it needs `setsid`
+/// from util-linux, which macOS does not ship.
+#[cfg(target_os = "linux")]
 #[test]
 fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
+    use rustix::event::{poll, PollFd, PollFlags};
     use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
     use std::io::Read;
     use std::sync::{Arc, Mutex};
@@ -380,6 +383,8 @@ fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
             .contains(LocalModes::ECHO),
         "echo is still on after unlock"
     );
+    // A line typed now (an operator typing the passphrase again) waits in the input queue.
+    (&master).write_all(b"typed-after-unlock\n").unwrap();
     // Hold the connection open until the daemon is in its connect, then let it fail.
     let t = Instant::now();
     let mut held = vec![];
@@ -408,7 +413,85 @@ fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
             .contains(LocalModes::ECHO),
         "echo was not restored on exit"
     );
+    let mut fds = [PollFd::new(&slave, PollFlags::IN)];
+    assert_eq!(
+        poll(
+            &mut fds,
+            Some(&rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000
+            })
+        )
+        .unwrap(),
+        0,
+        "input typed after unlock is still queued for the shell"
+    );
     // The reader thread blocks on the master while the test holds the slave; it ends with
     // the test process, so it is not joined.
     drop(reader);
+}
+
+/// ZV-B5R-10: the dependency cap is wired into the real process. With `RUST_LOG=debug` the
+/// daemon connects to a local "lightwalletd"; hyper and tonic name the destination at debug.
+/// With payment detail on the destination shows (so the test cannot pass by never
+/// connecting); with it off no line carries it.
+#[test]
+fn the_binary_caps_dependency_lines_while_payment_detail_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
+        .status
+        .success());
+    let run = |flag: bool| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zenvoyd"));
+        cmd.args(["--dir", dir.path().to_str().unwrap()]);
+        if flag {
+            cmd.arg("--log-payment-detail");
+        }
+        cmd.args([
+            "--server",
+            &format!("https://127.0.0.1:{port}"),
+            "run",
+            "--once",
+        ])
+        .env("RUST_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{PASS}\n").as_bytes())
+            .unwrap();
+        // Close every connection so the daemon fails and exits.
+        let t = std::time::Instant::now();
+        let mut held = vec![];
+        while child.try_wait().unwrap().is_none() && t.elapsed().as_secs() < 90 {
+            if let Ok((c, _)) = listener.accept() {
+                held.push(c);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                held.clear();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        (port, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (port, with_detail) = run(true);
+    assert!(
+        with_detail.contains(&port.to_string()),
+        "control: no dependency line names the destination, so this test would prove nothing:\n{with_detail}"
+    );
+    let (port, capped) = run(false);
+    assert!(
+        !capped
+            .lines()
+            .any(|l| l.contains(&port.to_string()) && !l.contains("Error")),
+        "a dependency line names the destination:\n{capped}"
+    );
 }
