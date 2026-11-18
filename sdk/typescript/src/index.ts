@@ -144,7 +144,7 @@ export class Zenvoy {
     };
   }
 
-  /** Dry run: null if allowed now, else the denial code. Reserves nothing. */
+  /** Dry run for a payment a merchant just asked for: null if allowed now, else the denial code. `no_challenge` for a host, payee and amount no recent challenge contained. Reserves nothing. */
   async check(url: string, payTo: string, amountZats: number): Promise<string | null> {
     const r = await this.call("check", { url, pay_to: payTo, amount_zats: amountZats });
     return r.allowed === true ? null : String(r.code);

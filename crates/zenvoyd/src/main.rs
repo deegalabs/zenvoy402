@@ -174,7 +174,9 @@ enum AgentCmd {
         #[arg(long)]
         data: Option<String>,
     },
-    /// Ask whether a payment would be allowed right now (no payment, nothing reserved).
+    /// Ask whether the payment a merchant just asked for would be allowed (no payment, nothing
+    /// reserved). Answers only for a host, payee and amount from a challenge the daemon saw in
+    /// the last ten minutes; anything else is `no_challenge`.
     Check {
         #[arg(long)]
         url: String,

@@ -17,6 +17,13 @@ pub use policy::{
 
 const DAY_SECS: u64 = 86_400;
 const MINUTE_SECS: u64 = 60;
+const MAX_DENIALS_PER_MINUTE: usize = 20;
+const MAX_RESOURCE_BYTES: usize = 256;
+/// Merchant challenges remembered for `check`: how many, and for how long (seconds).
+const MAX_SEEN_CHALLENGES: usize = 64;
+const SEEN_CHALLENGE_SECS: u64 = 600;
+/// What a denial of a host outside the policy is recorded under.
+const UNLISTED_HOST_LABEL: &str = "<unlisted>";
 /// How far before its reservation a wallet spend may be dated and still match it: a mined
 /// spend carries the miner's block time, which can trail the local clock.
 const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
@@ -259,6 +266,16 @@ pub struct ReconcileReport {
     pub unverifiable: Vec<u64>,
 }
 
+/// The resource as the ledger stores it: at most [`MAX_RESOURCE_BYTES`], cut on a character
+/// boundary. The agent chooses it, so the ledger line must not grow with it.
+fn clip_resource(resource: &str) -> String {
+    let mut end = resource.len().min(MAX_RESOURCE_BYTES);
+    while !resource.is_char_boundary(end) {
+        end -= 1;
+    }
+    resource[..end].to_string()
+}
+
 pub struct Guard {
     policy: Policy,
     ledger: Ledger,
@@ -267,6 +284,10 @@ pub struct Guard {
     /// Reservations this instance issued and has not settled: their payments may still be
     /// in flight, so [`Guard::reconcile_stale`] never touches them.
     in_flight: Vec<u64>,
+    /// Denials the per-minute cap kept out of the ledger since the last one written.
+    suppressed_denials: u64,
+    /// (host, payee, price, time) of challenges real merchants made recently. Memory only.
+    seen_challenges: Vec<(String, String, u64, u64)>,
 }
 
 impl Guard {
@@ -277,6 +298,8 @@ impl Guard {
             ledger,
             observed: None,
             in_flight: Vec::new(),
+            suppressed_denials: 0,
+            seen_challenges: Vec::new(),
         }
     }
 
@@ -407,7 +430,7 @@ impl Guard {
             // The price and the fee ceiling are stored apart; each is compared with its own
             // counterpart (the wallet's value and the wallet's fee).
             amount_zats: intent.amount_zats,
-            resource: intent.resource.to_string(),
+            resource: clip_resource(intent.resource),
             fee_ceiling_zats: Some(self.policy.max_fee_zats),
         })?;
         self.in_flight.push(id);
@@ -436,32 +459,90 @@ impl Guard {
         self.decide(intent, now).map(|_| ())
     }
 
-    /// Records a denial in the ledger for audit, at most once per (host, code) per minute so a
-    /// misbehaving agent cannot grow the ledger without bound.
+    /// Remembers that `host` asked for `amount` to `pay_to` at `now`, so [`Guard::check_challenge`]
+    /// can answer about it. Call only for a host the policy lists. Keeps the newest few.
+    pub fn note_challenge(&mut self, host: &str, pay_to: &str, amount: u64, now: u64) {
+        let Some(host) = normalize_host(host) else {
+            return;
+        };
+        let entry = (host, pay_to.to_string(), amount, now);
+        self.seen_challenges
+            .retain(|c| (&c.0, &c.1, c.2) != (&entry.0, &entry.1, entry.2));
+        self.seen_challenges.push(entry);
+        if self.seen_challenges.len() > MAX_SEEN_CHALLENGES {
+            self.seen_challenges.remove(0);
+        }
+    }
+
+    /// Like [`Guard::check`], but only for an intent a merchant really asked for in the last
+    /// minutes (see [`Guard::note_challenge`]); `None` otherwise. Answering for arbitrary
+    /// payees and amounts would let a caller bisect the caps and the remaining budget.
+    pub fn check_challenge(
+        &self,
+        intent: &SpendIntent<'_>,
+        now: u64,
+    ) -> Option<Result<(), Denial>> {
+        let host = normalize_host(intent.host)?;
+        let seen = self.seen_challenges.iter().any(|c| {
+            c.0 == host
+                && c.1 == intent.pay_to
+                && c.2 == intent.amount_zats
+                && now.saturating_sub(c.3) <= SEEN_CHALLENGE_SECS
+        });
+        seen.then(|| self.check(intent, now))
+    }
+
+    /// Records a denial in the ledger for audit. Bounded three ways so an agent cannot grow
+    /// the ledger without bound: a host outside the policy is written under one fixed label
+    /// (its name is the agent's text), each (host, code) is written at most once per minute,
+    /// and at most [`MAX_DENIALS_PER_MINUTE`] denials are written per minute in all, except a
+    /// payee swap, which only the per-(host, code) rule bounds (one line per listed domain a
+    /// minute). What the cap held back is counted and written on the next denial that is recorded.
     fn record_denial(&mut self, host: &str, denial: &Denial, now: u64) -> Result<(), Denial> {
         if matches!(denial, Denial::Ledger(_)) {
             return Ok(());
         }
         let now = now.max(self.ledger.last_ts());
-        let host = normalize_host(host).unwrap_or_else(|| "<invalid>".to_string());
+        let host = match normalize_host(host) {
+            Some(h) if self.policy.domains.contains_key(&h) => h,
+            _ => UNLISTED_HOST_LABEL.to_string(),
+        };
         let code = denial.code();
         let since = now.saturating_sub(MINUTE_SECS);
-        let recent = self
+        let mut written = 0usize;
+        let mut recent = false;
+        for e in self
             .ledger
             .events()
             .iter()
             .rev()
             .take_while(|e| e.ts() > since)
-            .any(
-                |e| matches!(e, Event::Denied { host: h, code: c, .. } if *h == host && c == code),
-            );
-        if !recent {
-            self.ledger.append(Event::Denied {
-                ts: now,
-                host,
-                code: code.to_string(),
-            })?;
+        {
+            if let Event::Denied {
+                host: h, code: c, ..
+            } = e
+            {
+                written += 1;
+                recent |= *h == host && c == code;
+            }
         }
+        if recent {
+            return Ok(());
+        }
+        // A payee swap is the evidence of a hostile merchant: the pair rule above already
+        // bounds it to one line per listed host per minute, so the global cap does not hold it back.
+        if written >= MAX_DENIALS_PER_MINUTE && !matches!(denial, Denial::PayToMismatch { .. }) {
+            self.suppressed_denials = self.suppressed_denials.saturating_add(1);
+            return Ok(());
+        }
+        let suppressed = (self.suppressed_denials > 0).then_some(self.suppressed_denials);
+        self.ledger.append(Event::Denied {
+            ts: now,
+            host,
+            code: code.to_string(),
+            suppressed,
+        })?;
+        self.suppressed_denials = 0;
         Ok(())
     }
 
@@ -1372,6 +1453,156 @@ max_price_zats = 100000
             .unwrap();
         g.commit(r, "t", T0).unwrap();
         assert_eq!(g.usage(T0).total, 60_000 + FEE);
+    }
+
+    fn denied_count(g: &Guard) -> usize {
+        g.ledger
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Denied { .. }))
+            .count()
+    }
+
+    #[test]
+    fn many_unlisted_hosts_write_a_bounded_number_of_denials() {
+        let (_d, mut g) = guard();
+        for i in 0..1_000 {
+            let host = format!("a{i}.evil.example");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 1), T0);
+        }
+        assert!(
+            denied_count(&g) <= 2,
+            "unlisted hosts share one label: {} lines",
+            denied_count(&g)
+        );
+        assert!(g.ledger.events().iter().all(|e| match e {
+            Event::Denied { host, .. } => !host.contains("evil"),
+            _ => true,
+        }));
+    }
+
+    fn many_domains_guard(n: usize) -> (tempfile::TempDir, Guard) {
+        let mut toml = String::from(
+            "network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 300000\nmax_payments_per_minute = 3\nmax_internal_per_day = 2\nmax_fee_zats = 10000\n",
+        );
+        for i in 0..n {
+            toml.push_str(&format!(
+                "[domains.\"h{i}.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        let policy = Policy::from_toml(&toml, "testnet").unwrap();
+        (dir, Guard::new(policy, ledger).with_observed_spends(vec![]))
+    }
+
+    #[test]
+    fn denials_are_capped_per_minute_overall_and_the_rest_is_counted() {
+        let (_d, mut g) = many_domains_guard(100);
+        for i in 0..100 {
+            let host = format!("h{i}.example.com");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
+        }
+        assert_eq!(denied_count(&g), MAX_DENIALS_PER_MINUTE);
+        // The next minute's first denial carries how many were not written.
+        let _ = g.evaluate(&intent("h0.example.com", PAY_TO, 90_000), T0 + 120);
+        let last = g.ledger.events().last().cloned();
+        assert!(
+            matches!(last, Some(Event::Denied { suppressed: Some(n), .. }) if n as usize == 100 - MAX_DENIALS_PER_MINUTE),
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn a_payee_swap_is_recorded_even_behind_the_cap() {
+        let (_d, mut g) = many_domains_guard(30);
+        // Past the cap with price denials (amount above the per-resource price).
+        for i in 0..25 {
+            let host = format!("h{i}.example.com");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
+        }
+        assert_eq!(denied_count(&g), MAX_DENIALS_PER_MINUTE);
+        let _ = g.evaluate(&intent("h29.example.com", "utest1attacker", 1), T0 + 30);
+        assert!(g.ledger.events().iter().any(|e| matches!(e,
+            Event::Denied { host, code, .. } if host == "h29.example.com" && code == "payee_mismatch")));
+    }
+
+    #[test]
+    fn the_suppressed_count_is_written_once() {
+        let (_d, mut g) = many_domains_guard(30);
+        for i in 0..25 {
+            let host = format!("h{i}.example.com");
+            let _ = g.evaluate(&intent(&host, PAY_TO, 90_000), T0);
+        }
+        let _ = g.evaluate(&intent("h0.example.com", PAY_TO, 90_000), T0 + 120);
+        let _ = g.evaluate(&intent("h1.example.com", PAY_TO, 90_000), T0 + 121);
+        let counts: Vec<Option<u64>> = g
+            .ledger
+            .events()
+            .iter()
+            .rev()
+            .take(2)
+            .filter_map(|e| match e {
+                Event::Denied { suppressed, .. } => Some(*suppressed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, vec![None, Some(5)]);
+    }
+
+    #[test]
+    fn check_challenge_is_bound_to_host_and_payee() {
+        let (_d, mut g) = guard();
+        g.note_challenge("api.example.com", PAY_TO, 50_000, T0);
+        let ask = |host: &str, pay_to: &'static str| {
+            g.check_challenge(&intent(host, pay_to, 50_000), T0)
+                .is_some()
+        };
+        assert!(ask("api.example.com", PAY_TO));
+        assert!(!ask("data.example.org", PAY_TO), "another host");
+        assert!(!ask("evil.example", PAY_TO), "an unlisted host");
+        assert!(!ask("api.example.com", "utest1other"), "another payee");
+    }
+
+    #[test]
+    fn a_long_resource_is_stored_clipped() {
+        let (_d, mut g) = guard();
+        let long = format!("/{}", "r".repeat(60_000));
+        let mut i = intent("api.example.com", PAY_TO, 1_000);
+        i.resource = Box::leak(long.into_boxed_str());
+        let _ = g.evaluate(&i, T0).unwrap();
+        let stored = g.ledger.events().iter().find_map(|e| match e {
+            Event::Reserve { resource, .. } => Some(resource.len()),
+            _ => None,
+        });
+        assert!(
+            stored.is_some_and(|n| n <= MAX_RESOURCE_BYTES),
+            "{stored:?}"
+        );
+    }
+
+    #[test]
+    fn check_challenge_answers_only_for_a_challenge_a_merchant_made() {
+        let (_d, mut g) = guard();
+        let i = intent("api.example.com", PAY_TO, 70_000);
+        assert!(g.check_challenge(&i, T0).is_none());
+        g.note_challenge("api.example.com", PAY_TO, 70_000, T0);
+        assert!(matches!(
+            g.check_challenge(&i, T0 + 5),
+            Some(Err(Denial::ExceedsResourcePrice { .. }))
+        ));
+        let other = intent("api.example.com", PAY_TO, 70_001);
+        assert!(g.check_challenge(&other, T0 + 5).is_none());
+        assert!(
+            g.check_challenge(&i, T0 + SEEN_CHALLENGE_SECS + 1)
+                .is_none(),
+            "a challenge is remembered for a limited time"
+        );
+        for n in 0..(MAX_SEEN_CHALLENGES as u64 + 5) {
+            g.note_challenge("api.example.com", PAY_TO, 1_000 + n, T0);
+        }
+        assert!(g.seen_challenges.len() <= MAX_SEEN_CHALLENGES);
     }
 
     #[test]

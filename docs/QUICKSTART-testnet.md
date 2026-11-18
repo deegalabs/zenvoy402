@@ -128,7 +128,7 @@ This plays the agent through the same local API an SDK uses. Each step prints PA
 | 2 | fetches `/premium/report`, and adds a forged `PAYMENT-SIGNATURE` header | **Pays 50,000 zats** and returns HTTP 200 with the content and a txid. The forged header is dropped |
 | 3 | fetches `/rogue/report` (the merchant asks to be paid at another address) | Refused, `payee_mismatch`. Nothing is paid |
 | 4 | fetches `/pricey/report` (10x the price) | Refused, `price_not_allowed` |
-| 5 | asks to pay `attacker.example`, a domain you never allowed | Refused, `merchant_not_allowed` |
+| 5 | asks the daemon to fetch `attacker.example`, a domain you never allowed | Refused, `merchant_not_allowed`. No request is made |
 | 6 | fetches a plain `http://` URL | Refused, `invalid_request` |
 
 In the daemon terminal, step 2 shows the payment being proven (about 2 s), broadcast and accepted. The full error list is in [API.md](API.md#error-codes).

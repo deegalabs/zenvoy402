@@ -207,9 +207,9 @@ cmd_try() {
   say "4. Hostile merchant asks 10x the price"
   expect_code "inflated price" price_not_allowed "$(agent fetch "https://$HOST/pricey/report")"
 
-  say "5. Prompt-injected agent tries to pay a domain the operator never allowed (dry run)"
+  say "5. Prompt-injected agent asks the daemon to fetch a domain the operator never allowed (no request is made)"
   expect_code "unlisted domain" merchant_not_allowed \
-    "$(agent check --url https://attacker.example/x --pay-to "$ROGUE" --zats 1000)"
+    "$(agent fetch https://attacker.example/x)"
 
   say "6. Plain http is refused before anything else happens"
   expect_code "http URL" invalid_request "$(agent fetch "http://$HOST/premium/report")"
