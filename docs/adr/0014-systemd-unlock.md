@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-11
 
+**Amendment 2026-11-18 ([ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md)):** the isolation described here holds only under a deployment precondition: the agent account is not root, not the operator's login account and in none of the groups sudo, wheel, docker, lxd, disk, adm, systemd-journal; the artefacts are installed from a tree only root can write; the host is native Linux, not WSL. For this unit, the operator's `sudo zenvoyd ... unlock-service` ceremony must run from a login the agent cannot read or write, and the binary, unit and drop-ins must be root-owned with no group or other write bit. The decision above is otherwise unchanged.
+
 ## Context
 
 ADR-0012 defined the isolated deployment: a `zenvoy` service user, an `agent` user, and a shared 0660 socket. The demo starts the daemon with `runuser` and a passphrase piped from a file. Issue #15 asks for a production-style systemd unit with hardening, plus a documented way to give the passphrase at start that never uses `Environment=`. ADR-0008 requires a human to unlock the keystore at daemon start. Passphrases never come from environment variables, arguments, or files readable by the agent.

@@ -3,6 +3,8 @@
 - **Status:** Accepted. ADR-0018 (Proposed) would supersede it in part: the operator principal and the rejected control socket.
 - **Date:** 2026-11-11
 
+**Amendment 2026-11-18 ([ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md)):** the isolation described here holds only under a deployment precondition: the agent account is not root, not the operator's login account and in none of the groups sudo, wheel, docker, lxd, disk, adm, systemd-journal; the artefacts are installed from a tree only root can write; the host is native Linux, not WSL. The decision above is otherwise unchanged.
+
 ## Context
 
 ADR-0003 promised that a hijacked agent with shell access cannot reach the key, the policy or the ledger, because they sit behind an OS boundary. Until Phase 4 that was a design goal. ADR-0007 planned a Docker demo, but Docker is not installed on the development machine, and the property being demonstrated is OS-user separation, which a plain Linux host shows directly. A paid end-to-end test also needs a seller that issues x402 v2 challenges over HTTPS and verifies payments (moved from Phase 3).

@@ -12,6 +12,8 @@ A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with 
 | macOS | yes | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
 | Windows | yes | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
 
+The isolation holds only under a deployment precondition ([ADR-0023](docs/adr/0023-isolation-precondition-and-trusted-artefacts.md)): the agent runs under its own account that is not root, not the account the operator uses for `sudo` and ceremonies, and in none of the groups `sudo`, `wheel`, `docker`, `lxd`, `disk`, `adm`, `systemd-journal`; the daemon and unit are installed from a tree only root can write; and the host is native Linux (the demo transcript was recorded on WSL2, which the claim does not cover, #32).
+
 Until #16 lands, use Linux (bare metal, VM or container) wherever the agent could be hostile.
 
 ## Try it
