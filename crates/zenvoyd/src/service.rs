@@ -130,6 +130,7 @@ pub fn spawn(
 
 /// Builds, proves and broadcasts one payment; returns the txid. Callers must have obtained a
 /// guard reservation first.
+#[allow(clippy::too_many_arguments)] // one call site per spend path; a params struct would widen the diff
 pub async fn pay_once(
     wallet: &mut Wallet,
     lightwalletd: &Lightwalletd,
