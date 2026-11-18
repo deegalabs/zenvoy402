@@ -8,7 +8,7 @@ bad=0
 fail() { echo "FAIL  $*"; bad=1; }
 pass() { echo "PASS  $*"; }
 
-CFG=$(docker compose -f "$FILE" --profile agent --profile operator config --format json)
+CFG=$(docker compose -f "$FILE" --profile '*' config --format json)
 j() { echo "$CFG" | jq -r "$1"; }
 
 # Every service: image never fetched from a registry (ZV-A14-2), hardened, bounded, logs rotated or off.
@@ -28,10 +28,17 @@ for s in $(j '.services|keys[]'); do
     local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size" ;;
     *) fail "$s: log driver '$drv' (use local with max-size, or none)" ;;
   esac
+  # Keys that give a service more than the hardening anchor allows (ZV-B6-2).
+  for key in privileged cap_add pid ipc volumes_from devices userns_mode; do
+    [ "$(j ".services.\"$s\" | has(\"$key\")")" = false ] || fail "$s: forbidden key '$key'"
+  done
+  case "$(j ".services.\"$s\".network_mode // \"\"")" in service:*|container:*|host) fail "$s: shares or opens a network";; esac
   # No bind mounts and no Docker socket anywhere (RT2-M9, ZV-A14-1).
   [ "$(j "[.services.\"$s\".volumes[]? | select(.type != \"volume\")] | length")" = 0 ] || fail "$s: a mount is not a named volume"
   j ".services.\"$s\".volumes[]?.source // empty" | grep -q docker.sock && fail "$s: mounts the Docker socket"
 done
+# A named volume must not be a bind in disguise (ZV-B6-2, RT2-M9).
+[ "$(j '[.volumes[]? | select(.driver_opts != null)] | length')" = 0 ] || fail "a named volume sets driver_opts (bind in disguise)"
 # The operator service prints mnemonics: it must never be logged (ZV-A14-3, RT2-H4).
 [ "$(j '.services.operator.logging.driver')" = none ] && pass "operator service has log driver none" || fail "operator service is logged"
 # The example agent has no network and no data volume (ZV-A14-7, ZV-A14-1).
@@ -42,17 +49,23 @@ done
 [ "$bad" = 0 ] && pass "compose services: no registry pull, hardened, bounded, rotated logs" || true
 
 # The host-agent override shares only the socket directory; the data stays a named volume (RT2-M9).
-HCFG=$(docker compose -f "$FILE" -f deploy/docker/compose.host-agent.yaml --profile operator config --format json)
+HCFG=$(docker compose -f "$FILE" -f deploy/docker/compose.host-agent.yaml --profile '*' config --format json)
 hj() { echo "$HCFG" | jq -r "$1"; }
+# Every service that mounts the socket directory mounts the same source, so a status check reaches the daemon (ZV-B6-1).
+[ "$(hj '[.services[].volumes[]? | select(.target == "/run/zenvoy") | .source] | unique | length')" = 1 ] \
+  && pass "host-agent override: every service uses the same socket directory" || fail "host-agent override: services mount different socket sources"
 [ "$(hj '[.services[].volumes[]? | select(.type == "bind") | .target] | unique | join(",")')" = /run/zenvoy ] \
   && [ "$(hj '[.services[].volumes[]? | select(.type == "bind") | .source] | unique | join(",")')" = /srv/zenvoy/sock ] \
   && [ "$(hj '[.services.zenvoyd.volumes[] | select(.target == "/data") | .type] | join(",")')" = volume ] \
   && pass "host-agent override bind-mounts only the socket directory" || fail "host-agent override shares more than the socket directory"
 
 # Every base image is pinned by digest (ZV-A14-6).
-grep -E '^FROM ' deploy/docker/Dockerfile | grep -vq '@sha256:[0-9a-f]\{64\}' && fail "Dockerfile: FROM without a digest" || pass "Dockerfile base images pinned by digest"
+grep -iE '^[[:space:]]*FROM ' deploy/docker/Dockerfile | grep -vq '@sha256:[0-9a-f]\{64\}' && fail "Dockerfile: FROM without a digest" || pass "Dockerfile base images pinned by digest"
 grep -nE '(busybox|alpine|debian|ubuntu|rust|distroless)[^ ]*:[^ @]*( |$)' deploy/docker/smoke-test.sh | grep -v '@sha256:' | grep -q . \
   && fail "smoke-test.sh: image tag without a digest" || pass "smoke test images pinned by digest"
+
+# The socket directory stays setgid 2750 (ZV-B6-2).
+grep -q 'chmod 2750 /out/run-zenvoy' deploy/docker/Dockerfile && pass "socket directory is 2750" || fail "Dockerfile: socket directory mode is not 2750"
 
 # The build context excludes secrets in any directory (ZV-A14-9).
 for pat in '**/*.age' '**/*.sqlite' '**/*pass*' '.env'; do

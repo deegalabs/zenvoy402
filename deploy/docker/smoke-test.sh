@@ -41,11 +41,13 @@ BAD=$(docker run --rm -v "$DATA_VOL":/data "$BUSYBOX" find /data -mindepth 1 -pe
 [ -z "$BAD" ] && pass "every file in the data volume is owner-only" || fail "group/world bits: $BAD"
 BADGRP=$(docker run --rm -v "$DATA_VOL":/data "$BUSYBOX" find /data -mindepth 1 -group 10500)
 [ -z "$BADGRP" ] && pass "no file in the data volume belongs to the agents group" || fail "agents group owns: $BADGRP"
+[ "$(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" stat -c %a /s)" = 2750 ] \
+  && pass "socket directory is setgid 2750" || fail "socket directory mode"
 docker run --rm --user 10001:10500 -v "$DATA_VOL":/data "$BUSYBOX" ls /data/testnet >/dev/null 2>&1 \
   && fail "agent uid can list the data dir" || pass "agent uid cannot list the data dir even when mounted"
 
 [ "$(docker inspect zenvoyd-smoke --format '{{.HostConfig.LogConfig.Config}}')" != "map[]" ] && pass "daemon logs are size-limited" || fail "daemon log rotation"
-docker logs zenvoyd-smoke 2>&1 | grep -qF "$PASS" && fail "passphrase in container logs" || pass "passphrase not in container logs"
+docker logs zenvoyd-smoke 2>&1 | grep -qF "$PASS" && fail "passphrase in container logs" || pass "passphrase read from stdin is not logged (the TTY echo path is not tested)"
 
 docker kill --signal=SIGUSR1 zenvoyd-smoke >/dev/null
 sleep 2

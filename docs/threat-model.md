@@ -39,7 +39,7 @@ Status column: **Design** = intended, no test yet · **Tested** = adversarial te
 ## Out of scope (stated, not hidden)
 
 - Agent running as **root/Administrator** on the same host: OS isolation cannot hold. Documentation must tell operators to run agents unprivileged.
-- Agent whose OS user can control the Docker daemon (`docker` group, rootless Docker of the same user, Docker Desktop login, a mounted Docker socket): Compose isolation cannot hold ([docs/DEPLOY-docker.md](DEPLOY-docker.md), ADR-0020). Mnemonic and passphrase prompts run through a service with log driver `none`; the in-code refusal of `backup` in a container and TTY echo after unlock are still open.
+- Agent whose OS user can control the Docker daemon (`docker` group, rootless Docker of the same user, Docker Desktop login, a mounted Docker socket): Compose isolation cannot hold ([docs/DEPLOY-docker.md](DEPLOY-docker.md), ADR-0020). The `init`, `backup`, `resume`, `ledger` and `policy-check` prompts run through a service with log driver `none`; the daemon's unlock prompt runs in the `zenvoyd` service (rotated `local` log), where only the passphrase's echo being off during the read keeps it out of the log. The in-code refusal of `backup` in a container and TTY echo after unlock are still open.
 - **macOS and Windows isolation** (not yet tested): every "Demo (live)" result above is Linux-only. On macOS and Windows the daemon builds and its tests pass, but no separate-account deployment has been built or attacked (#16, ADR-0007: guarantees are labelled per platform).
 - Compromise of the host kernel or the daemon's service account.
 - Merchant-side double-spend risk when the merchant accepts 0-conf (merchant's choice via `min_confirmations`).
