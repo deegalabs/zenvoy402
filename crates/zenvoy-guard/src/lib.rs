@@ -153,12 +153,22 @@ impl ObservedSpend {
     }
 }
 
+/// The ledger position a wallet view is taken at, from [`Guard::observation_marker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationMarker {
+    /// Number of ledger entries at that moment.
+    ledger_len: usize,
+    /// Reservations open at that moment: their payment may still be queued for the wallet, so
+    /// the view cannot be trusted to contain them.
+    open: Vec<u64>,
+}
+
 /// The wallet's view of its outgoing payments, and the ledger position it was taken at.
 struct Observation {
     spends: Vec<ObservedSpend>,
-    /// Number of ledger entries when the view was taken; reservations at or after this index
-    /// are not in the view and are counted on top of it.
-    ledger_len: usize,
+    /// Entries at or after `marker.ledger_len`, and the reservations that were open at the
+    /// marker, are not in the view and are counted on top of it.
+    marker: ObservationMarker,
 }
 
 pub struct Guard {
@@ -189,19 +199,38 @@ impl Guard {
 
     /// The ledger position to pass to [`Guard::set_observed_spends_since`]. Take it *before*
     /// reading the wallet: reservations made while the wallet is read are then counted on top
-    /// of the view (never hidden by it).
-    pub fn observation_marker(&self) -> usize {
-        self.ledger.events().len()
+    /// of the view (never hidden by it), and so are the reservations still open at this
+    /// moment (their payment may be queued behind the wallet read).
+    pub fn observation_marker(&self) -> ObservationMarker {
+        let events = self.ledger.events();
+        let day_start = self.ledger.last_ts().saturating_sub(DAY_SECS);
+        let open = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reserve { id, ts, .. } if *ts > day_start => Some(*id),
+                _ => None,
+            })
+            .filter(|id| {
+                !events.iter().any(|e| {
+                    matches!(e, Event::Commit { id: i, .. } | Event::Release { id: i, .. } if i == id)
+                })
+            })
+            .collect();
+        ObservationMarker {
+            ledger_len: events.len(),
+            open,
+        }
     }
 
     /// Like [`Guard::set_observed_spends`] for a view read after `marker` was taken. The
     /// ledger's reservations written since then are not in the view; budgets count the view
     /// plus those reservations, so a refresh interval never opens a gap (ADR-0019).
-    pub fn set_observed_spends_since(&mut self, spends: Vec<ObservedSpend>, marker: usize) {
-        self.observed = Some(Observation {
-            spends,
-            ledger_len: marker,
-        });
+    pub fn set_observed_spends_since(
+        &mut self,
+        spends: Vec<ObservedSpend>,
+        marker: ObservationMarker,
+    ) {
+        self.observed = Some(Observation { spends, marker });
     }
 
     /// Forgets the wallet cross-check; payments are refused until it is loaded again.
@@ -441,13 +470,15 @@ impl Guard {
     /// Authorizes an internal self-transfer (note split). It moves no value out except the fee,
     /// so `fee_ceiling_zats` (in `1..=max_fee_zats`) is counted against the 24h budget as
     /// reserved, and the caller must give the same ceiling to the wallet. Also bounded by count
-    /// per 24h. Refused until the wallet cross-check is loaded, like a payment.
+    /// per 24h. Refused until the wallet cross-check is loaded, like a payment. Returns the
+    /// entry's id: when the split fails before anything was signed, give it to
+    /// [`Guard::release_internal`].
     pub fn authorize_internal(
         &mut self,
         purpose: &str,
         fee_ceiling_zats: u64,
         now: u64,
-    ) -> Result<(), Denial> {
+    ) -> Result<u64, Denial> {
         if self.is_paused() {
             return Err(Denial::Paused);
         }
@@ -477,6 +508,29 @@ impl Guard {
             ts: now,
             purpose: purpose.to_string(),
             fee_ceiling_zats: Some(fee_ceiling_zats),
+        })?;
+        Ok(id)
+    }
+
+    /// Releases an internal authorization whose transaction was never built (nothing was
+    /// signed or broadcast): its fee ceiling stops counting. The attempt still counts toward
+    /// `max_internal_per_day`. Never call this once a transaction may have been sent.
+    pub fn release_internal(&mut self, id: u64, reason: &str, now: u64) -> Result<(), Denial> {
+        let events = self.ledger.events();
+        let is_internal = events
+            .iter()
+            .any(|e| matches!(e, Event::Internal { id: i, .. } if *i == id));
+        let settled = events
+            .iter()
+            .any(|e| matches!(e, Event::Release { id: i, .. } if *i == id));
+        if !is_internal || settled {
+            return Err(Denial::UnknownReservation(id));
+        }
+        let ts = now.max(self.ledger.last_ts());
+        self.ledger.append(Event::Release {
+            id,
+            ts,
+            reason: reason.to_string(),
         })?;
         Ok(())
     }
@@ -520,7 +574,8 @@ impl Guard {
     fn ledger_usage(&self, now: u64) -> (Usage, Usage) {
         let day_start = now.saturating_sub(DAY_SECS);
         let minute_start = now.saturating_sub(MINUTE_SECS);
-        let first_unseen = self.observed.as_ref().map_or(0, |o| o.ledger_len);
+        let first_unseen = self.observed.as_ref().map_or(0, |o| o.marker.ledger_len);
+        let open_at_marker: &[u64] = self.observed.as_ref().map_or(&[], |o| &o.marker.open);
         let released: Vec<u64> = self
             .ledger
             .events()
@@ -568,7 +623,10 @@ impl Guard {
             };
             if ts > day_start && !released.contains(&id) {
                 add_outflow(&mut all, host, outflow);
-                if index >= first_unseen {
+                // A split pays the wallet's own address, which the wallet view never lists:
+                // its fee is always on top of the view, whatever the ledger position.
+                let is_internal = host.is_none();
+                if index >= first_unseen || is_internal || open_at_marker.contains(&id) {
                     add_outflow(&mut unseen, host, outflow);
                 }
             }

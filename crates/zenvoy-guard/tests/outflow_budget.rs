@@ -360,3 +360,97 @@ fn a_reservation_made_while_the_wallet_was_read_is_not_hidden_by_the_view() {
     g.set_observed_spends_since(vec![spend(T0, 500_000, 25_000)], marker);
     assert_eq!(g.usage(T0 + 2).total, 525_000 + 26_000);
 }
+
+/// The wallet view lists payments only (a split pays the wallet's own address), so split fees
+/// are always on top of it, also when the view is ahead of the ledger (wallet-recorded sends
+/// the ledger released or lost). Real outflow = payments seen by the wallet + split fees.
+#[test]
+fn split_fees_stay_counted_when_the_wallet_view_is_ahead_of_the_ledger() {
+    let (_d, mut g) = guard("max_fee_zats = 25000\nmax_internal_per_day = 24\n");
+    for i in 0..24 {
+        g.authorize_internal("split", 25_000, T0 + i).unwrap();
+    }
+    // 600,000 of split ceilings in the ledger; the wallet shows 700,000 of payments the ledger
+    // does not know. Both left the wallet.
+    g.set_observed_spends(vec![spend(T0 + 30, 600_000, 100_000)]);
+    assert_eq!(g.usage(T0 + 100).total, 1_300_000);
+    assert_eq!(
+        g.evaluate(&intent(1), T0 + 100),
+        Err(Denial::ExceedsDailyBudget)
+    );
+    // A smaller view behind the ledger's payments still adds the splits.
+    g.set_observed_spends(vec![spend(T0 + 30, 200_000, 100_000)]);
+    assert_eq!(g.usage(T0 + 100).total, 900_000);
+}
+
+/// A reservation whose payment was still queued for the wallet when the view was read is not
+/// in the view; it keeps counting on top of it after the refresh (until it is settled).
+#[test]
+fn a_reservation_open_when_the_view_was_taken_counts_on_top_of_a_view_ahead_of_the_ledger() {
+    let (_d, mut g) = guard("max_fee_zats = 25000\n");
+    let _r = g.evaluate(&intent(1000), T0 + 1).unwrap();
+    // The refresh happens after the reservation was written: the marker is past it.
+    let marker = g.observation_marker();
+    g.set_observed_spends_since(vec![spend(T0, 500_000, 25_000)], marker);
+    assert_eq!(g.usage(T0 + 2).total, 525_000 + 26_000);
+}
+
+/// Once settled, a reservation is in the wallet's records and is not added again; an old open
+/// one does not make everything written after it count twice.
+#[test]
+fn only_the_reservations_open_at_the_marker_count_on_top_of_the_view() {
+    let (_d, mut g) = guard("max_fee_zats = 25000\n");
+    let open = g.evaluate(&intent(1000), T0 + 1).unwrap();
+    let done = g.evaluate(&intent(1000), T0 + 2).unwrap();
+    g.commit(done, "tx", T0 + 2).unwrap();
+    let marker = g.observation_marker();
+    // Later reservations are written after the marker anyway; make a settled one before it.
+    g.set_observed_spends_since(vec![spend(T0, 500_000, 25_000)], marker);
+    // Open (26,000) on top of the view; the committed one is not.
+    assert_eq!(g.usage(T0 + 3).total, 525_000 + 26_000);
+    g.commit(open, "tx2", T0 + 3).unwrap();
+    let marker = g.observation_marker();
+    g.set_observed_spends_since(vec![spend(T0, 500_000, 25_000)], marker);
+    assert_eq!(g.usage(T0 + 4).total, 525_000);
+}
+
+/// A split that failed before anything was signed gives its ceiling back; the attempt still
+/// counts toward the daily number of internal operations.
+#[test]
+fn a_failed_split_gives_its_fee_ceiling_back() {
+    let (_d, mut g) = guard("max_fee_zats = 25000\nmax_internal_per_day = 24\n");
+    for i in 0..24 {
+        let id = g.authorize_internal("split", 25_000, T0 + i).unwrap();
+        assert_eq!(g.usage(T0 + i).total, 25_000);
+        g.release_internal(id, "split not built", T0 + i).unwrap();
+        assert_eq!(g.usage(T0 + i).total, 0);
+    }
+    assert_eq!(g.usage(T0 + 100).total, 0);
+    assert_eq!(
+        g.authorize_internal("split", 25_000, T0 + 100),
+        Err(Denial::InternalLimit)
+    );
+    // Payments are unaffected by the failures.
+    assert!(g.evaluate(&intent(1000), T0 + 101).is_ok());
+}
+
+#[test]
+fn only_an_unsettled_internal_authorization_can_be_released() {
+    let (_d, mut g) = guard("max_fee_zats = 25000\n");
+    let r = g.evaluate(&intent(1000), T0).unwrap();
+    // A payment reservation is not an internal entry.
+    assert_eq!(
+        g.release_internal(r.id, "x", T0),
+        Err(Denial::UnknownReservation(r.id))
+    );
+    let id = g.authorize_internal("split", 25_000, T0 + 1).unwrap();
+    g.release_internal(id, "x", T0 + 1).unwrap();
+    assert_eq!(
+        g.release_internal(id, "x", T0 + 1),
+        Err(Denial::UnknownReservation(id))
+    );
+    assert_eq!(
+        g.release_internal(999, "x", T0 + 1),
+        Err(Denial::UnknownReservation(999))
+    );
+}
