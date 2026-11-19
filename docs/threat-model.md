@@ -2,6 +2,10 @@
 
 Status column: **Design** = intended, no test yet · **Tested** = adversarial test exists and passes · **Demo** = shown end-to-end.
 
+## Deployment precondition of the isolation claim
+
+Every isolation result below holds only under the deployment requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. Ceremonies run from a login the agent cannot read or write. The demo scripts refuse the checkable parts; a full check of an installed system is `doctor` (#34, not built).
+
 ## Assets
 
 - Spending key / seed
