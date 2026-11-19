@@ -22,10 +22,13 @@ for s in $(j '.services|keys[]'); do
   j ".services.\"$s\".security_opt[]?" | grep -qx 'no-new-privileges:true' || fail "$s: no-new-privileges missing"
   [ "$(j ".services.\"$s\".mem_limit // \"\"")" != "" ] || fail "$s: no mem_limit"
   [ "$(j ".services.\"$s\".pids_limit // \"\"")" != "" ] || fail "$s: no pids_limit"
+  # No swap beyond the memory limit: a swapped page could carry the seed to disk (ADR-0024).
+  [ "$(j ".services.\"$s\".memswap_limit // \"\"")" = "$(j ".services.\"$s\".mem_limit // \"x\"")" ] || fail "$s: memswap_limit differs from mem_limit"
   drv=$(j ".services.\"$s\".logging.driver // \"\"")
   case "$drv" in
     none) ;;
-    local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size" ;;
+    local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size"
+           [ "$(j ".services.\"$s\".logging.options.\"max-file\" // \"\"")" != "" ] || fail "$s: log driver without max-file" ;;
     *) fail "$s: log driver '$drv' (use local with max-size, or none)" ;;
   esac
   # Keys that give a service more than the hardening anchor allows (ZV-B6-2).
@@ -39,6 +42,18 @@ for s in $(j '.services|keys[]'); do
 done
 # A named volume must not be a bind in disguise (ZV-B6-2, RT2-M9).
 [ "$(j '[.volumes[]? | select(.driver_opts != null)] | length')" = 0 ] || fail "a named volume sets driver_opts (bind in disguise)"
+# The daemon's memory limit sits between its measured need and a ceiling (ADR-0024): below 1 GiB a
+# merchant-body burst could OOM-kill it; above 2 GiB the limit stops meaning anything.
+ZMEM=$(j '.services.zenvoyd.mem_limit')
+{ [ "$ZMEM" -ge 1073741824 ] && [ "$ZMEM" -le 2147483648 ]; } 2>/dev/null \
+  && pass "daemon memory limit is between 1 GiB and 2 GiB" || fail "daemon mem_limit '$ZMEM' is outside 1 GiB..2 GiB"
+# The image writes JSON logs: the entrypoint passes --log-json (ADR-0020).
+grep -E '^ENTRYPOINT ' deploy/docker/Dockerfile | grep -q -- '"--log-json"' \
+  && pass "image entrypoint passes --log-json" || fail "Dockerfile: ENTRYPOINT lacks --log-json"
+# The systemd unit bounds memory, swap and tasks (ADR-0024).
+UNIT=deploy/systemd/zenvoyd.service
+grep -qE '^MemoryMax=[0-9]+[KMG]$' "$UNIT" && grep -qx 'MemorySwapMax=0' "$UNIT" && grep -qE '^TasksMax=[0-9]+$' "$UNIT" \
+  && pass "systemd unit sets MemoryMax, MemorySwapMax=0 and TasksMax" || fail "$UNIT: MemoryMax, MemorySwapMax=0 or TasksMax missing"
 # The operator service prints mnemonics: it must never be logged (ZV-A14-3, RT2-H4).
 [ "$(j '.services.operator.logging.driver')" = none ] && pass "operator service has log driver none" || fail "operator service is logged"
 # The example agent has no network and no data volume (ZV-A14-7, ZV-A14-1).

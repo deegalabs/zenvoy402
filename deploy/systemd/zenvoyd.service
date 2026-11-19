@@ -39,6 +39,16 @@ UMask=0077
 # No core dumps, which could contain the seed or spending keys.
 LimitCORE=0
 
+# Resource limits (ADR-0024). Measured on the daemon in the container image, same binary: peak
+# resident size 521 MiB at startup (proving-key build), 66 MiB at rest, 83 MiB after a flood of the
+# agent API, 35 threads (results/20261119T2030Z-agent-api-flood.md). ADR-0017's bound for 16 agent
+# slots with 10 MiB merchant bodies is not measured; it comes on top of the resting size after the
+# key build. No swap: a swapped page could carry the seed to disk. A kill at the limit stops the
+# daemon, and Restart=no means a human unlocks it again.
+MemoryMax=1536M
+MemorySwapMax=0
+TasksMax=256
+
 # Filesystem
 ProtectSystem=strict
 ProtectHome=yes

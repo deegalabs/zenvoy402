@@ -60,9 +60,13 @@ services:
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
-    # Unmeasured upper bound (ADR-0017 estimates several hundred MiB with 16 clients; the proving key
-    # adds to it). Raise it only after a measurement.
-    mem_limit: 2g
+    # 1.5 GiB, no swap (a swapped page could carry the seed to disk). Basis (ADR-0024, results/
+    # 20261119T2030Z-agent-api-flood.md): peak resident size 521 MiB at startup (proving-key build,
+    # three starts), 66 MiB at rest, 83 MiB after the agent API flood; 35 pids. ADR-0017's bound for 16
+    # slots with 10 MiB merchant bodies (not measured) comes on top of the 66 MiB, after the key build.
+    # An OOM kill stops the daemon: it fails closed and a human unlocks it again.
+    mem_limit: 1536m
+    memswap_limit: 1536m
     pids_limit: 256
     logging: *logging
     networks: [zenvoyd-net]
@@ -80,7 +84,8 @@ services:
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
-    mem_limit: 2g
+    mem_limit: 2g              # one-shots (init, backup, ledger, send, split); `send` proves, not measured
+    memswap_limit: 2g
     pids_limit: 256
     logging:
       driver: none
@@ -100,6 +105,7 @@ services:
     command: ["status"]
     network_mode: none
     mem_limit: 256m
+    memswap_limit: 256m
     pids_limit: 64
     logging: *logging
     volumes:
