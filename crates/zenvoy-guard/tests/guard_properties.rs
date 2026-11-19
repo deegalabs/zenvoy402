@@ -202,15 +202,27 @@ impl Run {
                 .map_or(0, |(_, v)| *v);
             assert_eq!(used, per[i], "usage of {host}");
         }
-        assert!(per[0] <= DOMAIN_BUDGET, "domain budget exceeded: {}", per[0]);
+        assert!(
+            per[0] <= DOMAIN_BUDGET,
+            "domain budget exceeded: {}",
+            per[0]
+        );
     }
 
     fn apply(&mut self, op: &Op, rate: u32) {
         match op {
             Op::Eval(t, h, wrong, amount) => {
                 self.now += t;
-                let host = if *h < 3 { HOSTS[*h] } else { "unlisted.example.org" };
-                let pay_to = if *wrong || *h > 2 { "utest1attacker" } else { PAYEES[*h] };
+                let host = if *h < 3 {
+                    HOSTS[*h]
+                } else {
+                    "unlisted.example.org"
+                };
+                let pay_to = if *wrong || *h > 2 {
+                    "utest1attacker"
+                } else {
+                    PAYEES[*h]
+                };
                 let before = self.g.usage(self.now);
                 let intent = SpendIntent {
                     https: true,
@@ -326,7 +338,9 @@ impl Run {
 fn denied_in_window(events: &[Event], ts: u64) -> usize {
     events
         .iter()
-        .filter(|e| matches!(e, Event::Denied { ts: t, .. } if *t <= ts && *t > ts.saturating_sub(60)))
+        .filter(
+            |e| matches!(e, Event::Denied { ts: t, .. } if *t <= ts && *t > ts.saturating_sub(60)),
+        )
         .count()
 }
 
