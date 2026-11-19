@@ -46,9 +46,9 @@ done
 # factor N, and unlock accepts N up to MAX_UNLOCK_WORK_FACTOR, so a limit
 # below 2^(N+10) + 512 MiB (2.5 GiB at N = 21) would OOM-kill the daemon at unlock. The ceiling keeps
 # the limit meaningful.
-N=$(grep -oE 'MAX_UNLOCK_WORK_FACTOR: u8 = [0-9]+' crates/zenvoy-keystore/src/lib.rs | grep -oE '[0-9]+$')
-[ -n "$N" ] || fail "cannot read MAX_UNLOCK_WORK_FACTOR from crates/zenvoy-keystore/src/lib.rs"
-NEED=$(( (1 << (N + 10)) + 536870912 ))
+N=$(grep -oE 'MAX_UNLOCK_WORK_FACTOR: u8 = [0-9]+' crates/zenvoy-keystore/src/lib.rs | grep -oE '[0-9]+$' || true)
+if [ -n "$N" ]; then NEED=$(( (1 << (N + 10)) + 536870912 ))
+else fail "cannot read MAX_UNLOCK_WORK_FACTOR from crates/zenvoy-keystore/src/lib.rs"; NEED=4294967297; fi
 CEIL=4294967296
 in_range() { [ "$1" -ge "$NEED" ] && [ "$1" -le "$CEIL" ]; } 2>/dev/null
 for s in zenvoyd operator; do
@@ -62,7 +62,9 @@ grep -E '^ENTRYPOINT ' deploy/docker/Dockerfile | grep -q -- '"--log-json"' \
 # The systemd unit bounds memory, swap and tasks; its MemoryMax is in the same range and equals the
 # Compose daemon limit (ADR-0024).
 UNIT=deploy/systemd/zenvoyd.service
-UMAX=$(sed -nE 's/^MemoryMax=([0-9]+)([KMG])$/\1 \2/p' "$UNIT")
+[ "$(grep -c '^MemoryMax=' "$UNIT")" = 1 ] || fail "$UNIT: MemoryMax= must appear exactly once"
+UMAX=""
+[ "$(grep -c '^MemoryMax=' "$UNIT")" = 1 ] && UMAX=$(sed -nE 's/^MemoryMax=([0-9]+)([KMG])$/\1 \2/p' "$UNIT")
 UBYTES=""
 case "$UMAX" in
   *" K") UBYTES=$(( ${UMAX% *} * 1024 ));;
