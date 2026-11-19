@@ -399,41 +399,7 @@ pub struct Flow<F: Fetcher, P: Payer> {
     pub now: fn() -> u64,
 }
 
-pub struct UrlTarget {
-    pub https: bool,
-    pub host: String,
-    pub resource: String,
-}
-
-/// Strict URL split: scheme, authority, path. Userinfo is rejected (`https://ok.com@evil.com`);
-/// ports and odd hosts are passed through and rejected by the guard's host normalization.
-pub fn parse_url(url: &str) -> Result<UrlTarget, String> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("URL must start with https:// or http://".into());
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(end);
-    if authority.contains('@') {
-        return Err("URLs with userinfo are not allowed".into());
-    }
-    if authority.is_empty() {
-        return Err("URL has no host".into());
-    }
-    let resource = if path.is_empty() {
-        "/".to_string()
-    } else {
-        path.to_string()
-    };
-    Ok(UrlTarget {
-        https,
-        host: authority.to_string(),
-        resource,
-    })
-}
+pub use crate::wire::{parse_url, UrlTarget};
 
 impl<F: Fetcher, P: Payer> Flow<F, P> {
     pub async fn pay_and_fetch(&self, mut req: HttpRequest) -> Result<FetchOutcome, AgentError> {
