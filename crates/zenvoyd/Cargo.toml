@@ -39,6 +39,9 @@ zenvoy-wallet = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# Only for the corpus replay test (fuzz/oracles.rs compares the guard's host with the HTTP client's).
+# Already in the tree through reqwest.
+url = "2"
 
 [lints]
 workspace = true

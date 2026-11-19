@@ -1,0 +1,96 @@
+//! Replays the fuzz seed corpus (`fuzz/seeds/<target>/*`) and every saved crash input
+//! (`fuzz/regressions/<target>/*`) through the same entry functions the libFuzzer targets run
+//! (`fuzz/oracles.rs`), on the pinned stable toolchain, so a regression in a hostile-input
+//! parser shows in the normal test job without a nightly build (#41, ADR-0025).
+//!
+//! The oracles and the daemon's request parser are included by path: `zenvoyd` is a binary
+//! crate and `fuzz/` is deliberately outside the workspace.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../../../fuzz/oracles.rs"]
+mod oracles;
+#[path = "../src/wire.rs"]
+mod wire;
+
+use std::{fs, path::PathBuf};
+
+fn inputs(kind: &str, target: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fuzz")
+        .join(kind)
+        .join(target);
+    let Ok(read) = fs::read_dir(&dir) else {
+        return vec![];
+    };
+    let mut out: Vec<_> = read
+        .map(|e| {
+            let p = e.unwrap().path();
+            (p.display().to_string(), fs::read(&p).unwrap())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn replay(target: &str, min_seeds: usize, entry: fn(&[u8])) {
+    let seeds = inputs("seeds", target);
+    assert!(
+        seeds.len() >= min_seeds,
+        "{target}: seed corpus went missing ({} files)",
+        seeds.len()
+    );
+    for (name, data) in seeds.into_iter().chain(inputs("regressions", target)) {
+        let result = std::panic::catch_unwind(|| entry(&data));
+        assert!(result.is_ok(), "{target}: oracle failed on {name}");
+    }
+}
+
+#[test]
+fn x402_challenge_corpus() {
+    replay("x402_challenge", 8, oracles::challenge);
+}
+
+#[test]
+fn x402_memo_corpus() {
+    replay("x402_memo", 5, oracles::memo);
+}
+
+#[test]
+fn policy_corpus() {
+    replay("policy", 4, oracles::policy);
+}
+
+#[test]
+fn url_host_corpus() {
+    replay("url_host", 15, oracles::url_host);
+}
+
+#[test]
+fn ipc_line_corpus() {
+    replay("ipc_line", 12, oracles::ipc);
+}
+
+/// The seeds really reach the interesting paths: a corpus that only hits early returns would
+/// pass the replay and prove nothing.
+#[test]
+fn seeds_reach_the_accept_and_refuse_paths() {
+    let ok = |l: &str| wire::parse_request(l).is_ok();
+    assert!(ok(r#"{"id":1,"method":"status"}"#));
+    assert!(!ok("not json"));
+    assert!(wire::parse_url("https://api.example.com/x").is_ok());
+    assert!(wire::parse_url("https://a.example@evil.example/").is_err());
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let valid = inputs("seeds", "policy")
+        .into_iter()
+        .find(|(n, _)| n.ends_with("valid.toml"))
+        .expect("policy seed");
+    let text = String::from_utf8(valid.1).unwrap();
+    assert!(zenvoy_guard::Policy::from_toml(&text, "testnet").is_ok());
+    use zenvoy_x402::{parse_payment_required, select_option, ZcashNetwork};
+    let (name, spec) = &inputs("seeds", "x402_challenge")
+        .into_iter()
+        .find(|(n, _)| n.ends_with("accept-spec-example.json"))
+        .expect("spec seed");
+    let pr = parse_payment_required(&STANDARD.encode(spec)).expect(name);
+    assert!(select_option(&pr, ZcashNetwork::Testnet).is_ok());
+}

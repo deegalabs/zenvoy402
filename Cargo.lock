@@ -8307,6 +8307,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zcash_client_backend",
  "zenvoy-guard",
  "zenvoy-keystore",

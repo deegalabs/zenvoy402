@@ -1,0 +1,4 @@
+network = "testnet"
+max_per_call_zats = 1
+daily_budget_zats = 1
+unknown = 1
