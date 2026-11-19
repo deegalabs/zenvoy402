@@ -1203,13 +1203,18 @@ mod tests {
             [TIP + 1],
         )
         .unwrap();
-        // Anchor: the newest checkpoint at or below target (TIP + 1) minus 3 confirmations.
+        // Anchor: the newest checkpoint at or below target (TIP + 1) minus the confirmations of the
+        // policy. Checkpoints at TIP - 2, TIP - 1 and TIP put the anchor at TIP - 2 under the
+        // default policy (3 confirmations) and at TIP under a 1-confirmation policy, so a test can
+        // tell the two policies apart.
         for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
-            conn.execute(
-                &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
-                [TIP - 2],
-            )
-            .unwrap();
+            for height in [TIP - 2, TIP - 1, TIP] {
+                conn.execute(
+                    &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
+                    [height],
+                )
+                .unwrap();
+            }
         }
         let mut heights: Vec<u32> = notes.iter().map(|n| n.0).collect();
         heights.sort_unstable();
@@ -1272,13 +1277,16 @@ mod tests {
                 (4_600_101, 3_000_000, true, rho(2)), // confirmed, above the minimum
                 (4_600_102, 500_000, true, rho(3)),   // confirmed, below the minimum
                 (TIP, 2_000_000, false, rho(4)),      // mined in the tip block: unconfirmed
+                (TIP - 1, 2_000_000, true, rho(5)), // one block below the tip: inside the 3-block window
             ],
         );
         let st = w.status(Zatoshis::const_from_u64(MIN_NOTE)).unwrap();
         assert_eq!(st.chain_tip, TIP);
-        // The unconfirmed note is in the wallet's view of notes above the minimum...
-        assert_eq!(st.ironwood_notes_above_min, 3);
-        // ...but the agent status counts only what a payment could spend now.
+        // The two recent notes are in the wallet's view of notes above the minimum...
+        assert_eq!(st.ironwood_notes_above_min, 4);
+        // ...but the agent status counts only what a payment could spend now under the default
+        // confirmations policy (anchor at TIP - 2). Under a 1-confirmation policy the note at
+        // TIP - 1 would count, so this also pins the policy.
         assert_eq!(st.ironwood_spendable_notes, 2);
     }
 
