@@ -4,6 +4,8 @@
 - **Date:** 2026-11-18
 - **Amends:** [ADR-0016](0016-docker-deployment.md) (ADR-0016 stays as written; this ADR changes what it describes, as listed under Decision)
 
+**Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). Control of the Docker daemon remains the condition stated in the Docker guide. The decision above is otherwise unchanged.
+
 ## Context
 
 A review of the Compose deployment (issue #65, #46) found that the file tested what it configured but that the path an operator actually follows had gaps: the Docker daemon boundary was not stated where operators read, the image name could resolve in a public registry, mnemonic and passphrase prompts went through a TTY whose output reaches the container log driver, logs were not rotated, the agent shared a network with the daemon, the daemon's primary group was the agents' group, the build context excluded secrets only at its root, base images were not pinned and no memory limits existed.
