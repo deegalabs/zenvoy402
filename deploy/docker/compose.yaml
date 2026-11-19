@@ -60,13 +60,15 @@ services:
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
-    # 1.5 GiB, no swap (a swapped page could carry the seed to disk). Basis (ADR-0024, results/
-    # 20261119T2030Z-agent-api-flood.md): peak resident size 521 MiB at startup (proving-key build,
-    # three starts), 66 MiB at rest, 83 MiB after the agent API flood; 35 pids. ADR-0017's bound for 16
-    # slots with 10 MiB merchant bodies (not measured) comes on top of the 66 MiB, after the key build.
-    # An OOM kill stops the daemon: it fails closed and a human unlocks it again.
-    mem_limit: 1536m
-    memswap_limit: 1536m
+    # 3 GiB, no swap (a swapped page could carry the seed to disk). The unlock is the peak, not the
+    # proving key: scrypt needs 2^(N+10) bytes for work factor N, and unlock accepts N up to 21 (2 GiB;
+    # ADR-0008 says the limit must stay above about 2.5 GiB). Measured: 521 MiB at unlock with a
+    # factor-19 keystore and 1,033 MiB with factor 20, freed right after; then 57 MiB with the proving
+    # key built and 65 to 81 MiB at rest and after a flood (ADR-0024, results/20261119T2030Z-agent-api-
+    # flood.md). Above 2 GiB + 9 MiB (factor 21) the rest of the 3 GiB is headroom for ADR-0017's
+    # merchant-body bound and for proving (unmeasured). An OOM kill at unlock gives no message.
+    mem_limit: 3g
+    memswap_limit: 3g
     pids_limit: 256
     logging: *logging
     networks: [zenvoyd-net]
@@ -84,8 +86,8 @@ services:
     stdin_open: true
     tty: true
     tmpfs: ["/tmp"]
-    mem_limit: 2g              # one-shots (init, backup, ledger, send, split); `send` proves, not measured
-    memswap_limit: 2g
+    mem_limit: 3g              # one-shots unlock the keystore too (2 GiB at factor 21, ADR-0008, ADR-0024)
+    memswap_limit: 3g
     pids_limit: 256
     logging:
       driver: none

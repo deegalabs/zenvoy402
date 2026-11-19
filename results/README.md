@@ -51,4 +51,4 @@ What it does not show: a paid x402 payment over Tor (that needs a public merchan
 
 ## Agent API flood and daemon memory (Compose, live)
 
-[20261119T2030Z-agent-api-flood.md](20261119T2030Z-agent-api-flood.md): the ADR-0017 limits exercised against a running daemon in the Compose deployment, with the daemon's peak and resting memory (521 MiB at startup, 66 MiB at rest). It names what it does not show (no payment, no merchant body, one machine). The throwaway client is [20261119T2030Z-agent-api-flood-client.rs](20261119T2030Z-agent-api-flood-client.rs).
+[20261119T2030Z-agent-api-flood.md](20261119T2030Z-agent-api-flood.md): the ADR-0017 limits exercised against a running daemon in the Compose deployment, with the daemon's memory by phase (the unlock is the peak: 521 MiB at scrypt work factor 19, 1,033 MiB at 20; 67 MiB at rest) and an OOM kill at unlock under a deliberately low limit. It names what it does not show (no payment, no merchant body, one machine). The throwaway client is [20261119T2030Z-agent-api-flood-client.rs](20261119T2030Z-agent-api-flood-client.rs).
