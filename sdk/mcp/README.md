@@ -46,6 +46,6 @@ Requires Node ≥ 22.18 and a running `zenvoyd run` (the daemon, not this adapte
 }
 ```
 
-Omit `--socket` to use the default (`~/.zenvoy/testnet/zenvoyd.sock`, or `\\.\pipe\zenvoyd-testnet` on Windows). In the isolated deployment (ADR-0012) run the MCP client as the agent user, which belongs to `zenvoy-agents` and can reach only the socket.
+Omit `--socket` to use the default (`~/.zenvoy/testnet/zenvoyd.sock`, or `\\.\pipe\zenvoyd-testnet` on Windows). In the isolated deployment (ADR-0012) run the MCP client as the agent user, which belongs to `zenvoy-agents` and can reach only the socket. That account must not be your login account and must have no path to root ([ADR-0023](../../docs/adr/0023-isolation-precondition-and-trusted-artefacts.md)).
 
 Tests: `node --test sdk/mcp/server.test.ts`.

@@ -2,15 +2,17 @@
 
 A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with shielded Zcash (Ironwood pool) — designed so that a hijacked agent, even with shell access, cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments.
 
-> **Status:** pre-alpha. Paid x402 works end to end on testnet, and the isolation attack demo passes on Linux. Nothing here is audited or ready for real funds; mainnet needs an explicit `--allow-mainnet` ([readiness](docs/MAINNET-READINESS.md)).
+> **Status:** pre-alpha. Paid x402 works end to end on testnet, and the isolation attack demo passed on WSL2 Ubuntu (recorded before the precondition checks; a native-Linux run is open, #32). Nothing here is audited or ready for real funds; mainnet needs an explicit `--allow-mainnet` ([readiness](docs/MAINNET-READINESS.md)).
 
 ## Platform support
 
 | Platform | Builds and tests (CI) | OS-level isolation |
 |---|---|---|
-| Linux | yes | **Demonstrated**: attack demo against a separate service user (20 checks, WSL2 Ubuntu, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (container hardening checks in CI, no attack demo yet; holds only if the agent cannot reach Docker, [guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
+| Linux | yes | **Demonstrated on WSL2 only** (not covered by the claim; native Linux not yet recorded, #32): attack demo against a separate service user (20 checks, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (container hardening checks in CI, no attack demo yet; holds only if the agent cannot reach Docker, [guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
 | macOS | yes | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
 | Windows | yes | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
+
+The isolation holds only under a deployment requirement ([ADR-0023](docs/adr/0023-isolation-precondition-and-trusted-artefacts.md)): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. The attack demo was recorded on WSL2, which the claim does not cover; a native-Linux run is open (#32).
 
 Until #16 lands, use Linux (bare metal, VM or container) wherever the agent could be hostile.
 
