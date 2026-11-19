@@ -84,10 +84,6 @@ jobs:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # url_host has an open finding (ADR-0025): it fails until the maintainers decide. Remove
-    # this line once fuzz/regressions/url_host holds the saved input and the oracle or the
-    # guard is settled.
-    continue-on-error: ${{ matrix.target == 'url_host' }}
     strategy:
       fail-fast: false
       matrix:
