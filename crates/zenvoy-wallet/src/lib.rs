@@ -370,6 +370,19 @@ impl Wallet {
         Ok(!self.db.get_account_ids().map_err(db_err)?.is_empty())
     }
 
+    /// The identity of this wallet database (ADR-0032): the random id the database gave its
+    /// account when the account was created (a v4 UUID, never derived from the seed), so a
+    /// database recreated from the same seed has another one. `None` unless the database
+    /// holds exactly one account: zenvoyd creates one, so anything else is not shown.
+    pub fn database_id(&self) -> Result<Option<String>, WalletError> {
+        Ok(
+            match self.db.get_account_ids().map_err(db_err)?.as_slice() {
+                [account] => Some(account.expose_uuid().to_string()),
+                _ => None,
+            },
+        )
+    }
+
     /// Creates the wallet account from the seed with a birthday near the current chain tip.
     /// NOTE: fetching the tree state reveals the approximate birthday to the server.
     pub async fn create_account(
@@ -1140,6 +1153,44 @@ mod tests {
             }
         }
         assert!(scanned > 0, "wallet DB files were scanned");
+    }
+
+    // ADR-0032: the identity stays with one database file and is never derived from the
+    // seed, so a database recreated from the same seed is told apart from the earlier one.
+    #[test]
+    fn a_database_recreated_from_the_same_seed_has_another_identity() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let keys = tempfile::tempdir().unwrap();
+        let seed = test_seed(keys.path());
+        let birthday = || {
+            AccountBirthday::from_parts(
+                ChainState::empty(
+                    zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                    zcash_primitives::block::BlockHash([0u8; 32]),
+                ),
+                None,
+            )
+        };
+        let first = tempfile::tempdir().unwrap();
+        let id = {
+            let mut w = Wallet::open(first.path(), NetworkKind::Testnet).unwrap();
+            assert_eq!(w.database_id().unwrap(), None, "no account, nothing shown");
+            w.db.create_account("t", seed.as_secret(), &birthday(), None)
+                .unwrap();
+            w.database_id().unwrap().unwrap()
+        };
+        let reopened = Wallet::open(first.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(
+            reopened.database_id().unwrap().as_deref(),
+            Some(id.as_str())
+        );
+
+        let second = tempfile::tempdir().unwrap();
+        let mut w = Wallet::open(second.path(), NetworkKind::Testnet).unwrap();
+        w.db.create_account("t", seed.as_secret(), &birthday(), None)
+            .unwrap();
+        let other = w.database_id().unwrap().unwrap();
+        assert_ne!(other, id, "same seed, same birthday, another database");
     }
 
     #[test]
