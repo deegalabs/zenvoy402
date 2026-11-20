@@ -1733,6 +1733,12 @@ mod tests {
     #[tokio::test]
     async fn shutdown_timeout_leaves_the_reservation_open_and_counting() {
         let (d, payer, flow) = slow_setup(Ok(TXID.into()));
+        // The daemon records its wallet database before the agent API exists (ADR-0032).
+        flow.guard
+            .lock()
+            .unwrap()
+            .record_wallet_database("wallet-db", 1_700_000_000)
+            .unwrap();
         let task = tokio::spawn({
             let flow = flow.clone();
             async move { flow.pay_and_fetch(get(URL)).await }
@@ -1767,6 +1773,7 @@ mod tests {
         let window = zenvoy_guard::WalletWindow {
             since: later - 86_400,
             spends: vec![],
+            database: Some("wallet-db".into()),
         };
         let report = next.reconcile_stale(&window, later, later).unwrap();
         assert_eq!(report.released, vec![id]);

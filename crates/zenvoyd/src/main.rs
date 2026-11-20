@@ -393,6 +393,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
+            // Before the agent API exists, so every reservation of this process follows the
+            // record of the database it is built in (ADR-0032). A no-op if startup recorded it.
+            service::record_wallet_database(&wallet, &guard, unix_now())?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
             match warm.await {
                 Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
@@ -601,6 +604,9 @@ async fn run(cli: Cli) -> Result<()> {
                 unix_now(),
                 guard.policy().max_fee_zats,
             )?);
+            let guard = Mutex::new(guard);
+            // The reservation below follows the record of the database it is built in (ADR-0032).
+            service::record_wallet_database(&wallet, &guard, unix_now())?;
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
             // The guard decides (and reserves) before any network access; the payer connects
             // (Tor bootstrap included) only inside `pay`.
@@ -619,9 +625,7 @@ async fn run(cli: Cli) -> Result<()> {
                 pay_to: &to,
                 amount_zats: zats,
             };
-            let paid =
-                flow::reserve_pay_settle(&Mutex::new(guard), &payer, &intent, memo, unix_now)
-                    .await?;
+            let paid = flow::reserve_pay_settle(&guard, &payer, &intent, memo, unix_now).await?;
             println!("txid {}", paid.txid);
             if !paid.recorded {
                 bail!(
