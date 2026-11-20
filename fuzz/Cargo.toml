@@ -10,8 +10,13 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+base64 = "0.22"
+url = "2"
 zenvoy-x402 = { path = "../crates/zenvoy-x402" }
 zenvoy-guard = { path = "../crates/zenvoy-guard" }
+
+[lib]
+path = "src/lib.rs"
 
 # Not part of the product workspace: needs nightly and is run on demand (see fuzz/README.md).
 [workspace]
@@ -33,6 +38,20 @@ bench = false
 [[bin]]
 name = "policy"
 path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url_host"
+path = "fuzz_targets/url_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_line"
+path = "fuzz_targets/ipc_line.rs"
 test = false
 doc = false
 bench = false

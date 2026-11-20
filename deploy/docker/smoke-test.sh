@@ -24,6 +24,24 @@ printf '%s\n%s\n' "$PASS" "$PASS" | $C --profile operator run -T --name operator
 docker rm -f operator-smoke >/dev/null
 pass "keystore created in the data volume"
 
+# ZV-A14-3: backup refuses in the daemon's container (its log driver records the terminal)
+# unless the operator acknowledges it, and refuses before asking for the passphrase. `script`
+# gives it a pseudo-terminal, as a human at a terminal would have. The check needs no secret:
+# the refusal comes before the passphrase prompt.
+BK=$(script -qec "$C run --rm zenvoyd backup" /dev/null </dev/null 2>&1 || true)
+echo "$BK" | grep -q "inside a container" \
+  && pass "backup is refused in a container without --allow-container" || fail "backup was not refused in the container: $BK"
+echo "$BK" | grep -q "Keystore passphrase" && fail "backup asked for the passphrase before refusing" || true
+# The operator service has log driver none, so it may print the words with the flag (the
+# passphrase goes in on the pseudo-terminal). The container must have exited 0 and carry no log
+# driver; its output cannot be read back with `docker logs` by design.
+printf '%s\n' "$PASS" | script -qec "$C --profile operator run --name backup-smoke operator backup --allow-container" /dev/null >/dev/null 2>&1 || true
+[ "$(docker inspect backup-smoke --format '{{.HostConfig.LogConfig.Type}}' 2>/dev/null)" = none ] \
+  && pass "backup --allow-container ran in a container with log driver none" || fail "operator backup container is logged"
+[ "$(docker inspect backup-smoke --format '{{.State.ExitCode}}' 2>/dev/null)" = 0 ] \
+  && pass "backup --allow-container succeeded in the operator container" || fail "operator backup did not succeed"
+docker rm -f backup-smoke >/dev/null 2>&1 || true
+
 BUSYBOX=busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
 docker pull -q "$BUSYBOX" >/dev/null
 echo "socket dir: $(docker run --rm -v zenvoy402_zenvoy-sock:/s "$BUSYBOX" stat -c '%a %u:%g' /s)  data dir: $(docker run --rm -v "$DATA_VOL":/d "$BUSYBOX" stat -c '%a %u:%g' /d)"

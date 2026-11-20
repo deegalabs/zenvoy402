@@ -1,28 +1,102 @@
 name: CI
 
+# Cost rules (issue #42; numbers in CONTRIBUTING.md#ci):
+# - Pull requests run Linux only. macOS and Windows run on pushes to main that touch code, on v*
+#   tags, on the weekly schedule and on manual dispatch.
+# - The `changes` job (.github/ci/changes.sh, classify.sh) decides what to run: docs-only changes
+#   skip every Rust job, SDK-only changes run only the SDK job, anything else runs everything.
+#   Scheduled, tag and manual runs run everything.
+# - `ci-ok` (.github/ci/ci-ok.sh) always reports. It fails unless every job ended exactly as its
+#   gate says (success when the gate's `changes` outputs are all 'true', skipped otherwise), so
+#   branch protection can require that one check (protection is off today: GET
+#   branches/main/protection returns 404).
+# - Rust caches are saved from main only and restored by pull requests.
+# - New-job rule (the same text is in CONTRIBUTING.md#ci): every job other than `changes` and
+#   `ci-ok` has exactly `needs: changes` (no other dependency), one job-level gate of the form
+#   `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same), no job-level
+#   `continue-on-error`, and an entry in the one-line `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90)
+#   uses `if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, so it
+#   runs on main, weekly, tags and manual runs only.
+# - .github/ci/check-workflows.sh enforces that rule and refuses unpinned actions, `uses` in forms
+#   it cannot read, local actions and non-YAML files under workflows/. A separate workflow file
+#   that is pinned but ignores the gate is outside what it checks.
+# - The scripts are tested by .github/ci/test-*.sh in the `changes` job on every run, against the
+#   frozen .github/ci/fixtures/ci.yml, so a new job needs no test edit.
+# Third-party actions are pinned by full commit SHA; the comment names the tag the SHA was read from.
+
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays 03:23 UTC: full matrix even when nothing was pushed
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# One run per PR: a new push cancels the superseded run. Every other run (main, tags, schedule,
+# dispatch) gets its own group, so no run on main is ever cancelled or replaced while pending: each
+# push is classified against its own `before` and tested.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      sdk: ${{ steps.filter.outputs.sdk }}
+      full: ${{ steps.filter.outputs.full }}
+      test_os: ${{ steps.filter.outputs.test_os }}
+      sdk_os: ${{ steps.filter.outputs.sdk_os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The PR merge commit and its first parent (the base it was merged onto).
+          fetch-depth: 2
+      - name: CI script tests (classifier, changes, workflow checks, ci-ok)
+        run: |
+          set -euo pipefail
+          for t in .github/ci/test-*.sh; do
+            echo "== $t"
+            bash "$t"
+          done
+      - name: Workflow checks (SHA pins, needs, gates, ci-ok coverage)
+        run: bash .github/ci/check-workflows.sh
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
+        run: bash .github/ci/changes.sh
+
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.test_os) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # rust-cache also keys on the rustc version, Cargo.lock and the OS.
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
@@ -32,10 +106,18 @@ jobs:
         run: cargo test -p zenvoy-keystore --release --locked
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -43,17 +125,21 @@ jobs:
 
   sdk:
     name: sdk (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.sdk_os) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    # No npm or pip cache: the SDKs have no dependencies (package.json, pyproject.toml).
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
       - name: Python SDK
@@ -64,17 +150,73 @@ jobs:
         run: node --test sdk/mcp/server.test.ts
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
         with:
           command: check
+      # fuzz/ is its own workspace with its own lockfile and fuzz/deny.toml (ADR-0025).
+      - name: Fuzz crate
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check
+
+  # Fuzz targets (ADR-0025): build on a dated nightly and run each for 60 s from the seed
+  # corpus. A smoke test of the hostile-input parsers, not coverage. The same entry functions
+  # run on the pinned stable toolchain in the `test` job (crates/zenvoyd/tests/fuzz_corpus.rs).
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x402_challenge, x402_memo, policy, url_host, ipc_line]
+    env:
+      NIGHTLY: nightly-2026-11-18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the nightly toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      # cargo-fuzz has no --locked flag: fail here if fuzz/Cargo.lock is out of date, so the
+      # build below cannot resolve anything new.
+      - name: Check the fuzz lockfile is current
+        working-directory: fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Build every target
+        working-directory: fuzz
+        run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .
+      # libFuzzer writes new inputs into the corpus directory, so the committed seeds are
+      # copied there first and never written to.
+      - name: Run ${{ matrix.target }} for 60 s
+        working-directory: fuzz
+        run: |
+          mkdir -p "corpus/${{ matrix.target }}"
+          cp seeds/${{ matrix.target }}/* "corpus/${{ matrix.target }}/"
+          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
 
   docker:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Compose lint
         run: bash deploy/docker/lint.sh
       - name: Isolation precondition checks (demo scripts)
@@ -83,3 +225,20 @@ jobs:
         run: docker compose -f deploy/docker/compose.yaml build zenvoyd
       - name: Isolation smoke test
         run: bash deploy/docker/smoke-test.sh
+
+  # The one check to require in branch protection. .github/ci/ci-ok.sh reads every job's gate from
+  # this file: a job must succeed when all the `changes` outputs its gate names are 'true' and be
+  # skipped otherwise; `changes` must succeed. Anything else fails this job.
+  ci-ok:
+    if: always()
+    needs: [changes, test, lint, sdk, deny, fuzz, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: bash .github/ci/ci-ok.sh

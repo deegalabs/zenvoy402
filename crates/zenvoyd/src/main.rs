@@ -6,7 +6,7 @@
 //! never printed except by the explicit `backup` command on a terminal.
 
 use std::{
-    io::{BufRead, IsTerminal, Write},
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,7 +24,12 @@ mod doctor;
 mod flow;
 mod http;
 mod ipc;
+mod redact;
+mod sd_notify;
 mod service;
+mod stdin_secret;
+mod unlock_watch;
+mod wire;
 
 use zenvoy_guard::{
     Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
@@ -51,6 +56,11 @@ struct Cli {
     /// Emit logs as JSON.
     #[arg(long, global = true)]
     log_json: bool,
+    /// Operator only: show host, amount, payee, txid and refusal detail in logs. Off by
+    /// default: log lines then carry a short tag instead (ADR-0022). The journal or container
+    /// log is readable by more accounts than the ledger is.
+    #[arg(long, global = true)]
+    log_payment_detail: bool,
     /// Agent API endpoint (default: <dir>/zenvoyd.sock; on Windows \\.\pipe\zenvoyd-<network>).
     #[arg(long, global = true)]
     socket: Option<String>,
@@ -70,8 +80,15 @@ struct Cli {
 enum Cmd {
     /// Create the encrypted keystore (asks for a passphrase twice). Offline.
     Init,
-    /// Display the mnemonic for backup. Terminal only.
-    Backup,
+    /// Display the mnemonic for backup. Terminal only; inside a container it needs
+    /// `--allow-container` (see below).
+    Backup {
+        /// Acknowledge that this runs in a container and that the container's log driver does
+        /// not record the terminal (the Compose `operator` service uses `logging: none`).
+        /// Without it a container refuses, because a pty is sent to the log driver.
+        #[arg(long)]
+        allow_container: bool,
+    },
     /// Unlock and run the daemon: create the account if needed, sync, manage notes.
     Run {
         /// Seconds between sync rounds.
@@ -157,9 +174,14 @@ enum Cmd {
         /// Socket the unit names in `StandardInput=file:`; its directory must be root-only.
         #[arg(long, default_value = "/run/zenvoy-unlock/socket")]
         unlock_socket: PathBuf,
-        /// Seconds to wait for systemd to connect.
-        #[arg(long, default_value_t = 90)]
+        /// Seconds to wait for systemd to connect (1 to 3600).
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout: u64,
+        /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
+        /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown;
+        /// 1 to 3600).
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ready_timeout: u64,
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
     /// from the operator's login, never through the agent. Exit 0 only with no FAIL and every
@@ -219,7 +241,11 @@ fn main() -> Result<()> {
     if let Cmd::Doctor(args) = &cli.cmd {
         std::process::exit(doctor::run_cli(args, cli.dir.clone()));
     }
-    init_logging(cli.log_json);
+    redact::set_reveal(cli.log_payment_detail);
+    init_logging(cli.log_json, cli.log_payment_detail);
+    if cli.log_payment_detail {
+        warn!("payment detail in logs is ON (--log-payment-detail): hosts, amounts, payees and txids are written in clear");
+    }
     // Both ring and aws-lc can end up in the graph; select one explicitly.
     let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::runtime::Builder::new_multi_thread()
@@ -228,17 +254,41 @@ fn main() -> Result<()> {
         .block_on(run(cli))
 }
 
-fn init_logging(json: bool) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+/// Whether a log line from `target` at `level` may be written. The zenvoy crates pass their
+/// payment metadata through `redact::Meta`; dependencies (reqwest, hyper, tonic, Arti) do not,
+/// and at `debug` they write the host of every new connection. While payment detail is off,
+/// their lines are limited to warnings and errors whatever `RUST_LOG` says (ADR-0022).
+fn line_allowed(reveal: bool, target: &str, level: tracing::Level) -> bool {
+    reveal || target.starts_with("zenvoy") || level <= tracing::Level::WARN
+}
+
+/// The filter for the one log layer: the dependency cap, then the operator's `RUST_LOG`.
+fn layer_filter<S>(
+    reveal: bool,
+    env: tracing_subscriber::EnvFilter,
+) -> impl tracing_subscriber::layer::Filter<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    use tracing_subscriber::filter::{filter_fn, FilterExt};
+    filter_fn(move |m| line_allowed(reveal, m.target(), *m.level())).and(env)
+}
+
+fn init_logging(json: bool, reveal: bool) {
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+    let env = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new("info,schemerz=warn,zcash_client_backend=warn")
     });
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    let layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
+    let registry = tracing_subscriber::registry();
     if json {
-        builder.json().init();
+        registry
+            .with(layer.json().with_filter(layer_filter(reveal, env)))
+            .init();
     } else {
-        builder.init();
+        registry
+            .with(layer.with_filter(layer_filter(reveal, env)))
+            .init();
     }
 }
 
@@ -281,9 +331,16 @@ async fn run(cli: Cli) -> Result<()> {
                 "spend ledger created; edit policy.toml to allowlist domains (deny-all by default)"
             );
         }
-        Cmd::Backup => {
-            if !std::io::stdout().is_terminal() {
-                bail!("refusing to print the mnemonic: stdout is not a terminal");
+        Cmd::Backup { allow_container } => {
+            if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+                bail!("refusing to print the mnemonic: stdin and stdout must both be a terminal");
+            }
+            if !allow_container && in_container() {
+                bail!(
+                    "refusing to print the mnemonic inside a container: its terminal is sent to the \
+                     log driver. Run backup outside the container, or with a log driver of `none` \
+                     (the Compose `operator` service) and pass --allow-container"
+                );
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let phrase = zenvoy_keystore::reveal_mnemonic(&keystore, &pass)?;
@@ -312,16 +369,12 @@ async fn run(cli: Cli) -> Result<()> {
                 bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
+            let echo = quiet_terminal();
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
+            announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
-            let transport = base_transport(cli.tor, &dir).await?;
-            // lightwalletd and merchants never share circuits (ADR-0013).
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: transport.isolated(),
-            };
             let split = NoteSplit::new(target_notes, min_note_zats)?;
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
@@ -329,6 +382,14 @@ async fn run(cli: Cli) -> Result<()> {
             // Load the wallet's view of recent spends and settle reservations a previous
             // process left open, before any payment can be evaluated (issues #8, #22).
             service::prepare_guard(&wallet, &guard, unix_now())?;
+            // Every local start step passed; only the network ones follow (ADR-0027).
+            sd_notify::ready();
+            let transport = base_transport(cli.tor, &dir).await?;
+            // lightwalletd and merchants never share circuits (ADR-0013).
+            let lwd = service::Lightwalletd {
+                server: server.clone(),
+                transport: transport.isolated(),
+            };
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
@@ -341,7 +402,7 @@ async fn run(cli: Cli) -> Result<()> {
 
             if once {
                 if let Err(e) = service::round(&mut wallet, &guard, &lwd, &seed, split).await {
-                    warn!(error = %e, "round failed");
+                    service::log_round_failure(&e, "round failed");
                 }
                 return Ok(());
             }
@@ -655,12 +716,18 @@ async fn run(cli: Cli) -> Result<()> {
             unit,
             unlock_socket,
             timeout,
+            ready_timeout,
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             // Catch typos before starting anything: the passphrase must open this keystore.
             drop(zenvoy_keystore::unlock(&keystore, &pass)?);
             unlock_service(&pass, &unit, &unlock_socket, Duration::from_secs(timeout))?;
-            println!("passphrase handed to {unit}; check `systemctl status {unit}`");
+            drop(pass);
+            println!("passphrase handed to {unit}; waiting for it to unlock");
+            println!(
+                "{}",
+                unlock_watch::watch(&unit, Duration::from_secs(ready_timeout))?
+            );
         }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
@@ -907,14 +974,16 @@ fn unlock_service(pass: &Passphrase, unit: &str, socket: &Path, timeout: Duratio
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    let status = std::process::Command::new("systemctl")
-        .args(["start", "--no-block", unit])
+    let status = unlock_watch::systemctl()?
+        .args(["start", "--no-block", "--", unit])
         .status()
         .context("running systemctl")?;
     if !status.success() {
         bail!("systemctl start {unit} failed ({status})");
     }
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow!("--timeout {} s is too large", timeout.as_secs()))?;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -948,15 +1017,121 @@ fn unlock_service(_: &Passphrase, _: &str, _: &Path, _: Duration) -> Result<()> 
     bail!("unlock-service is only available on Linux with systemd")
 }
 
+/// True when the process looks like it runs in a container. Markers: the files Docker and
+/// Podman create, the `container` variable (Podman, systemd-nspawn, LXC), a container runtime
+/// in PID 1's cgroup (Docker, containerd and Kubernetes, CRI-O, Podman) and an overlay root
+/// filesystem (containerd and CRI-O create neither marker file). Best effort and biased to
+/// refuse: a host with an overlay root also matches, and the operator passes
+/// `--allow-container` once they know the log driver records nothing.
+fn in_container() -> bool {
+    container_markers(
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        std::env::var_os("container").is_some(),
+        &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
+}
+
+fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: &str) -> bool {
+    const RUNTIMES: [&str; 5] = ["docker", "kubepods", "containerd", "libpod", "crio"];
+    let in_cgroup = cgroup.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        RUNTIMES.iter().any(|r| lower.contains(r))
+    });
+    // mountinfo: `id parent maj:min root mountpoint opts [optional...] - fstype source opts`
+    let overlay_root = mountinfo.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        let mount_point = f.nth(4);
+        let fstype = l
+            .split(" - ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next());
+        mount_point == Some("/") && fstype == Some("overlay")
+    });
+    marker_file || env_var || in_cgroup || overlay_root
+}
+
+/// Terminal echo switched off for the life of the daemon; the saved settings come back when
+/// the guard drops (normal exit, error, signal-driven shutdown). Settings are restored only
+/// while the process is in the terminal's foreground process group: `tcsetattr` from the
+/// background raises SIGTTOU and would stop the process instead of letting it exit (the
+/// daemon sent to the background with Ctrl-Z and `bg`). Unread input is discarded with them
+/// (TCSAFLUSH): the daemon never reads it, and left in the queue it would reach the shell
+/// when the daemon exits (a passphrase typed again, shown and run as a command).
+#[cfg(unix)]
+struct EchoOff(Option<rustix::termios::Termios>);
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some(saved) = self.0.take() {
+            let stdin = std::io::stdin();
+            if rustix::termios::tcgetpgrp(&stdin).is_ok_and(|fg| fg == rustix::process::getpgrp()) {
+                let _ = rustix::termios::tcsetattr(
+                    &stdin,
+                    rustix::termios::OptionalActions::Flush,
+                    &saved,
+                );
+            }
+        }
+    }
+}
+
+/// Turns terminal echo off on `fd` when it is a terminal; returns the settings it replaced.
+#[cfg(unix)]
+fn echo_off<Fd: std::os::fd::AsFd>(fd: Fd) -> std::io::Result<Option<rustix::termios::Termios>> {
+    use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+    let Ok(saved) = tcgetattr(&fd) else {
+        return Ok(None); // not a terminal
+    };
+    let mut modes = saved.clone();
+    modes
+        .local_modes
+        .remove(LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL);
+    tcsetattr(&fd, OptionalActions::Now, &modes)?;
+    Ok(Some(saved))
+}
+
+/// After the passphrase is read the daemon reads nothing from its terminal, but the line
+/// discipline would still echo whatever is typed into it (an operator who attached late and
+/// typed the passphrase again), and a container sends that echo to its log driver
+/// (ZV-A14-5). Echo goes off right after the passphrase is read, so the key-derivation wait
+/// is covered too, and comes back when the daemon exits.
+#[cfg(unix)]
+fn quiet_terminal() -> EchoOff {
+    match echo_off(std::io::stdin()) {
+        Ok(saved) => EchoOff(saved),
+        Err(e) => {
+            warn!(error = %e, "could not turn terminal echo off");
+            EchoOff(None)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn announce_unlocked(echo: &EchoOff) {
+    if echo.0.is_some() {
+        eprintln!("unlocked; terminal echo is off until the daemon exits, nothing more is read from this terminal");
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoOff;
+
+#[cfg(not(unix))]
+fn quiet_terminal() -> EchoOff {
+    EchoOff
+}
+
+#[cfg(not(unix))]
+fn announce_unlocked(_: &EchoOff) {}
+
 fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(prompt)?
     } else {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        line.zeroize();
-        trimmed
+        // Not through std's buffered Stdin, which would keep a copy for the life of the process.
+        stdin_secret::read_line()?
     };
     if value.is_empty() {
         value.zeroize();
@@ -971,9 +1146,223 @@ fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
     zenvoy_keystore::passphrases_match(a, b)
 }
 
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+    use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+    /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
+    /// every new connection) never reaches the log, even with `RUST_LOG=debug`; the zenvoy
+    /// crates' own debug lines and dependency warnings still do. With the operator switch on,
+    /// nothing is capped.
+    #[test]
+    fn dependency_lines_are_capped_while_payment_detail_is_off() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = |reveal: bool| {
+            let buf = Buf::default();
+            let w = buf.clone();
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || w.clone())
+                .with_filter(layer_filter(
+                    reveal,
+                    tracing_subscriber::EnvFilter::new("debug"),
+                ));
+            tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+                tracing::debug!(target: "reqwest::connect", "starting new connection: https://leakhost.invalid/");
+                tracing::warn!(target: "hyper_util::client", "kept warning");
+                tracing::debug!(target: "zenvoyd::service", "own debug line");
+            });
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+        let off = capture(false);
+        assert!(!off.contains("leakhost"), "{off}");
+        assert!(
+            off.contains("kept warning") && off.contains("own debug line"),
+            "{off}"
+        );
+        assert!(capture(true).contains("leakhost"));
+    }
+
+    #[test]
+    fn container_markers_cover_docker_podman_containerd_and_overlay_roots() {
+        let none = container_markers(
+            false,
+            false,
+            "0::/\n",
+            "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+        );
+        assert!(!none);
+        assert!(container_markers(true, false, "", ""), "marker file");
+        assert!(container_markers(false, true, "", ""), "container variable");
+        assert!(
+            container_markers(false, false, "12:pids:/kubepods/burstable/pod1/abc\n", ""),
+            "kubernetes cgroup"
+        );
+        assert!(
+            container_markers(false, false, "0::/system.slice/docker-abc.scope\n", ""),
+            "docker cgroup"
+        );
+        assert!(
+            container_markers(
+                false,
+                false,
+                "0::/\n",
+                "1250 1100 0:60 / / rw,relatime - overlay overlay rw,lowerdir=/x\n"
+            ),
+            "overlay root without marker files (containerd, CRI-O)"
+        );
+        // An overlay that is not the root is not a container.
+        assert!(!container_markers(
+            false,
+            false,
+            "0::/\n",
+            "30 26 0:27 / /var/lib/x rw - overlay overlay rw\n26 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tty_tests {
+    /// ZV-B5R-8: restoring the terminal from a process in a background process group must not
+    /// stop the process (tcsetattr from the background raises SIGTTOU). The daemon in the
+    /// background, after Ctrl-Z and `bg`, is that process.
+    ///
+    /// The test runs this binary's `bg_probe` in a shell with job control, as the background
+    /// job of a session whose controlling terminal is a pseudo-terminal, and fails if the
+    /// probe is stopped instead of finishing. Linux only (`setsid --ctty`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restoring_the_terminal_from_the_background_does_not_stop_the_process() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report");
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            "set -m; {} --exact tty_tests::bg_probe --nocapture & wait",
+            exe.display()
+        );
+        let mut shell = std::process::Command::new("setsid")
+            .args(["--ctty", "sh", "-c", &script])
+            .env("ZV_BG_PROBE", &report)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        let finished = loop {
+            if std::fs::read_to_string(&report).is_ok_and(|r| r.contains("done")) {
+                break true;
+            }
+            if t.elapsed() > Duration::from_secs(30) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let state = std::fs::read_to_string(&report).unwrap_or_default();
+        let _ = std::process::Command::new("pkill")
+            .args(["-KILL", "-s", &shell.id().to_string()])
+            .status();
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert!(finished, "the probe was stopped or hung; report: {state:?}");
+    }
+
+    /// The probe of the test above: a no-op unless the test started it. It reads the terminal
+    /// settings (allowed from the background), then drops the guard that restores them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bg_probe() {
+        use std::io::Write;
+        let Some(report) = std::env::var_os("ZV_BG_PROBE") else {
+            return;
+        };
+        let saved = tcgetattr(std::io::stdin()).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&report)
+            .unwrap();
+        writeln!(f, "restoring").unwrap();
+        drop(super::EchoOff(Some(saved)));
+        writeln!(f, "done").unwrap();
+    }
+
+    use rustix::{
+        pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags},
+        termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions},
+    };
+
+    /// ZV-A14-5: after unlock the terminal does not echo what is typed into it.
+    #[test]
+    fn echo_is_turned_off_on_a_terminal_and_a_non_terminal_is_left_alone() {
+        use std::os::unix::ffi::OsStrExt;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let mut modes = tcgetattr(&slave).unwrap();
+        modes.local_modes.insert(LocalModes::ECHO);
+        tcsetattr(&slave, OptionalActions::Now, &modes).unwrap();
+        assert!(tcgetattr(&slave)
+            .unwrap()
+            .local_modes
+            .contains(LocalModes::ECHO));
+
+        assert!(super::echo_off(&slave).unwrap().is_some());
+        let after = tcgetattr(&slave).unwrap().local_modes;
+        assert!(!after.intersects(
+            LocalModes::ECHO | LocalModes::ECHOE | LocalModes::ECHOK | LocalModes::ECHONL
+        ));
+
+        let plain = tempfile::tempfile().unwrap();
+        assert!(super::echo_off(&plain).unwrap().is_none());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlock_service_timeouts_are_bounded_at_parse_time() {
+        for flag in ["--timeout", "--ready-timeout"] {
+            for bad in ["0", "3601", "18446744073709551615"] {
+                assert!(
+                    Cli::try_parse_from(["zenvoyd", "unlock-service", flag, bad]).is_err(),
+                    "{flag} {bad} was accepted"
+                );
+            }
+            assert!(Cli::try_parse_from(["zenvoyd", "unlock-service", flag, "3600"]).is_ok());
+        }
+    }
 
     #[test]
     fn a_data_dir_owned_by_another_uid_is_refused_with_the_way_out() {
