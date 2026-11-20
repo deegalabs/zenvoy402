@@ -19,7 +19,7 @@ use zenvoy_wallet::{
 
 use crate::{
     flow::{PayError, Payer, PaymentGate},
-    redact::Meta,
+    redact::{Meta, TxidTag},
 };
 
 // The log lines that carry wallet or payment values are functions of their own, so a test
@@ -32,11 +32,11 @@ pub(crate) fn log_round_failure(e: &dyn std::fmt::Display, msg: &str) {
 }
 
 pub(crate) fn log_payment_sent(txid: &str, prove_sign: Duration, broadcast: Duration) {
-    info!(txid = %Meta(txid), prove_sign_ms = prove_sign.as_millis() as u64, broadcast_ms = broadcast.as_millis() as u64, "payment broadcast");
+    info!(txid = %TxidTag(txid), prove_sign_ms = prove_sign.as_millis() as u64, broadcast_ms = broadcast.as_millis() as u64, "payment broadcast");
 }
 
 fn log_split_sent(txid: &str, prove_sign: Duration) {
-    info!(txid = %Meta(txid), prove_sign_ms = prove_sign.as_millis() as u64, "split broadcast");
+    info!(txid = %TxidTag(txid), prove_sign_ms = prove_sign.as_millis() as u64, "split broadcast");
 }
 
 /// Chain heights are public; the balance and note counts are the operator's own history (one
@@ -920,12 +920,14 @@ mod tests {
         assert_eq!(s.pay_to, PAY_TO);
     }
 
-    /// ZV-B5R-2, -3: the lines that carry wallet and payment values write tags, not values,
+    /// ZV-B5R-2, -3: the lines that carry wallet and payment values write markers, not values,
     /// at every level: the broadcast line of every payment, the split line, the balance line
     /// of each round and the error of a failed round (which can carry balances and fees).
     #[test]
     fn wallet_and_payment_log_lines_carry_no_values() {
-        use crate::redact::test_logs::{start_logs, thread_logs, without_timestamps_and_tags};
+        use crate::redact::test_logs::{
+            start_logs, tags_outside_txid, thread_logs, without_timestamps_and_tags,
+        };
         start_logs();
         crate::redact::reveal_on_this_thread(false);
         let txid = "bb7f3c91d2e84a5600c1d9e3f4a7b2c8d5e6f1a0b9c8d7e6f5a4b3c2d1e0f9a8";
@@ -946,7 +948,18 @@ mod tests {
             &"InsufficientFunds { available: 7654321, required: 9988776 }",
             "round failed; will retry",
         );
-        let logs = without_timestamps_and_tags(&thread_logs());
+        let raw = thread_logs();
+        // #88: balances, note counts and round errors print the fixed marker; only the txid
+        // keeps a tag (it links this line to the flow's line of the same payment).
+        let tagged = tags_outside_txid(&raw);
+        assert!(
+            tagged.is_empty(),
+            "tag outside txid:\n{}",
+            tagged.join("\n")
+        );
+        assert!(raw.contains("txid=<redacted:"), "{raw}");
+        assert!(raw.contains("ironwood_spendable=<redacted>"), "{raw}");
+        let logs = without_timestamps_and_tags(&raw);
         for line in [
             "payment broadcast",
             "split broadcast",

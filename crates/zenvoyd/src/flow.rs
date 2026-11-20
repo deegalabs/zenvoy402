@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use tracing::{info, warn};
 
-use crate::redact::Meta;
+use crate::redact::{Meta, TxidTag};
 use zenvoy_guard::{Denial, Guard, SpendIntent};
 use zenvoy_x402::{
     parse_payment_required, parse_settlement_response, payment_signature, select_option,
@@ -206,11 +206,11 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
                 Ok(()) => true,
                 Err(e) => {
                     // Money moved; the reservation keeps counting, which is the safe direction.
-                    warn!(error = %e, txid = %Meta(clip(&txid)), "could not record commit");
+                    warn!(error = %e, txid = %TxidTag(clip(&txid)), "could not record commit");
                     false
                 }
             };
-            info!(txid = %Meta(clip(&txid)), zats = %Meta(intent.amount_zats), host = %Meta(clip(intent.host)), "payment broadcast");
+            info!(txid = %TxidTag(clip(&txid)), zats = %Meta(intent.amount_zats), host = %Meta(clip(intent.host)), "payment broadcast");
             Ok(Paid { txid, recorded })
         }
         Err(PayError::NotSent(detail)) => {
@@ -483,7 +483,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let key_lock = self.pending.lock(&key).await;
         let pending = match self.pending.get(&key) {
             Some(prev) => {
-                info!(txid = %Meta(&prev.txid), "reusing pending payment for the same request");
+                info!(txid = %TxidTag(&prev.txid), "reusing pending payment for the same request");
                 prev
             }
             None => match self.pay(&target, &option).await {
@@ -541,7 +541,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                     .header(HEADER_PAYMENT_RESPONSE)
                     .and_then(|h| parse_settlement_response(h).ok())
                     .map(|s| s.success);
-                info!(txid = %Meta(&txid), status = resp.status, "merchant accepted payment");
+                info!(txid = %TxidTag(&txid), status = resp.status, "merchant accepted payment");
                 return Ok(outcome(
                     resp,
                     Some(PaymentInfo {
@@ -554,7 +554,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             if resp.status != 402 {
                 // Not the content and not "pay first": the payment stays pending, so the
                 // same request later reuses it instead of paying again.
-                warn!(txid = %Meta(&txid), status = resp.status, "merchant answered the paid request with an error");
+                warn!(txid = %TxidTag(&txid), status = resp.status, "merchant answered the paid request with an error");
                 return Err(AgentError {
                     code: "not_accepted",
                     message: "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
@@ -562,7 +562,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 });
             }
             if Instant::now() >= deadline || sends >= max_sends {
-                warn!(txid = %Meta(&txid), "merchant did not accept the payment before the deadline");
+                warn!(txid = %TxidTag(&txid), "merchant did not accept the payment before the deadline");
                 return Err(AgentError {
                     code: "not_accepted",
                     message: "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
@@ -1474,7 +1474,9 @@ mod tests {
         assert_eq!(gg.usage(now()).total, 10_000 + CEILING);
     }
 
-    use crate::redact::test_logs::{start_logs, thread_logs, without_timestamps_and_tags};
+    use crate::redact::test_logs::{
+        start_logs, tags_outside_txid, thread_logs, without_timestamps_and_tags,
+    };
 
     // #21/ADR-0017: agent-, merchant- and wallet-supplied text reaches the log clipped and
     // escaped on the shared spend path too (it moved there from Flow::pay).
@@ -1978,9 +1980,10 @@ mod tests {
         assert_eq!((err.code, err.txid), ("payment_failed", None));
     }
 
-    /// ZV-SEC-L6 / ZV-REV-1 / ZV-A14-4: a payment, a retry, a refusal of each kind and a
-    /// timeout write log lines, and none of them says which host was paid, how much, to whom,
-    /// under which txid, or which query the agent sent.
+    /// ZV-SEC-L6 / ZV-REV-1 / ZV-A14-4: a payment, a retry, a refusal of each kind, a
+    /// timeout, an unparseable challenge, a challenge with no compatible option, a fetch
+    /// failure and an unknown payment outcome write log lines, and none of them says which
+    /// host was paid, how much, to whom, under which txid, or which query the agent sent.
     #[tokio::test]
     async fn no_log_line_of_the_payment_paths_carries_metadata() {
         crate::redact::reveal_on_this_thread(false);
@@ -2008,8 +2011,75 @@ mod tests {
                 60_000,
             );
             let _ = flow.pay_and_fetch(get(secret_url)).await;
+            // ZV-88-1: the four lines that carry `url=`, or a wallet text, off the paid path.
+            // A challenge that does not parse.
+            let (_d, _m, _p, flow) = setup("%%not-a-challenge%%".into(), 1, false, 60_000);
+            let _ = flow.pay_and_fetch(get(secret_url)).await;
+            // A challenge with no option this client accepts (mainnet on a testnet daemon).
+            let mainnet = STANDARD.encode(
+                serde_json::to_vec(&json!({ "x402Version": 2, "resource": { "url": secret_url },
+                    "accepts": [{ "scheme": "exact", "network": "zcash:mainnet", "asset": "ZEC",
+                        "amount": "50000", "payTo": PAY_TO, "maxTimeoutSeconds": 60, "extra": {} }] }))
+                .unwrap(),
+            );
+            let (_d, _m, _p, flow) = setup(mainnet, 1, false, 60_000);
+            let _ = flow.pay_and_fetch(get(secret_url)).await;
+            // A merchant that cannot be reached, its error naming the URL.
+            struct Down;
+            #[async_trait]
+            impl Fetcher for Down {
+                async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, String> {
+                    Err(format!("connect to {} refused", r.url))
+                }
+            }
+            let (_d, _m, _p, paid) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+            let down = Flow {
+                fetcher: Down,
+                payer: FixedPayer::new(Ok(TXID.into())),
+                guard: paid.guard,
+                pending: PendingPayments::default(),
+                gate: PaymentGate::default(),
+                config: paid.config,
+                now: paid.now,
+            };
+            let _ = down.pay_and_fetch(get(secret_url)).await;
+            // A payment whose outcome is unknown, the wallet text naming the host and amount.
+            let (_d, merchant, _p, unsure) =
+                setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+            let unsure = Flow {
+                fetcher: merchant,
+                payer: FixedPayer::new(Err(PayError::MaybeSent {
+                    txid: Some(TXID.into()),
+                    detail: format!("lost api.example.com after 50000 zats, txid {TXID}"),
+                })),
+                guard: unsure.guard,
+                pending: PendingPayments::default(),
+                gate: PaymentGate::default(),
+                config: unsure.config,
+                now: unsure.now,
+            };
+            let _ = unsure.pay_and_fetch(get(secret_url)).await;
         }
-        let logs = without_timestamps_and_tags(&thread_logs());
+        let raw = thread_logs();
+        for line in [
+            "unparseable challenge",
+            "no compatible option",
+            "fetch failed",
+            "payment outcome unknown",
+        ] {
+            assert!(raw.contains(line), "the test must write {line:?}: {raw}");
+        }
+        assert!(raw.contains("url=<redacted>"), "{raw}");
+        // #88: host, amount, payee, URL and refusal texts print the fixed marker, not a tag.
+        let tagged = tags_outside_txid(&raw);
+        assert!(
+            tagged.is_empty(),
+            "tag outside txid:\n{}",
+            tagged.join("\n")
+        );
+        assert!(raw.contains("host=<redacted>"), "{raw}");
+        assert!(raw.contains("zats=<redacted>"), "{raw}");
+        let logs = without_timestamps_and_tags(&raw);
         assert!(
             logs.contains("guard approved"),
             "the test must exercise the paying path: {logs}"

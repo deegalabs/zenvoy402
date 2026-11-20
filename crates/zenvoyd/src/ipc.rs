@@ -604,7 +604,7 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    /// ZV-B5R-10: the status failure line carries a tag, not the wallet's text.
+    /// ZV-B5R-10, #88: the status failure line carries the fixed marker, not the wallet's text.
     #[test]
     fn the_status_unavailable_line_carries_no_wallet_values() {
         use crate::redact::test_logs::{start_logs, thread_logs};
@@ -613,6 +613,7 @@ mod tests {
         log_status_unavailable("InsufficientFunds { available: 7654321 }");
         let logs = thread_logs();
         assert!(logs.contains("status unavailable"), "{logs}");
+        assert!(logs.contains("detail=<redacted>"), "{logs}");
         assert!(
             !logs.contains("7654321") && !logs.contains("Insufficient"),
             "{logs}"
