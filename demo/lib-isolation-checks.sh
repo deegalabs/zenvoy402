@@ -21,30 +21,61 @@ bad_groups() {
 }
 
 # _sudoers_lines FILE : prints the logical lines of a sudoers file in the order sudo reads them
-# (sudoers(5)): on each physical line, a '#' outside double quotes, not escaped and not followed by
-# a digit (#uid) starts a comment that runs to the end of that line, trailing backslash included;
-# then a backslash that is the last character of a line joins it to the next. Include directives
-# at the start of a logical line are printed as they are. Escaped characters are kept, without the
-# backslash. Exit code non-zero if the file cannot be read.
+# (sudoers(5)), each with a one-letter tag and a space. On each physical line, a '#' outside
+# double quotes, not escaped and not followed by a digit or by '-' and a digit (#uid) starts a comment that runs to the
+# end of that line, trailing backslash included; then a backslash that is the last character of a
+# line joins it to the next. Tags:
+#   I  an include line, printed as it is. A line whose first non-blank character is '#' is one
+#      when it starts with #include or #includedir followed by a blank, a quote or the end of the
+#      line; any other line is one when it contains @include (the rule `zenvoyd doctor` uses,
+#      ADR-0028 decision 9).
+#   B  an include line inside a continued line (a physical line ending in a backslash, blanks
+#      after it allowed, joins the next for this purpose): not understood.
+#   U  a line with a backslash that is not the last character (an escape such as \x6e), or a
+#      continued physical line that keeps a # id: not understood.
+#   R  any other line, comments removed and continued lines joined.
+# Exit code non-zero if the file cannot be read.
 _sudoers_lines() {
   awk '
+    function is_inc(s,   t) {
+      t = s; sub(/^[ \t]+/, "", t)
+      if (substr(t, 1, 1) == "#") return (t ~ /^#include(dir)?([ \t"]|$)/)
+      return index(s, "@include") > 0
+    }
+    function joins(s,   t) { t = s; sub(/[ \t]+$/, "", t); return t ~ /\\$/ }
     {
       line = $0
-      if (buf == "" && !cont && line ~ /^[ \t]*[#@]include(dir)?[ \t]/) { print line; next }
-      if (!cont) q = 0
+      # Continued groups, read the way the doctor reads them: any include line in one, or the
+      # joined text being one, is not understood.
+      if (!gcont) { gfirst = joins(line); gjoin = ""; ginc = 0 }
+      part = line
+      if (joins(line)) { sub(/[ \t]+$/, "", part); part = substr(part, 1, length(part) - 1) }
+      gjoin = gjoin part
+      if (is_inc(line)) ginc = 1
+      gcont = joins(line)
+      if (gfirst && !gcont && (ginc || is_inc(gjoin))) print "B " gjoin
+      if (!gfirst && is_inc(line)) { print "I " line; next }
+      if (!cont) { q = 0; unk = 0 }
       out = ""; esc = 0; cut = 0; n = length(line)
       for (i = 1; i <= n; i++) {
         c = substr(line, i, 1)
-        if (esc) { out = out c; esc = 0; continue }
+        if (esc) { out = out c; esc = 0; unk = 1; continue }
         if (c == "\\") { esc = 1; continue }
         if (c == "\"") { q = !q; out = out c; continue }
-        if (!q && c == "#" && substr(line, i + 1, 1) !~ /[0-9]/) { cut = 1; break }
+        if (!q && c == "#") { if (substr(line, i + 1, 1) !~ /[0-9]/ && substr(line, i + 1, 2) !~ /^-[0-9]/) { cut = 1; break } hid = 1 }
         out = out c
       }
+      # sudo-rs reads a #digit after a command as a comment: a continued line that keeps a # id
+      # is read differently by the two, so it is not understood.
+      if (esc && !cut && hid) unk = 1
+      hid = 0
       if (esc && !cut) { buf = buf out " "; cont = 1; next }
-      print buf out; buf = ""; cont = 0
+      print (unk ? "U " : "R ") buf out; buf = ""; cont = 0
     }
-    END { if (cont) print buf }' "$1"
+    END {
+      if (gcont && gfirst && (ginc || is_inc(gjoin))) print "B " gjoin
+      if (cont) print (unk ? "U " : "R ") buf
+    }' "$1"
 }
 
 # _doas_lines FILE : prints one line per doas rule, its words separated by single spaces, read
@@ -98,52 +129,95 @@ _ident_alias() {
   return 1
 }
 
+# _sudoers_source_ok FILE : true if FILE is a readable regular file; else prints why, on stderr.
+_sudoers_source_ok() {
+  if [ -L "$1" ] && [ ! -e "$1" ]; then echo "refusing: sudoers source $1 is a symbolic link to a missing file; what it stands for cannot be checked" >&2; return 1; fi
+  if [ ! -e "$1" ]; then echo "refusing: sudoers source $1 does not exist" >&2; return 1; fi
+  if [ ! -f "$1" ]; then echo "refusing: sudoers source $1 is not a regular file" >&2; return 1; fi
+  if [ ! -r "$1" ]; then echo "refusing: cannot read sudoers source $1" >&2; return 1; fi
+  return 0
+}
+
 # _sudoers_scan FILE DEPTH NAMES NUMS : returns 1 if FILE, or anything it includes, has a line that
-# names one of NAMES (account and groups) or another name for its ids, #uid / %#gid from NUMS, ALL
-# users, or a netgroup, or if
-# a source cannot be read or an include cannot be resolved.
+# names one of NAMES (account and groups) or another name for its ids, #uid / %#gid from NUMS,
+# anywhere outside a comment (as user, as run-as target or elsewhere: the check does not tell them
+# apart); ALL in the user list or a User_Alias; a netgroup or a word starting with ? or * before
+# the first '=' or in a User_Alias; an include line or a backslash escape it does not understand; or
+# if a source cannot be read. Drop-ins whose name holds a '.' or ends in '~' are skipped, as sudo
+# skips them.
 _sudoers_scan() {
-  local file="$1" depth="$2" names="$3" nums="$4" line kw arg path f first t tok toks kind lines
+  local file="$1" depth="$2" names="$3" nums="$4" line tag kw path f first t tok toks kind lines u w words masked
   if [ "$depth" -gt 8 ]; then echo "refusing: sudoers includes nest deeper than 8 at $file" >&2; return 1; fi
-  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read sudoers source $file" >&2; return 1; fi
+  _sudoers_source_ok "$file" || return 1
   lines="$(_sudoers_lines "$file")" || { echo "refusing: could not read sudoers source $file" >&2; return 1; }
   while IFS= read -r line; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "$line" in
-      [#@]include[[:space:]]*|[#@]includedir[[:space:]]*)
-        kw="${line%%[[:space:]]*}"; arg="${line#"$kw"}"
-        arg="${arg#"${arg%%[![:space:]]*}"}"; arg="${arg%"${arg##*[![:space:]]}"}"
-        arg="${arg#\"}"; arg="${arg%\"}"
-        case "$arg" in ''|*%*|*[[:space:]]*) echo "refusing: cannot resolve sudoers include '$arg' in $file" >&2; return 1;; esac
-        case "$arg" in /*) path="$arg";; *) path="$(dirname -- "$file")/$arg";; esac
+    tag="${line%% *}"; line="${line#?}"; line="${line# }"
+    case "$tag" in
+      R) line="${line#"${line%%[![:space:]]*}"}" ;;
+      B) echo "refusing: an include line inside a continued line in $file is not understood" >&2; return 1 ;;
+      U) echo "refusing: a sudoers line in $file is not understood (a backslash escape, or a # id on a continued line)" >&2; return 1 ;;
+      I)
+        # Only the plain form is followed: trimmed of blanks, the keyword, blanks, then a path of
+        # letters, digits, / . _ and -.
+        line="${line#"${line%%[![:blank:]]*}"}"; line="${line%"${line##*[![:blank:]]}"}"
+        kw="${line%%[[:blank:]]*}"; path="${line#"$kw"}"; path="${path#"${path%%[![:blank:]]*}"}"
+        case "$kw" in @include|@includedir|\#include|\#includedir) ;; *) kw="" ;; esac
+        case "$path" in ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-]*) kw="" ;; esac
+        [ -n "$kw" ] && [ "$path" != "$line" ] || { echo "refusing: sudoers include line in $file is not understood (only '@include /plain/path' and its #/dir forms are read)" >&2; return 1; }
+        case "$path" in /*) ;; *) path="$(dirname -- "$file")/$path" ;; esac
         case "$kw" in
           *includedir)
             [ -e "$path" ] || continue
             if [ ! -d "$path" ] || [ ! -r "$path" ] || [ ! -x "$path" ]; then echo "refusing: cannot read sudoers directory $path" >&2; return 1; fi
             for f in "$path"/*; do
               [ -e "$f" ] || [ -L "$f" ] || continue
+              case "${f##*/}" in *.*|*~) continue ;; esac
               [ -d "$f" ] && continue
               _sudoers_scan "$f" $((depth + 1)) "$names" "$nums" || return 1
             done ;;
           *) _sudoers_scan "$path" $((depth + 1)) "$names" "$nums" || return 1 ;;
         esac
         continue ;;
+      *) echo "refusing: could not read sudoers source $file" >&2; return 1 ;;
     esac
-    [ -n "${line//[[:space:]]/}" ] || continue
-    first="$(sed -E 's/[[:space:]]*,[[:space:]]*/,/g' <<<"$line")"; first="${first%%[[:space:]]*}"
-    case ",$first," in *,ALL,*) echo "refusing: a sudoers rule in $file applies to ALL users" >&2; return 1;; esac
-    case "$line" in User_Alias*) case " $(tr ',=' '  ' <<<"$line") " in *[[:space:]]ALL[[:space:]]*) echo "refusing: a User_Alias in $file includes ALL" >&2; return 1;; esac;; esac
+    [ -n "$line" ] || continue
+    # Words are tested after leading '!' and '"' are removed. A word that starts with '+' and a
+    # name (a netgroup), with '?' or with '*' is looked for before the first '=' (the whole line
+    # for User_Alias);
+    # ALL in the user list (the first field, blanks inside quotes and around ',' and after '!'
+    # kept in it) and in User_Alias lines.
+    case "$line" in
+      User_Alias[[:space:]]*) words="$(tr ',=:' '   ' <<<"${line#User_Alias}")"; first="" ;;
+      *) # blanks and '=' inside double quotes are masked, so neither ends a word or the cut
+         masked="$(awk '{ o = ""; q = 0; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == "\"") q = !q; if (q && (c == " " || c == "\t" || c == "=")) c = "_"; o = o c } print o }' <<<"$line")"
+         words="$(tr ',' ' ' <<<"${masked%%=*}")"
+         first="$(sed -E 's/[[:space:]]*,[[:space:]]*/,/g; s/!+[[:space:]]+/!/g' <<<"$masked")"
+         first="${first%%[[:space:]]*}" ;;
+    esac
+    read -ra toks <<<"$words"
+    for u in "${toks[@]}"; do
+      w="$u"; while :; do case "$w" in [\"!]*) w="${w#?}" ;; *) break ;; esac; done
+      case "$w" in
+        +?*|\?*|\**) echo "refusing: $file uses a netgroup or pattern ($u) before '=' or in a User_Alias, which this check cannot resolve" >&2; return 1 ;;
+        ALL|ALL\") case "$line" in User_Alias[[:space:]]*) echo "refusing: a User_Alias in $file includes ALL" >&2; return 1 ;; esac ;;
+      esac
+    done
+    IFS=, read -ra toks <<<"$first"
+    for u in "${toks[@]}"; do
+      w="$u"; while :; do case "$w" in [\"!]*) w="${w#?}" ;; *) break ;; esac; done
+      case "$w" in ALL|ALL\") echo "refusing: a sudoers rule in $file applies to ALL users ($u)" >&2; return 1 ;; esac
+    done
     read -ra toks <<<"$(tr -s '[:space:],=():!"' ' ' <<<"$line")"
     for tok in "${toks[@]}"; do
       t="${tok#%}"; t="${t#:}"
       case "$t" in
-        +?*) echo "refusing: $file uses a netgroup ($tok), which this check cannot resolve" >&2; return 1 ;;
-        \#*) _ident_match "${t#\#}" "" "$nums" && { echo "refusing: $file has a rule for '$tok' (an id of the account)" >&2; return 1; } ;;
+        \#*) case "${t#\#}" in ''|*[!0-9]*|0?*) echo "refusing: a sudoers line in $file has an id '$tok' not written in plain decimal, which is not understood" >&2; return 1 ;; esac
+           _ident_match "${t#\#}" "" "$nums" && { echo "refusing: a sudoers line in $file names '$tok' (an id of the account; as user or as target, or elsewhere in the line: the check does not tell them apart)" >&2; return 1; } ;;
         *[!0-9]*) kind=user; case "$tok" in %*) kind=group ;; esac
            # sudo matches user and group names without case by default (case_insensitive_user,
            # case_insensitive_group); so does this check.
            if _ident_match "${t,,}" "${names,,}" "" || _ident_alias "$t" "$kind" || _ident_alias "${t,,}" "$kind"; then
-             echo "refusing: $file mentions '$tok' (the account or one of its groups)" >&2; return 1
+             echo "refusing: a sudoers line in $file names '$tok' (the account or one of its groups; as user or as target, or elsewhere in the line: the check does not tell them apart)" >&2; return 1
            fi ;;
       esac
     done
