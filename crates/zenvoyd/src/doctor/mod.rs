@@ -24,6 +24,9 @@ pub mod warnings;
 mod accounts;
 mod operator;
 mod platform;
+pub mod probe;
+#[cfg(target_os = "linux")]
+mod probe_child;
 
 use escape::escape;
 use sys::Sys;
@@ -349,6 +352,10 @@ pub struct DoctorCli {
     /// JSON output (schema zenvoyd-doctor/1).
     #[arg(long)]
     pub json: bool,
+    /// Internal: the probe child the doctor re-executes to observe access as an agent
+    /// (ADR-0028). Not for operators; it takes its instructions from its parent on stdin.
+    #[arg(long, hide = true)]
+    pub probe_child: bool,
 }
 
 fn valid_account_name(kind: &str, name: &str) -> Result<String, String> {
@@ -717,6 +724,14 @@ pub fn report_and_code(build: impl FnOnce() -> Report, json: bool) -> (String, i
 
 /// Entry point from `main` (dispatched before the data directory or any runtime is touched).
 pub fn run_cli(cli: &DoctorCli, dir: Option<PathBuf>) -> i32 {
+    // The probe child must start while the process has one thread: before the deadline
+    // thread below, and before anything else runs.
+    if cli.probe_child {
+        #[cfg(target_os = "linux")]
+        return probe_child::main();
+        #[cfg(not(target_os = "linux"))]
+        return EXIT_INTERNAL;
+    }
     let opts = match Options::from_cli(cli, dir) {
         Ok(o) => o,
         Err(msg) => {

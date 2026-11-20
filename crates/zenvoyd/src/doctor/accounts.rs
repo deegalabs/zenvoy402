@@ -1473,6 +1473,11 @@ pub struct ProcStatus {
     pub gids: Vec<u32>,
     pub groups: Vec<u32>,
     pub caps_nonzero: bool,
+    /// `Threads:`, `TracerPid:` and the state letter of `State:`, when present (the probe
+    /// engine requires them; ACCT-12 does not read them).
+    pub threads: Option<u32>,
+    pub tracer_pid: Option<u32>,
+    pub state: Option<char>,
 }
 
 pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
@@ -1496,6 +1501,9 @@ pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
                 st.groups = nums()?;
                 groups_seen = true;
             }
+            "Threads" => st.threads = Some(v.trim().parse().ok()?),
+            "TracerPid" => st.tracer_pid = Some(v.trim().parse().ok()?),
+            "State" => st.state = v.trim().chars().next(),
             "CapPrm" | "CapEff" | "CapAmb" => {
                 caps_seen += 1;
                 if u64::from_str_radix(v.trim(), 16).ok()? != 0 {

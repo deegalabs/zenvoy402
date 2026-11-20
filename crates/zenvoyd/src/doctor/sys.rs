@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+use super::probe::{Answer, Probe, Target};
+
 /// File type as seen by `lstat` (links are never followed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -107,6 +109,12 @@ pub trait Sys {
         timeout: Duration,
     ) -> Result<Output, SysError>;
     fn operator_env(&self, var: OperatorVar) -> Option<String>;
+    /// Runs `probes` with `target`'s credentials in a separate child process that is checked
+    /// from outside (`probe.rs`), and returns one classified answer per probe. An error means
+    /// no answer at all: every check that depends on the run is NOT CHECKED. This is the only
+    /// observation made as another account; it only asks, it changes nothing.
+    #[allow(dead_code)] // called by the probe checks, which land in the next commit
+    fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String>;
 }
 
 #[cfg(target_os = "linux")]
@@ -125,6 +133,7 @@ mod linux {
     };
 
     use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+    use crate::doctor::probe::{self, Answer, Probe, Target};
 
     /// Fixed PATH for subprocesses. Tools are always run by absolute path; this only matters for
     /// what those tools themselves exec.
@@ -281,6 +290,20 @@ mod linux {
         fn operator_env(&self, var: OperatorVar) -> Option<String> {
             std::env::var(var.name()).ok()
         }
+
+        fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String> {
+            if self.euid() != 0 {
+                return Err("probing as an agent account needs root".into());
+            }
+            probe::system_precondition()?;
+            let mut child = probe::RealChild::spawn(Path::new("/proc/self/exe"))?;
+            probe::drive(
+                &mut child,
+                target,
+                probes,
+                Instant::now() + probe::PROBE_DEADLINE,
+            )
+        }
     }
 
     #[cfg(test)]
@@ -394,6 +417,7 @@ mod fake {
     };
 
     use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+    use crate::doctor::probe::{classify, Access, Answer, Probe, Target};
 
     #[derive(Clone, Debug)]
     pub enum FakeNode {
@@ -430,6 +454,13 @@ mod fake {
         /// Every path any call asked about, present or not.
         pub seen: RefCell<std::collections::BTreeSet<PathBuf>>,
         pub next_ino: u64,
+        /// Raw probe results (`Err(errno)`), classified by the real errno table. A probe with
+        /// no entry answers EIO, which is not an answer.
+        pub probe_raw: BTreeMap<(PathBuf, Access), Result<(), i32>>,
+        /// Makes every probe run fail as a whole, as a misbehaving child would.
+        pub probe_failure: Option<String>,
+        pub probe_targets: RefCell<Vec<Target>>,
+        pub probes_asked: RefCell<Vec<Probe>>,
     }
 
     impl FakeSys {
@@ -542,6 +573,7 @@ mod fake {
 
         fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
             match self.node(path)? {
+                FakeNode::File { meta, .. } if meta.kind != Kind::File => Err(SysError::NotRegular),
                 FakeNode::File { content, .. } if content.len() > max => Err(SysError::TooLarge),
                 FakeNode::File { content, .. } => Ok(content.clone()),
                 _ => Err(SysError::NotRegular),
@@ -601,6 +633,33 @@ mod fake {
                 return None;
             }
             self.env.get(var.name()).cloned()
+        }
+
+        fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String> {
+            self.probe_targets.borrow_mut().push(target.clone());
+            self.probes_asked
+                .borrow_mut()
+                .extend(probes.iter().cloned());
+            if self.fail_everything {
+                return Err("fake: everything fails".into());
+            }
+            if let Some(e) = &self.fail_with {
+                return Err(format!("fake: {}", e.describe()));
+            }
+            if let Some(e) = &self.probe_failure {
+                return Err(e.clone());
+            }
+            Ok(probes
+                .iter()
+                .map(|p| {
+                    let raw = self
+                        .probe_raw
+                        .get(&(p.path.clone(), p.access))
+                        .cloned()
+                        .unwrap_or(Err(5));
+                    classify(p.access, raw)
+                })
+                .collect())
         }
     }
 
