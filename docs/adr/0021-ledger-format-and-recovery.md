@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-18
 
+**Amendment 2026-11-20:** the ledger lock (a `flock` on `<ledger>.lock` taken through `File::try_lock`) is now released by an explicit unlock when the ledger value drops, not by the last close of its descriptor: a child process holds a copy of the descriptor between its fork and its exec, and that copy kept the lock alive after the drop (#107, I-144). Rejected: OFD `fcntl` locks (released on the last close too, so the same race) and classic `fcntl` locks (owned by the process, so two ledgers in one process would not exclude each other, and closing any descriptor of the file, such as the second handle `reset` reads through, would release the lock). Trade-off: any copy of a held handle that runs the unlock releases the holder's lock, so no code may wrap such a copy or fork without exec while a ledger is alive. The standard library documents that its mapping to `flock` may change; `the_ledger_returned_by_reset_still_holds_the_lock` would catch a move to process-owned locks. The decision above is otherwise unchanged.
+
 ## Context
 
 ADR-0010 made the spend ledger an append-only HMAC chain and said only the operator, with the passphrase, may replace it. Three gaps remained (issues #43 and #58):
