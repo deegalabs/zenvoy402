@@ -637,7 +637,10 @@ mod tests {
             1,
         )
         .unwrap();
-        Guard::new(policy, ledger).with_observed_spends(vec![])
+        Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            // A chain view ahead of the test clock (ADR-0031).
+            .with_chain_view(u64::MAX / 2)
     }
 
     /// Bisects the largest amount `check` allows for a pinned payee (what the agent can learn

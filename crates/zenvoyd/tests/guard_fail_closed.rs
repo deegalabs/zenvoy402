@@ -112,13 +112,35 @@ fn assert_approved_then_network_failed(out: &Output) {
     );
 }
 
+/// `init`, then a wallet that has scanned the chain up to now, so the guard has a chain view
+/// (ADR-0031) and the tests below reach the rule they test.
 fn init(dir: &Path) {
+    init_unsynced(dir);
+    scanned(dir, 4_600_100, now());
+}
+
+fn init_unsynced(dir: &Path) {
     let out = zenvoyd(dir, &["init"], &format!("{PASS}\n{PASS}\n"));
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Records a scanned block at `height` dated `time` in the wallet database, as a sync would.
+fn scanned(dir: &Path, height: u32, time: u64) {
+    zenvoy_wallet::Wallet::open(dir, zenvoy_wallet::NetworkKind::Testnet)
+        .unwrap()
+        .fixture_scanned_block(height, time)
+        .unwrap();
 }
 
 fn send(dir: &Path, url: &str, to: &str, zats: &str) -> Output {
@@ -190,6 +212,24 @@ fn approved_payment_without_network_is_released() {
         ledger.contains("\"kind\":\"reserve\"") && ledger.contains("\"kind\":\"release\""),
         "{ledger}"
     );
+}
+
+// ADR-0031: `send` reads the chain view from the wallet as stored and never syncs before the
+// guard decides. A wallet that has scanned nothing, or not for longer than the tolerance,
+// refuses before any network access; a sync lets the same payment through.
+#[test]
+fn send_is_refused_without_a_current_chain_view() {
+    let d = tempfile::tempdir().unwrap();
+    init_unsynced(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "wallet chain view not loaded");
+    scanned(d.path(), 4_600_100, now() - 3 * 3_600);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "more than 2 h ahead of the wallet's chain view");
+    scanned(d.path(), 4_600_200, now());
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
 }
 
 #[test]

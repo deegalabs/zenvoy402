@@ -1,9 +1,11 @@
 //! zenvoy-guard: decides whether a payment may happen, and records every decision in a
 //! tamper-evident ledger (ADR-0010). Pure logic plus one append-only file; no network.
 //!
-//! Evaluation order (first failure wins): HTTPS → host → allowlist → payee pin → amount →
-//! per-call cap → per-resource price cap → rate limit → domain budget → global budget.
-//! Approved amounts are *reserved* immediately and count against budgets until released.
+//! Evaluation order (first failure wins): kill switch → HTTPS → host → allowlist → payee pin →
+//! amount → per-call cap → per-resource price cap → wallet cross-check and chain view loaded,
+//! clock within the tolerance of the chain view (ADR-0031) → rate limit → domain budget →
+//! global budget. Approved amounts are *reserved* immediately and count against budgets until
+//! released.
 
 pub mod ledger;
 pub mod policy;
@@ -29,6 +31,10 @@ const UNLISTED_HOST_LABEL: &str = "<unlisted>";
 const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
 /// Recorded as the txid when a matching wallet spend has no known txid.
 const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";
+/// How far the clock may run ahead of the wallet's chain view (the time of the newest block
+/// the wallet has scanned) before payments and internal operations are refused (ADR-0031).
+/// The same slack reconciliation allows between a block's time and the local clock.
+pub const CLOCK_TOLERANCE_SECS: u64 = 2 * 3_600;
 
 /// What the caller wants to pay for. Fields come from the 402 challenge and the request URL.
 #[derive(Debug, Clone)]
@@ -58,6 +64,7 @@ pub enum Denial {
     Paused,
     UnknownReservation(u64),
     Ledger(String),
+    ClockAhead,
 }
 
 impl fmt::Display for Denial {
@@ -99,6 +106,10 @@ impl fmt::Display for Denial {
                 write!(f, "denied: unknown or already settled reservation {id}")
             }
             Denial::Ledger(e) => write!(f, "denied: ledger unavailable ({e})"),
+            Denial::ClockAhead => write!(
+                f,
+                "denied: the system clock is more than 2 h ahead of the wallet's chain view; let the wallet sync (a running daemon, or `zenvoyd run --once`) or correct the clock"
+            ),
         }
     }
 }
@@ -121,7 +132,7 @@ impl Denial {
             Denial::InternalLimit => "internal_limit",
             Denial::InvalidFeeCeiling => "invalid_request",
             Denial::Paused => "paused",
-            Denial::UnknownReservation(_) | Denial::Ledger(_) => "unavailable",
+            Denial::UnknownReservation(_) | Denial::Ledger(_) | Denial::ClockAhead => "unavailable",
         }
     }
 }
@@ -298,6 +309,11 @@ pub struct Guard {
     suppressed_denials: u64,
     /// (host, payee, price, time) of challenges real merchants made recently. Memory only.
     seen_challenges: Vec<(String, String, u64, u64)>,
+    /// The time of the newest block the wallet has scanned (ADR-0031), `None` until loaded;
+    /// payments are refused until then, like without the wallet cross-check.
+    chain_view: Option<u64>,
+    /// The last [`Guard::clock_ahead`] state given out by [`Guard::clock_transition`].
+    clock_reported_ahead: bool,
 }
 
 impl Guard {
@@ -310,7 +326,68 @@ impl Guard {
             in_flight: Vec::new(),
             suppressed_denials: 0,
             seen_challenges: Vec::new(),
+            chain_view: None,
+            clock_reported_ahead: false,
         }
+    }
+
+    /// Loads the wallet's chain view: the time (unix seconds) of the newest block the wallet
+    /// has scanned, as its sync recorded it, or `None` when it has scanned none (ADR-0031).
+    pub fn set_chain_view(&mut self, block_time: Option<u64>) {
+        self.chain_view = block_time;
+    }
+
+    /// Builder form of [`Guard::set_chain_view`].
+    pub fn with_chain_view(mut self, block_time: u64) -> Self {
+        self.set_chain_view(Some(block_time));
+        self
+    }
+
+    /// The guard's clock (ADR-0031), the one rule for every use of `now`: decisions, usage,
+    /// the denial window, remembered challenges and every ledger entry. `now`, never later than
+    /// the chain view plus [`CLOCK_TOLERANCE_SECS`] (the clock is never moved forward on the
+    /// chain's word, only held back), never earlier than the ledger's last entry (a clock set
+    /// back cannot reopen budgets).
+    fn time(&self, now: u64) -> u64 {
+        let capped = self.chain_view.map_or(now, |chain| {
+            now.min(chain.saturating_add(CLOCK_TOLERANCE_SECS))
+        });
+        capped.max(self.ledger.last_ts())
+    }
+
+    /// The time a payment or internal operation is decided at, or why none may be decided now:
+    /// the wallet cross-check or the chain view is not loaded (I-034, ADR-0031), or the clock
+    /// (or the ledger's last entry) is more than the tolerance ahead of the chain view.
+    fn decision_time(&self, now: u64) -> Result<u64, Denial> {
+        if self.observed.is_none() {
+            return Err(Denial::Ledger("wallet cross-check not loaded".into()));
+        }
+        if self.chain_view.is_none() {
+            return Err(Denial::Ledger("wallet chain view not loaded".into()));
+        }
+        if self.clock_ahead(now) {
+            return Err(Denial::ClockAhead);
+        }
+        Ok(self.time(now))
+    }
+
+    /// True while a chain view is loaded and the clock (or the ledger's last entry) is more
+    /// than [`CLOCK_TOLERANCE_SECS`] ahead of it: payments and internal operations are refused.
+    pub fn clock_ahead(&self, now: u64) -> bool {
+        self.chain_view.is_some_and(|chain| {
+            now.max(self.ledger.last_ts()) > chain.saturating_add(CLOCK_TOLERANCE_SECS)
+        })
+    }
+
+    /// Reports a change of [`Guard::clock_ahead`] at `now` since the last report: `Some(true)`
+    /// when the clock became ahead, `Some(false)` when it agrees again, `None` otherwise. The
+    /// daemon logs each transition once.
+    pub fn clock_transition(&mut self, now: u64) -> Option<bool> {
+        let ahead = self.clock_ahead(now);
+        (ahead != self.clock_reported_ahead).then(|| {
+            self.clock_reported_ahead = ahead;
+            ahead
+        })
     }
 
     /// Loads the wallet's own view of outgoing payments. Budgets then use the larger of the
@@ -351,9 +428,11 @@ impl Guard {
         self.observed = Some(Observation { spends, marker });
     }
 
-    /// Forgets the wallet cross-check; payments are refused until it is loaded again.
+    /// Forgets the wallet cross-check and the chain view; payments are refused until both are
+    /// loaded again.
     pub fn clear_observed_spends(&mut self) {
         self.observed = None;
+        self.chain_view = None;
     }
 
     /// Builder form of [`Guard::set_observed_spends`].
@@ -385,7 +464,7 @@ impl Guard {
         if self.is_paused() {
             return Ok(());
         }
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::Pause {
             ts,
             reason: reason.to_string(),
@@ -398,7 +477,7 @@ impl Guard {
         if !self.is_paused() {
             return Ok(());
         }
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::Resume { ts })?;
         Ok(())
     }
@@ -413,7 +492,7 @@ impl Guard {
         if last == Some(sha256) {
             return Ok(false);
         }
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::PolicyLoaded {
             ts,
             sha256: sha256.to_string(),
@@ -437,7 +516,7 @@ impl Guard {
         if unchanged {
             return Ok(false);
         }
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::WalletDatabase {
             ts,
             id: id.to_string(),
@@ -512,7 +591,7 @@ impl Guard {
         let Some(host) = normalize_host(host) else {
             return;
         };
-        let entry = (host, pay_to.to_string(), amount, now);
+        let entry = (host, pay_to.to_string(), amount, self.time(now));
         self.seen_challenges
             .retain(|c| (&c.0, &c.1, c.2) != (&entry.0, &entry.1, entry.2));
         self.seen_challenges.push(entry);
@@ -530,11 +609,12 @@ impl Guard {
         now: u64,
     ) -> Option<Result<(), Denial>> {
         let host = normalize_host(intent.host)?;
+        let at = self.time(now);
         let seen = self.seen_challenges.iter().any(|c| {
             c.0 == host
                 && c.1 == intent.pay_to
                 && c.2 == intent.amount_zats
-                && now.saturating_sub(c.3) <= SEEN_CHALLENGE_SECS
+                && at.saturating_sub(c.3) <= SEEN_CHALLENGE_SECS
         });
         seen.then(|| self.check(intent, now))
     }
@@ -549,7 +629,7 @@ impl Guard {
         if matches!(denial, Denial::Ledger(_)) {
             return Ok(());
         }
-        let now = now.max(self.ledger.last_ts());
+        let now = self.time(now);
         let host = match normalize_host(host) {
             Some(h) if self.policy.domains.contains_key(&h) => h,
             _ => UNLISTED_HOST_LABEL.to_string(),
@@ -646,11 +726,9 @@ impl Guard {
             });
         }
 
-        // Never let time run backwards relative to the ledger (clock rollback cannot reopen budgets).
-        let now = now.max(self.ledger.last_ts());
-        if self.observed.is_none() {
-            return Err(Denial::Ledger("wallet cross-check not loaded".into()));
-        }
+        // One clock (ADR-0031): never behind the ledger (a clock set back cannot reopen
+        // budgets), never more than the tolerance ahead of the chain view (refused instead).
+        let now = self.decision_time(now)?;
         let usage = self.usage(now);
         if usage.payments_last_minute >= u64::from(self.policy.max_payments_per_minute) {
             return Err(Denial::RateLimited {
@@ -677,7 +755,7 @@ impl Guard {
     /// Records that the reserved payment was broadcast as `txid`. The amount keeps counting.
     pub fn commit(&mut self, r: Reservation, txid: &str, now: u64) -> Result<(), Denial> {
         self.ensure_open(r.id)?;
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::Commit {
             id: r.id,
             ts,
@@ -690,7 +768,7 @@ impl Guard {
     /// Releases a reservation whose payment was not broadcast; its amount stops counting.
     pub fn release(&mut self, r: Reservation, reason: &str, now: u64) -> Result<(), Denial> {
         self.ensure_open(r.id)?;
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::Release {
             id: r.id,
             ts,
@@ -718,10 +796,7 @@ impl Guard {
         if fee_ceiling_zats == 0 || fee_ceiling_zats > self.policy.max_fee_zats {
             return Err(Denial::InvalidFeeCeiling);
         }
-        if self.observed.is_none() {
-            return Err(Denial::Ledger("wallet cross-check not loaded".into()));
-        }
-        let now = now.max(self.ledger.last_ts());
+        let now = self.decision_time(now)?;
         let since = now.saturating_sub(DAY_SECS);
         let count = self
             .ledger
@@ -759,7 +834,7 @@ impl Guard {
         if !is_internal || settled {
             return Err(Denial::UnknownReservation(id));
         }
-        let ts = now.max(self.ledger.last_ts());
+        let ts = self.time(now);
         self.ledger.append(Event::Release {
             id,
             ts,
@@ -772,6 +847,7 @@ impl Guard {
     /// ledger's view and the wallet's view plus the reservations the wallet's view predates.
     /// The per-minute count comes from the ledger only.
     pub fn usage(&self, now: u64) -> Usage {
+        let now = self.time(now);
         let day_start = now.saturating_sub(DAY_SECS);
         let (mut u, since_marker) = self.ledger_usage(now);
         let mut wallet_total = 0u64;
@@ -987,7 +1063,7 @@ impl Guard {
 
         let mut report = ReconcileReport::default();
         for ((id, ts, ..), slot) in stale.into_iter().zip(matched) {
-            let settle_ts = now.max(self.ledger.last_ts());
+            let settle_ts = self.time(now);
             match slot.and_then(|i| wallet.spends.get(i)) {
                 Some(spend) => {
                     let txid = spend
@@ -1111,13 +1187,19 @@ max_price_zats = 100000
         .unwrap()
     }
 
+    /// A chain view far enough ahead that it never holds the clock of a test back; the
+    /// clock-floor tests (ADR-0031) set their own.
+    const CHAIN_AHEAD: u64 = T0 + 30 * DAY_SECS;
+
     fn guard() -> (tempfile::TempDir, Guard) {
         let dir = tempfile::tempdir().unwrap();
         let key = LedgerKey::derive(&[3u8; 64]).unwrap();
         let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
         (
             dir,
-            Guard::new(policy(), ledger).with_observed_spends(vec![]),
+            Guard::new(policy(), ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_AHEAD),
         )
     }
 
@@ -1343,6 +1425,164 @@ max_price_zats = 100000
         );
     }
 
+    /// A guard whose chain view stays at `chain`, with the global budget spent at `chain`.
+    fn spent_at(chain: u64) -> (tempfile::TempDir, Guard) {
+        let (d, g) = guard();
+        let mut g = g.with_chain_view(chain);
+        for i in 0..3 {
+            let r = g
+                .evaluate(
+                    &intent("data.example.org", "utest1other", 100_000 - FEE),
+                    chain + i * 100,
+                )
+                .unwrap();
+            g.commit(r, "t", chain + i * 100).unwrap();
+        }
+        (d, g)
+    }
+
+    // ADR-0031: the clock jumps 25 h forward while the chain does not move. The budget refusal
+    // holds: the payment is refused as `unavailable`, never approved against an empty window.
+    #[test]
+    fn a_forward_clock_jump_without_chain_progress_keeps_the_budget_refused() {
+        let (_d, mut g) = spent_at(T0);
+        let jumped = T0 + 25 * 3_600;
+        let refused = g.evaluate(&intent("data.example.org", "utest1other", 1), jumped);
+        assert_eq!(refused, Err(Denial::ClockAhead));
+        assert_eq!(refused.unwrap_err().code(), "unavailable");
+        assert_eq!(
+            g.authorize_internal("split", FEE, jumped),
+            Err(Denial::ClockAhead),
+            "internal operations follow the same rule"
+        );
+        assert_eq!(
+            g.check(&intent("data.example.org", "utest1other", 1), jumped),
+            Err(Denial::ClockAhead)
+        );
+        // The usage seen at the jumped clock is the usage at the chain view plus the tolerance.
+        assert_eq!(g.usage(jumped).total, 300_000);
+    }
+
+    // ADR-0031: when the chain really moved 25 h, the budget rolls over as before.
+    #[test]
+    fn twenty_five_hours_of_chain_roll_the_budget_over() {
+        let (_d, mut g) = spent_at(T0);
+        let later = T0 + 25 * 3_600;
+        g.set_chain_view(Some(later - 60));
+        assert!(g
+            .evaluate(&intent("data.example.org", "utest1other", 1), later)
+            .is_ok());
+    }
+
+    // ADR-0031: a chain view that fell behind (lightwalletd unreachable, chain stalled) refuses
+    // payments until the wallet's sync moves it again; a correct clock then pays.
+    #[test]
+    fn a_stale_chain_view_refuses_until_the_chain_view_moves() {
+        let (_d, g) = guard();
+        let mut g = g.with_chain_view(T0);
+        let now = T0 + CLOCK_TOLERANCE_SECS + 1;
+        let i = intent("api.example.com", PAY_TO, 1_000);
+        assert_eq!(g.evaluate(&i, now), Err(Denial::ClockAhead));
+        assert_eq!(
+            g.authorize_internal("split", FEE, now),
+            Err(Denial::ClockAhead)
+        );
+        g.set_chain_view(Some(now - 30));
+        assert!(g.evaluate(&i, now).is_ok());
+        assert!(g.authorize_internal("split", FEE, now).is_ok());
+    }
+
+    // ADR-0031: within the tolerance the clock is believed; the budget window can move by at
+    // most the tolerance beyond the chain view, so what drops out is at most that slice.
+    #[test]
+    fn a_jump_within_the_tolerance_is_believed_and_bounded() {
+        // Spends at T0 + DAY, + 100 and + 200; the chain view then sits one tolerance short of
+        // 24 h after the first one.
+        let (_d, mut g) = spent_at(T0 + DAY_SECS);
+        let chain = T0 + 2 * DAY_SECS - CLOCK_TOLERANCE_SECS;
+        g.set_chain_view(Some(chain));
+        let i = intent("data.example.org", "utest1other", 1);
+        let at_edge = chain + CLOCK_TOLERANCE_SECS;
+        assert_eq!(g.evaluate(&i, at_edge + 1), Err(Denial::ClockAhead));
+        // At the edge only the first spend, inside the tolerance slice, has left the window.
+        assert_eq!(g.usage(at_edge).total, 200_000);
+        assert_eq!(
+            g.usage(at_edge + 3_600).total,
+            200_000,
+            "never beyond the edge"
+        );
+        assert!(g.evaluate(&i, at_edge).is_ok());
+    }
+
+    // ADR-0031: every user of the clock uses the same capped time: entries written while the
+    // clock is ahead never carry a time beyond the chain view plus the tolerance, so a later
+    // correct clock is not held back by them, and remembered challenges and the denial window
+    // follow the same time.
+    #[test]
+    fn entries_written_while_the_clock_is_ahead_are_capped() {
+        let (_d, g) = guard();
+        let mut g = g.with_chain_view(T0);
+        let jumped = T0 + 25 * 3_600;
+        let cap = T0 + CLOCK_TOLERANCE_SECS;
+        let _ = g.evaluate(&intent("api.example.com", PAY_TO, 1_000), jumped);
+        g.pause("test", jumped).unwrap();
+        g.resume(jumped).unwrap();
+        assert!(g.record_policy("other", jumped).unwrap());
+        assert!(g.ledger.events().iter().all(|e| e.ts() <= cap));
+        assert!(g.ledger.events().iter().any(|e| e.ts() == cap));
+        // The denial window: a second identical refusal in the same capped minute is not written.
+        let before = g.ledger.events().len();
+        let _ = g.evaluate(&intent("api.example.com", PAY_TO, 1_000), jumped + 600);
+        assert_eq!(g.ledger.events().len(), before, "same capped minute");
+        // Remembered challenges age on the same clock: noted at the jumped clock, still known
+        // once the clock is corrected, and refused (not unknown) while the clock is ahead.
+        g.note_challenge("api.example.com", PAY_TO, 1_000, jumped);
+        let i = intent("api.example.com", PAY_TO, 1_000);
+        assert_eq!(g.check_challenge(&i, jumped), Some(Err(Denial::ClockAhead)));
+        assert_eq!(g.check_challenge(&i, cap), Some(Ok(())));
+        // The clock corrected: payments resume at once.
+        assert!(g.evaluate(&i, cap).is_ok());
+    }
+
+    // ADR-0031, restart: a fresh guard has no chain view and refuses before the first one is
+    // loaded, whatever the clock says; a stale chain view then refuses the jumped clock.
+    #[test]
+    fn a_restarted_guard_refuses_before_its_first_chain_view() {
+        let (d, g) = spent_at(T0);
+        let jumped = T0 + 25 * 3_600;
+        let mut g = restarted(&d, g);
+        g.set_chain_view(None);
+        let i = intent("data.example.org", "utest1other", 1);
+        assert_eq!(g.evaluate(&i, jumped).unwrap_err().code(), "unavailable");
+        assert_eq!(
+            g.authorize_internal("split", FEE, jumped)
+                .unwrap_err()
+                .code(),
+            "unavailable"
+        );
+        g.set_chain_view(Some(T0 + 300));
+        assert_eq!(g.evaluate(&i, jumped), Err(Denial::ClockAhead));
+        // Forgetting the cross-check forgets the chain view too.
+        g.set_chain_view(Some(jumped));
+        g.clear_observed_spends();
+        g.set_observed_spends(vec![]);
+        assert_eq!(g.evaluate(&i, jumped).unwrap_err().code(), "unavailable");
+    }
+
+    // ADR-0031: the transition is reported once each way, so the daemon logs it once.
+    #[test]
+    fn the_clock_transition_is_reported_once_each_way() {
+        let (_d, g) = guard();
+        let mut g = g.with_chain_view(T0);
+        let jumped = T0 + 25 * 3_600;
+        assert_eq!(g.clock_transition(T0), None);
+        assert_eq!(g.clock_transition(jumped), Some(true));
+        assert_eq!(g.clock_transition(jumped + 15), None);
+        g.set_chain_view(Some(jumped));
+        assert_eq!(g.clock_transition(jumped + 30), Some(false));
+        assert_eq!(g.clock_transition(jumped + 45), None);
+    }
+
     #[test]
     fn budget_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1350,7 +1590,8 @@ max_price_zats = 100000
         let key = || LedgerKey::derive(&[3u8; 64]).unwrap();
         {
             let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap())
-                .with_observed_spends(vec![]);
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_AHEAD);
             for i in 0..3 {
                 let r = g
                     .evaluate(
@@ -1361,8 +1602,9 @@ max_price_zats = 100000
                 g.commit(r, "t", T0 + i * 100).unwrap();
             }
         }
-        let mut g =
-            Guard::new(policy(), Ledger::open(&path, key()).unwrap()).with_observed_spends(vec![]);
+        let mut g = Guard::new(policy(), Ledger::open(&path, key()).unwrap())
+            .with_observed_spends(vec![])
+            .with_chain_view(CHAIN_AHEAD);
         assert_eq!(
             g.evaluate(&intent("data.example.org", "utest1other", 1), T0 + 500),
             Err(Denial::ExceedsDailyBudget)
@@ -1783,7 +2025,9 @@ max_price_zats = 100000
         drop(g);
         let key = LedgerKey::derive(&[3u8; 64]).unwrap();
         let ledger = Ledger::open(&d.path().join(LEDGER_FILE), key).unwrap();
-        Guard::new(policy(), ledger).with_observed_spends(vec![])
+        Guard::new(policy(), ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(CHAIN_AHEAD)
     }
 
     /// The wallet's view over the 24 h before `now`.
@@ -2430,6 +2674,12 @@ max_price_zats = 100000
             .unwrap_err();
         assert_eq!(denial.code(), "unavailable");
         g.set_observed_spends(vec![]);
+        // The chain view is part of the same gate (ADR-0031).
+        let denial = g
+            .evaluate(&intent("api.example.com", PAY_TO, 10_000), T0)
+            .unwrap_err();
+        assert_eq!(denial.code(), "unavailable");
+        g.set_chain_view(Some(T0));
         assert!(g
             .evaluate(&intent("api.example.com", PAY_TO, 10_000), T0)
             .is_ok());
@@ -2445,7 +2695,8 @@ max_price_zats = 100000
         let mut observed = Vec::new();
         {
             let mut g = Guard::new(policy(), Ledger::create(&path, key(), T0).unwrap())
-                .with_observed_spends(vec![]);
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_AHEAD);
             for i in 0..3 {
                 let t = T0 + i * 100;
                 let r = g
@@ -2471,7 +2722,8 @@ max_price_zats = 100000
         }
 
         let mut g = Guard::new(policy(), Ledger::open(&path, key()).unwrap())
-            .with_observed_spends(observed);
+            .with_observed_spends(observed)
+            .with_chain_view(CHAIN_AHEAD);
         let u = g.usage(T0 + 500);
         assert_eq!((u.total, u.wallet_total), (300_000, 300_000));
         assert_eq!(

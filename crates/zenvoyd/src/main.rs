@@ -556,8 +556,8 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            let max_fee_zats = guard.policy().max_fee_zats;
-            guard.set_observed_spends(service::observed_spends(&wallet, unix_now(), max_fee_zats)?);
+            // Cross-check and chain view (ADR-0031) as the wallet holds them before this sync.
+            service::load_wallet_view(&mut guard, &wallet, unix_now())?;
             let lwd = service::Lightwalletd {
                 server: server.clone(),
                 transport: base_transport(cli.tor, &dir).await?,
@@ -639,12 +639,12 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(
-                &wallet,
-                unix_now(),
-                guard.policy().max_fee_zats,
-            )?);
-            let u = guard.usage(unix_now());
+            let now = unix_now();
+            service::load_wallet_view(&mut guard, &wallet, now)?;
+            if guard.clock_ahead(now) {
+                println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h");
+            }
+            let u = guard.usage(now);
             println!(
                 "ledger OK; 24h usage: {} zats total (wallet observed {} zats), {} payments in the last minute",
                 u.total, u.wallet_total, u.payments_last_minute

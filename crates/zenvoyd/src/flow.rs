@@ -209,7 +209,9 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
 ) -> Result<Paid, SpendError> {
     let reservation = {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-        g.evaluate(intent, now())
+        let at = now();
+        crate::service::log_clock_transition(&mut g, at);
+        g.evaluate(intent, at)
     }
     .map_err(|d| {
         warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(intent.host)), "guard denied payment");
@@ -879,6 +881,9 @@ mod tests {
 
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    /// The guards' chain view (ADR-0031): ahead of every fake clock in these tests, so it never
+    /// holds one back; the clock-floor test sets its own.
+    const CHAIN_VIEW: u64 = 1_900_000_000;
     const URL: &str = "https://api.example.com/report";
     /// The fee ceiling of the test policy (`max_fee_zats` in [`policy`]); every reservation
     /// counts its price plus this.
@@ -1071,7 +1076,9 @@ mod tests {
         )
         .unwrap();
         Arc::new(Mutex::new(
-            Guard::new(policy, ledger).with_observed_spends(vec![]),
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
         ))
     }
 
@@ -1523,6 +1530,30 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
+    // ADR-0031: while the clock is more than the tolerance ahead of the wallet's chain view an
+    // agent payment is refused with the existing `unavailable` code (retryable, owner action),
+    // the wallet is never called and the merchant sees no payment proof.
+    #[tokio::test]
+    async fn an_agent_payment_is_unavailable_while_the_clock_is_ahead() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let now = (flow.now)();
+        flow.guard
+            .lock()
+            .unwrap()
+            .set_chain_view(Some(now - zenvoy_guard::CLOCK_TOLERANCE_SECS - 1));
+        let e = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(e.code, "unavailable");
+        assert_eq!(e.contract, crate::errors::default_contract("unavailable"));
+        assert_eq!(e.txid, None);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        // The wallet syncs: the same request pays.
+        flow.guard.lock().unwrap().set_chain_view(Some(now - 25));
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
     // #36, ADR-0029: a refusal of the payment stage carries one sentence and its code's pair
     // whatever rule refused (payee pin, per-call cap, domain price cap, rate limit, domain
     // budget, daily budget), so the agent learns no more than the code; the two price caps and
@@ -1550,7 +1581,9 @@ mod tests {
             )
             .unwrap();
             let guard = Arc::new(Mutex::new(
-                Guard::new(policy, ledger).with_observed_spends(vec![]),
+                Guard::new(policy, ledger)
+                    .with_observed_spends(vec![])
+                    .with_chain_view(CHAIN_VIEW),
             ));
             (dir, merchant, payer, Flow { guard, ..flow })
         }
@@ -1868,7 +1901,9 @@ mod tests {
             LedgerKey::derive(&[5u8; 64]).unwrap(),
         )
         .expect("the ledger left by the timed-out shutdown verifies");
-        let mut next = Guard::new(policy(60_000), ledger).with_observed_spends(vec![]);
+        let mut next = Guard::new(policy(60_000), ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(CHAIN_VIEW);
         let later = 1_800_003_600;
         let window = zenvoy_guard::WalletWindow {
             since: later - 86_400,
@@ -2241,7 +2276,9 @@ mod tests {
         )
         .unwrap();
         flow.guard = Arc::new(Mutex::new(
-            Guard::new(policy, ledger).with_observed_spends(vec![]),
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
         ));
         for url in [
             "https://127.0.0.1/x",
