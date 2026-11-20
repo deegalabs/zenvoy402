@@ -20,10 +20,93 @@ bad_groups() {
   return 0
 }
 
-# agent_sudo_rules USER: returns 1 if sudo or doas grants USER (or a group of USER) any rule.
-# DOAS_CONF can be overridden for tests.
+# _rule_lines FILE : prints the logical lines of a rule file (backslash continuations joined).
+_rule_lines() {
+  awk '{ if (sub(/\\$/, "")) { buf = buf $0 " "; next } print buf $0; buf = "" } END { if (buf != "") print buf }' "$1"
+}
+
+# _ident_match TOKEN NAMES NUMS : true if TOKEN (prefixes stripped by the caller) is one of the
+# space separated NAMES or NUMS.
+_ident_match() {
+  local t="$1" x
+  for x in $2 $3; do [ "$t" = "$x" ] && return 0; done
+  return 1
+}
+
+# _sudoers_scan FILE DEPTH NAMES NUMS : returns 1 if FILE, or anything it includes, has a line that
+# names one of NAMES (account and groups), #uid / %#gid from NUMS, ALL users, or a netgroup, or if
+# a source cannot be read or an include cannot be resolved.
+_sudoers_scan() {
+  local file="$1" depth="$2" names="$3" nums="$4" line kw arg path f first t tok toks
+  if [ "$depth" -gt 8 ]; then echo "refusing: sudoers includes nest deeper than 8 at $file" >&2; return 1; fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read sudoers source $file" >&2; return 1; fi
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      [#@]include[[:space:]]*|[#@]includedir[[:space:]]*)
+        kw="${line%%[[:space:]]*}"; arg="${line#"$kw"}"
+        arg="${arg#"${arg%%[![:space:]]*}"}"; arg="${arg%"${arg##*[![:space:]]}"}"
+        arg="${arg#\"}"; arg="${arg%\"}"
+        case "$arg" in ''|*%*|*[[:space:]]*) echo "refusing: cannot resolve sudoers include '$arg' in $file" >&2; return 1;; esac
+        case "$arg" in /*) path="$arg";; *) path="$(dirname -- "$file")/$arg";; esac
+        case "$kw" in
+          *includedir)
+            [ -e "$path" ] || continue
+            if [ ! -d "$path" ] || [ ! -r "$path" ] || [ ! -x "$path" ]; then echo "refusing: cannot read sudoers directory $path" >&2; return 1; fi
+            for f in "$path"/*; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              [ -d "$f" ] && continue
+              _sudoers_scan "$f" $((depth + 1)) "$names" "$nums" || return 1
+            done ;;
+          *) _sudoers_scan "$path" $((depth + 1)) "$names" "$nums" || return 1 ;;
+        esac
+        continue ;;
+    esac
+    # '#' starts a comment unless it is followed by a digit (#uid, %#gid).
+    line="$(sed -E 's/#([^0-9].*|$)//' <<<"$line")"
+    [ -n "${line//[[:space:]]/}" ] || continue
+    first="$(sed -E 's/[[:space:]]*,[[:space:]]*/,/g' <<<"$line")"; first="${first%%[[:space:]]*}"
+    case ",$first," in *,ALL,*) echo "refusing: a sudoers rule in $file applies to ALL users" >&2; return 1;; esac
+    case "$line" in User_Alias*) case " $(tr ',=' '  ' <<<"$line") " in *[[:space:]]ALL[[:space:]]*) echo "refusing: a User_Alias in $file includes ALL" >&2; return 1;; esac;; esac
+    read -ra toks <<<"$(tr -s '[:space:],=():!"' ' ' <<<"$line")"
+    for tok in "${toks[@]}"; do
+      t="${tok#%}"; t="${t#:}"
+      case "$t" in
+        +?*) echo "refusing: $file uses a netgroup ($tok), which this check cannot resolve" >&2; return 1 ;;
+        \#*) _ident_match "${t#\#}" "" "$nums" && { echo "refusing: $file has a rule for '$tok' (an id of the account)" >&2; return 1; } ;;
+        *) _ident_match "$t" "$names" "" && { echo "refusing: $file mentions '$tok' (the account or one of its groups)" >&2; return 1; } ;;
+      esac
+    done
+  done < <(_rule_lines "$file")
+  return 0
+}
+
+# _doas_scan FILE NAMES NUMS : returns 1 if FILE cannot be read, has a line that is not a
+# permit/deny rule, or has a rule that names the account, one of its groups, or one of its ids.
+_doas_scan() {
+  local file="$1" names="$2" nums="$3" line tok t first toks
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read doas rules $file" >&2; return 1; fi
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [ -n "${line//[[:space:]]/}" ] || continue
+    first="${line#"${line%%[![:space:]]*}"}"; first="${first%%[[:space:]]*}"
+    case "$first" in permit|deny) ;; *) echo "refusing: cannot parse a doas line in $file" >&2; return 1;; esac
+    read -ra toks <<<"$(tr -s '[:space:]{}"'"'" ' ' <<<"$line")"
+    for tok in "${toks[@]}"; do
+      t="${tok#:}"
+      _ident_match "$t" "$names" "$nums" && { echo "refusing: $file mentions '$tok' (the account, one of its groups or ids)" >&2; return 1; }
+    done
+  done < <(_rule_lines "$file")
+  return 0
+}
+
+# agent_sudo_rules USER: returns 1 if sudo or doas grants USER (or a group of USER) any rule, or if
+# a rule source exists that cannot be read or parsed. Sources: `sudo -l`, the sudoers files and
+# everything they include (SUDOERS_FILES), doas.conf (DOAS_CONF) and DOAS_DIR/*.conf. All three
+# can be overridden for tests. Rules from a directory service (LDAP, SSSD) are seen only through
+# `sudo -l`.
 agent_sudo_rules() {
-  local user="$1" out groups g conf="${DOAS_CONF:-/etc/doas.conf}"
+  local user="$1" out names nums uid f conf="${DOAS_CONF:-/etc/doas.conf}" ddir="${DOAS_DIR:-/etc/doas.d}"
   if command -v sudo >/dev/null 2>&1; then
     # Fail closed: only the explicit "not allowed" answer (in the C locale) passes.
     out="$(LC_ALL=C LANGUAGE= sudo -n -l -U "$user" 2>&1 < /dev/null || true)"
@@ -31,12 +114,19 @@ agent_sudo_rules() {
       echo "refusing: sudo grants account '$user' rules or its answer was not understood: $(head -c 200 <<<"$out" | tr '\n' ' ')" >&2; return 1
     fi
   fi
-  if [ -r "$conf" ]; then
-    groups="$(id -nG "$user" 2>/dev/null)"
-    for g in "$user" $groups; do
-      if grep -E '^[[:space:]]*(permit|deny)' "$conf" | grep -qwF -- "$g"; then
-        echo "refusing: doas.conf mentions '$g' (account '$user')" >&2; return 1
-      fi
+  names="$(id -nG "$user" 2>/dev/null)" && nums="$(id -G "$user" 2>/dev/null)" && uid="$(id -u "$user" 2>/dev/null)" \
+    || { echo "refusing: cannot list the ids and groups of '$user'" >&2; return 1; }
+  names="$user $names"; nums="$uid $nums"
+  for f in ${SUDOERS_FILES:-/etc/sudoers /etc/sudoers-rs}; do
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    _sudoers_scan "$f" 0 "$names" "$nums" || return 1
+  done
+  if [ -e "$conf" ] || [ -L "$conf" ]; then _doas_scan "$conf" "$names" "$nums" || return 1; fi
+  if [ -e "$ddir" ]; then
+    if [ ! -d "$ddir" ] || [ ! -r "$ddir" ] || [ ! -x "$ddir" ]; then echo "refusing: cannot read doas directory $ddir" >&2; return 1; fi
+    for f in "$ddir"/*.conf; do
+      { [ -e "$f" ] || [ -L "$f" ]; } || continue
+      _doas_scan "$f" "$names" "$nums" || return 1
     done
   fi
   return 0

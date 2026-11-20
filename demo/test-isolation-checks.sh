@@ -18,6 +18,7 @@ done
 expect_ok "plain groups pass" bad_groups "agent zenvoy-agents"
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+export SUDOERS_FILES="$T/no-sudoers" DOAS_DIR="$T/no-doas.d"  # rule files under test, never the host's
 echo x > "$T/zenvoyd"; chmod 0755 "$T/zenvoyd"
 expect_fail "binary owned by a non-root account is refused" check_trusted_path "$T/zenvoyd"
 chmod 0777 "$T"
@@ -61,6 +62,44 @@ expect_ok "absent journal directories pass" sh -c "$(journal_probe_script)" sh "
 
 # ZV-B7-13: an operator uid with no account name is NOT CHECKED
 expect_rc "operator uid without a name is NOT CHECKED (2)" 2 check_not_operator nobody 4242424
+
+# #87: more rule sources and formats; anything unreadable or unparsable is refused
+mkdir -p "$T/b87" "$T/r87/sudoers.d" "$T/r87/doas.d"
+printf '#!/bin/sh\necho "User agent is not allowed to run sudo on host."\n' > "$T/b87/sudo"; chmod +x "$T/b87/sudo"
+rules() { env PATH="$T/b87:$PATH" SUDOERS_FILES="$1" DOAS_CONF="$2" DOAS_DIR="$3" bash -c ". '$L2'; agent_sudo_rules nobody"; }
+S="$T/r87/sudoers"; D="$T/r87/doas.d"; N="$T/r87/none"
+printf 'Defaults env_reset\nDefaults secure_path="/usr/sbin:/usr/bin"\nroot ALL=(ALL:ALL) ALL\n%%sudo ALL=(ALL:ALL) ALL\n# nobody ALL=(ALL) ALL\n@includedir %s/r87/sudoers.d\n' "$T" > "$S"
+printf '# comments only\n' > "$T/r87/sudoers.d/README"
+expect_ok "sudoers without a rule for the account passes" rules "$S" "$N" "$N"
+printf 'nobody ALL=(ALL) NOPASSWD: ALL\n' > "$T/r87/sudoers.d/agent"
+expect_fail "a rule in a sudoers drop-in directory is refused" rules "$S" "$N" "$N"
+rm "$T/r87/sudoers.d/agent"
+printf '%%nogroup ALL=(ALL) ALL\n' > "$T/r87/inc"; printf '#include inc\n' > "$T/r87/top"
+expect_fail "a group rule in a relative #include is refused" rules "$T/r87/top" "$N" "$N"
+printf 'ALL ALL=(ALL) NOPASSWD: /bin/sh\n' > "$T/r87/all"
+expect_fail "a sudoers rule for ALL users is refused" rules "$T/r87/all" "$N" "$N"
+printf '#65534 ALL=(ALL) ALL\n' > "$T/r87/uid"
+expect_fail "a sudoers rule by uid is refused" rules "$T/r87/uid" "$N" "$N"
+printf 'Cmnd_Alias X = /bin/true, \\\n  /bin/sh\nUser_Alias U = root, \\\n  nobody\nU ALL = X\n' > "$T/r87/cont"
+expect_fail "a continued User_Alias line naming the account is refused" rules "$T/r87/cont" "$N" "$N"
+printf '@include %s/r87/inc-%%h\n' "$T" > "$T/r87/host"
+expect_fail "an include path that cannot be resolved is refused" rules "$T/r87/host" "$N" "$N"
+printf 'x\n' > "$T/r87/sudoers.d/locked"; chmod 000 "$T/r87/sudoers.d/locked"
+expect_fail "an unreadable sudoers drop-in is refused" rules "$S" "$N" "$N"
+rm -f "$T/r87/sudoers.d/locked"
+printf 'permit persist :wheel\n' > "$T/r87/doas.conf"
+expect_ok "doas.conf without a rule for the account passes" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit nopass :nogroup as root\n' > "$D/10-agent.conf"
+expect_fail "a group rule in /etc/doas.d/*.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/10-agent.conf"
+printf 'permit nopass keepenv "nobody"\n' > "$D/20.conf"
+expect_fail "a quoted doas identity is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/20.conf"
+printf 'allow everyone\n' > "$D/30.conf"
+expect_fail "an unparsable doas line is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/30.conf"
+chmod 000 "$T/r87/doas.conf"
+expect_fail "an unreadable doas.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
 
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
