@@ -32,7 +32,7 @@ use bip0039::{Count, English, Mnemonic};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use tracing::{info, warn};
-use zcash_client_backend::{decrypt_transaction, proto::service};
+use zcash_client_backend::decrypt_transaction;
 use zcash_keys::{
     address::Address,
     keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey},
@@ -42,9 +42,11 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, Network},
     memo::Memo,
 };
+use zenvoy_demo_merchant::chain;
 
 const PARAMS: Network = Network::TestNetwork;
 const NONCE_TTL: Duration = Duration::from_secs(600);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(about = "DEMO ONLY x402 v2 seller verifying Zcash payments by trial decryption")]
@@ -370,31 +372,25 @@ async fn verify(m: &Merchant, sig: &str) -> Result<String, String> {
     let mut client = zenvoy_wallet::connect(&m.lightwalletd)
         .await
         .map_err(|e| e.to_string())?;
-    let tip = zenvoy_wallet::latest_height(&mut client)
+    // Mined height and depth come from the rule shared with the gate 2 explorer shim
+    // (orphaned and mempool transactions have no height and zero confirmations).
+    let found = chain::lookup(&mut client, &txid, LOOKUP_TIMEOUT)
         .await
-        .map_err(|e| e.to_string())?;
-    let mut hash = hex::decode(&txid).map_err(|_| "txid not hex")?;
-    hash.reverse();
-    let raw = client
-        .get_transaction(service::TxFilter {
-            hash,
-            ..Default::default()
-        })
-        .await
-        .map_err(|_| "payment not found yet")?
-        .into_inner();
-    let mined = (raw.height != 0 && raw.height != u64::MAX)
-        .then(|| u32::try_from(raw.height).ok().map(BlockHeight::from_u32))
-        .flatten();
-    let depth = mined
-        .map(|h| tip.saturating_sub(u32::from(h)) + 1)
-        .unwrap_or(0);
+        .map_err(|e| match e {
+            chain::LookupError::NotFound => "payment not found yet".to_string(),
+            other => other.to_string(),
+        })?;
+    let (tip, mined) = (found.tip, found.mined.map(BlockHeight::from_u32));
+    let depth = found.confirmations();
     if depth < m.min_conf {
         return Err(format!("needs {} confirmations, has {depth}", m.min_conf));
     }
     let branch_height = mined.unwrap_or(BlockHeight::from_u32(tip + 1));
-    let tx = Transaction::read(&raw.data[..], BranchId::for_height(&PARAMS, branch_height))
-        .map_err(|_| "unparseable transaction")?;
+    let tx = Transaction::read(
+        &found.data[..],
+        BranchId::for_height(&PARAMS, branch_height),
+    )
+    .map_err(|_| "unparseable transaction")?;
     let decrypted = decrypt_transaction(
         &PARAMS,
         mined,

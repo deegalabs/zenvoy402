@@ -30,6 +30,8 @@ base64 = "0.22"
 hex = "0.4"
 zip32 = "0.3"
 rand = { workspace = true }
+tonic.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
