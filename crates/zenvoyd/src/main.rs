@@ -28,6 +28,7 @@ mod sd_notify;
 mod service;
 mod stdin_secret;
 mod unlock_watch;
+mod wire;
 
 use zenvoy_guard::{
     Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,

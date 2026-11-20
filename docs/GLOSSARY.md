@@ -22,5 +22,5 @@ Terms are shared with other DeegaLabs projects where possible (e.g. stellar-402-
 | **Fail closed** | On any doubt (missing/corrupt state, unknown input), refuse to pay. | — |
 | **Ironwood** | The shielded pool introduced by NU6.3 (2026-07-28); all new shielded notes go here. | Orchard is exit-only. |
 | **Note splitting** | Self-transfer that turns one note into several spendable notes so payments can run concurrently. | — |
-| **Memo binding** | Writing the merchant's per-challenge nonce into the encrypted memo so a payment is tied to one request. Optional extension of the CipherPay `exact` format. | — |
+| **Memo binding** | Writing the merchant's per-challenge nonce into the encrypted memo so a payment is accepted for exactly one challenge. Tying that challenge to one request is the merchant's part (server rules in [docs/spec/x402-zcash-client.md](spec/x402-zcash-client.md) §3). Optional extension of the CipherPay `exact` format. | — |
 | **zats** | Zatoshis; 1 ZEC = 100,000,000 zats. All amounts in config and APIs are integer zats. | SpendGuard uses stroops (1e-7 USDC). |

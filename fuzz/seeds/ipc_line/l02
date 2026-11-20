@@ -1,0 +1,1 @@
+{"id":2,"method":"pay_and_fetch","params":{"url":"https://api.example.com/x","method":"POST","headers":{"accept":"text/plain"},"body_base64":"aGVsbG8="}}

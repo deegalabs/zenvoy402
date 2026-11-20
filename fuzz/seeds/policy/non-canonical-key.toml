@@ -1,0 +1,6 @@
+network = "mainnet"
+max_per_call_zats = 5
+daily_budget_zats = 10
+[domains."A.Example.COM."]
+pay_to = "x"
+max_price_zats = 1
