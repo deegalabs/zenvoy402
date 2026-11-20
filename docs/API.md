@@ -82,7 +82,7 @@ Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmati
   "txid": "5ed13c9d…a866"}}
 ```
 
-Repeating the same request (same method, URL and payee, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
+Repeating the same request (same method, URL, payee and body, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. A request with another body is a new payment decision; no body and an empty body count as the same body. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
 
 Only a 2xx answer to the paid request completes a call. Any other answer (a redirect, 4xx, 5xx) is also `not_accepted` with the `txid`, and the payment stays pending. A request other than GET or HEAD is sent with the payment at most twice.
 
