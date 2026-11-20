@@ -758,8 +758,14 @@ async fn run(cli: Cli) -> Result<()> {
             );
             for (host, rule) in &p.domains {
                 println!(
-                    "  {host} -> {} (max {} zats)",
-                    rule.pay_to, rule.max_price_zats
+                    "  {host} -> {} (max {} zats{})",
+                    rule.pay_to,
+                    rule.max_price_zats,
+                    if rule.allow_private_addresses {
+                        "; private addresses allowed (ADR-0034)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
