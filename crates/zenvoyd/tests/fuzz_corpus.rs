@@ -155,56 +155,181 @@ fn the_oracle_temp_dir_is_random_private_and_new() {
     assert_eq!(fs::read_dir(parent.join("taken-dir")).unwrap().count(), 1);
 }
 
-/// `name version` of every package in a `Cargo.lock` (v3/v4 layout: `name` then `version`).
-fn locked_packages(lockfile: &str) -> Vec<(String, String)> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(lockfile);
-    let text = fs::read_to_string(&path).unwrap();
+struct Locked {
+    name: String,
+    version: String,
+    deps: Vec<String>,
+}
+
+/// Every package of a `Cargo.lock` (v3/v4 layout: `name`, `version`, `dependencies = [...]`).
+fn parse_lock(text: &str) -> Vec<Locked> {
     let field = |line: &str, key: &str| {
         line.strip_prefix(key)
             .and_then(|r| r.strip_prefix(" = \""))
             .and_then(|r| r.strip_suffix('"'))
             .map(str::to_string)
     };
-    let mut out = vec![];
-    let mut name = None;
+    let mut out: Vec<Locked> = vec![];
+    let mut in_deps = false;
     for line in text.lines() {
         if let Some(n) = field(line, "name") {
-            name = Some(n);
-        } else if let (Some(v), Some(n)) = (field(line, "version"), name.take()) {
-            out.push((n, v));
+            out.push(Locked {
+                name: n,
+                version: String::new(),
+                deps: vec![],
+            });
+        } else if let (Some(v), Some(p)) = (field(line, "version"), out.last_mut()) {
+            p.version = v;
+        } else if line == "dependencies = [" {
+            in_deps = true;
+        } else if line == "]" {
+            in_deps = false;
+        } else if let (true, Some(p)) = (in_deps, out.last_mut()) {
+            p.deps.push(
+                line.trim()
+                    .trim_end_matches(',')
+                    .trim_matches('"')
+                    .to_string(),
+            );
         }
     }
-    assert!(out.len() > 10, "{lockfile}: no packages read");
+    out
+}
+
+fn lockfile(path: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    fs::read_to_string(&path).unwrap()
+}
+
+/// What the fuzz lockfile locks apart from the product, as messages (empty when aligned).
+fn lockfile_drift(product: &str, fuzz: &str) -> Vec<String> {
+    let product = parse_lock(product);
+    let fuzz = parse_lock(fuzz);
+    assert!(product.len() > 1 && fuzz.len() > 1, "no packages read");
+    let mut out = vec![];
+    for f in &fuzz {
+        let locked: Vec<&str> = product
+            .iter()
+            .filter(|p| p.name == f.name)
+            .map(|p| p.version.as_str())
+            .collect();
+        if !locked.is_empty() && !locked.contains(&f.version.as_str()) {
+            out.push(format!(
+                "{} {} (product: {})",
+                f.name,
+                f.version,
+                locked.join(", ")
+            ));
+        }
+    }
+    // The version a dependency entry resolves to: `name version [(source)]`, or `name` alone
+    // when the lockfile holds one version of it.
+    fn resolve(lock: &[Locked], dep: &str) -> (String, Option<String>) {
+        let mut parts = dep.split_whitespace();
+        let name = parts.next().unwrap_or_default().to_string();
+        let version = parts.next().map(str::to_string).or_else(|| {
+            let mut v = lock.iter().filter(|p| p.name == name).map(|p| &p.version);
+            match (v.next(), v.next()) {
+                (Some(only), None) => Some(only.clone()),
+                _ => None,
+            }
+        });
+        (name, version)
+    }
+    // Pairs (package in fuzz/, package in the product) whose dependencies must resolve alike:
+    // the same package in both trees, and the fuzz crate itself against the crates whose code it
+    // runs (`wire.rs` from zenvoyd, the guard, the x402 crate).
+    let consumers = ["zenvoyd", "zenvoy-guard", "zenvoy-x402"];
+    for f in &fuzz {
+        let partners = product.iter().filter(|p| {
+            (p.name == f.name && p.version == f.version)
+                || (f.name == "zenvoy-fuzz" && consumers.contains(&p.name.as_str()))
+        });
+        for p in partners {
+            for fd in &f.deps {
+                let (name, fv) = resolve(&fuzz, fd);
+                for pd in &p.deps {
+                    let (pname, pv) = resolve(&product, pd);
+                    if pname == name && pv != fv {
+                        out.push(format!(
+                            "{name} {} for {} (product: {} for {})",
+                            fv.as_deref().unwrap_or("?"),
+                            f.name,
+                            pv.as_deref().unwrap_or("?"),
+                            p.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
 /// The fuzz tree has its own lockfile (cargo-fuzz builds it outside the workspace). A crate both
 /// trees use must be locked at a version the product also locks, so the fuzzers run the parser
-/// code the daemon ships (the `url`/idna chain behind I-139, `serde_json`, `base64`).
+/// code the daemon ships (the `url`/idna chain behind I-139, `serde_json`, `base64`, `hyper`).
 #[test]
 fn the_fuzz_lockfile_matches_the_product_for_shared_crates() {
-    let product = locked_packages("Cargo.lock");
-    let fuzz = locked_packages("fuzz/Cargo.lock");
-    let differing: Vec<String> = fuzz
-        .iter()
-        .filter(|(n, _)| product.iter().any(|(pn, _)| pn == n))
-        .filter(|p| !product.contains(p))
-        .map(|(n, v)| {
-            let locked: Vec<&str> = product
-                .iter()
-                .filter(|(pn, _)| pn == n)
-                .map(|(_, pv)| pv.as_str())
-                .collect();
-            format!("{n} {v} (product: {})", locked.join(", "))
-        })
-        .collect();
+    let differing = lockfile_drift(&lockfile("Cargo.lock"), &lockfile("fuzz/Cargo.lock"));
     assert!(
         differing.is_empty(),
-        "fuzz/Cargo.lock locks shared crates at versions the product does not: {differing:?}; \
+        "fuzz/Cargo.lock locks shared crates apart from the product: {differing:?}; \
          align them with `cargo update --manifest-path fuzz/Cargo.toml -p <name> --precise <version>`"
     );
+}
+
+/// A version the product still locks for another crate is not enough: the crates whose code the
+/// fuzz tree runs must resolve each shared dependency to the version the product resolves for
+/// them. Here the daemon moved to `base64` 0.23 while 0.22 stays in the product through another
+/// crate, and the fuzz tree kept 0.22.
+#[test]
+fn the_lockfile_check_catches_a_dependency_the_daemon_moved_off() {
+    let product = r#"
+[[package]]
+name = "base64"
+version = "0.22.1"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+
+[[package]]
+name = "other"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+]
+
+[[package]]
+name = "zenvoyd"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "other",
+]
+"#;
+    let fuzz = r#"
+[[package]]
+name = "base64"
+version = "0.22.1"
+
+[[package]]
+name = "zenvoy-fuzz"
+version = "0.0.0"
+dependencies = [
+ "base64",
+]
+"#;
+    let drift = lockfile_drift(product, fuzz);
+    assert!(
+        drift.iter().any(|d| d.contains("base64 0.22.1")),
+        "{drift:?}"
+    );
+    let aligned = fuzz.replace("0.22.1", "0.23.1");
+    assert_eq!(lockfile_drift(product, &aligned), Vec::<String>::new());
 }
 
 /// The seeds really reach the interesting paths: a corpus that only hits early returns would
