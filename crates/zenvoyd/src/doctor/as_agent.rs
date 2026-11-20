@@ -10,7 +10,7 @@
 //!
 //! PROBE-02 (allowed only through a supplementary group) is its own check. When it has no
 //! control path it is NOT CHECKED and the other checks stand; when its probe is denied or not
-//! answered, the agent's other PASS findings are withdrawn.
+//! answered, the agent's other PASS findings are withdrawn (PROBE-01 keeps its PASS).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,7 +61,7 @@ const ROOT_EXECUTED: &[&str] = &[
 
 const DIR_MAX: usize = 4096;
 
-/// The probe checks in report order (OPER-03 is registered separately).
+/// The probe checks in report order (OPER-04, not built, is added separately in `checks`).
 const PROBED: &[&CheckDef] = &[
     &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &OPER_03, &FILE_05, &SOCK_02,
 ];
@@ -77,7 +77,7 @@ struct Item {
     path: PathBuf,
     access: Access,
     plan: Plan,
-    /// The path or its directory belongs to the probed account (ZV-DOC2-3).
+    /// The path or its directory belongs to the probed account (ADR-0028, decision 27).
     own: bool,
 }
 
@@ -340,7 +340,8 @@ fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> (us
         match pl.sys.lstat(&dir) {
             Ok(meta) if meta.kind == Kind::Dir => {}
             Ok(_) => {
-                // Not a directory where journald keeps one per machine: not read (ZV-DOC2-5).
+                // Not a directory where journald keeps one per machine: not read, and recorded
+                // (ADR-0028, decision 28).
                 part.pre.push(Finding::not_checked(
                     "unexpected_entry",
                     format!(
@@ -498,7 +499,7 @@ fn plan_agent(
     }
     if other > 0 {
         p.notes.push(format!(
-            "{other} entr(y/ies) in journal directories not named *.journal or *.journal~ not probed"
+            "{other} other entries in journal directories (not named *.journal or *.journal~) not probed"
         ));
     }
     parts.insert(ACCT_09.id, p);
@@ -521,7 +522,7 @@ fn plan_agent(
                 .collect();
             if total > events.len() {
                 p.notes.push(format!(
-                    "{} other entr(y/ies) in {INPUT_DIR} not probed",
+                    "{} other entries in {INPUT_DIR} not probed",
                     total - events.len()
                 ));
             }
@@ -605,7 +606,7 @@ fn plan_file05(pl: &mut Planner, opts: &Options) -> Part {
     let plan = pl.push(dir, Access::Read);
     p.items.push(pl.mk(dir, Access::Read, plan));
     // Without a keystore or a policy the directory is not shown to be the daemon's; the ledger
-    // and the wallet DB may not exist before the first run (ZV-DOC2-4).
+    // and the wallet DB may not exist before the first run (ADR-0028, decision 28).
     let required = [
         zenvoy_keystore::KEYSTORE_FILE,
         zenvoy_guard::policy::POLICY_FILE,
@@ -861,7 +862,8 @@ pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
             &Finding::not_checked("needs_root", "probing as an agent account needs root"),
         );
     } else if let Err(e) = probe::precondition(ctx.sys) {
-        // R1: read before any child is created; the production entry reads it again.
+        // The system precondition, read before any child is created; `probe::run_child` reads it
+        // again (ADR-0028, decision 24).
         all(
             &mut findings,
             &Finding::not_checked(probe::PRECONDITION_CODE, e),

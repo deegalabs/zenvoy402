@@ -16,7 +16,7 @@ const WSL_PATHS: &[&str] = &["/proc/sys/fs/binfmt_misc/WSLInterop", "/run/WSL"];
 
 /// Namespace links of the initial PID and user namespaces. INFERRED from the kernel's fixed
 /// PROC_PID_INIT_INO (0xEFFFFFFC) and PROC_USER_INIT_INO (0xEFFFFFFD); the doctor-live CI leg
-/// is where this is confirmed on a real host.
+/// (not in the tree yet) is where this is confirmed on a real host.
 pub const INIT_PID_NS: &str = "pid:[4026531836]";
 pub const INIT_USER_NS: &str = "user:[4026531837]";
 

@@ -198,25 +198,27 @@ pub static ACCT_07: CheckDef = CheckDef {
 pub static ACCT_08: CheckDef = CheckDef {
     id: "ACCT-08",
     section: Section::Accounts,
-    title: "Tested as the agent: it cannot write these known container runtime sockets",
+    title: "Tested as the agent: it cannot write the listed container runtime sockets",
     refs: &["ADR-0023", "ADR-0028"],
 };
 pub static ACCT_09: CheckDef = CheckDef {
     id: "ACCT-09",
     section: Section::Accounts,
-    title: "Tested as the agent: it cannot read the system journal files or these syslog files",
+    title:
+        "Tested as the agent: it cannot read the system journal files or the listed syslog files",
     refs: &["ADR-0023", "#34"],
 };
 pub static ACCT_10: CheckDef = CheckDef {
     id: "ACCT-10",
     section: Section::Accounts,
-    title: "Tested as the agent: it cannot read input devices",
+    title: "Tested as the agent: it cannot read the /dev/input/event* devices",
     refs: &["ADR-0023"],
 };
 pub static ACCT_11: CheckDef = CheckDef {
     id: "ACCT-11",
     section: Section::Accounts,
-    title: "Tested as the agent: it cannot write these root-executed locations (a bounded list)",
+    title:
+        "Tested as the agent: it cannot write the listed root-executed locations (a bounded list)",
     refs: &["ADR-0023"],
 };
 pub static ACCT_12: CheckDef = CheckDef {

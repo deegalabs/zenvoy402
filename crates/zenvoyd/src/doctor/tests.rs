@@ -168,7 +168,7 @@ fn probe_host(s: &mut FakeSys) {
             Access::Read,
             EACCES,
         )
-        // The agent's own user journal is readable by the agent and is not counted (ZV-B7-14);
+        // The agent's own user journal is readable by the agent and is not counted;
         // it has no probe answer, so probing it would give a NOT CHECKED.
         .file(
             "/var/log/journal/0123abcd/user-1001.journal",

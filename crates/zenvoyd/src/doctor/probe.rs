@@ -24,7 +24,7 @@ use super::{
     sys::{Sys, SysError},
 };
 
-/// The system setting read before every probe child is created (R1 of the security review).
+/// The system setting read before every probe child is created (ADR-0028, decision 24).
 pub const SUID_DUMPABLE: &str = "/proc/sys/fs/suid_dumpable";
 /// The reason code every probe check carries when that precondition refuses.
 pub const PRECONDITION_CODE: &str = "precondition_suid_dumpable";
@@ -41,7 +41,7 @@ fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
-/// R1, the decision: the content of `fs.suid_dumpable` must be exactly `0` or `2`, with or
+/// The precondition's decision: the content of `fs.suid_dumpable` must be exactly `0` or `2`, with or
 /// without one trailing newline. Anything else, and any read error, refuses.
 pub fn suid_dumpable_ok(read: &Result<Vec<u8>, SysError>) -> Result<(), String> {
     let bytes = match read {
@@ -63,7 +63,7 @@ pub fn suid_dumpable_ok(read: &Result<Vec<u8>, SysError>) -> Result<(), String> 
     ))
 }
 
-/// R1, the read: bounded, through `Sys`, before every probe child is created.
+/// The precondition's read: bounded, through `Sys`, before every probe child is created.
 pub fn precondition(sys: &dyn Sys) -> Result<(), String> {
     suid_dumpable_ok(&sys.read_file(Path::new(SUID_DUMPABLE), 16))
 }
@@ -413,7 +413,8 @@ pub trait ChildIo {
 fn check_child(io: &mut dyn ChildIo, target: &Target) -> Result<(), String> {
     let (status, uid, gid) = io.status()?;
     credentials_match(&status, target)?;
-    // R3: while the content shows the agent's ids, the entry must stay owned by root.
+    // While the content shows the agent's ids, the entry must stay owned by root (ADR-0028,
+    // decision 25).
     if (uid, gid) != (0, 0) {
         return Err(format!("its status entry is owned by {uid}:{gid}, not 0:0"));
     }
@@ -437,7 +438,7 @@ fn drive_inner(
         Some(c) => return Err(format!("the probe child exited with {c}")),
         None => return Err("the probe child was killed by a signal".into()),
     }
-    // R5: nothing after the answer line.
+    // Nothing after the answer line (ADR-0028, decision 26).
     io.end(until)?;
     Ok(answers)
 }
@@ -456,7 +457,7 @@ pub fn drive(
     r
 }
 
-/// The only way a probe child is created (R4): the precondition first, then the child, then
+/// The only way a probe child is created: the precondition first, then the child, then
 /// the engine. `exe` is `/proc/self/exe` in production; the root test passes the built binary.
 #[cfg(target_os = "linux")]
 pub fn run_child(
@@ -518,7 +519,7 @@ mod real {
     }
 
     impl RealChild {
-        /// Private on purpose (R4): only `run_child` creates a child.
+        /// Private on purpose: only `run_child` creates a child.
         pub(super) fn spawn(exe: &Path) -> Result<RealChild, String> {
             let mut child = Command::new(exe)
                 .args(["doctor", "--probe-child"])

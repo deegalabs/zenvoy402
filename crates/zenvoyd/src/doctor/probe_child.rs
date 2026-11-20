@@ -10,7 +10,7 @@
 //! 4. Set the supplementary groups, then real/effective/saved gid, then real/effective/saved
 //!    uid, with the raw per-thread calls (the process has one thread, so that is the process).
 //! 5. Check itself with the same rule the parent applies from outside, and read its process
-//!    attribute (R2 of the security review), again before it writes the answers.
+//!    attribute (ADR-0028, decision 25), again before it writes the answers.
 //! 6. Write "switched", then wait for the parent's go-ahead (the parent checks this process
 //!    from outside in between).
 //! 7. Run the probes, write the raw answers, and wait for the parent to close stdin.
@@ -36,7 +36,7 @@ fn errno(e: rustix::io::Errno) -> String {
     errno_name(e.raw_os_error())
 }
 
-/// R2: the process attribute read from inside must be "not dumpable" or "readable only by
+/// The process attribute read from inside must be "not dumpable" or "readable only by
 /// root"; "dumpable" or a failed read refuses.
 pub fn dumpable_ok(r: Result<DumpableBehavior, rustix::io::Errno>) -> Result<(), String> {
     match r {

@@ -461,7 +461,7 @@ fn every_data_file_is_probed_for_read_write_and_open() {
         .any(|p| p.access == Access::OpenRead && !p.path.starts_with(DATA_DIR)));
 }
 
-// ---- R1: the system precondition (T2) ----
+// ---- the system precondition ----
 
 #[test]
 fn a_refused_system_precondition_runs_no_probe() {
@@ -496,7 +496,7 @@ fn a_refused_system_precondition_runs_no_probe() {
         .any(|(k, v)| k == "fs.suid_dumpable" && v == "1"));
 }
 
-// ---- ZV-DOC2-3: paths of the probed account itself ----
+// ---- paths of the probed account itself ----
 
 #[test]
 fn a_denial_or_absence_on_the_agents_own_paths_is_not_counted() {
@@ -531,7 +531,7 @@ fn a_denial_or_absence_on_the_agents_own_paths_is_not_counted() {
         .contains("own directory not counted"));
 }
 
-// ---- ZV-DOC2-4: FILE-05 without the daemon's files ----
+// ---- FILE-05 without the daemon's files ----
 
 #[test]
 fn file05_needs_the_keystore_and_policy_and_names_what_is_absent() {
@@ -558,7 +558,7 @@ fn file05_needs_the_keystore_and_policy_and_names_what_is_absent() {
     assert!(by_id(&r, "FILE-05").reason.contains("wallet.sqlite absent"));
 }
 
-// ---- ZV-DOC2-5: nothing in a journal directory is skipped without a record ----
+// ---- nothing in a journal directory is skipped without a record ----
 
 #[test]
 fn acct09_records_journal_entries_it_does_not_read() {
@@ -574,7 +574,7 @@ fn acct09_records_journal_entries_it_does_not_read() {
     assert_eq!(st(&r, "ACCT-09"), Status::Pass);
     assert!(by_id(&r, "ACCT-09")
         .reason
-        .contains("1 entr(y/ies) in journal directories"));
+        .contains("1 other entries in journal directories"));
 }
 
 // ---- OPER-03: the operator's home directory; OPER-04 not built ----

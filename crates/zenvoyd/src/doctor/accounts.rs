@@ -867,8 +867,8 @@ fn acct04(ctx: &Context) -> Check {
 // ---- sudo rules (ACCT-05) ----
 
 pub const SUDO: &str = "/usr/bin/sudo";
-/// Where else a sudo binary may live. Only `/usr/bin/sudo` is run; one found elsewhere leaves
-/// ACCT-05 NOT CHECKED.
+/// Where else a sudo binary may live. Only `/usr/bin/sudo` is run; when it is missing, one found
+/// here leaves ACCT-05 NOT CHECKED.
 const SUDO_ELSEWHERE: &[&str] = &[
     "/bin/sudo",
     "/usr/sbin/sudo",

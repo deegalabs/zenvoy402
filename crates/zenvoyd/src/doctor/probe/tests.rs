@@ -364,7 +364,7 @@ fn every_child_anomaly_is_an_error_and_kills_the_child() {
             Box::new(|s| s.exit = Err("the probe child did not exit before the deadline".into())),
         ),
         ("cannot write", Box::new(|s| s.send_fails = true)),
-        // R3: the status entry owned by the agent while the content shows the agent's ids.
+        // The status entry owned by the agent while the content shows the agent's ids.
         (
             "status owned by the agent before the go-ahead",
             Box::new(|s| s.owners[0] = (AGENT, AGENT)),
@@ -373,7 +373,7 @@ fn every_child_anomaly_is_an_error_and_kills_the_child() {
             "status owned by the agent after the probes",
             Box::new(|s| s.owners[1] = (AGENT, 0)),
         ),
-        // R5: a line after the answers.
+        // A line after the answers.
         (
             "an extra line after the answers",
             Box::new(|s| s.recv.push_back(Ok(results_line(&[Ok(()), Ok(())])))),
@@ -388,7 +388,7 @@ fn every_child_anomaly_is_an_error_and_kills_the_child() {
     }
 }
 
-/// R1, the decision (T1).
+/// The system precondition's decision.
 #[test]
 fn the_system_precondition_accepts_only_0_or_2() {
     for ok in [&b"0\n"[..], b"2\n", b"0", b"2"] {
@@ -421,15 +421,15 @@ fn zenvoyd_bin() -> std::path::PathBuf {
 }
 
 /// Root only (`sudo env ZENVOYD_BIN=<built zenvoyd> <test binary> --ignored root_probe_engine`,
-/// run by the doctor-live CI job). It goes through the production entry, so the system
-/// precondition is read first; it prints the value the runner has (T6, first part).
-/// the real child with a supplementary group is allowed a 0640 file of that group, denied a
+/// to be run by the doctor-live CI job, not in the tree yet). It goes through the production
+/// entry, so the system precondition is read first; it prints the value the runner has. The
+/// real child with a supplementary group is allowed a 0640 file of that group, denied a
 /// 0600 file, and denied the 0640 file without the group; the engine's outside checks (all
 /// four ids, groups as a set, no capabilities, one thread, its own session, no terminal) pass
 /// on the way. No account is needed: the kernel takes any uid and gid.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs root; run by the doctor-live CI job"]
+#[ignore = "needs root; to be run by the doctor-live CI job (not in the tree yet)"]
 fn root_probe_engine_sees_supplementary_groups_and_denials() {
     use std::os::unix::fs::{chown, PermissionsExt};
     assert!(rustix::process::geteuid().is_root(), "run as root");
