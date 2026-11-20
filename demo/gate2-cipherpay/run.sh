@@ -14,7 +14,8 @@
 # Payment time baseline (separate, not in `all`): run `watch` before `fund` and `latency` after
 # it, then `report` and `cleanup`:
 #   GATE2_DAILY_BUDGET=2000000 ... run.sh preflight build keys facilitator register addrcheck \
-#     seller wallet daemon watch fund latency report cleanup
+#     seller wallet daemon watch fund latency report
+#   then copy lat/e2e-payment-time.{json,md} and report.txt out of the state dir and run cleanup
 # `latency` makes LAT_N (default 20) paid requests one after another, with a random pause of
 # 0..LAT_MAX_GAP s (default 25) before each, and writes lat/e2e-payment-time.{json,md} in the
 # state dir (latency_report.py joins the logs; python3 on the host). Copy them out before cleanup.
@@ -594,11 +595,11 @@ lat_meta() { # lat_meta <dir>: machine, network, endpoint, commits and caveats f
   jq -n --arg started "$(cat "$L/started")" --arg finished "$(cat "$L/finished")" \
     --argjson n "${LAT_N:-20}" --argjson gap "${LAT_MAX_GAP:-25}" --arg cpu "$cpu" --arg dock "$dock" \
     --arg zsha "$ZENVOYD_SHA" --arg tsha "$TOOLS_SHA" --arg api "$CIPHERPAY_API_SHA" --arg x402 "$CIPHERPAY_X402_SHA" \
-    --argjson price "$PRICE_ZATS" --argjson budget "$DAILY_BUDGET" '{
+    --argjson price "$PRICE_ZATS" --argjson budget "$DAILY_BUDGET" --arg rsha "$(git -C "$REPO" rev-parse HEAD)" '{
     run_started_utc: $started, run_finished_utc: $finished, n_requested: $n, max_gap_s: $gap,
     network: "testnet", lightwalletd: "https://testnet.zec.rocks:443",
     price_zats: $price, daily_budget_zats: $budget,
-    zenvoyd_sha: $zsha, tools_sha: $tsha, cipherpay_api_sha: $api, cipherpay_x402_sha: $x402,
+    zenvoyd_sha: $zsha, tools_sha: $tsha, report_sha: $rsha, cipherpay_api_sha: $api, cipherpay_x402_sha: $x402,
     machine: {cpu: $cpu, docker: $dock},
     clock: "Docker VM clock for every timestamp: container log lines (zenvoyd, seller, shim, watcher) and docker inspect StartedAt/FinishedAt of the agent containers",
     definitions: {
@@ -613,14 +614,18 @@ lat_meta() { # lat_meta <dir>: machine, network, endpoint, commits and caveats f
     },
     does_not_show: [
       "One machine, one lightwalletd endpoint (testnet.zec.rocks) and one time window on testnet. Mainnet block production, mempool load and propagation differ; nothing here is a mainnet number.",
-      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip advanced in steps, often several blocks at once (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
-      "The shim, which asks GetTransaction for the txid, often learned of the block before the tip poll of the watcher did (extra.t3_to_shim_first_mined_seen), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
+      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip can advance in steps of several blocks (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
+      "The shim, which asks GetTransaction for the txid, can learn of the block before the tip poll of the watcher does (compare runs[].shim.first_mined_seen_ms with t5), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
       "t6 is not the earliest moment a facilitator could decide: cipherpay-api decides only when the middleware asks (each zenvoyd retry, about every 5 s) and requires 1 confirmation through our shim, so t6 measures this request-driven, 1-confirmation pipeline.",
       "Accepting a payment at mempool sight (0 confirmations) was not tested. t3 -> t4 shows what a mempool-watching facilitator could see, not that accepting it is safe (double-spend window).",
       "Runs were sequential, one payment at a time: no concurrent payments and no note contention.",
       "t0 is the agent container start, so it includes the agent CLI start but no agent-side (LLM) time.",
       "All timestamps use the Docker VM clock under Docker Desktop on WSL2. Intervals are on one clock; the absolute UTC values may be offset from true time.",
       "The facilitator trusts our shim for the chain view (the gate 2 caveat): this is not CipherPay hosted infrastructure, and the facilitator does not check that served bytes hash to the txid.",
+      "Clearnet only: zenvoyd ran without --tor. Payment time over Tor (lightwalletd and the merchant through Arti) was not measured.",
+      "Buyer, seller and facilitator were containers on one host, with the facilitator on the loopback of the seller: there is no network distance between zenvoyd and the seller or between the seller and the facilitator. A real seller adds that, and a hosted facilitator has its own chain source and delays; neither is in these numbers.",
+      "zenvoyd broadcast to the same endpoint the watcher reads, so t3 -> t4 is that endpoint showing its own mempool. Propagation to another node or server is not in it.",
+      "Block spacing in this window was a median 8 s by header time (mean about 11 s over 88 gaps), under the 25 s target. The wait for a block at target spacing, or in a slower window, is expected to be longer and was not measured. One window of about 16 minutes does not show how block times vary across hours or days.",
       "Small sample: n is at most 20, and the p90 of 20 values is the 18th."
     ]}' > "$L/meta.json"
 }

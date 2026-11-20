@@ -234,6 +234,13 @@ def build(d):
             "blocks": block_list}
 
 
+def after_run(res):
+    """ " (H and above first seen after the last run)" when the block context reaches past the run."""
+    end = ms(res["meta"]["run_finished_utc"])
+    late = [b["height"] for b in res.get("blocks", []) if b["t_ms"] > end]
+    return f" ({min(late)} and above first seen after the last run)" if late else ""
+
+
 def fmt_s(v):
     return "-" if v is None else f"{v / 1000:.1f}"
 
@@ -245,16 +252,23 @@ def markdown(res, json_name):
         "",
         "Internal, testnet only. DEMO ONLY measurement on the gate 2 Docker setup (zenvoyd -> CipherPay's",
         "@cipherpay/x402 middleware -> self-hosted cipherpay-api facilitator -> our explorer shim over",
-        f"lightwalletd), plus a mempool/block watcher on the same endpoint. Raw data: `{json_name}`.",
+        f"lightwalletd), plus a mempool/block watcher on the same endpoint. Per-run timestamps: `{json_name}`",
+        "(joined from the container logs, which are not in the repository).",
         "",
         f"- Runs: {len(res['runs'])} paid requests of {m['n_requested']} requested, sequential, a random 0-{m['max_gap_s']} s pause before each",
         f"- Network: {m['network']}; lightwalletd: {m['lightwalletd']} (zenvoyd, shim and watcher)",
         f"- Machine: {m['machine']['cpu']}, {m['machine']['docker']}",
-        f"- zenvoyd commit {m['zenvoyd_sha']}; tools commit {m['tools_sha']}; cipherpay-api {m['cipherpay_api_sha'][:12]}, cipherpay-x402 {m['cipherpay_x402_sha'][:12]}",
-        f"- Window: {m['run_started_utc']} to {m['run_finished_utc']}; heights {res['context']['height_range']}",
+        f"- zenvoyd commit {m['zenvoyd_sha']}; tools commit {m['tools_sha']} (watcher, shim and seller images);"
+        + (f" JSON and tables written after the run by latency_report.py and run.sh as committed in {m['report_sha'][:7]};" if m.get("report_sha") else "")
+        + f" cipherpay-api {m['cipherpay_api_sha'][:12]}, cipherpay-x402 {m['cipherpay_x402_sha'][:12]}",
+        f"- Window: {m['run_started_utc']} to {m['run_finished_utc']}; block context until {res['context']['window_utc'][1]}"
+        + " (60 s after the last run)"
+        + (f", heights {res['context']['height_range'][0]} to {res['context']['height_range'][1]}" if res["context"]["height_range"] else "")
+        + after_run(res),
         "",
         "Clock: one clock, the Docker VM's (container log timestamps and docker's StartedAt). t0 is the",
-        "agent container's start, t1/t3/t7 zenvoyd log lines (linked by the txid tag; payment detail off),",
+        "agent container's start, t1/t3/t7 zenvoyd log lines (taken from the run's time window, container",
+        "start to finish; t3 and t7 carry the same txid tag; payment detail off),",
         "t2 = t3 - broadcast_ms, t4/t5 the watcher, t6 the seller's log of the facilitator's first",
         "settle answer with success=true for that txid.",
         "",
@@ -283,7 +297,7 @@ def markdown(res, json_name):
     lines += [
         "",
         f"Prove + sign (zenvoyd's prove_sign_ms): median {fmt_s(ps.get('median_ms'))} s, p90 {fmt_s(ps.get('p90_ms'))} s (n={ps['n']}).",
-        f"Block context: {c['blocks_seen']} blocks seen; header-time spacing median {bt.get('median_s', '-')} s, p90 {bt.get('p90_s', '-')} s;"
+        f"Block context (stage window plus 60 s): {c['blocks_seen']} blocks seen; header-time spacing median {bt.get('median_s', '-')} s, p90 {bt.get('p90_s', '-')} s;"
         f" watcher-seen spacing median {fmt_s(bs.get('median_ms'))} s. Paid txs landed in {c['distinct_blocks_for_paid_txs']} distinct blocks"
         f" ({c['paid_txs_with_a_block']} with a block seen). Tip went back {c['tip_went_back_events']} times; watcher errors {c['watcher_errors']}.",
         "",

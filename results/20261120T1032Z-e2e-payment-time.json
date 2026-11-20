@@ -10,6 +10,7 @@
     "daily_budget_zats": 2000000,
     "zenvoyd_sha": "b341b82442252d0edc7020ee90224b2044bee7d2",
     "tools_sha": "096b3c91103afd2eb13488d17d6f850ba08325f8",
+    "report_sha": "49a65045275d34918464468325739f710f17fdd4",
     "cipherpay_api_sha": "0f2f1fa28728197a821b566eff0ee0219a98c7e7",
     "cipherpay_x402_sha": "f9b944af37cd7cdf6288929bcac323fc2390f795",
     "machine": {
@@ -29,14 +30,18 @@
     },
     "does_not_show": [
       "One machine, one lightwalletd endpoint (testnet.zec.rocks) and one time window on testnet. Mainnet block production, mempool load and propagation differ; nothing here is a mainnet number.",
-      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip advanced in steps, often several blocks at once (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
-      "The shim, which asks GetTransaction for the txid, often learned of the block before the tip poll of the watcher did (extra.t3_to_shim_first_mined_seen), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
+      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip can advance in steps of several blocks (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
+      "The shim, which asks GetTransaction for the txid, can learn of the block before the tip poll of the watcher does (compare runs[].shim.first_mined_seen_ms with t5), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
       "t6 is not the earliest moment a facilitator could decide: cipherpay-api decides only when the middleware asks (each zenvoyd retry, about every 5 s) and requires 1 confirmation through our shim, so t6 measures this request-driven, 1-confirmation pipeline.",
       "Accepting a payment at mempool sight (0 confirmations) was not tested. t3 -> t4 shows what a mempool-watching facilitator could see, not that accepting it is safe (double-spend window).",
       "Runs were sequential, one payment at a time: no concurrent payments and no note contention.",
       "t0 is the agent container start, so it includes the agent CLI start but no agent-side (LLM) time.",
       "All timestamps use the Docker VM clock under Docker Desktop on WSL2. Intervals are on one clock; the absolute UTC values may be offset from true time.",
       "The facilitator trusts our shim for the chain view (the gate 2 caveat): this is not CipherPay hosted infrastructure, and the facilitator does not check that served bytes hash to the txid.",
+      "Clearnet only: zenvoyd ran without --tor. Payment time over Tor (lightwalletd and the merchant through Arti) was not measured.",
+      "Buyer, seller and facilitator were containers on one host, with the facilitator on the loopback of the seller: there is no network distance between zenvoyd and the seller or between the seller and the facilitator. A real seller adds that, and a hosted facilitator has its own chain source and delays; neither is in these numbers.",
+      "zenvoyd broadcast to the same endpoint the watcher reads, so t3 -> t4 is that endpoint showing its own mempool. Propagation to another node or server is not in it.",
+      "Block spacing in this window was a median 8 s by header time (mean about 11 s over 88 gaps), under the 25 s target. The wait for a block at target spacing, or in a slower window, is expected to be longer and was not measured. One window of about 16 minutes does not show how block times vary across hours or days.",
       "Small sample: n is at most 20, and the p90 of 20 values is the 18th."
     ]
   },

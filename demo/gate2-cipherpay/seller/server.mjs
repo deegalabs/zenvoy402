@@ -1,7 +1,8 @@
 // DEMO ONLY (gate 2). An Express wrapper around CipherPay's own x402 middleware
 // (@cipherpay/x402, built from git at a pinned commit into /opt/x402). The challenge, the call
 // to the facilitator and the decision to serve come from CipherPay's code; this file only picks
-// the settings and the routes. Never imported by product code.
+// the settings and the routes, and logs when each facilitator answer arrived (a pass-through
+// wrapper around fetch). Never imported by product code.
 //
 // Routes (all on https://seller.gate2.test, port 443):
 //   /premium/report  50,000 zats to the merchant's address (the paid run)
@@ -32,9 +33,10 @@ const common = {
 };
 
 // One line per facilitator answer to the middleware's settle/verify calls, for the payment time
-// baseline (run.sh latency): when the answer arrived (UTC ms), the txid it was about, the HTTP
-// status and the decision (settle: success, verify: isValid). Only these fields are logged;
-// request headers (the API key) and bodies are not.
+// baseline (run.sh latency): when the answer arrived (UTC ms), how long the call took, the path,
+// the txid it was about, the HTTP status, the decision (settle: success, verify: isValid) and the
+// facilitator's reason string (first 120 characters). Request headers (the API key) and request
+// bodies are not logged; the request and the response pass through unchanged.
 const FACILITATOR_PATHS = ['/api/x402/v2/settle', '/api/x402/v2/verify', '/api/x402/verify'];
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
