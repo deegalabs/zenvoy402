@@ -1718,6 +1718,64 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
     }
 
+    // With the same body, another method is another request.
+    #[tokio::test]
+    async fn a_different_method_with_the_same_body_is_a_different_payment() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let body = Some(&b"{\"q\":1}"[..]);
+        let _ = flow.pay_and_fetch(with_body(post(URL), body)).await;
+        let put = HttpRequest {
+            method: "PUT".into(),
+            ..with_body(post(URL), body)
+        };
+        let _ = flow.pay_and_fetch(put).await;
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    // With the same method and body, another URL is another request.
+    #[tokio::test]
+    async fn a_different_url_with_the_same_body_is_a_different_payment() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let body = Some(&b"{\"q\":1}"[..]);
+        let _ = flow.pay_and_fetch(with_body(post(URL), body)).await;
+        let _ = flow
+            .pay_and_fetch(with_body(post("https://api.example.com/other"), body))
+            .await;
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    // Bodies are compared byte for byte: whitespace or letter case that a reader might call
+    // the same JSON still makes another request.
+    #[tokio::test]
+    async fn bodies_are_compared_byte_for_byte() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        for body in [&b"{\"q\":1}"[..], b"{ \"q\": 1 }", b"{\"Q\":1}", b"{\"q\":1}\n"] {
+            let _ = flow.pay_and_fetch(with_body(post(URL), Some(body))).await;
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 4);
+    }
+
+    // The key's exact shape: upper-case method, URL, payee and the full SHA-256 of the body,
+    // one per line.
+    #[test]
+    fn the_pending_key_has_a_fixed_shape() {
+        let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
+        let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
+        let req = HttpRequest {
+            method: "post".into(),
+            ..with_body(post(URL), Some(b"abc"))
+        };
+        assert_eq!(
+            pending_key(&req, &option),
+            format!(
+                "POST\n{URL}\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            )
+        );
+    }
+
     // The key holds a fixed-size digest of the body, never the body: a pending entry costs
     // the same memory for a 1 MiB body as for none.
     #[test]
