@@ -475,3 +475,20 @@ fn a_service_account_with_uid_0_is_fail() {
     assert_eq!(code(&r, "FILE-01"), "FAIL:service_uid_0");
     assert_eq!(code(&r, "UNIT-03"), "FAIL:root_user");
 }
+
+#[test]
+fn file02_never_passes_against_the_data_dirs_own_owner() {
+    let (s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    let r = go(&s, &o);
+    let c = by_id(&r, "FILE-02");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "service_from_dir_owner");
+    // An ancestor writable by others stays FAIL.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    s.dir("/var/lib/zenvoy", 0, 0, 0o777);
+    assert_eq!(st(&go(&s, &o), "FILE-02"), Status::Fail);
+}

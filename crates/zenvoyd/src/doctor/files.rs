@@ -654,7 +654,20 @@ pub fn observe(ctx: &Context, opts: &Options, view: &UnitView) -> (FilesObs, boo
     let sys = ctx.sys;
     let svc = service_uid(ctx);
     let agents_gid = ctx.agents_gid();
-    let (file02, ancestors) = file02_root(sys, opts, &svc);
+    let (mut file02, ancestors) = file02_root(sys, opts, &svc);
+    // FILE-02 accepts ancestors owned by the service account: taken from the data dir's owner,
+    // that half compares with the directory's own owner, so its PASS is NOT CHECKED.
+    if let Some(service) = ctx.service.as_ref().filter(|s| s.from_dir_owner) {
+        for f in file02.iter_mut().filter(|f| f.status == Status::Pass) {
+            *f = Finding::not_checked(
+                "service_from_dir_owner",
+                format!(
+                    "the service account was taken from the {}, so ancestors owned by it are accepted on the directory's own word; pass --service-user (or check the unit)",
+                    service.source
+                ),
+            );
+        }
+    }
     let (s03, mode_600) = sock03(ctx, opts, &svc);
     let checks = vec![
         file01(sys, opts, &svc),
