@@ -55,8 +55,17 @@ pub fn reveal_on_this_thread(on: bool) {
     TEST_REVEAL.with(|c| c.set(Some(on)));
 }
 
+/// The key drawn once per process; it never leaves the process.
+fn process_key() -> &'static RandomState {
+    KEY.get_or_init(RandomState::new)
+}
+
 fn tag(rendered: &str) -> u32 {
-    let h = KEY.get_or_init(RandomState::new).hash_one(rendered);
+    tag_with(process_key(), rendered)
+}
+
+fn tag_with(key: &RandomState, rendered: &str) -> u32 {
+    let h = key.hash_one(rendered);
     (h >> 32) as u32 ^ (h as u32)
 }
 
@@ -151,6 +160,53 @@ mod tests {
         assert_eq!(a, TxidTag("aa11").to_string());
         assert_ne!(a, TxidTag("bb22").to_string());
     }
+
+    // ZV-88-2: the tag is a keyed hash under the key drawn for this process. The same txid
+    // under another key (another run) gets another tag, so a tag cannot be checked against a
+    // guessed txid without this process's key.
+    #[test]
+    fn the_txid_tag_depends_on_the_process_key() {
+        assert!(!revealed());
+        let txid = "bb7f3c91d2e84a5600c1d9e3f4a7b2c8d5e6f1a0b9c8d7e6f5a4b3c2d1e0f9a8";
+        assert_eq!(
+            TxidTag(txid).to_string(),
+            format!("<redacted:{:08x}>", tag_with(process_key(), txid))
+        );
+        // Two other keys: each differs from this process's tag and from the other (a 32-bit
+        // tag collides by chance with probability 2^-32 per pair).
+        let (k1, k2) = (RandomState::new(), RandomState::new());
+        let ours = tag(txid);
+        assert_ne!(tag_with(&k1, txid), ours);
+        assert_ne!(tag_with(&k2, txid), ours);
+        assert_ne!(tag_with(&k1, txid), tag_with(&k2, txid));
+    }
+
+    // ZV-88-4: with the operator's switch on, the txid prints as itself, like every other
+    // value.
+    #[test]
+    fn the_txid_is_shown_when_the_operator_asks_for_detail() {
+        reveal_on_this_thread(true);
+        assert_eq!(TxidTag("aa11").to_string(), "aa11");
+        assert_eq!(format!("{:?}", TxidTag("aa11")), "aa11");
+        assert_eq!(Meta("shop.example").to_string(), "shop.example");
+        reveal_on_this_thread(false);
+    }
+
+    // ZV-88-4: the run-path tests accept a tag only in a field named exactly `txid`.
+    #[test]
+    fn only_a_field_named_txid_may_carry_a_tag() {
+        use super::test_logs::tags_outside_txid;
+        let ok = "INFO zenvoyd: txid=<redacted:0badc0de> payment broadcast";
+        assert!(tags_outside_txid(ok).is_empty());
+        assert!(tags_outside_txid("txid=<redacted:0badc0de> x").is_empty());
+        for bad in [
+            "INFO zenvoyd: host_txid=<redacted:0badc0de> x",
+            "INFO zenvoyd: txid=<redacted:0badc0de> host=<redacted:12345678> x",
+            "INFO zenvoyd: detail=\"txid=<redacted:12345678>\" x",
+        ] {
+            assert_eq!(tags_outside_txid(bad).len(), 1, "{bad}");
+        }
+    }
 }
 
 /// Test support: log lines captured per test thread through one global subscriber.
@@ -195,13 +251,15 @@ pub mod test_logs {
         THREAD_LOGS.with(|l| String::from_utf8(l.borrow().clone()).unwrap())
     }
 
-    /// Lines of `logs` holding a per-process tag in any field but `txid` (#88): host, amount,
-    /// payee and the texts that carry them must print the fixed marker.
+    /// Lines of `logs` holding a per-process tag in any field but one named exactly `txid`
+    /// (#88): host, amount, payee and the texts that carry them must print the fixed marker.
     pub fn tags_outside_txid(logs: &str) -> Vec<String> {
         logs.lines()
             .filter(|l| {
-                l.match_indices("<redacted:")
-                    .any(|(i, _)| !l[..i].ends_with("txid="))
+                l.match_indices("<redacted:").any(|(i, _)| {
+                    let before = &l[..i];
+                    !(before == "txid=" || before.ends_with(" txid="))
+                })
             })
             .map(str::to_owned)
             .collect()
