@@ -208,17 +208,28 @@ pub struct Ledger {
     /// about, so no later append may land after them (ZV-B4R-2).
     poisoned: bool,
     /// Exclusive advisory lock on `<ledger>.lock`, held for the lifetime of this value so two
-    /// processes can never append to (and fork) the same HMAC chain.
+    /// processes can never append to (and fork) the same HMAC chain. Keep this the last field:
+    /// fields drop in declaration order, and nothing that can still write the ledger may drop
+    /// after the lock is released.
     _lock: LockFile,
 }
 
 /// The handle on `<ledger>.lock`. The lock belongs to the open file description, and a child
 /// process started by any thread holds a copy of that description from its fork until its exec
 /// closes it (the handle is close-on-exec, but not before the exec). Closing alone would leave
-/// the lock held by that copy for a moment after the drop, so a restart could see
-/// [`LedgerError::Locked`] (#107). The drop unlocks explicitly first, which releases the lock
-/// whatever copies still exist. On a handle that never took the lock (`load_locked`, while
-/// `reset` holds it through another description) the unlock does nothing.
+/// the lock held by that copy for a moment after the drop, so a reopen in the same process
+/// right after the drop could see [`LedgerError::Locked`] (#107; no zenvoyd command that holds
+/// the ledger starts a child today, a future helper could). The drop unlocks explicitly first,
+/// which releases the lock whatever copies still exist. On a handle that never took the lock
+/// (`load_locked`, while `reset` holds it through another description) the unlock does nothing.
+///
+/// Never wrap a copy of a held handle, and never fork this process without exec while a ledger
+/// is alive: any copy that runs this drop releases the holder's lock.
+///
+/// Rejected (ADR-0021, amendment 2026-11-20): OFD `fcntl` locks follow the same last-close rule,
+/// and classic `fcntl` locks belong to the process, so two ledgers in one process would not
+/// exclude each other and closing any descriptor of the file (the second handle of `reset`)
+/// would release the lock.
 struct LockFile(std::fs::File);
 
 impl Drop for LockFile {
@@ -791,7 +802,7 @@ mod tests {
     }
 
     /// The same with real child processes started next to the drop and reopen, as other tests
-    /// in a binary and the daemon's own helpers do (#107).
+    /// in the same binary do (#107).
     #[cfg(unix)]
     #[test]
     fn child_processes_started_meanwhile_never_keep_the_lock() {
@@ -1003,7 +1014,9 @@ mod tests {
     }
 
     /// `reset` reads the old ledger through a second, unlocked handle on the lock file and
-    /// drops it before returning; its unlock must not release the lock `reset` holds.
+    /// drops it before returning; its unlock must not release the lock `reset` holds. This is
+    /// the test that would catch the standard library moving `File::unlock` off `flock` to a
+    /// lock owned by the process.
     #[test]
     fn the_ledger_returned_by_reset_still_holds_the_lock() {
         let (d, path) = setup();
@@ -1014,6 +1027,52 @@ mod tests {
         ));
         drop(l);
         assert!(Ledger::open(&path, key()).is_ok());
+    }
+
+    /// Whatever state the old ledger is in, the ledger `reset` returns holds the lock until it
+    /// is dropped: the second handle `reset` reads through never releases it (it drops at the
+    /// end of a match arm for a readable ledger, inside the load on an error path otherwise).
+    #[test]
+    fn reset_holds_the_lock_whatever_the_old_ledger_was() {
+        for case in ["valid", "torn", "tampered", "empty", "missing", "paused"] {
+            let (d, path) = setup();
+            match case {
+                "torn" => {
+                    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+                    f.write_all(b"{\"seq\":4").unwrap();
+                }
+                "tampered" => {
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("\"amount_zats\":700", "\"amount_zats\":1");
+                    std::fs::write(&path, text).unwrap();
+                }
+                "empty" => std::fs::write(&path, b"").unwrap(),
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                "paused" => {
+                    let mut l = Ledger::open(&path, key()).unwrap();
+                    l.append(Event::Pause {
+                        ts: 2000,
+                        reason: "stop".into(),
+                    })
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let (mut l, _) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
+            assert!(
+                matches!(Ledger::open(&path, key()), Err(LedgerError::Locked)),
+                "{case}"
+            );
+            // The returned ledger still writes under the lock.
+            l.append(Event::Resume { ts: 3001 }).unwrap();
+            assert!(
+                matches!(Ledger::open(&path, key()), Err(LedgerError::Locked)),
+                "{case}"
+            );
+            drop(l);
+            assert!(Ledger::open(&path, key()).is_ok(), "{case}");
+        }
     }
 
     #[test]
