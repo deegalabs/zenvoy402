@@ -30,7 +30,8 @@ CLAUDE.md asks for "structured logs with secrets and payment metadata redacted b
 
 - A tag still shows that two lines are about the same host or amount within one run. That is the cost of being able to follow a payment; it reveals no value. *(Amended 2026-11-20, #88: host and amount no longer carry a tag; a txid tag shows only that two lines are about the same payment.)*
 - Messages returned to the agent (error codes and text on the agent API) are a separate surface and unchanged here (I-056).
-- Not done here: a retention rule for old ledgers and for backups `ledger reset` moves aside (they keep the old, query-bearing entries); the journal group check in `doctor`; the prompt reprint for a late `docker attach` (it needs a poll on stdin around the prompt, a separate change). Compose `logging:` rotation exists (ADR-0020).
+- Retention of old ledgers and of the backups `ledger reset` moves aside (they keep the old, query-bearing entries): see the ADR-0021 amendment of 2026-11-20 "files moved aside and their retention" (#83, I-163).
+- Not done here: the journal group check in `doctor`; the prompt reprint for a late `docker attach` (it needs a poll on stdin around the prompt, a separate change). Compose `logging:` rotation exists (ADR-0020).
 - The unit and Compose file are unchanged: with `--log-payment-detail` absent, `StandardOutput=journal` carries tags only. *(Amended 2026-11-20, #88: fixed markers, and a tag for the txid.)*
 
 ## Amendment 2026-11-20: a fixed marker except for the txid (issue #88)

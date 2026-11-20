@@ -35,3 +35,24 @@ ADR-0010 made the spend ledger an append-only HMAC chain and said only the opera
 - Downgrade: a binary from before this ADR refuses a format 2 ledger and reports `integrity check failed at line 1: unparseable entry`. That means a newer format: upgrade zenvoyd. Do not run the old binary's `ledger reset`: it moves the file before taking the lock and does not carry the kill switch.
 - Invariants I-114 to I-119 in `docs/INVARIANTS.md`.
 - ADR-0010 line "old one moved aside" stands; this ADR adds the order of operations.
+
+## Amendment 2026-11-20: files moved aside and their retention (issue #83)
+
+`ledger reset` keeps the old ledger as `ledger.jsonl.<unix-ts>.bak`, and later changes will move more files aside (the checkpoint archives of #80, the pending-store backup of #74). Ledgers written before I-121 (ADR-0022), and backups of them, hold resource query strings that the HMAC chain does not allow rewriting. Nothing said how long such files are kept or how they go away.
+
+Decision:
+
+1. **The daemon never deletes and never reads a file it moved aside.** No decision reads a backup: after a reset the budgets come from the new ledger and the wallet's own payments of the last 24 h (I-034), and the kill switch is carried by the reset itself (decision 3). A backup is therefore only a record for the operator. The rule covers every file the daemon moves aside, including those of #80 and #74 when they land.
+2. **Retention is the operator's decision, documented, not automated.** There is no age limit and no clean-up job. Recommended: remove a backup once its records are no longer needed, and soon for backups of ledgers written before I-121, because they may hold query strings.
+3. **`ledger reset` says so on stdout**, not only in the log: the backup's full path, that zenvoyd never reads it again, the removal command for the systemd deployment (`sudo -u zenvoy rm <path>`, ADR-0014) and for Docker Compose (a one-off busybox container on the `zenvoy402_zenvoy-data` volume as uid 10499 with `--network none --log-driver none --cap-drop ALL`, because the image has no shell, ADR-0016), and that `ledger.jsonl` and `ledger.lock` must never be removed. When there was no previous ledger it says that no backup was made. I-163.
+4. **Removal is safe while the daemon runs**, because the daemon never opens a backup. Removing `ledger.jsonl` makes the daemon refuse to pay (fail closed) and a later reset start paused; removing `ledger.lock` while a daemon holds it lets a second process take a new lock on a new file, so the two would no longer exclude each other. Both are named in the reset output for that reason.
+5. **Deletion is not erasure.** `rm` unlinks the file; `shred` and similar overwrite tools give no guarantee on journalling or copy-on-write filesystems (ext4 with data journalling, btrfs, ZFS), on SSDs, or where snapshots and volume backups exist. Recommended: full-disk encryption of the data directory's filesystem, and the same retention for snapshots that contain it.
+6. **Old query-bearing entries in the live ledger** cannot be dropped by removing a file. Today the way is `zenvoyd ledger reset --confirm-budget-reset` (the ledger history and its budget usage start over; wallet-observed spends of the last 24 h still count, #8, I-034), then remove the backup it names. Once #80 lands, `zenvoyd ledger checkpoint` will carry only the last 24 h into a new chain and keep the old one as an archive that falls under decision 1.
+
+Rejected:
+
+- **Automatic deletion after a fixed age.** The daemon would delete files under the operator's data directory on a timer, and a wrong clock (the #78 forward jump) would delete early; a backup is also the only evidence of what a reset discarded. The operator, who decided the reset, decides when the evidence goes.
+- **Rewriting old entries to drop the query.** It breaks the chain; a new chain over the same records is what #80's checkpoint does, with a carrying rule.
+- **Built-in secure erase.** It cannot keep its promise on the filesystems above; claiming it would be an adjective without proof.
+
+Trade-off: a backup an operator forgets stays on disk, with whatever it holds, for as long as the data directory exists; it is readable only by the service user (the ledger's 0600 mode, kept by the rename, in the 0700 data directory). The reset output and this amendment are the control, not code.

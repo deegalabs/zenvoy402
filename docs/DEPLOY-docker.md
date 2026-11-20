@@ -47,6 +47,13 @@ Stop the daemon first for anything that touches the ledger: `$C stop zenvoyd`.
     sh -c 'chown -R 10499:10499 /data && chmod 0700 /data /data/testnet && chmod 0600 /data/testnet/* && chown 10499:10500 /run/zenvoy && chmod 2750 /run/zenvoy'
   ```
   Check afterwards that nothing in the data volume is in group 10500 or has group/world bits. Run `ledger verify` through the operator service.
+- **Remove a ledger backup:** `ledger reset` (`$C --profile operator run --rm operator ledger reset --confirm-budget-reset`, daemon stopped) keeps the old ledger as `/data/testnet/ledger.jsonl.<unix-ts>.bak` and prints its name. zenvoyd never reads or deletes it (ADR-0021 amendment of 2026-11-20, #83); remove it once you no longer need its records, with the daemon running or not:
+  ```sh
+  docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
+    -v zenvoy402_zenvoy-data:/data busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662 \
+    rm /data/testnet/ledger.jsonl.<unix-ts>.bak
+  ```
+  Never remove `ledger.jsonl` or `ledger.lock` (the live ledger and its lock). `rm` does not erase the data on a copy-on-write or journalling filesystem or from volume snapshots; use disk encryption on the host.
 - **Resume after a pause:** `$C stop zenvoyd`, `$C --profile operator run --rm operator resume`, `$C up -d zenvoyd`, unlock again.
 - **Kill switch of a running daemon:** `docker kill --signal=SIGUSR1 zenvoy402-zenvoyd-1`.
 - **Wipe everything:** `$C down -v` **deletes the keystore and the ledger**. Back up first.
