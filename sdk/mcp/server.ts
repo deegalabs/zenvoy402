@@ -257,22 +257,42 @@ export function makeClient(endpoint?: string, transport?: Transport): Zenvoy {
   return new Zenvoy(endpoint ?? defaultEndpoint(), transport);
 }
 
-// setTimeout's largest delay; a longer one would fire at once.
+// The largest delay Node's socket timer takes (2^31 - 1 ms); a longer one is truncated.
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
- * `--socket <path-or-pipe>` and `--timeout <seconds>` (how long to wait for zenvoyd's answer;
- * default: the SDK's `DEFAULT_TIMEOUT_MS`, which outlasts a paid call under `--tor` at the
- * daemon's defaults, #118). Throws on a timeout that is not a positive number of seconds.
+ * `--socket <path-or-pipe>` and `--timeout <seconds>`, each also as `--flag=value` (how long to
+ * wait for zenvoyd's answer; default: the SDK's `DEFAULT_TIMEOUT_MS`, above a paid call's worst
+ * case under `--tor` at the daemon's defaults, docs/API.md, #118). Throws on a timeout that is
+ * not a number of seconds from 1 to 2147483, on a missing value, on a flag given twice and on
+ * any other argument: a misspelt flag must not leave the adapter on the default.
  */
 export function parseArgs(argv: string[]): { endpoint?: string; timeoutMs?: number } {
-  const i = argv.indexOf("--socket");
-  const endpoint = i >= 0 ? argv[i + 1] : undefined;
-  const t = argv.indexOf("--timeout");
-  if (t < 0) return { endpoint, timeoutMs: undefined };
-  const raw = argv[t + 1] ?? "";
+  const seen = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.indexOf("=");
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (name !== "--socket" && name !== "--timeout") throw new Error(`unknown argument ${JSON.stringify(arg)}; usage: [--socket <path-or-pipe>] [--timeout <seconds>]`);
+    if (seen.has(name)) throw new Error(`${name} given more than once`);
+    let value: string | undefined;
+    if (eq >= 0) value = arg.slice(eq + 1);
+    else {
+      value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) value = undefined;
+      else i++;
+    }
+    if (value === undefined) throw new Error(`${name} needs a value`);
+    seen.set(name, value);
+  }
+  const endpoint = seen.get("--socket");
+  if (endpoint === "") throw new Error("--socket needs a value");
+  const raw = seen.get("--timeout");
+  if (raw === undefined) return { endpoint, timeoutMs: undefined };
   const ms = raw.trim() === "" ? NaN : Number(raw) * 1000;
-  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIMEOUT_MS) throw new Error(`--timeout needs a positive number of seconds (at most ${Math.floor(MAX_TIMEOUT_MS / 1000)}), got ${JSON.stringify(raw)}`);
+  // Under a second, every call would time out right after its request was written: a paid
+  // call reported lost while the daemon pays.
+  if (!Number.isFinite(ms) || ms < 1000 || ms > MAX_TIMEOUT_MS) throw new Error(`--timeout needs a number of seconds from 1 to ${Math.floor(MAX_TIMEOUT_MS / 1000)}, got ${JSON.stringify(raw)}`);
   return { endpoint, timeoutMs: ms };
 }
 
