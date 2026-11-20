@@ -19,9 +19,6 @@ const DAY_SECS: u64 = 86_400;
 const MINUTE_SECS: u64 = 60;
 const MAX_DENIALS_PER_MINUTE: usize = 20;
 const MAX_RESOURCE_BYTES: usize = 256;
-/// Merchant challenges remembered for `check`: how many, and for how long (seconds).
-const MAX_SEEN_CHALLENGES: usize = 64;
-const SEEN_CHALLENGE_SECS: u64 = 600;
 /// What a denial of a host outside the policy is recorded under.
 const UNLISTED_HOST_LABEL: &str = "<unlisted>";
 /// How far before its reservation a wallet spend may be dated and still match it: a mined
@@ -296,8 +293,6 @@ pub struct Guard {
     in_flight: Vec<u64>,
     /// Denials the per-minute cap kept out of the ledger since the last one written.
     suppressed_denials: u64,
-    /// (host, payee, price, time) of challenges real merchants made recently. Memory only.
-    seen_challenges: Vec<(String, String, u64, u64)>,
 }
 
 impl Guard {
@@ -309,7 +304,6 @@ impl Guard {
             observed: None,
             in_flight: Vec::new(),
             suppressed_denials: 0,
-            seen_challenges: Vec::new(),
         }
     }
 
@@ -501,42 +495,11 @@ impl Guard {
     }
 
     /// Dry run: would `evaluate` approve this intent right now? Records nothing and
-    /// reserves nothing (the answer can change before a real payment).
+    /// reserves nothing (the answer can change before a real payment). The agent API reaches
+    /// it only through a `pay_and_fetch` dry run, for the challenge a merchant sent in that
+    /// call (#79), never with a payee or amount the agent chose.
     pub fn check(&self, intent: &SpendIntent<'_>, now: u64) -> Result<(), Denial> {
         self.decide(intent, now).map(|_| ())
-    }
-
-    /// Remembers that `host` asked for `amount` to `pay_to` at `now`, so [`Guard::check_challenge`]
-    /// can answer about it. Call only for a host the policy lists. Keeps the newest few.
-    pub fn note_challenge(&mut self, host: &str, pay_to: &str, amount: u64, now: u64) {
-        let Some(host) = normalize_host(host) else {
-            return;
-        };
-        let entry = (host, pay_to.to_string(), amount, now);
-        self.seen_challenges
-            .retain(|c| (&c.0, &c.1, c.2) != (&entry.0, &entry.1, entry.2));
-        self.seen_challenges.push(entry);
-        if self.seen_challenges.len() > MAX_SEEN_CHALLENGES {
-            self.seen_challenges.remove(0);
-        }
-    }
-
-    /// Like [`Guard::check`], but only for an intent a merchant really asked for in the last
-    /// minutes (see [`Guard::note_challenge`]); `None` otherwise. Answering for arbitrary
-    /// payees and amounts would let a caller bisect the caps and the remaining budget.
-    pub fn check_challenge(
-        &self,
-        intent: &SpendIntent<'_>,
-        now: u64,
-    ) -> Option<Result<(), Denial>> {
-        let host = normalize_host(intent.host)?;
-        let seen = self.seen_challenges.iter().any(|c| {
-            c.0 == host
-                && c.1 == intent.pay_to
-                && c.2 == intent.amount_zats
-                && now.saturating_sub(c.3) <= SEEN_CHALLENGE_SECS
-        });
-        seen.then(|| self.check(intent, now))
     }
 
     /// Records a denial in the ledger for audit. Bounded three ways so an agent cannot grow
@@ -1621,20 +1584,6 @@ max_price_zats = 100000
     }
 
     #[test]
-    fn check_challenge_is_bound_to_host_and_payee() {
-        let (_d, mut g) = guard();
-        g.note_challenge("api.example.com", PAY_TO, 50_000, T0);
-        let ask = |host: &str, pay_to: &'static str| {
-            g.check_challenge(&intent(host, pay_to, 50_000), T0)
-                .is_some()
-        };
-        assert!(ask("api.example.com", PAY_TO));
-        assert!(!ask("data.example.org", PAY_TO), "another host");
-        assert!(!ask("evil.example", PAY_TO), "an unlisted host");
-        assert!(!ask("api.example.com", "utest1other"), "another payee");
-    }
-
-    #[test]
     fn the_ledger_keeps_the_path_but_never_the_query_or_fragment() {
         let (d, mut g) = guard();
         let mut i = intent("api.example.com", PAY_TO, 1_000);
@@ -1669,29 +1618,6 @@ max_price_zats = 100000
             stored.is_some_and(|n| n <= MAX_RESOURCE_BYTES),
             "{stored:?}"
         );
-    }
-
-    #[test]
-    fn check_challenge_answers_only_for_a_challenge_a_merchant_made() {
-        let (_d, mut g) = guard();
-        let i = intent("api.example.com", PAY_TO, 70_000);
-        assert!(g.check_challenge(&i, T0).is_none());
-        g.note_challenge("api.example.com", PAY_TO, 70_000, T0);
-        assert!(matches!(
-            g.check_challenge(&i, T0 + 5),
-            Some(Err(Denial::ExceedsResourcePrice { .. }))
-        ));
-        let other = intent("api.example.com", PAY_TO, 70_001);
-        assert!(g.check_challenge(&other, T0 + 5).is_none());
-        assert!(
-            g.check_challenge(&i, T0 + SEEN_CHALLENGE_SECS + 1)
-                .is_none(),
-            "a challenge is remembered for a limited time"
-        );
-        for n in 0..(MAX_SEEN_CHALLENGES as u64 + 5) {
-            g.note_challenge("api.example.com", PAY_TO, 1_000 + n, T0);
-        }
-        assert!(g.seen_challenges.len() <= MAX_SEEN_CHALLENGES);
     }
 
     #[test]

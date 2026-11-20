@@ -22,6 +22,8 @@ Every error has `code`, `message`, `txid` (when money moved or may have), `retry
 
 Timeout: the SDK waits up to `DEFAULT_TIMEOUT_SECONDS` (1200 s) for the daemon's answer, above the worst case of a paid call under `--tor` with the daemon's defaults (derived in [docs/API.md](../../docs/API.md), "How long a call can take"). Change it with `Zenvoy(timeout=1800)` (seconds, above 0; 0, negative, NaN and infinite values are refused with `ValueError`), and raise it when the operator raises `--max-wait`. A wait that runs out after a `pay_and_fetch` request was written is the lost answer above. The Windows named pipe has no timeout.
 
+Price preview without paying: `r = z.pay_and_fetch(url, dry_run=True)` sends the same unpaid request; on a 402 with a Zcash option, `r.verdict` is `Verdict(allowed, code, amount_zats)`, the policy's answer for that challenge (`code` is the denial code when not allowed). Nothing is paid or reserved, and the answer can change before a real call. A free resource comes back as usual with `r.verdict` `None`. Before its first dry run the client reads the daemon's `status` once; a daemon that does not list the `dry_run` feature (an older one would ignore the flag and pay) gets nothing: the SDK raises `ZenvoyError` `invalid_request` with `owner_action` true and `DRY_RUN_UNSUPPORTED_MESSAGE`. The answer is kept for the life of the client, in both directions (restart it after the daemon is upgraded or downgraded). `dry_run` must be a `bool`. (`check()` was removed, #79.)
+
 As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code`, `e.retryable` and `e.owner_action` on errors. Never give the agent anything else.
 
 Tests: `python -m unittest discover -s tests`.

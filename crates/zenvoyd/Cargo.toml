@@ -15,6 +15,9 @@ zenvoy-x402.workspace = true
 async-trait.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 serde_json = "1"
+# Deserialize trait for the request parser's repeated-key check (wire.rs). Already in the tree
+# through serde_json; no new crate.
+serde = { version = "1", default-features = false, features = ["std"] }
 base64 = "0.22"
 # The request-body digest in the pending-payment key. Already in the tree through zenvoy-guard.
 sha2 = "0.10"
