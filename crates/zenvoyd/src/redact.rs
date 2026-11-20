@@ -1,12 +1,16 @@
-//! Payment metadata in logs, redacted by type (ADR-0022).
+//! Payment metadata in logs, redacted by type (ADR-0022, amended 2026-11-20).
 //!
-//! Anything a log line says about a payment (the host paid, the amount, the payee, the txid,
-//! a refusal text with its caps, balances) is wrapped in [`Meta`]. Its `Display` and `Debug`
-//! show a short tag instead of the value unless the operator started the daemon with
-//! `--log-payment-detail`. The tag is a keyed hash with a key drawn at process start: the same
-//! value has the same tag within one run (so an operator can follow one payment through its
-//! lines), the tag says nothing across runs, and a guess of the value cannot be checked
-//! against it without the key, which never leaves the process.
+//! Anything a log line says about a payment (the host paid, the amount, the payee, a refusal
+//! text with its caps, balances) is wrapped in [`Meta`]. Its `Display` and `Debug` show the
+//! fixed marker `<redacted>`, the same text for every value, unless the operator started the
+//! daemon with `--log-payment-detail`. A fixed marker links nothing: a reader who can also
+//! send requests cannot match the marker of their own request with another payment's (#88).
+//!
+//! The txid alone is wrapped in [`TxidTag`], which shows a short tag instead: a keyed hash
+//! with a key drawn at process start. The same txid has the same tag within one run (so an
+//! operator can follow one payment from the flow's lines to the wallet task's broadcast line),
+//! the tag says nothing across runs, and a guess cannot be checked against it without the key,
+//! which never leaves the process. Nobody outside the wallet chooses a txid.
 //!
 //! The switch is a process-wide flag set once at startup from a command-line flag. Nothing on
 //! the agent API can reach it, and `RUST_LOG` does not: raising the log level shows more lines,
@@ -56,11 +60,23 @@ fn tag(rendered: &str) -> u32 {
     (h >> 32) as u32 ^ (h as u32)
 }
 
-/// A value that is payment metadata. Shown as `<redacted:xxxxxxxx>` unless the operator asked
-/// for detail.
+/// A value that is payment metadata. Shown as `<redacted>` unless the operator asked for
+/// detail.
 pub struct Meta<T>(pub T);
 
+/// A txid in a log line. Shown as `<redacted:xxxxxxxx>` (a per-process tag) unless the
+/// operator asked for detail. Use it for txids only; everything else is [`Meta`].
+pub struct TxidTag<T>(pub T);
+
 fn render<T: fmt::Display>(f: &mut fmt::Formatter<'_>, v: &T, reveal: bool) -> fmt::Result {
+    if reveal {
+        v.fmt(f)
+    } else {
+        f.write_str("<redacted>")
+    }
+}
+
+fn render_tagged<T: fmt::Display>(f: &mut fmt::Formatter<'_>, v: &T, reveal: bool) -> fmt::Result {
     if reveal {
         v.fmt(f)
     } else {
@@ -77,6 +93,18 @@ impl<T: fmt::Display> fmt::Display for Meta<T> {
 impl<T: fmt::Display> fmt::Debug for Meta<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         render(f, &self.0, revealed())
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for TxidTag<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render_tagged(f, &self.0, revealed())
+    }
+}
+
+impl<T: fmt::Display> fmt::Debug for TxidTag<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        render_tagged(f, &self.0, revealed())
     }
 }
 
@@ -98,12 +126,30 @@ mod tests {
         assert!(!revealed());
         let hidden = format!("{} {:?}", Meta("shop.example"), Meta(50_000_u64));
         assert!(!hidden.contains("shop.example") && !hidden.contains("50000"));
-        assert_eq!(hidden.matches("<redacted:").count(), 2);
-        // Same value, same tag inside one run; different values differ.
-        assert_eq!(Meta("a.example").to_string(), Meta("a.example").to_string());
-        assert_ne!(Meta("a.example").to_string(), Meta("b.example").to_string());
         assert_eq!(At(&"shop.example", true).to_string(), "shop.example");
         assert!(!At(&"shop.example", false).to_string().contains("shop"));
+    }
+
+    // #88: host, amount, payee and the texts that carry them print one fixed marker, so a
+    // reader who can also send requests cannot match the marker of their own request with
+    // another payment's.
+    #[test]
+    fn metadata_prints_a_fixed_marker_with_no_tag() {
+        assert!(!revealed());
+        assert_eq!(Meta("a.example").to_string(), "<redacted>");
+        assert_eq!(format!("{:?}", Meta(50_000_u64)), "<redacted>");
+        assert_eq!(Meta("a.example").to_string(), Meta("b.example").to_string());
+    }
+
+    // The txid keeps a per-process tag: it follows one payment from the flow's line to the
+    // wallet task's broadcast line, and nobody outside the wallet chooses it.
+    #[test]
+    fn a_txid_keeps_a_per_process_tag() {
+        assert!(!revealed());
+        let a = TxidTag("aa11").to_string();
+        assert!(a.starts_with("<redacted:") && !a.contains("aa11"), "{a}");
+        assert_eq!(a, TxidTag("aa11").to_string());
+        assert_ne!(a, TxidTag("bb22").to_string());
     }
 }
 
@@ -147,6 +193,18 @@ pub mod test_logs {
 
     pub fn thread_logs() -> String {
         THREAD_LOGS.with(|l| String::from_utf8(l.borrow().clone()).unwrap())
+    }
+
+    /// Lines of `logs` holding a per-process tag in any field but `txid` (#88): host, amount,
+    /// payee and the texts that carry them must print the fixed marker.
+    pub fn tags_outside_txid(logs: &str) -> Vec<String> {
+        logs.lines()
+            .filter(|l| {
+                l.match_indices("<redacted:")
+                    .any(|(i, _)| !l[..i].ends_with("txid="))
+            })
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The text of `logs` without what is random or incidental: the leading timestamp and the

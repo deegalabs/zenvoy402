@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-18
 
+**Amendment 2026-11-20 (issue #88):** host, amount, payee, URL, refusal and error texts and balances now print a fixed marker `<redacted>`; only the txid keeps the per-process tag. See the amendment at the end. The decision below is otherwise unchanged.
+
 ## Context
 
 CLAUDE.md asks for "structured logs with secrets and payment metadata redacted by type, not by convention". Until now the daemon logged, at `info`, the host paid, the amount, the txid (twice per payment), refusal texts with their caps, the clipped request URL (query string included) on failures, and the wallet balance every sync round. The systemd unit sends that to the journal (readable by `adm` and `systemd-journal`) and the container image to the Docker log driver. The ledger stored the request's path **and query string** for every reservation. Issue #38; findings ZV-SEC-L6, ZV-REV-1, PV-M4, RT2-M8, ZV-A14-4.
@@ -30,3 +32,25 @@ CLAUDE.md asks for "structured logs with secrets and payment metadata redacted b
 - Messages returned to the agent (error codes and text on the agent API) are a separate surface and unchanged here (I-056).
 - Not done here: a retention rule for old ledgers and for backups `ledger reset` moves aside (they keep the old, query-bearing entries); the journal group check in `doctor`; the prompt reprint for a late `docker attach` (it needs a poll on stdin around the prompt, a separate change). Compose `logging:` rotation exists (ADR-0020).
 - The unit and Compose file are unchanged: with `--log-payment-detail` absent, `StandardOutput=journal` carries tags only.
+
+## Amendment 2026-11-20: a fixed marker except for the txid (issue #88)
+
+Point 1 left a gap: someone who can read the log and send requests chooses the host or amount of their own request, reads the tag it produced, and finds the other payments of the same run with that host or amount. The reservation id already ties the lines of one payment together, so the tag on these fields bought the operator little and gave that reader a lookup.
+
+Now `Meta<T>` prints `<redacted>`, the same text for every value, while payment detail is off. A second type, `TxidTag<T>`, keeps the keyed per-process tag of point 1 and is used for the txid only. Fields not yet sorted get the fixed marker by default, since a new field wrapped in `Meta` carries no tag. With `--log-payment-detail` both types print the value, as before.
+
+Per field:
+
+| Field | Now | Why |
+| --- | --- | --- |
+| host (`host=`) | fixed marker | The agent chooses it. A tag would link its own request to every payment to the same host in the run. |
+| amount (`zats=`) | fixed marker | Same: the agent (or a merchant it controls) sets the price. |
+| payee | fixed marker | It appears only inside refusal texts (payee pin mismatch). Those are whole `detail` values, see below. |
+| URL (`url=`) | fixed marker | Agent-chosen; path and query. |
+| refusal, failure and error texts (`detail=`, `error=`) | fixed marker | They embed host, payee, price and caps. An agent can trigger the same refusal on purpose, and a tag of the whole text would show which other requests were refused the same way. |
+| balances and note counts (debug, every sync round) | fixed marker | No line has to be matched with another inside a run. A tag would show when the balance did not change between rounds, and so when payments happened. |
+| txid (`txid=`) | per-process tag | It is the one value that ties the wallet task's `payment broadcast` line (which has no reservation id) to the flow's lines for the same payment: broadcast, merchant acceptance, retry, timeout, reuse of a pending payment. Nobody outside the wallet chooses it, and each payment has its own, so the tag links only the lines of that one payment. An agent learns the txid of its own payment from the API but cannot compute a tag without the key, and every other payment's txid is different from its own. |
+
+Tests: `zenvoyd::redact::tests::metadata_prints_a_fixed_marker_with_no_tag`, `zenvoyd::redact::tests::a_txid_keeps_a_per_process_tag`, and the log tests in `flow`, `service`, `ipc` and `tests/no_secret_leak.rs`. Each of them fails if a tag appears in a field other than `txid`, or if the field's value appears.
+
+Still not claimed: that the order and timing of lines hide which lines belong to one request. A reader who also sends requests can still find their own payment's lines by time or by reservation id, but those lines only describe a payment that reader made.
