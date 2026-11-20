@@ -31,11 +31,15 @@ Seed corpus: `seeds/<target>/` (committed, small). Crash inputs land in `artifac
 (git-ignored); do not fix a crash without saving its input first: copy it to
 `regressions/<target>/` in the same change that fixes the parser. `corpus/` is git-ignored.
 
-CI does not publish crash inputs (ADR-0025, amendment 2026-11-20): no artifact is uploaded and
-the fuzz output stays on the runner. A failing job logs the libFuzzer seed (`INFO: Seed: <n>`),
-the run count, the `SUMMARY:` line and the sha256 and size of each saved input. Reproduce
-locally from the seeds with `-seed=<n>` (or a longer run) on the same nightly, and compare the
-hash of the input you find with the logged one.
+CI does not upload crash inputs (ADR-0025, amendment 2026-11-20): no artifact, and once
+libFuzzer has started the fuzz output stays on the runner. A failing job logs the libFuzzer
+seed (`INFO: Seed: <n>`), the final stats (run count included, also on a crash), the
+`SUMMARY:` line and the sha256 and size of each saved input; a job that fails before libFuzzer
+starts prints its whole output. Reproduce locally from the seeds with `-seed=<n>` (or a longer
+run) on the same nightly, and compare the hash of the input you find with the logged one.
+This removes the stored copy, not the knowledge: on a public repository the red job is the
+signal, and anyone can run the same pinned command on the same public seeds and find the same
+crash in about a minute; the hash confirms it. It does not keep an unfixed crash secret.
 
 ## The same code on the stable toolchain
 
@@ -47,8 +51,11 @@ when a parser regresses, without a nightly build. `wire.rs` must keep no `crate:
 ## Supply chain
 
 `fuzz/` has its own lockfile and [`deny.toml`](deny.toml). Every crate it shares with the
-product must be locked at a version the product's `Cargo.lock` also locks:
+product must be locked at a version the product's `Cargo.lock` also locks, and each shared
+dependency must resolve to the same version as in the product (for a package both trees lock,
+and for this crate against `zenvoyd`, `zenvoy-guard` and `zenvoy-x402`):
 `zenvoyd::fuzz_corpus::the_fuzz_lockfile_matches_the_product_for_shared_crates` fails otherwise
-(normal test job) and names the `cargo update --precise` that aligns it. The deny job in `ci.yml` checks it
+(normal test job) and names the `cargo update --precise` that aligns it. Features are not
+compared. The deny job in `ci.yml` checks it
 (advisories, licenses, bans, sources) and the daily advisories workflow checks its advisories.
 `libfuzzer-sys` is `(MIT OR Apache-2.0) AND NCSA`; NCSA is allowed in this tree only.
