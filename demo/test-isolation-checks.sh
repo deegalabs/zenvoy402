@@ -18,6 +18,7 @@ done
 expect_ok "plain groups pass" bad_groups "agent zenvoy-agents"
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+export SUDOERS_FILES="$T/no-sudoers" DOAS_CONF="$T/no-doas.conf" DOAS_DIR="$T/no-doas.d"  # rule files under test, never the host's
 echo x > "$T/zenvoyd"; chmod 0755 "$T/zenvoyd"
 expect_fail "binary owned by a non-root account is refused" check_trusted_path "$T/zenvoyd"
 chmod 0777 "$T"
@@ -61,6 +62,135 @@ expect_ok "absent journal directories pass" sh -c "$(journal_probe_script)" sh "
 
 # ZV-B7-13: an operator uid with no account name is NOT CHECKED
 expect_rc "operator uid without a name is NOT CHECKED (2)" 2 check_not_operator nobody 4242424
+
+# #87: more rule sources and formats; anything unreadable or unparsable is refused
+mkdir -p "$T/b87" "$T/r87/sudoers.d" "$T/r87/doas.d"
+printf '#!/bin/sh\necho "User agent is not allowed to run sudo on host."\n' > "$T/b87/sudo"; chmod +x "$T/b87/sudo"
+rules() { env PATH="$T/b87:$PATH" SUDOERS_FILES="$1" DOAS_CONF="$2" DOAS_DIR="$3" bash -c ". '$L2'; agent_sudo_rules nobody"; }
+S="$T/r87/sudoers"; D="$T/r87/doas.d"; N="$T/r87/none"
+printf 'Defaults env_reset\nDefaults secure_path="/usr/sbin:/usr/bin"\nroot ALL=(ALL:ALL) ALL\n%%sudo ALL=(ALL:ALL) ALL\n# nobody ALL=(ALL) ALL\n@includedir %s/r87/sudoers.d\n' "$T" > "$S"
+printf '# comments only\n' > "$T/r87/sudoers.d/README"
+expect_ok "sudoers without a rule for the account passes" rules "$S" "$N" "$N"
+printf 'nobody ALL=(ALL) NOPASSWD: ALL\n' > "$T/r87/sudoers.d/agent"
+expect_fail "a rule in a sudoers drop-in directory is refused" rules "$S" "$N" "$N"
+rm "$T/r87/sudoers.d/agent"
+printf '%%nogroup ALL=(ALL) ALL\n' > "$T/r87/inc"; printf '#include inc\n' > "$T/r87/top"
+expect_fail "a group rule in a relative #include is refused" rules "$T/r87/top" "$N" "$N"
+printf 'ALL ALL=(ALL) NOPASSWD: /bin/sh\n' > "$T/r87/all"
+expect_fail "a sudoers rule for ALL users is refused" rules "$T/r87/all" "$N" "$N"
+printf '#65534 ALL=(ALL) ALL\n' > "$T/r87/uid"
+expect_fail "a sudoers rule by uid is refused" rules "$T/r87/uid" "$N" "$N"
+printf 'Cmnd_Alias X = /bin/true, \\\n  /bin/sh\nUser_Alias U = root, \\\n  nobody\nU ALL = X\n' > "$T/r87/cont"
+expect_fail "a continued User_Alias line naming the account is refused" rules "$T/r87/cont" "$N" "$N"
+printf '@include %s/r87/inc-%%h\n' "$T" > "$T/r87/host"
+expect_fail "an include path that cannot be resolved is refused" rules "$T/r87/host" "$N" "$N"
+printf 'x\n' > "$T/r87/sudoers.d/locked"; chmod 000 "$T/r87/sudoers.d/locked"
+expect_fail "an unreadable sudoers drop-in is refused" rules "$S" "$N" "$N"
+rm -f "$T/r87/sudoers.d/locked"
+printf 'permit persist :wheel\n' > "$T/r87/doas.conf"
+expect_ok "doas.conf without a rule for the account passes" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit nopass :nogroup as root\n' > "$D/10-agent.conf"
+expect_fail "a group rule in /etc/doas.d/*.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/10-agent.conf"
+printf 'permit nopass keepenv "nobody"\n' > "$D/20.conf"
+expect_fail "a quoted doas identity is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/20.conf"
+printf 'allow everyone\n' > "$D/30.conf"
+expect_fail "an unparsable doas line is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/30.conf"
+chmod 000 "$T/r87/doas.conf"
+expect_fail "an unreadable doas.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
+chmod 644 "$T/r87/doas.conf"
+# another name for the same uid or gid counts as the account (getent stand-in)
+printf '#!/bin/sh\ncase "$1 $3" in "passwd aliasacct") echo "aliasacct:x:65534:1::/:/bin/sh";; "group aliasgrp") echo "aliasgrp:x:65534:";; *) exec /usr/bin/getent "$@";; esac\n' > "$T/b87/getent"; chmod +x "$T/b87/getent"
+printf 'permit aliasacct\n' > "$D/40.conf"
+expect_fail "a doas rule for another name of the same uid is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/40.conf"; printf '%%aliasgrp ALL=(ALL) ALL\n' > "$T/r87/alias"
+expect_fail "a sudoers rule for another name of the same gid is refused" rules "$T/r87/alias" "$N" "$N"
+rm "$T/b87/getent"
+# comments and continued lines are read in the order doas and sudo read them: a comment ends at
+# the end of its physical line (a trailing backslash does not continue it), and '#' inside quotes
+# or after a backslash does not start a comment
+cat > "$D/50.conf" <<'C87'
+permit nopass \
+    nobody as root
+C87
+expect_fail "doas: a rule continued onto a second line is refused" rules "$N" "$T/r87/doas.conf" "$D"
+cat > "$D/50.conf" <<'C87'
+# old rule removed \
+permit nopass nobody as root
+C87
+expect_fail "doas: a rule after a comment that ends in a backslash is refused" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit setenv { NOTE="a#b" } nobody\n' > "$D/50.conf"
+expect_fail "doas: a quoted '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit setenv { NOTE=a\\#b } nobody\n' > "$D/50.conf"
+expect_fail "doas: an escaped '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
+printf '# nobody had a rule here \\\npermit :wheel # nobody\n' > "$D/50.conf"
+expect_ok "doas: the account named only in comments passes" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/50.conf"
+cat > "$T/r87/c1" <<'C87'
+# old rule removed \
+nobody ALL=(ALL) NOPASSWD: ALL
+C87
+expect_fail "sudoers: a rule after a comment that ends in a backslash is refused" rules "$T/r87/c1" "$N" "$N"
+cat > "$T/r87/c2" <<'C87'
+root ALL=(ALL:ALL) ALL # admins \
+nobody ALL=(ALL) NOPASSWD: ALL
+C87
+expect_fail "sudoers: a rule after a trailing comment that ends in a backslash is refused" rules "$T/r87/c2" "$N" "$N"
+printf 'root ALL=(ALL:ALL) ALL # nobody \\\n%%sudo ALL=(ALL:ALL) ALL\n' > "$T/r87/c3"
+expect_ok "sudoers: the account named only in comments passes" rules "$T/r87/c3" "$N" "$N"
+printf 'NoBody ALL=(ALL) ALL\n' > "$T/r87/case"
+expect_fail "sudoers: user names are compared without case" rules "$T/r87/case" "$N" "$N"
+printf '#!/bin/sh\nexit 2\n' > "$T/b87/awk"; chmod +x "$T/b87/awk"
+expect_fail "a failing rule reader is refused, not read as no rules" rules "$S" "$T/r87/doas.conf" "$D"
+rm "$T/b87/awk"
+
+# #87: commands run as the agent get only fds 0-2, and what they print is filtered
+exec 7</dev/null
+expect_ok "an operator file descriptor is not inherited" without_extra_fds sh -c '[ -e /proc/self/fd/7 ] && exit 1; exit 0'
+exec 7<&-
+expect_rc "the wrapped command's exit code is kept" 3 without_extra_fds sh -c 'exit 3'
+out87="$(printf 'a\033[2Jb\007c\000d\n' | agent_output_filter 2>/dev/null)"
+[ "$out87" = 'a?[2Jb?c d' ] && ok "agent output: control bytes are escaped" || bad "agent output filter gave '$out87'"
+[ "$(head -c 300000 /dev/zero | tr '\0' x | agent_output_filter 2>/dev/null | wc -c)" -le 8200 ] && ok "agent output: long lines are cut" || bad "agent output not cut"
+grep -q 'without_extra_fds' "$HERE/run-demo.sh" && grep -q 'agent_output_filter' "$HERE/run-demo.sh" \
+  && ok "run-demo.sh runs agent commands through both" || bad "run-demo.sh does not use the fd and output wrappers"
+
+# #87: journal probe. A listable journal directory with no readable file passes, and so does the
+# account's own user journal (journald grants each user read access to it); any other readable
+# journal file is a refusal.
+U87="$(id -u)"; J="$T/j87"
+mkdir -p "$J/mid" "$J/empty"; chmod 755 "$J" "$J/mid" "$J/empty"; echo x > "$J/mid/notes.txt"
+expect_ok "listable journal directories with no journal file pass" sh -c "$(journal_probe_script)" sh "$J"
+echo x > "$J/mid/system.journal"; chmod 000 "$J/mid/system.journal"
+echo x > "$J/mid/user-$U87.journal"; echo x > "$J/mid/user-$U87@0001-0002.journal"; chmod 640 "$J/mid/user-$U87"*
+expect_ok "the account's own readable user journal passes" sh -c "$(journal_probe_script)" sh "$J"
+echo x > "$J/mid/user-4242424.journal"; chmod 644 "$J/mid/user-4242424.journal"
+expect_fail "another account's readable user journal is refused" sh -c "$(journal_probe_script)" sh "$J"
+rm "$J/mid/user-4242424.journal"; chmod 644 "$J/mid/system.journal"
+expect_fail "a readable system journal next to the own user journal is refused" sh -c "$(journal_probe_script)" sh "$J"
+
+# #87: setup-isolation.sh's exit note lists only what this run created, and no undo list is
+# printed once the run is past the precondition checks
+n87="$( (setup_record "group g" "groupdel g"; setup_record "user u" "userdel u"; setup_exit_note 1) 2>&1)"
+case "$n87" in *"userdel u; groupdel g"*) ok "undo note lists what was created, newest first" ;; *) bad "undo note: '$n87'" ;; esac
+n87="$( (setup_record "user u" "userdel u"; setup_exit_note 0) 2>&1)"
+[ -z "$n87" ] && ok "no note on success" || bad "note on success: '$n87'"
+n87="$( (setup_exit_note 1) 2>&1)"
+case "$n87" in *userdel*|*groupdel*) bad "undo commands printed with nothing created: '$n87'" ;; *) ok "nothing created: no undo command" ;; esac
+n87="$( (setup_record "user u" "userdel u"; setup_checks_passed; setup_exit_note 1) 2>&1)"
+case "$n87" in *"userdel u"*|*"To undo"*|*"Nothing else"*) bad "undo list printed after the checks passed: '$n87'" ;; *"checks passed"*) ok "after the checks: a review note, no undo list" ;; *) bad "no note after a later failure" ;; esac
+case "$n87" in *"/run/zenvoy"*) ok "the later-failure note names /run/zenvoy" ;; *) bad "the later-failure note omits /run/zenvoy" ;; esac
+c87="$(grep -n 'preconditions_report agent' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+p87="$(grep -n '^setup_checks_passed' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+i87="$(grep -n '^install_trusted' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+[ -n "$c87" ] && [ -n "$p87" ] && [ -n "$i87" ] && [ "$c87" -lt "$p87" ] && [ "$p87" -lt "$i87" ] \
+  && ok "setup-isolation.sh closes the undo stage between the checks and the first install" || bad "setup-isolation.sh undo stage"
+
+# #87: every faucet command in the repository is pinned (results/ holds past transcripts)
+u87="$(git -C "$HERE/.." grep -nE 'npx zcash-fauce[t]([^@]|$)' -- ':!results' 2>&1)"; r87=$?
+[ "$r87" = 1 ] && ok "faucet commands are version-pinned" || bad "unpinned faucet command or git grep error (rc=$r87): $u87"
 
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"

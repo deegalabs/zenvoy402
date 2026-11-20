@@ -1,0 +1,19 @@
+{
+  "x402Version": 2,
+  "error": "PAYMENT-SIGNATURE header is required",
+  "resource": {
+    "url": "https://api.example.com/data",
+    "mimeType": "application/json"
+  },
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "zcash:testnet",
+      "asset": "ZEC",
+      "amount": "100000",
+      "payTo": "ztestsapling1qqqqqqqqqqqqqqqqqqcguyvaw2vjk4sdyeg0lc970u659lvhqq7t0np6hlup5lusxle75ss7jnk",
+      "maxTimeoutSeconds": 120,
+      "extra": {}
+    }
+  ]
+}

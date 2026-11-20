@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). For this unit, the ceremonies that need `sudo` run from a login the agent cannot read or write, and the binary, unit and drop-ins are root-owned with no group or other write bit. The decision above is otherwise unchanged.
 
+**Amendment 2026-11-19 (ADR-0027):** the unit is `Type=notify` with `TimeoutStartSec=120`; the daemon sends `READY=1` after the keystore unlocked, the guard opened and the wallet was reconciled, and `unlock-service` adds a fifth step: it waits (bounded, `--ready-timeout`, default 180 s) until the unit is active or has failed, prints `<unit> unlocked` or exits non-zero with systemd's `Result=` and where to look (issue #89). See [ADR-0027](0027-unlock-service-readiness.md).
+
 ## Context
 
 ADR-0012 defined the isolated deployment: a `zenvoy` service user, an `agent` user, and a shared 0660 socket. The demo starts the daemon with `runuser` and a passphrase piped from a file. Issue #15 asks for a production-style systemd unit with hardening, plus a documented way to give the passphrase at start that never uses `Environment=`. ADR-0008 requires a human to unlock the keystore at daemon start. Passphrases never come from environment variables, arguments, or files readable by the agent.
