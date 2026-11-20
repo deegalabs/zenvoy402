@@ -6,6 +6,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as server from "./server.ts";
 import { TOOLS, handle, makeClient, serve } from "./server.ts";
 
 type Json = Record<string, unknown>;
@@ -374,4 +375,14 @@ test("non-object JSON-RPC messages get -32600 and do not kill the adapter", asyn
   const parsed = lines.map((l) => JSON.parse(l));
   assert.equal(parsed[0].error.code, -32600);
   assert.deepEqual(parsed.find((m) => m.id === 2).result, {});
+});
+
+// #118: --socket and --timeout <seconds>; the SDK's default when --timeout is absent.
+test("command line: --socket and --timeout, refusing a timeout that is not a positive number", () => {
+  const parseArgs = (server as Record<string, unknown>).parseArgs as (argv: string[]) => { endpoint?: string; timeoutMs?: number };
+  assert.equal(typeof parseArgs, "function");
+  assert.deepEqual(parseArgs([]), { endpoint: undefined, timeoutMs: undefined });
+  assert.deepEqual(parseArgs(["--socket", "/run/z.sock", "--timeout", "1200"]), { endpoint: "/run/z.sock", timeoutMs: 1_200_000 });
+  for (const bad of ["0", "-5", "abc", "", "1e400", "3000000"]) assert.throws(() => parseArgs(["--timeout", bad]), /--timeout/, bad);
+  assert.throws(() => parseArgs(["--timeout"]), /--timeout/);
 });

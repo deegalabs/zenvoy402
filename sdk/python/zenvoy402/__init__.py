@@ -28,10 +28,21 @@ __all__ = [
     "Unavailable",
     "ERROR_CODES",
     "LOST_ANSWER_MESSAGE",
+    "DEFAULT_TIMEOUT_SECONDS",
     "default_endpoint",
 ]
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+# How long to wait for zenvoyd's answer (#118). A paid call under `--tor` with the daemon's
+# defaults, each step at its own limit: the first merchant fetch 150 s (Tor connect + TLS 30 s,
+# headers 60 s, body 60 s, no retries), the wallet step 152 s (lightwalletd connect 30 s, one
+# sync call 60 s, proving ~2 s, broadcast 60 s), then the paid retries up to `--max-wait`
+# 120 s + one 5 s interval + one more fetch 150 s: 577 s. The wallet step has no overall bound
+# in the daemon (a long sync, a queue behind a sync round or another payment), so this keeps a
+# 1.5x margin; raise it with `timeout=` when the operator raises `--max-wait`. A wait that runs
+# out after the request was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+DEFAULT_TIMEOUT_SECONDS = 900.0
 
 
 # The agent API's error codes (docs/API.md, ADR-0029): code -> (exception class, retryable,
@@ -285,13 +296,17 @@ class Zenvoy:
     >>> z = Zenvoy()                                   # default endpoint for testnet
     >>> r = z.pay_and_fetch("https://api.example.com/premium/report")
     >>> r.status, r.payment
+
+    `timeout`: seconds the Unix socket may stay silent while sending or waiting for the answer
+    (default `DEFAULT_TIMEOUT_SECONDS`, which outlasts a paid call under `--tor` at the daemon's
+    defaults). The Windows named pipe has no timeout.
     """
 
     def __init__(
         self,
         endpoint: Optional[str] = None,
         *,
-        timeout: float = 300.0,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
         transport: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ):
         self.endpoint = endpoint or default_endpoint()

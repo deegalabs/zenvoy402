@@ -1,4 +1,5 @@
 import base64
+import inspect
 import json
 import os
 import socket
@@ -217,6 +218,20 @@ class ErrorContractTests(unittest.TestCase):
         with self.assertRaises(Unavailable) as cm:
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).pay_and_fetch("https://x/")
         self.assertEqual((cm.exception.retryable, cm.exception.owner_action), (True, True), "nothing was written")
+
+
+class TimeoutTests(unittest.TestCase):
+    """#118: the default wait outlasts a paid call under --tor at the daemon's default settings."""
+
+    def test_the_default_timeout_covers_the_daemons_tor_worst_case(self):
+        # Each step at its own limit (crates/zenvoyd, zcash_client_backend 0.25 tor::Timeouts):
+        tor_fetch = 30 + 60 + 60  # Tor connect + TLS, response headers, body; no retries
+        wallet = 30 + 60 + 2 + 60  # lightwalletd connect, one sync call, proving, broadcast
+        retry_phase = 120 + 5 + tor_fetch  # --max-wait, retry interval, the last paid fetch
+        worst = tor_fetch + wallet + retry_phase
+        self.assertEqual(worst, 577)
+        self.assertGreaterEqual(zenvoy402.DEFAULT_TIMEOUT_SECONDS, worst * 1.5)
+        self.assertEqual(inspect.signature(Zenvoy).parameters["timeout"].default, zenvoy402.DEFAULT_TIMEOUT_SECONDS)
 
 
 class ClientTests(unittest.TestCase):

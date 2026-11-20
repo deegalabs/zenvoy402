@@ -5,10 +5,10 @@
 // exposes exactly three tools: pay_and_fetch, check_payment, zenvoy_status.
 //
 // Protocol: JSON-RPC 2.0, one message per line on stdin/stdout. Logs go to stderr only.
-// Usage: node sdk/mcp/server.ts [--socket <path-or-pipe>]
+// Usage: node sdk/mcp/server.ts [--socket <path-or-pipe>] [--timeout <seconds>]
 
 import { createInterface } from "node:readline";
-import { Zenvoy, ZenvoyError, defaultEndpoint, type Transport, type FetchResult } from "../typescript/src/index.ts";
+import { DEFAULT_TIMEOUT_MS, Zenvoy, ZenvoyError, defaultEndpoint, socketTransport, type Transport, type FetchResult } from "../typescript/src/index.ts";
 
 const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -257,10 +257,36 @@ export function makeClient(endpoint?: string, transport?: Transport): Zenvoy {
   return new Zenvoy(endpoint ?? defaultEndpoint(), transport);
 }
 
+// setTimeout's largest delay; a longer one would fire at once.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * `--socket <path-or-pipe>` and `--timeout <seconds>` (how long to wait for zenvoyd's answer;
+ * default: the SDK's `DEFAULT_TIMEOUT_MS`, which outlasts a paid call under `--tor` at the
+ * daemon's defaults, #118). Throws on a timeout that is not a positive number of seconds.
+ */
+export function parseArgs(argv: string[]): { endpoint?: string; timeoutMs?: number } {
+  const i = argv.indexOf("--socket");
+  const endpoint = i >= 0 ? argv[i + 1] : undefined;
+  const t = argv.indexOf("--timeout");
+  if (t < 0) return { endpoint, timeoutMs: undefined };
+  const raw = argv[t + 1] ?? "";
+  const ms = raw.trim() === "" ? NaN : Number(raw) * 1000;
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_TIMEOUT_MS) throw new Error(`--timeout needs a positive number of seconds (at most ${Math.floor(MAX_TIMEOUT_MS / 1000)}), got ${JSON.stringify(raw)}`);
+  return { endpoint, timeoutMs: ms };
+}
+
 // Entry point when run directly.
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("server.ts")) {
-  const i = process.argv.indexOf("--socket");
-  const endpoint = i >= 0 ? process.argv[i + 1] : undefined;
-  process.stderr.write(`zenvoy402 MCP adapter: forwarding to ${endpoint ?? defaultEndpoint()}\n`);
-  void serve(makeClient(endpoint), process.stdin, process.stdout);
+  let args: { endpoint?: string; timeoutMs?: number };
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    process.stderr.write(`zenvoy402 MCP adapter: ${(e as Error).message}\n`);
+    process.exit(2);
+  }
+  const endpoint = args.endpoint ?? defaultEndpoint();
+  const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  process.stderr.write(`zenvoy402 MCP adapter: forwarding to ${endpoint} (timeout ${timeoutMs / 1000} s)\n`);
+  void serve(makeClient(endpoint, socketTransport(endpoint, timeoutMs)), process.stdin, process.stdout);
 }

@@ -154,8 +154,21 @@ export function defaultEndpoint(network = "testnet"): string {
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
 
+/**
+ * How long the socket may stay silent while waiting for zenvoyd's answer (#118). A paid call
+ * under `--tor` with the daemon's defaults, each step at its own limit: the first merchant fetch
+ * 150 s (Tor connect + TLS 30 s, headers 60 s, body 60 s, no retries), the wallet step 152 s
+ * (lightwalletd connect 30 s, one sync call 60 s, proving ~2 s, broadcast 60 s), then the paid
+ * retries up to `--max-wait` 120 s + one 5 s interval + one more fetch 150 s: 577 s. The wallet
+ * step has no overall bound in the daemon (a long sync, a queue behind a sync round or another
+ * payment), so this keeps a 1.5x margin; pass `socketTransport(endpoint, ms)` to change it, and
+ * raise it when the operator raises `--max-wait`. A wait that runs out after the request was
+ * written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+ */
+export const DEFAULT_TIMEOUT_MS = 900_000;
+
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
-export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {
+export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Transport {
   return (request) =>
     new Promise((resolve, reject) => {
       const conn = createConnection({ path: endpoint });

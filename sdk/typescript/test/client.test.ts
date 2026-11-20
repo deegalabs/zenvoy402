@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 
 import { ERROR_CODES, LOST_ANSWER_MESSAGE, MerchantError, NotAccepted, PaymentFailed, PolicyDenied, Unavailable, Zenvoy, ZenvoyError, socketTransport } from "../src/index.ts";
+import * as sdk from "../src/index.ts";
 
 type Json = Record<string, unknown>;
 const ok = (result: Json) => async (req: Json) => ({ id: req.id, ok: true, result });
@@ -270,4 +271,17 @@ test("status ignores api_version and network of the wrong type", async () => {
 test("unreachable daemon rejects with Unavailable", async () => {
   const missing = process.platform === "win32" ? "\\\\.\\pipe\\zenvoy-definitely-missing" : join(tmpdir(), "definitely-missing.sock");
   await assert.rejects(socketTransport(missing, 2000)({ id: 1, method: "status" }), Unavailable);
+});
+
+// #118: the default wait outlasts a paid call under --tor at the daemon's default settings.
+test("the default timeout covers the daemon's worst case for a paid call under --tor", () => {
+  // Each step at its own limit (crates/zenvoyd, zcash_client_backend 0.25 tor::Timeouts):
+  const torFetch = 30 + 60 + 60; // Tor connect + TLS, response headers, body; no retries
+  const wallet = 30 + 60 + 2 + 60; // lightwalletd connect, one sync call, proving, broadcast
+  const retryPhase = 120 + 5 + torFetch; // --max-wait, retry interval, the last paid fetch
+  const worst = torFetch + wallet + retryPhase;
+  assert.equal(worst, 577);
+  const d = (sdk as Record<string, unknown>).DEFAULT_TIMEOUT_MS;
+  assert.equal(typeof d, "number");
+  assert.ok((d as number) >= worst * 1.5 * 1000, String(d));
 });
