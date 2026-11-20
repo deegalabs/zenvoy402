@@ -8221,6 +8221,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenvoy-gate2-shim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hex",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zenvoy-demo-merchant",
+ "zenvoy-wallet",
+]
+
+[[package]]
 name = "zenvoy-guard"
 version = "0.1.0"
 dependencies = [
