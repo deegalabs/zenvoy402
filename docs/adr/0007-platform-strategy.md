@@ -7,6 +7,8 @@
 
 **Amendment 2026-11-13:** Docker Compose packaging shipped (ADR-0016, #14 closed) as a second deployment, checked by a CI smoke test, not by the attack demo; the reference demo stays the Linux host of ADR-0012. OS-specific code is behind `#[cfg(...)]` blocks except for the `Fetcher` and `Payer` traits in `crates/zenvoyd/src/flow.rs`; the "behind traits" intent above was not carried out. The decision above is otherwise unchanged.
 
+**Amendment 2026-11-19:** the macOS and Windows CI legs no longer run on every pull request; they run on every push to `main` that touches code (a docs-only push skips all Rust jobs), on `v*` tags, weekly and on manual dispatch (issue #42; rules and cost figures in CONTRIBUTING.md#ci). Pull requests run Linux only. Trade-off: a change that breaks macOS or Windows is caught after the merge rather than before it, and `main` can be red on those platforms until fixed; a docs-only push that follows a red run shows green without fixing it. Rejected: dropping the two platforms from CI (loses the build-and-test evidence that the platform table in README.md relies on) and keeping them on PRs (macOS and Windows were 80 of the 109.5 weighted billed minutes of each run, 73%, or $0.45 of $0.625 at GitHub's per-minute rates read on 2026-11-19). The decision above is otherwise unchanged.
+
 ## Context
 
 Production agents mostly run on Linux servers/containers; desktop agents (MCP clients) run on macOS and Windows. No reliable share data was found, so we do not pick a single OS. The maintainer develops on Windows.

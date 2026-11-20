@@ -25,11 +25,14 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04   # older glibc, so the binary runs on more distributions
+    timeout-minutes: 60     # the last run took 16 min (run 43126980219, 2026-11-12)
+    # No Rust cache on purpose: both builds compile from scratch, so the reproducibility check
+    # compares two independent builds, not two copies of a cached artefact.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: a
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: b
       - name: Install toolchain from rust-toolchain.toml
@@ -63,10 +66,10 @@ jobs:
         # Needs a public repository or GitHub Enterprise Cloud for private ones; if unavailable,
         # SHA256SUMS plus the reproducibility check above remain the evidence.
         continue-on-error: true
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
         with:
           subject-path: dist/zenvoyd-x86_64-linux-gnu
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zenvoyd-x86_64-linux-gnu
           path: dist/
