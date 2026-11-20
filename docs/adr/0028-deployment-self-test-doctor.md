@@ -66,6 +66,18 @@ This section adds to the decisions above. Where it differs, it replaces two stat
 - The probe lists are bounded: the doctor does not see container runtimes reachable other than through the known sockets, setuid and file-capability programs, or every root-executed location.
 - The root-only engine test and the live CI job have not run yet; no probe result from a native host exists.
 
+## Amendment 2026-11-20: security review of the probe engine (#34)
+
+This section adds to the decisions above. It replaces decision 21's sentence that the system-setting precondition is not evaluated, and decision 22's sentence on OPER-03.
+
+24. **System precondition.** Before every probe child is created, the doctor reads `/proc/sys/fs/suid_dumpable` (at most 16 bytes) through its observation interface. Only `0` or `2`, with or without one trailing newline, is accepted. Any other content, or a failed read, means no child is created and every probe check is NOT CHECKED with reason code `precondition_suid_dumpable`; the value observed is a Facts line. The only function that creates a probe child reads it first.
+25. **The child's process attribute.** After the switch, and again before it writes its answers, the child reads its own dumpable attribute (prctl `PR_GET_DUMPABLE`) and refuses unless it is "not dumpable" or "readable only by root". At both outside checks the parent takes the owner of `/proc/<child>/status` from the open handle it reads, and requires `0:0` while the content shows the agent's ids.
+26. **End of stream.** After the child exits, its output must end with no line beyond "switched" and the answer line; anything more is an error. A refusal reason from the child is cut to 200 characters.
+27. **The probed account's own paths.** A path that the probed account owns, or that sits in a directory it owns, can be changed by that account at will. A denial there is NOT CHECKED, an absence there is not counted (and the reason says so); allowed stays FAIL.
+28. **Nothing is passed over silently.** FILE-05 is NOT CHECKED (`data_file_absent`) when the keystore or the policy is absent: the directory is then not shown to be the daemon's. An absent ledger or wallet DB is named in the PASS reason. A journal directory entry that is not a directory is NOT CHECKED; entries of journal directories and of `/dev/input` that are not probed are counted in the reason.
+29. **OPER-03 and OPER-04.** OPER-03 probes, as the agent, the identified operator's home directory: list, enter and write. Any allowed is FAIL (the reason names 0755 homes); all denied is PASS; an unknown operator, a home that is absent or cannot be observed is NOT CHECKED. OPER-04, the operator's other session resources, is registered and always NOT CHECKED (`not_built`), so exit 0 needs `--allowed-not-checked OPER-04`.
+30. **Root tests.** The root-only engine test goes through the production entry (precondition first) and takes the binary from `ZENVOYD_BIN`. The live job that runs it, with a second run under a refused setting, comes back with the CI change of PR #94. The test of the probed account acting on a held child is not written yet.
+
 ## Alternatives rejected
 
 - **A single overall verdict.** One word cannot carry "observed" versus "could not observe", and it invites reading NOT CHECKED as fine.
