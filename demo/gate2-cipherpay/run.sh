@@ -45,8 +45,8 @@ IMG_FAC=gate2-facilitator:${CIPHERPAY_API_SHA:0:12}
 IMG_SELLER=gate2-seller:${CIPHERPAY_X402_SHA:0:12}
 
 # ADR-0020 hardening for every container this script starts.
-HARD=(--read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp
-      --ulimit core=0 --init --log-driver local --log-opt max-size=10m --log-opt max-file=3)
+HARD_BASE=(--read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp --ulimit core=0 --init)
+HARD=("${HARD_BASE[@]}" --log-driver local --log-opt max-size=10m --log-opt max-file=3)
 
 : "${GATE2_STATE:?set GATE2_STATE to a private directory, e.g. export GATE2_STATE=\$(mktemp -d)}"
 case "$GATE2_STATE" in /mnt/*) echo "GATE2_STATE must be on the Linux filesystem" >&2; exit 1 ;; esac
@@ -81,7 +81,7 @@ agent() { # agent <name-suffix> <args...>: untrusted side, no network, socket on
 }
 
 operator() { # operator <args...>: one-shot zenvoyd command on the data volume, never logged
-  d run --rm -i --name gate2-op "${HARD[@]}" --pids-limit 256 --memory 2g --log-driver none \
+  d run --rm -i --name gate2-op "${HARD_BASE[@]}" --pids-limit 256 --memory 2g --log-driver none \
     --user 10499:10499 --network none \
     -v gate2-zenvoy-data:/data -v gate2-zenvoy-sock:/run/zenvoy "$IMG_ZENVOYD_CA" "$@"
 }
@@ -326,7 +326,7 @@ max_price_zats = 60000
 EOF
   cat "$S/policy.toml"
   cmd "zenvoyd policy-check"
-  operator policy-check
+  operator policy-check </dev/null
   done_stage wallet
 }
 
@@ -346,7 +346,7 @@ stage_daemon() {
   fi
   local out="" ok=""
   for _ in $(seq 1 90); do
-    if out=$(agent status 2>/dev/null) && grep -q '"ok": *true' <<<"$out"; then ok=1; break; fi
+    if out=$(agent st status 2>/dev/null) && grep -q '"ok": *true' <<<"$out"; then ok=1; break; fi
     sleep 4
   done
   [ -n "$ok" ] || { d logs --tail 40 gate2-zenvoyd 2>&1; die "agent cannot reach the daemon"; }
@@ -362,11 +362,11 @@ stage_daemon() {
 stage_fund() {
   say "fund the throwaway wallet from the testnet faucet ($FAUCET_PKG, in a container, no volumes)"
   local st
-  st=$(agent status 2>/dev/null || true)
+  st=$(agent st status 2>/dev/null || true)
   if [ "$(field .result.spendable_notes <<<"$st")" -ge 2 ] 2>/dev/null; then note "already spendable"; echo "$st"; done_stage fund; return; fi
   if ! have_stage faucet; then
     local addr
-    addr=$(operator address 2>&1 | grep -oE 'utest1[0-9a-z]+' | head -1)
+    addr=$(operator address </dev/null 2>&1 | grep -oE 'utest1[0-9a-z]+' | head -1)
     [ -n "$addr" ] || die "no receiving address"
     note "wallet receiving address: $addr"
     cmd "docker run --network gate2-egress --user 1000 $NODE npm view $FAUCET_PKG dist.integrity"
@@ -377,7 +377,9 @@ stage_fund() {
     [ "$integ" = "$FAUCET_INTEGRITY" ] || die "faucet package integrity differs from the pinned value"
     cmd "docker run --network gate2-egress --user 1000 -e npm_config_ignore_scripts=true $NODE npx -y $FAUCET_PKG $addr"
     local t0; t0=$(date +%s)
-    d run --rm --name gate2-faucet "${HARD[@]}" --pids-limit 256 --memory 1g --user 1000:1000 --network gate2-egress \
+    # npx runs the package's bin from its cache under /tmp, so this one tmpfs allows exec.
+    d run --rm --name gate2-faucet --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+      --tmpfs /tmp:rw,exec,size=512m --ulimit core=0 --init --pids-limit 256 --memory 1g --user 1000:1000 --network gate2-egress \
       -e HOME=/tmp -e npm_config_cache=/tmp/npm -e npm_config_ignore_scripts=true -e npm_config_update_notifier=false \
       "$NODE" npx -y "$FAUCET_PKG" "$addr" || die "faucet failed"
     note "faucet finished in $(( $(date +%s) - t0 )) s"
@@ -386,7 +388,7 @@ stage_fund() {
   say "wait until a note is spendable (the daemon splits the coins into 4 notes first)"
   local t0; t0=$(date +%s)
   for _ in $(seq 1 120); do
-    st=$(agent status 2>/dev/null || true)
+    st=$(agent st status 2>/dev/null || true)
     if [ "$(field .result.spendable_notes <<<"$st")" -ge 2 ] 2>/dev/null; then
       echo "$st"; note "spendable after $(( $(date +%s) - t0 )) s of waiting"; done_stage fund; return
     fi
