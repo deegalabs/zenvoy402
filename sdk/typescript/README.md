@@ -19,4 +19,6 @@ try {
 
 Every `ZenvoyError` has `code`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `ownerAction` (the operator has to act first). With a `txid`, a retry reuses the payment only while the daemon remembers it (a few minutes; not after a restart). A `pay_and_fetch` whose request reached zenvoyd but whose answer was lost raises `Unavailable` with `retryable` false: a payment may have been made. Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
 
+Price preview without paying: `await z.payAndFetch(url, { dryRun: true })` sends the same unpaid request; on a 402 with a Zcash option, `r.verdict` is `{ allowed, code, amountZats }`, the policy's answer for that challenge (`code` is the denial code when not allowed, else `null`). Nothing is paid or reserved, and the answer can change before a real call. A free resource comes back as usual with no `verdict`. (`check()` was removed, #79.)
+
 Tests: `npm test` (or `node --test test/client.test.ts`).
