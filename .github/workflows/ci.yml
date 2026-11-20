@@ -197,10 +197,11 @@ jobs:
         run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .
       # libFuzzer writes new inputs into the corpus directory, so the committed seeds are
       # copied there first and never written to. A crashing input is not published (ADR-0025):
-      # no artifact, and once libFuzzer has started (its `INFO: Seed:` line) the output, which
-      # may quote the input, stays on the runner; the log shows the seed, the final stats (run
-      # count included, also on a crash) and the summary line. Output without that line comes
-      # from before the fuzzer ran (a build or toolchain error) and is printed whole.
+      # no artifact, and the output, which may quote the input, stays on the runner; the log
+      # shows the seed, the final stats (run count included, also on a crash) and the summary
+      # line. The output is printed whole only when nothing was saved and it has no libFuzzer
+      # text and no `INFO:` line (a build or toolchain error before the fuzzer ran); anything
+      # else, including a crash whose seed line is missing, gets the summary lines only.
       - name: Run ${{ matrix.target }} for 60 s
         working-directory: fuzz
         run: |
@@ -209,12 +210,14 @@ jobs:
           log="$RUNNER_TEMP/fuzz.log"
           status=0
           cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048 -print_final_stats=1 > "$log" 2>&1 || status=$?
-          if grep -q '^INFO: Seed: ' "$log"; then
-            grep -E '^INFO: Seed: |^Done [0-9]+ runs|^SUMMARY: |^stat::' "$log" || true
-            echo "exit $status; $(wc -l < "$log") lines of fuzzer output kept on the runner"
-          else
+          shopt -s nullglob
+          saved=("artifacts/${{ matrix.target }}"/*)
+          if [ "${#saved[@]}" -eq 0 ] && ! grep -qiE 'libfuzzer|^INFO: ' "$log"; then
             cat "$log"
             echo "exit $status; libFuzzer did not start"
+          else
+            grep -E '^INFO: Seed: |^Done [0-9]+ runs|^SUMMARY: |^stat::' "$log" || true
+            echo "exit $status; $(wc -l < "$log") lines of fuzzer output kept on the runner"
           fi
           exit "$status"
       - name: Describe the crashing input (not uploaded)
