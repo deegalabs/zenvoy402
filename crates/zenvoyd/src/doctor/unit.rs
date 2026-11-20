@@ -101,12 +101,13 @@ pub const NOT_COMPARED: &[&str] = &[
 /// absence is never the only observation.
 pub const ABSENT_IS_EMPTY: &[&str] = &["EnvironmentFiles"];
 
-/// The opt-in IP filter of the shipped unit (ADR-0034, decision 2). It is off there: the block
+/// The opt-in IP filter of the shipped unit (ADR-0034, decision 6). It is off there: the block
 /// is commented, because it breaks a local lightwalletd and local merchants. UNIT-03 accepts
 /// each of these properties empty (absent reads as empty, as for `EnvironmentFiles`; both are
 /// arrays of structs) or holding exactly these prefixes, compared as a set of normalized
-/// prefixes whatever order and address notation `systemctl show` uses (its exact format for
-/// these two properties is UNVERIFIED until the first live run on a native host). Anything
+/// prefixes whatever order and address notation `systemctl show` uses (per the systemd v255
+/// source: one line, `address/length` words in set order, host bits masked, the mapped prefix
+/// in dotted form; read 2026-11-20, not yet observed live, #32). Anything
 /// else is FAIL. A test ties these values to the commented block of the shipped unit.
 pub const IP_FILTER: &[(&str, &[&str])] = &[
     // The systemd-resolved stub, so name lookups keep working where /etc/resolv.conf names it.
