@@ -64,11 +64,13 @@ impl SysError {
     }
 }
 
-/// Result of a subprocess: exit code (None when killed by a signal) and bounded stdout.
+/// Result of a subprocess: exit code (None when killed by a signal), bounded stdout and
+/// bounded stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// The only environment variables the doctor reads: the ones that identify the operator.
@@ -100,7 +102,8 @@ pub trait Sys {
     /// Entry names of a directory, at most `max` of them.
     fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError>;
     /// Runs `program` (absolute path) with `args`, a cleared environment (`LC_ALL=C` and a fixed
-    /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes of stdout and a timeout.
+    /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes each of stdout and
+    /// stderr, and a timeout.
     fn run(
         &self,
         program: &Path,
@@ -139,6 +142,22 @@ mod linux {
     const CHILD_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
     pub struct LinuxSys;
+
+    /// Reads at most `max + 1` bytes of a child's pipe on a thread.
+    fn drain<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        max: usize,
+    ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let r = pipe.take(max as u64 + 1).read_to_end(&mut buf);
+                let _ = tx.send(r.map(|_| buf));
+            });
+        }
+        rx
+    }
 
     fn map_err(e: &std::io::Error) -> SysError {
         match rustix::io::Errno::from_io_error(e) {
@@ -242,18 +261,12 @@ mod linux {
                 .current_dir("/")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| map_err(&e))?;
             let deadline = Instant::now() + timeout;
-            let (tx, rx) = mpsc::channel();
-            if let Some(stdout) = child.stdout.take() {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let r = stdout.take(max as u64 + 1).read_to_end(&mut buf);
-                    let _ = tx.send(r.map(|_| buf));
-                });
-            }
+            let out_rx = drain(child.stdout.take(), max);
+            let err_rx = drain(child.stderr.take(), max);
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
@@ -270,19 +283,22 @@ mod linux {
                     }
                 }
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let stdout = match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
-                Ok(Ok(buf)) => buf,
-                Ok(Err(e)) => return Err(map_err(&e)),
-                // A descendant still holds the pipe open.
-                Err(_) => return Err(SysError::Timeout),
+            let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
+                    Ok(Ok(buf)) if buf.len() > max => Err(SysError::TooLarge),
+                    Ok(Ok(buf)) => Ok(buf),
+                    Ok(Err(e)) => Err(map_err(&e)),
+                    // A descendant still holds the pipe open, or there was no pipe.
+                    Err(_) => Err(SysError::Timeout),
+                }
             };
-            if stdout.len() > max {
-                return Err(SysError::TooLarge);
-            }
+            let stdout = collect(out_rx)?;
+            let stderr = collect(err_rx)?;
             Ok(Output {
                 code: status.code(),
                 stdout,
+                stderr,
             })
         }
 
@@ -331,6 +347,30 @@ mod linux {
                 vec!["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
                 "{text}"
             );
+        }
+
+        #[test]
+        fn stderr_is_kept_apart_from_stdout_and_bounded() {
+            let out = LinuxSys
+                .run(
+                    Path::new("/bin/sh"),
+                    &["-c", "echo out; echo err >&2"],
+                    64,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(out.stdout, b"out\n");
+            assert_eq!(out.stderr, b"err\n");
+            let r = LinuxSys.run(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "i=0; while [ $i -lt 200 ]; do echo xxxxxxxxxx >&2; i=$((i+1)); done",
+                ],
+                1024,
+                Duration::from_secs(5),
+            );
+            assert_eq!(r, Err(SysError::TooLarge));
         }
 
         #[test]
@@ -547,8 +587,14 @@ mod fake {
                 Ok(Output {
                     code: Some(code),
                     stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
                 }),
             );
+            self
+        }
+
+        pub fn run_full(&mut self, cmd: &str, out: Output) -> &mut Self {
+            self.runs.insert(cmd.to_string(), Ok(out));
             self
         }
 
@@ -684,6 +730,7 @@ mod fake {
         Output {
             code: Some(code),
             stdout: s.into_bytes(),
+            stderr: Vec::new(),
         }
     }
 

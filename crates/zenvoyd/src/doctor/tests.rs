@@ -41,6 +41,7 @@ pub fn reference() -> (FakeSys, Options) {
         .dir("/usr/bin", 0, 0, 0o755)
         .file("/usr/bin/getent", 0, 0, 0o755, "")
         .file("/usr/bin/id", 0, 0, 0o755, "")
+        .file("/usr/bin/sudo", 0, 0, 0o4755, "")
         .dir("/etc", 0, 0, 0o755)
         .file(
             "/etc/nsswitch.conf",
@@ -98,6 +99,11 @@ pub fn reference() -> (FakeSys, Options) {
             &status(998, 1500, "", "0000000000000000"),
         );
     s.nss = Some((PASSWD.to_string(), GROUP.to_string()));
+    s.run_ok(
+        SUDO_AGENT,
+        1,
+        "User agent is not allowed to run sudo on ci-host-01.\n",
+    );
     probe_host(&mut s);
     let opts = Options {
         dir: Some(PathBuf::from(DATA_DIR)),
@@ -110,6 +116,7 @@ pub fn reference() -> (FakeSys, Options) {
     (s, opts)
 }
 
+pub const SUDO_AGENT: &str = "/usr/bin/sudo -n -l -U agent";
 pub const DATA_DIR: &str = "/var/lib/zenvoy/testnet";
 pub const SOCKET: &str = "/run/zenvoy/zenvoyd.sock";
 pub const DATA_FILES: &[&str] = &[
@@ -197,7 +204,7 @@ pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
 
 /// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
 /// --allowed-not-checked for each.
-pub const NOT_BUILT: &[&str] = &["ACCT-05", "OPER-03"];
+pub const NOT_BUILT: &[&str] = &["OPER-03"];
 
 #[test]
 fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
@@ -215,7 +222,7 @@ fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
             c.def.id, c.reason_code, c.reason
         );
     }
-    assert_eq!(by_id(&r, "ACCT-05").reason_code, "not_built");
+    assert_eq!(by_id(&r, "OPER-03").reason_code, "not_built");
     assert_eq!(r.checks.len(), CHECKS.len());
     assert_eq!(
         r.exit_code(),
