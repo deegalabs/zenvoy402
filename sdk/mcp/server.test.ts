@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
+import { createServer } from "node:net";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { TOOLS, handle, makeClient, serve } from "./server.ts";
 
@@ -88,6 +92,30 @@ test("every error result carries retryable and ownerAction, and guidance that fo
     assert.equal(r.isError, true);
     assert.match((r.content as Json[])[0].text as string, guidance, code);
     assert.deepEqual(r.structuredContent, { error: { code, retryable, ownerAction, txid: null } });
+  }
+});
+
+// ZV-36-1: the daemon read the pay_and_fetch request and the answer was lost: a payment may
+// have been made, so the model is not told to retry.
+test("a lost answer to pay_and_fetch tells the model not to retry and that a payment may have been made", async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-lost-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    conn.on("data", (d) => {
+      if (d.includes(0x0a)) conn.end();
+    });
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    const r = await payCall(makeClient(endpoint));
+    assert.equal(r.isError, true);
+    const t = (r.content as Json[])[0].text as string;
+    assert.match(t, /a payment may have been made/);
+    assert.match(t, /do not retry/i);
+    assert.doesNotMatch(t, /retry later/i);
+    assert.deepEqual(r.structuredContent, { error: { code: "unavailable", retryable: false, ownerAction: true, txid: null } });
+  } finally {
+    server.close();
   }
 });
 

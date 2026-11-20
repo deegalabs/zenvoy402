@@ -18,7 +18,7 @@ except NotAccepted as e:
         print("paid, merchant not done yet:", e.txid) # retry later; the daemon reuses the payment while it remembers it
 ```
 
-Every error has `code`, `message`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `owner_action` (the operator has to act first). Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
+Every error has `code`, `message`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `owner_action` (the operator has to act first). With a `txid`, a retry reuses the payment only while the daemon remembers it (a few minutes; not after a restart). A `pay_and_fetch` whose request reached zenvoyd but whose answer was lost raises `Unavailable` with `retryable` false: a payment may have been made. Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
 
 As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code`, `e.retryable` and `e.owner_action` on errors. Never give the agent anything else.
 

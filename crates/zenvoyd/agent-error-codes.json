@@ -126,10 +126,11 @@
     {
       "code": "unavailable",
       "sdk_class": "Unavailable",
-      "money_moved": "no",
+      "money_moved": "no from the daemon; maybe for the SDK case",
       "fallback": { "retryable": true, "owner_action": true },
       "cases": [
-        { "when": "always", "retryable": true, "owner_action": true }
+        { "when": "sent by the daemon, or raised by an SDK that could not deliver the request (connect failure)", "retryable": true, "owner_action": true },
+        { "when": "raised by an SDK only, never sent by the daemon: a pay_and_fetch request was written and its answer was lost (connection closed, timeout, unreadable answer); fixed message 'the request reached zenvoyd but its answer was lost; a payment may have been made; ...'", "sdk_only": true, "retryable": false, "owner_action": true }
       ]
     },
     {

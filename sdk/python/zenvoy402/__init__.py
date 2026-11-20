@@ -27,6 +27,7 @@ __all__ = [
     "MerchantError",
     "Unavailable",
     "ERROR_CODES",
+    "LOST_ANSWER_MESSAGE",
     "default_endpoint",
 ]
 
@@ -63,6 +64,9 @@ class ZenvoyError(Exception):
     """Base error. `code` is the stable API error code; `txid` is set when money moved or may have moved.
 
     `retryable`: retrying the same request later can succeed with nobody changing anything.
+    With a `txid`, a retry reuses the payment only while the daemon remembers it (the
+    challenge's timeout plus its retry window, a few minutes; forgotten on a restart); after
+    that a retry pays again, within the operator's budgets. Retry soon, not on a long backoff.
     `owner_action`: the operator has to act (or at least look) before it can succeed. Both come
     from the daemon; from an older daemon that omits them, from the code's entry in
     `ERROR_CODES` (an unknown code: not retryable, needs the owner). Neither says which policy
@@ -126,7 +130,12 @@ class MerchantError(ZenvoyError):
 
 
 class Unavailable(ZenvoyError):
-    """zenvoyd is unreachable or its state is unavailable."""
+    """zenvoyd is unreachable or its state is unavailable (`retryable` True).
+
+    Raised by the SDK with `retryable` False and `owner_action` True, and `LOST_ANSWER_MESSAGE`,
+    when a `pay_and_fetch` request was written but its answer was lost: a payment may have been
+    made, and a retry may pay again.
+    """
 
 
 _CLASSES = {
@@ -194,12 +203,29 @@ def _read_line(recv: Callable[[int], bytes]) -> bytes:
     return line
 
 
+# A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
+# unreadable answer). The daemon may have paid, and after a restart it no longer remembers the
+# payment, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+LOST_ANSWER_MESSAGE = (
+    "the request reached zenvoyd but its answer was lost; a payment may have been made; "
+    "do not retry, ask the operator to check the daemon's log and ledger"
+)
+
+
 def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     def send(request: Dict[str, Any]) -> Dict[str, Any]:
         payload = (json.dumps(request) + "\n").encode()
+        written = False
+
+        def lost(detail: str) -> Unavailable:
+            if written and request.get("method") == "pay_and_fetch":
+                return Unavailable("unavailable", LOST_ANSWER_MESSAGE, None, False, True)
+            return Unavailable("unavailable", detail)
+
         try:
             if endpoint.startswith("\\\\.\\pipe\\"):
                 with open(endpoint, "r+b", buffering=0) as pipe:
+                    written = True  # from here the daemon may receive the request
                     pipe.write(payload)
                     line = _read_line(pipe.read)
             else:
@@ -208,13 +234,22 @@ def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
                     s.connect(endpoint)
+                    written = True  # from here the daemon may receive the request
                     s.sendall(payload)
                     line = _read_line(s.recv)
+        except Unavailable as e:
+            raise lost(e.message) from e
         except OSError as e:
-            raise Unavailable("unavailable", f"cannot reach zenvoyd at {endpoint}: {e}") from e
+            raise lost(f"cannot reach zenvoyd at {endpoint}: {e}") from e
         if not line:
-            raise Unavailable("unavailable", "zenvoyd closed the connection without answering")
-        return json.loads(line)
+            raise lost("zenvoyd closed the connection without answering")
+        try:
+            response = json.loads(line)
+        except ValueError as e:
+            raise lost("invalid response from zenvoyd") from e
+        if not isinstance(response, dict):
+            raise lost("invalid response from zenvoyd")
+        return response
 
     return send
 

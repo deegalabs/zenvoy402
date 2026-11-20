@@ -51,6 +51,9 @@ export interface ErrorContract {
 /**
  * Base error. `code` is the stable API error code; `txid` is set when money moved or may have
  * moved. `retryable`: retrying the same request later can succeed with nobody changing anything.
+ * With a `txid`, a retry reuses the payment only while the daemon remembers it (the challenge's
+ * timeout plus its retry window, a few minutes; forgotten on a restart); after that a retry pays
+ * again, within the operator's budgets. Retry soon, not on a long backoff.
  * `ownerAction`: the operator has to act (or at least look) before it can succeed. Both come from
  * the daemon; from an older daemon that omits them, from the code's entry in `ERROR_CODES` (an
  * unknown code: not retryable, needs the owner). Neither says which policy rule refused.
@@ -95,7 +98,11 @@ export class NotAccepted extends ZenvoyError {
 export class PaymentFailed extends ZenvoyError {}
 /** The merchant was unreachable or its challenge unusable. */
 export class MerchantError extends ZenvoyError {}
-/** zenvoyd is unreachable or its state is unavailable. */
+/**
+ * zenvoyd is unreachable or its state is unavailable (`retryable` true). Raised by the SDK with
+ * `retryable` false, `ownerAction` true and `LOST_ANSWER_MESSAGE` when a pay_and_fetch request was
+ * written but its answer was lost: a payment may have been made, and a retry may pay again.
+ */
 export class Unavailable extends ZenvoyError {}
 
 const CLASSES: Record<string, typeof ZenvoyError> = { ZenvoyError, PolicyDenied, NotAccepted, PaymentFailed, MerchantError, Unavailable };
@@ -139,6 +146,14 @@ export function defaultEndpoint(network = "testnet"): string {
     : join(homedir(), ".zenvoy", network, "zenvoyd.sock");
 }
 
+/**
+ * A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
+ * unreadable answer). The daemon may have paid, and after a restart it no longer remembers the
+ * payment, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+ */
+export const LOST_ANSWER_MESSAGE =
+  "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
+
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
 export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {
   return (request) =>
@@ -146,6 +161,11 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
       const conn = createConnection({ path: endpoint });
       let buf = Buffer.alloc(0);
       let done = false;
+      let written = false;
+      const lost = (detail: string) =>
+        written && request.method === "pay_and_fetch"
+          ? new Unavailable("unavailable", LOST_ANSWER_MESSAGE, undefined, { retryable: false, owner_action: true })
+          : new Unavailable("unavailable", detail);
       const finish = (fn: () => void) => {
         if (!done) {
           done = true;
@@ -153,25 +173,31 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
           fn();
         }
       };
-      conn.setTimeout(timeoutMs, () => finish(() => reject(new Unavailable("unavailable", "timed out waiting for zenvoyd"))));
-      conn.on("connect", () => conn.write(JSON.stringify(request) + "\n"));
+      conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
+      conn.on("connect", () => {
+        written = true; // from here the daemon may receive the request
+        conn.write(JSON.stringify(request) + "\n");
+      });
       conn.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
-        if (buf.length > MAX_RESPONSE_BYTES) return finish(() => reject(new Unavailable("unavailable", "response too large")));
+        if (buf.length > MAX_RESPONSE_BYTES) return finish(() => reject(lost("response too large")));
         const nl = buf.indexOf(0x0a);
         if (nl >= 0) {
           const line = buf.subarray(0, nl).toString("utf8");
           finish(() => {
+            let parsed: unknown;
             try {
-              resolve(JSON.parse(line) as Json);
+              parsed = JSON.parse(line);
             } catch {
-              reject(new Unavailable("unavailable", "invalid response from zenvoyd"));
+              return reject(lost("invalid response from zenvoyd"));
             }
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return reject(lost("invalid response from zenvoyd"));
+            resolve(parsed as Json);
           });
         }
       });
-      conn.on("error", (e: Error) => finish(() => reject(new Unavailable("unavailable", `cannot reach zenvoyd at ${endpoint}: ${e.message}`))));
-      conn.on("end", () => finish(() => reject(new Unavailable("unavailable", "zenvoyd closed the connection without answering"))));
+      conn.on("error", (e: Error) => finish(() => reject(lost(`cannot reach zenvoyd at ${endpoint}: ${e.message}`))));
+      conn.on("end", () => finish(() => reject(lost("zenvoyd closed the connection without answering"))));
     });
 }
 

@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 
-import { ERROR_CODES, MerchantError, NotAccepted, PaymentFailed, PolicyDenied, Unavailable, Zenvoy, ZenvoyError, socketTransport } from "../src/index.ts";
+import { ERROR_CODES, LOST_ANSWER_MESSAGE, MerchantError, NotAccepted, PaymentFailed, PolicyDenied, Unavailable, Zenvoy, ZenvoyError, socketTransport } from "../src/index.ts";
 
 type Json = Record<string, unknown>;
 const ok = (result: Json) => async (req: Json) => ({ id: req.id, ok: true, result });
 const err = (code: string, txid?: string, message = "m", extra: Json = {}) => async (req: Json) => ({ id: req.id, ok: false, error: { code, message, ...extra, ...(txid ? { txid } : {}) } });
 
 // #36 / #113: one list of codes shared with the daemon, retryable and owner_action.
-const SHARED = JSON.parse(readFileSync(new URL("../../../crates/zenvoyd/agent-error-codes.json", import.meta.url), "utf8")) as { codes: { code: string; sdk_class: string; fallback: { retryable: boolean; owner_action: boolean } }[] };
+const SHARED = JSON.parse(readFileSync(new URL("../../../crates/zenvoyd/agent-error-codes.json", import.meta.url), "utf8")) as { codes: { code: string; sdk_class: string; fallback: { retryable: boolean; owner_action: boolean }; cases: { when: string; sdk_only?: boolean; retryable: boolean; owner_action: boolean }[] }[] };
 const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it";
 const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
 const INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
@@ -39,6 +39,12 @@ test("the SDK table is the shared list of error codes", async () => {
     assert.equal(e.constructor.name, cls, c.code);
     assert.deepEqual([e.retryable, e.ownerAction], [retryable, ownerAction], `${c.code}: fallback when the daemon omits the fields`);
   }
+});
+
+test("the SDK's lost-answer case is listed in the shared file", () => {
+  const cases = SHARED.codes.find((c) => c.code === "unavailable")!.cases.filter((c) => c.sdk_only);
+  assert.deepEqual(cases.map((c) => [c.retryable, c.owner_action]), [[false, true]]);
+  assert.ok(cases[0].when.includes(LOST_ANSWER_MESSAGE.split(";")[0]));
 });
 
 test("the daemon's retryable and owner_action win over the fallback; wrong types fall back", async () => {
@@ -130,6 +136,68 @@ test("end to end over a real socket / named pipe", async () => {
   } finally {
     server.close();
   }
+});
+
+// ZV-36-1: once a pay_and_fetch request is written the daemon may have paid; a lost answer is
+// not "retry later". A connect failure, or a lost answer to status, stays retryable.
+async function withServer(behaviour: "close" | "garbage" | "stall", fn: (endpoint: string) => Promise<void>) {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-lost-${process.pid}-${behaviour}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const conns: import("node:net").Socket[] = [];
+  const server = createServer((conn) => {
+    conns.push(conn);
+    conn.on("error", () => {});
+    conn.on("data", (d) => {
+      if (!d.includes(0x0a)) return;
+      if (behaviour === "close") conn.end();
+      else if (behaviour === "garbage") conn.end("not json\n");
+    });
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    await fn(endpoint);
+  } finally {
+    for (const c of conns) c.destroy();
+    server.close();
+  }
+}
+
+test("a lost answer to pay_and_fetch is not retryable and says a payment may have been made", async () => {
+  for (const behaviour of ["close", "garbage", "stall"] as const) {
+    await withServer(behaviour, async (endpoint) => {
+      const z = new Zenvoy(endpoint, socketTransport(endpoint, 300));
+      const pay = await raisedFrom(() => z.payAndFetch("https://x/"));
+      assert.ok(pay instanceof Unavailable, behaviour);
+      assert.deepEqual([pay.retryable, pay.ownerAction], [false, true], behaviour);
+      assert.match(pay.message, /a payment may have been made/, behaviour);
+      const st = await raisedFrom(() => z.status());
+      assert.deepEqual([st.retryable, st.ownerAction], [true, true], `${behaviour} status`);
+    });
+  }
+  const missing = join(mkdtempSync(join(tmpdir(), "zv-")), "missing.sock");
+  const e = await raisedFrom(() => new Zenvoy(missing).payAndFetch("https://x/"));
+  assert.deepEqual([e.retryable, e.ownerAction], [true, true], "nothing was written");
+});
+
+async function raisedFrom(f: () => Promise<unknown>): Promise<ZenvoyError> {
+  try {
+    await f();
+  } catch (e) {
+    if (e instanceof ZenvoyError) return e;
+    throw e;
+  }
+  throw new Error("no error raised");
+}
+
+test("an older daemon's payment_failed is not retryable; non-boolean fields fall back", async () => {
+  // ZV-36-3: the cautious fallback, with and without a txid; "yes" is not read as true.
+  for (const txid of [undefined, "cd".repeat(32)]) {
+    const e = await raised(err("payment_failed", txid, "the wallet could not confirm the payment"));
+    assert.deepEqual([e.retryable, e.ownerAction], [false, true], String(txid));
+  }
+  const y = await raised(err("payment_failed", undefined, "m", { retryable: "yes", owner_action: "no" }));
+  assert.deepEqual([y.retryable, y.ownerAction], [false, true]);
+  const f = await raised(err("rate_limited", undefined, "m", { retryable: "false", owner_action: "true" }));
+  assert.deepEqual([f.retryable, f.ownerAction], [true, false]);
 });
 
 test("status exposes api_version and network, and works against an older daemon without them", async () => {

@@ -184,7 +184,7 @@ export async function callTool(z: Zenvoy, name: string, args: Json): Promise<Jso
 // sentences: nothing here comes from the merchant, and nothing says which policy rule refused.
 function guidance(e: ZenvoyError): string {
   if (e.txid) {
-    if (e.retryable) return `The payment was made or may have been (txid ${e.txid}); retry the same request (same method, URL and body bytes) later: the daemon reuses it while it remembers it, without paying again.`;
+    if (e.retryable) return `The payment was made or may have been (txid ${e.txid}); retry the same request (same method, URL and body bytes) soon: the daemon reuses it without paying again only while it remembers it; after a few minutes or a daemon restart a retry pays again.`;
     if (e.code === "not_accepted") return `The payment was made (txid ${e.txid}) but the merchant refused it for good. Do not retry: a retry gets the same refusal, or pays again once the daemon has forgotten the payment. Tell the operator (the person running zenvoyd) to reconcile the txid with the merchant.`;
     return `The payment may have been made (txid ${e.txid}). Do not retry; tell the operator (the person running zenvoyd).`;
   }
