@@ -15,15 +15,19 @@
 //! bytes), the strict parse, the network, the ledger's chain id, the shape of every entry
 //! ([`validate_body`], the same function the writer runs before every write), that every
 //! reservation is a payment `Reserve` of this ledger, and that every sealed blob opens under
-//! its entry's associated data. Any failure refuses the start with a typed [`PendingError`]
+//! its entry's associated data. The writer checks shapes and bounds only: it never writes a
+//! file whose shapes or bounds the load would refuse, but it does not consult the ledger, so
+//! the reservation ids it records are the caller's responsibility. Any failure refuses the start with a typed [`PendingError`]
 //! naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
 //! a writer of the data directory can delete the file, which loads as an empty store.
 //!
 //! What the file holds per entry: a keyed id (HMAC of the request's method, URL, payee and
 //! body digest), the reservation id, the txid, the amount, the creation and expiry times (wall
 //! seconds), whether the payment went over Tor, and a sealed blob. The blob is
-//! XChaCha20-Poly1305 over a fixed-length plaintext `kind || len (u16 BE) || content || zeros`,
-//! so every blob has the same length whatever the proof's size. The URL, query, host, path,
+//! XChaCha20-Poly1305 over a fixed-length plaintext whose first byte is the kind. Kinds 0 and
+//! 1 continue with `len (u16 BE) || content || zeros`; every other kind is opaque to this
+//! binary (no usable proof, never a refusal). Every blob has the same length whatever the
+//! proof's size. The URL, query, host, path,
 //! method, body, payee and challenge are never stored in clear.
 //!
 //! An entry leaves the store on delivery of its own transaction ([`PendingStore::remove_if`]),
@@ -424,7 +428,7 @@ impl Slot<'_> {
             expires_at,
             tor: e.tor,
             sealed,
-            deadline: at + Duration::from_secs(expires_at - e.created_at),
+            deadline: deadline_after(at, expires_at - e.created_at)?,
         };
         let mut inner = self.store.lock();
         inner.entries.insert(e.id, entry);
@@ -485,7 +489,8 @@ impl PendingStore {
         };
         let body = store.verify_envelope(&raw)?;
         let parsed = store.parse_checked(body, ledger)?;
-        let max_left = MAX_TIMEOUT_SECS.saturating_add(max_wait);
+        // The CLI bound on `--max-wait` comes with the wiring; the store never relies on it.
+        let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
         for (id, e) in parsed {
             if e.expires_at <= now {
                 report.expired_dropped += 1;
@@ -498,7 +503,7 @@ impl PendingStore {
             inner.entries.insert(
                 id,
                 Entry {
-                    deadline: at + Duration::from_secs(left),
+                    deadline: deadline_after(at, left)?,
                     ..e
                 },
             );
@@ -608,6 +613,8 @@ impl PendingStore {
         if inner.entries.len().saturating_add(inner.slots) >= self.cap {
             return Err(PendingError::Full { cap: self.cap });
         }
+        #[cfg(test)]
+        self.in_slot_window();
         inner.slots += 1;
         Ok(Slot { store: self })
     }
@@ -688,9 +695,9 @@ impl PendingStore {
         self.cap
     }
 
-    /// Serializes, validates with the loader's own function, MACs and writes atomically.
-    /// Any failure (validation included: the daemon never writes a file it would refuse)
-    /// leaves the store degraded and the old file whole.
+    /// Serializes, validates shapes and bounds with the loader's own function, MACs and writes
+    /// atomically. Any failure, a validation failure included (the daemon never writes a shape
+    /// or bound the load would refuse), leaves the store degraded and the old file whole.
     fn persist(&self, inner: &mut Inner) -> Result<(), PendingError> {
         let result = self
             .encode(inner)
@@ -722,7 +729,7 @@ impl PendingStore {
         };
         validate_body(&file, self.cap).map_err(|why| {
             PendingError::Write(std::io::Error::other(format!(
-                "refusing to write an entry the load would refuse: {why}"
+                "refusing to write an entry whose shape the load would refuse: {why}"
             )))
         })?;
         let mut bytes = serde_json::to_vec(&file)
@@ -732,6 +739,48 @@ impl PendingStore {
         bytes.extend_from_slice(mac.as_bytes());
         bytes.push(b'\n');
         Ok(bytes)
+    }
+
+    /// Test hook between the room check and the take in [`PendingStore::reserve_slot`].
+    #[cfg(test)]
+    fn in_slot_window(&self) {
+        if let Some(hook) = SLOT_WINDOW.with(std::cell::Cell::take) {
+            hook(self);
+        }
+    }
+
+    /// A slot attempt that never blocks: `None` when the store's lock is held elsewhere (by the
+    /// caller of the hook, if the check and the take are one step).
+    #[cfg(test)]
+    fn try_take_slot_now(&self) -> Option<bool> {
+        let mut inner = self.inner.try_lock().ok()?;
+        if inner.degraded || inner.entries.len().saturating_add(inner.slots) >= self.cap {
+            return Some(false);
+        }
+        inner.slots += 1;
+        Some(true)
+    }
+
+    /// Puts an entry with an arbitrary plaintext into memory, as a later format-1 writer could.
+    #[cfg(test)]
+    fn inject_plaintext(&self, id: EntryId, reservation: u64, plain: &[u8]) {
+        let txid = Some(TEST_TXID.to_string());
+        let sealed = seal_plain(&self.keys, &ad(&id, reservation, txid.as_deref()), plain)
+            .unwrap_or_default();
+        self.lock().entries.insert(
+            id,
+            Entry {
+                reservation,
+                txid,
+                amount_zats: 1,
+                // The tests' clock: T0 + 20, live for 600 s.
+                created_at: 1_800_000_020,
+                expires_at: 1_800_000_620,
+                tor: false,
+                sealed,
+                deadline: Instant::now() + Duration::from_secs(600),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -797,6 +846,13 @@ impl PendingStore {
             },
         );
     }
+}
+
+/// `at` + `secs` on the monotonic clock, checked: callers pass at most [`MAX_LIFETIME_SECS`],
+/// and an overflow is an error rather than a panic.
+fn deadline_after(at: Instant, secs: u64) -> Result<Instant, PendingError> {
+    at.checked_add(Duration::from_secs(secs))
+        .ok_or(PendingError::Entry("expiry beyond the monotonic clock"))
 }
 
 fn network_str(n: NetworkKind) -> &'static str {
@@ -946,6 +1002,11 @@ fn ad(id: &EntryId, reservation: u64, txid: Option<&str>) -> Vec<u8> {
 }
 
 fn seal(keys: &PendingKeys, ad: &[u8], kind: u8, content: &[u8]) -> Result<Vec<u8>, PendingError> {
+    seal_plain(keys, ad, &layout(kind, content)?)
+}
+
+/// The fixed-length plaintext of kinds 0 and 1: kind || len (u16 BE) || content || zeros.
+fn layout(kind: u8, content: &[u8]) -> Result<Zeroizing<Vec<u8>>, PendingError> {
     let len = u16::try_from(content.len())
         .ok()
         .filter(|l| usize::from(*l) <= MAX_PAYMENT_PROOF_BYTES)
@@ -954,6 +1015,14 @@ fn seal(keys: &PendingKeys, ad: &[u8], kind: u8, content: &[u8]) -> Result<Vec<u
     plain[0] = kind;
     plain[1..3].copy_from_slice(&len.to_be_bytes());
     plain[3..3 + content.len()].copy_from_slice(content);
+    Ok(plain)
+}
+
+/// Seals a plaintext of [`PLAINTEXT_LEN`] bytes under a fresh random nonce.
+fn seal_plain(keys: &PendingKeys, ad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PendingError> {
+    if plain.len() != PLAINTEXT_LEN {
+        return Err(PendingError::Entry("plaintext of the wrong length"));
+    }
     let mut nonce = [0u8; NONCE_LEN];
     OsRng
         .try_fill_bytes(&mut nonce)
@@ -963,7 +1032,7 @@ fn seal(keys: &PendingKeys, ad: &[u8], kind: u8, content: &[u8]) -> Result<Vec<u
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
-                msg: plain.as_slice(),
+                msg: plain,
                 aad: ad,
             },
         )
@@ -984,7 +1053,15 @@ fn open(keys: &PendingKeys, ad: &[u8], sealed: &[u8]) -> Result<Opened, PendingE
             .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: ad })
             .map_err(|_| PendingError::Sealed)?,
     );
-    let (Some(&kind), Some(len)) = (plain.first(), plain.get(1..3)) else {
+    // The kind decides the layout, so it is read first: a kind this binary does not know is
+    // "no usable proof" whatever follows it, and never refuses the start.
+    let Some(&kind) = plain.first() else {
+        return Err(PendingError::Sealed);
+    };
+    if kind != KIND_PROOF && kind != KIND_NO_PROOF {
+        return Ok(Opened::Unusable);
+    }
+    let Some(len) = plain.get(1..3) else {
         return Err(PendingError::Sealed);
     };
     let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
@@ -997,12 +1074,11 @@ fn open(keys: &PendingKeys, ad: &[u8], sealed: &[u8]) -> Result<Opened, PendingE
     {
         return Err(PendingError::Sealed);
     }
-    Ok(match kind {
-        KIND_PROOF => Opened::Proof(Zeroizing::new(content.to_vec())),
-        KIND_NO_PROOF if len == 0 => Opened::NoProof,
-        KIND_NO_PROOF => return Err(PendingError::Sealed),
-        _ => Opened::Unusable,
-    })
+    match kind {
+        KIND_PROOF => Ok(Opened::Proof(Zeroizing::new(content.to_vec()))),
+        _ if len == 0 => Ok(Opened::NoProof),
+        _ => Err(PendingError::Sealed),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1041,14 +1117,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
     let result = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
+        let mut f = create_tmp(&tmp)?;
         write_and_sync(&mut f, bytes)?;
         drop(f);
         std::fs::rename(&tmp, path)?;
@@ -1062,6 +1131,20 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Creates the temporary file exclusively (`O_CREAT | O_EXCL`, 0600 on Unix): it fails on any
+/// existing path, a symlink included (live or dangling), so nothing planted there is followed
+/// or written through.
+fn create_tmp(tmp: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(tmp)
 }
 
 #[cfg(not(test))]
@@ -1081,7 +1164,14 @@ enum Fail {
 }
 
 #[cfg(test)]
+const TEST_TXID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+#[cfg(test)]
+type SlotHook = Box<dyn FnOnce(&PendingStore)>;
+
+#[cfg(test)]
 thread_local! {
+    static SLOT_WINDOW: std::cell::Cell<Option<SlotHook>> = const { std::cell::Cell::new(None) };
     static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
 }
 

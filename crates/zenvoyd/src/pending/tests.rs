@@ -1039,7 +1039,7 @@ fn a_failed_write_on_removal_degrades_and_the_retry_removes_from_disk() {
 }
 
 #[test]
-fn the_writer_never_writes_a_file_it_would_refuse() {
+fn the_writer_never_writes_a_shape_the_load_refuses() {
     let fx = Fx::new();
     let s = two_entries(&fx);
     let before = fx.raw();
@@ -1114,28 +1114,53 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
 }
 
 #[test]
+fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
+    // Deterministic: a hook runs in the window between the check and the take and tries to
+    // take the last slot itself. With one step under the lock it cannot get in.
+    let fx = Fx::new();
+    let s = fx.store().with_cap(2);
+    add(&s, id_of(1), 2, TXID, None).unwrap();
+    let got_in = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = std::rc::Rc::clone(&got_in);
+    SLOT_WINDOW.with(|w| {
+        w.set(Some(Box::new(move |store: &PendingStore| {
+            seen.set(Some(store.try_take_slot_now()));
+        })))
+    });
+    let slot = s.reserve_slot().unwrap();
+    assert_eq!(
+        got_in.get(),
+        Some(None),
+        "the store's lock was free inside the window"
+    );
+    assert!(matches!(
+        s.reserve_slot(),
+        Err(PendingError::Full { cap: 2 })
+    ));
+    drop(slot);
+}
+
+#[test]
 fn the_cap_holds_under_concurrent_slot_requests() {
+    // No sleep: every thread tries once, then holds what it got until all have tried.
     let fx = Fx::new();
     let s = Arc::new(fx.store().with_cap(5));
     add(&s, id_of(1), 2, TXID, None).unwrap();
     let n = 32;
-    let barrier = Arc::new(Barrier::new(n));
+    let start = Arc::new(Barrier::new(n));
+    let tried = Arc::new(Barrier::new(n));
     let handles: Vec<_> = (0..n)
         .map(|_| {
-            let s = Arc::clone(&s);
-            let barrier = Arc::clone(&barrier);
+            let (s, start, tried) = (Arc::clone(&s), Arc::clone(&start), Arc::clone(&tried));
             std::thread::spawn(move || {
-                barrier.wait();
-                match s.reserve_slot() {
-                    Ok(slot) => {
-                        // Hold the slot until every thread has tried.
-                        std::thread::sleep(Duration::from_millis(200));
-                        drop(slot);
-                        true
-                    }
-                    Err(PendingError::Full { .. }) => false,
+                start.wait();
+                let won = match s.reserve_slot() {
+                    Ok(slot) => Some(slot),
+                    Err(PendingError::Full { .. }) => None,
                     Err(e) => panic!("{e}"),
-                }
+                };
+                tried.wait();
+                won.is_some()
             })
         })
         .collect();
@@ -1285,6 +1310,51 @@ fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() 
         .collect();
     assert_eq!(lens, [lens[0], lens[0]]);
     assert_eq!(lens[0], SEALED_B64_LEN);
+
+    // Inside the sealed blob, opened with the key from the file's own bytes: exactly the
+    // proof in its fixed layout, zero padding, nothing else. What the proof itself carries
+    // (resource URL, payee, nonce, as the merchant's challenge put them) is by design; the
+    // fragment, the body and its digest are not in the proof, so they must be nowhere.
+    let entry = body_v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == hex::encode(id.0))
+        .unwrap();
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(entry["sealed"].as_str().unwrap())
+        .unwrap();
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    use chacha20poly1305::aead::{Aead, Payload};
+    let plain = keys()
+        .cipher()
+        .unwrap()
+        .decrypt(
+            chacha20poly1305::XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &ad(&id, 2, Some(TXID)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        plain,
+        layout(KIND_PROOF, proof.as_bytes()).unwrap().as_slice()
+    );
+    assert!(plain[3 + proof.len()..].iter().all(|b| *b == 0));
+    let plain_text = String::from_utf8_lossy(&plain);
+    for needle in [
+        "needle",
+        "needle-frag-x2",
+        "needle-body-55",
+        &body_hash,
+        url,
+    ] {
+        assert!(
+            !plain_text.contains(needle),
+            "the plaintext contains {needle:?}"
+        );
+    }
 }
 
 #[test]
@@ -1308,13 +1378,213 @@ fn the_maximal_entry_fits_the_read_bound() {
         },
         Instant::now(),
     )
-    .unwrap(); // `fill` does not consult the ledger; only the size matters here.
+    // The reservation is not a Reserve entry of the ledger: `fill` checks shapes and bounds
+    // only, so the load would refuse this file (UnknownReservation). Only the size matters here.
+    .unwrap();
     let (body, _) = split(&fx.raw());
     let entry = serde_json::to_vec(&body["entries"][0]).unwrap();
     assert!(
         entry.len() < ENTRY_JSON_MAX,
         "{} > {ENTRY_JSON_MAX}",
         entry.len()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pins asked for by the security review of #120
+
+#[test]
+fn every_sealing_draws_a_fresh_nonce() {
+    let k = keys();
+    let ad = ad(&id_of(1), 2, Some(TXID));
+    let a = seal(&k, &ad, KIND_PROOF, b"same proof").unwrap();
+    let b = seal(&k, &ad, KIND_PROOF, b"same proof").unwrap();
+    assert_ne!(
+        a[..NONCE_LEN],
+        b[..NONCE_LEN],
+        "two sealings reused a nonce"
+    );
+    assert_ne!(a, b);
+    // The same through the store: recording the same entry twice stores different blobs.
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, Some(b"p")).unwrap();
+    let first = split(&fx.raw()).0["entries"][0]["sealed"].clone();
+    add(&s, id_of(1), 2, TXID, Some(b"p")).unwrap();
+    let second = split(&fx.raw()).0["entries"][0]["sealed"].clone();
+    assert_ne!(first, second);
+}
+
+#[test]
+fn another_valid_reservation_under_a_valid_mac_refuses_at_the_aead_step() {
+    let fx = Fx::new();
+    drop(two_entries(&fx)); // reservations 2 and 3
+    let (mut body, _) = split(&fx.raw());
+    // 5 is a Reserve entry of the ledger: only the associated data can tell.
+    body["entries"][0]["reservation"] = 5.into();
+    fx.put_raw(&remac(&body));
+    assert!(matches!(load_err(&fx), PendingError::Sealed));
+}
+
+#[test]
+fn a_newer_format_with_a_bad_mac_is_tampering_not_unsupported() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (mut body, mac) = split(&fx.raw());
+    body["format"] = 2.into();
+    let mut raw = serde_json::to_vec(&body).unwrap();
+    raw.push(b'\n');
+    raw.extend_from_slice(mac.as_bytes());
+    raw.push(b'\n');
+    fx.put_raw(&raw);
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_temporary_file_is_created_exclusively_and_never_followed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fx = Fx::new();
+    let outside = fx.dir.join("outside");
+    std::fs::write(&outside, b"not yours").unwrap();
+    let tmp = fx.dir.join(format!("{PENDING_FILE}.new"));
+    // An existing regular file, a live symlink and a dangling one are all refused.
+    std::fs::write(&tmp, b"planted").unwrap();
+    assert_eq!(
+        create_tmp(&tmp).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
+    std::fs::remove_file(&tmp).unwrap();
+    symlink(&outside, &tmp).unwrap();
+    assert_eq!(
+        create_tmp(&tmp).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not yours");
+    std::fs::remove_file(&tmp).unwrap();
+    let dangling = fx.dir.join("dangling-target");
+    symlink(&dangling, &tmp).unwrap();
+    assert!(create_tmp(&tmp).is_err());
+    assert!(!dangling.exists());
+    // A write over a planted symlink removes the link, writes a fresh 0600 file and leaves
+    // the target alone.
+    let s = two_entries(&fx);
+    assert!(
+        std::fs::symlink_metadata(&tmp).is_err(),
+        "the write removed the dangling link"
+    );
+    assert!(!dangling.exists());
+    symlink(&outside, &tmp).unwrap();
+    s.retry_write().unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not yours");
+    let meta = std::fs::symlink_metadata(fx.file()).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    // A planted symlink at load is removed, never read and never followed.
+    drop(s);
+    symlink(&outside, &tmp).unwrap();
+    let (s, _) = fx.load().unwrap();
+    assert_eq!(s.len(), 2);
+    assert!(std::fs::symlink_metadata(&tmp).is_err());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"not yours");
+}
+
+#[test]
+fn a_reserved_kind_is_unusable_whatever_its_layout_and_never_refuses_the_start() {
+    let fx = Fx::new();
+    let s = fx.store();
+    // A later writer's kind 7, with a layout this binary does not know: a length field over
+    // the bound and non-zero bytes everywhere.
+    let mut odd = vec![0x5a_u8; PLAINTEXT_LEN];
+    odd[0] = 7;
+    s.inject_plaintext(id_of(1), 2, &odd);
+    let mut odd2 = vec![0u8; PLAINTEXT_LEN];
+    odd2[0] = 200;
+    odd2[1..3].copy_from_slice(&1u16.to_be_bytes());
+    odd2[PLAINTEXT_LEN - 1] = 1;
+    s.inject_plaintext(id_of(2), 3, &odd2);
+    s.retry_write().unwrap();
+    drop(s);
+    let s = fx.store();
+    assert_eq!(s.len(), 2);
+    for n in [1, 2] {
+        assert!(matches!(
+            s.open_proof(&id_of(n)).unwrap(),
+            Some(Opened::Unusable)
+        ));
+    }
+}
+
+#[test]
+fn kinds_zero_and_one_keep_their_strict_layout() {
+    for (what, plain) in [
+        ("kind 1, non-zero padding", {
+            let mut p = layout(KIND_PROOF, b"abc").unwrap().to_vec();
+            p[PLAINTEXT_LEN - 1] = 1;
+            p
+        }),
+        ("kind 1, length over the bound", {
+            let mut p = layout(KIND_PROOF, b"").unwrap().to_vec();
+            p[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
+            p
+        }),
+        (
+            "kind 0 with content",
+            layout(KIND_NO_PROOF, b"x").unwrap().to_vec(),
+        ),
+    ] {
+        let fx = Fx::new();
+        let s = fx.store();
+        s.inject_plaintext(id_of(1), 2, &plain);
+        s.retry_write().unwrap();
+        drop(s);
+        assert!(matches!(load_err(&fx), PendingError::Sealed), "{what}");
+    }
+}
+
+#[test]
+fn a_deadline_past_the_monotonic_clock_is_an_error_not_a_panic() {
+    let at = Instant::now();
+    assert!(deadline_after(at, u64::MAX).is_err());
+    assert_eq!(deadline_after(at, 5).unwrap(), at + Duration::from_secs(5));
+}
+
+#[test]
+fn an_unbounded_max_wait_and_a_far_expiry_do_not_panic_at_load() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let far = u64::MAX - MAX_LIFETIME_SECS;
+    s.inject_raw(
+        id_of(1),
+        2,
+        Some(TXID.into()),
+        1,
+        far,
+        u64::MAX,
+        false,
+        KIND_NO_PROOF,
+        b"",
+    );
+    add(&s, id_of(2), 3, TXID, None).unwrap(); // also writes the file
+    drop(s);
+    let at = Instant::now();
+    let (s, report) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        u64::MAX,
+        T0 + 20,
+        at,
+    )
+    .unwrap();
+    assert_eq!(report.clock_ahead, 1);
+    let bound = Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + MAX_ALLOWED_MAX_WAIT);
+    assert_eq!(s.get(&id_of(1), at).unwrap().remaining, bound);
+    assert_eq!(
+        s.get(&id_of(2), at).unwrap().remaining,
+        Duration::from_secs(600)
     );
 }
 
