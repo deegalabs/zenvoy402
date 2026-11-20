@@ -926,8 +926,12 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
                         keyword = false;
                     }
                 }
-                // An ordinary escaped character is just that character: still a keyword.
+                // An ordinary escaped character is just that character: still a keyword. An
+                // escaped brace is part of a word, never the delimiter of a `setenv` block.
                 Some(n) => {
+                    if n == '{' || n == '}' {
+                        keyword = false;
+                    }
                     tok.push(n);
                     in_tok = true;
                 }

@@ -24,3 +24,4 @@ alias-group.conf	mention
 unresolvable-name.conf	unknown
 comment-touching-identity.conf	mention
 escaped-letter-option.conf	mention
+escaped-brace-in-setenv.conf	mention
