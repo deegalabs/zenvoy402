@@ -1193,6 +1193,30 @@ mod tests {
         assert_ne!(other, id, "same seed, same birthday, another database");
     }
 
+    // ADR-0032 decision 2: a database with more than one account shows no identity.
+    #[test]
+    fn a_database_with_several_accounts_shows_no_identity() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        let (k1, k2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (s1, s2) = (test_seed(k1.path()), test_seed(k2.path()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        w.db.create_account("a", s1.as_secret(), &birthday, None)
+            .unwrap();
+        assert!(w.database_id().unwrap().is_some());
+        w.db.create_account("b", s2.as_secret(), &birthday, None)
+            .unwrap();
+        assert_eq!(w.database_id().unwrap(), None);
+        assert!(w.has_account().unwrap());
+    }
+
     #[test]
     fn fresh_wallet_db_has_no_account() {
         let dir = tempfile::tempdir().unwrap();
