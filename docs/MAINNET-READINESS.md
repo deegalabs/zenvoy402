@@ -16,7 +16,6 @@ Each item must be closed, with its evidence linked, before this document can say
 | Supply chain | Six advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66 |
 | Clock | A forward clock jump of 24 hours reopens the daily budget; only a backward jump is clamped. A chain-time sanity floor and an alert are needed. | #78 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
-| Reservations | Automatic release of an interrupted reservation needs one more condition before mainnet (ADR-0019 amendment of 2026-11-18). | #75 |
 
 ## What is already in place
 
@@ -27,6 +26,7 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 - Spending keys and the seed never reach the wallet DB (I-007).
 - The policy is deny-all by default. The guard runs before network access, and every spend path goes through it.
 - The HMAC-chained ledger fails closed when it is missing or corrupt. Truncating it cannot reopen budgets, because the wallet's own outgoing payments of the last 24 h still count (I-034).
+- An interrupted reservation is released automatically only against the wallet database the ledger recorded before the reservation was made; a database recreated from the seed after it leaves the reservation counting (I-162, ADR-0032).
 
 ## Before you pass `--allow-mainnet`
 
