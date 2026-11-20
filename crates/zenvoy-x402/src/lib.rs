@@ -20,7 +20,9 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// option whose proof would exceed it. (Server defaults UNVERIFIED against vendor documentation
 /// as of 2026-11-13.)
 pub const MAX_PAYMENT_PROOF_BYTES: usize = 4 * 1024;
-const MAX_TIMEOUT_SECS: u64 = 3600;
+/// The longest `maxTimeoutSeconds` the client profile accepts. Also bounds how long the daemon
+/// keeps a pending payment (#74).
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
 const MAX_NONCE_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
