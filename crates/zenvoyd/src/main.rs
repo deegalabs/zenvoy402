@@ -25,6 +25,7 @@ mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod pending;
 mod redact;
 mod sd_notify;
 mod service;

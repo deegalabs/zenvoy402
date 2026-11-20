@@ -1,0 +1,1436 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Barrier},
+    time::{Duration, Instant},
+};
+
+use base64::Engine;
+use proptest::prelude::*;
+use zenvoy_guard::{Event, Ledger, LedgerKey, LEDGER_FILE};
+use zenvoy_wallet::NetworkKind;
+
+use super::*;
+
+const T0: u64 = 1_800_000_000;
+const TXID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const TXID2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const MAX_WAIT: u64 = 120;
+
+fn seed() -> Vec<u8> {
+    (0u8..64).collect()
+}
+
+fn keys() -> PendingKeys {
+    PendingKeys::derive(&seed()).unwrap()
+}
+
+/// A ledger holding Reserve entries at ids 1..=8, then a Commit (9), an Internal (10) and a
+/// Pause (11). Its last time is `T0 + 11`.
+fn ledger_at(path: &Path, created_at: u64) -> Ledger {
+    let mut l = Ledger::create(path, LedgerKey::derive(&seed()).unwrap(), created_at).unwrap();
+    for id in 1..=8 {
+        l.append(Event::Reserve {
+            id,
+            ts: created_at + id,
+            host: "a.example".into(),
+            pay_to: "utest1x".into(),
+            amount_zats: 1_000,
+            resource: "/r".into(),
+            fee_ceiling_zats: None,
+        })
+        .unwrap();
+    }
+    l.append(Event::Commit {
+        id: 1,
+        ts: created_at + 9,
+        txid: TXID.into(),
+    })
+    .unwrap();
+    l.append(Event::Internal {
+        id: 10,
+        ts: created_at + 10,
+        purpose: "split".into(),
+        fee_ceiling_zats: None,
+    })
+    .unwrap();
+    l.append(Event::Pause {
+        ts: created_at + 11,
+        reason: "x".into(),
+    })
+    .unwrap();
+    l
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    dir: PathBuf,
+    ledger: Ledger,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let ledger = ledger_at(&dir.join(LEDGER_FILE), T0);
+        Self {
+            _dir: tmp,
+            dir,
+            ledger,
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.join(PENDING_FILE)
+    }
+
+    fn load_at(
+        &self,
+        wall: u64,
+        max_wait: u64,
+    ) -> Result<(PendingStore, LoadReport), PendingError> {
+        PendingStore::load(
+            &self.dir,
+            keys(),
+            NetworkKind::Testnet,
+            &self.ledger,
+            max_wait,
+            wall,
+            Instant::now(),
+        )
+    }
+
+    fn load(&self) -> Result<(PendingStore, LoadReport), PendingError> {
+        self.load_at(T0 + 20, MAX_WAIT)
+    }
+
+    fn store(&self) -> PendingStore {
+        self.load().unwrap().0
+    }
+
+    fn raw(&self) -> Vec<u8> {
+        std::fs::read(self.file()).unwrap()
+    }
+
+    fn put_raw(&self, bytes: &[u8]) {
+        std::fs::write(self.file(), bytes).unwrap();
+    }
+}
+
+fn id_of(n: u8) -> EntryId {
+    keys().entry_id(
+        "POST",
+        &format!("https://shop.example/item/{n}"),
+        "utest1payee",
+        b"",
+    )
+}
+
+fn add(
+    store: &PendingStore,
+    id: EntryId,
+    reservation: u64,
+    txid: &str,
+    proof: Option<&[u8]>,
+) -> Result<(), PendingError> {
+    let slot = store.reserve_slot()?;
+    slot.fill(
+        NewEntry {
+            id,
+            reservation,
+            txid,
+            amount_zats: 1_000 + reservation,
+            created_at: T0 + 20,
+            lifetime_secs: 600,
+            tor: reservation.is_multiple_of(2),
+            content: match proof {
+                Some(p) => Content::Proof(p),
+                None => Content::NoProof,
+            },
+        },
+        Instant::now(),
+    )
+}
+
+/// A store on disk with two entries (reservations 2 and 3).
+fn two_entries(fx: &Fx) -> PendingStore {
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, Some(b"proof-one")).unwrap();
+    add(&s, id_of(2), 3, TXID2, Some(b"proof-two")).unwrap();
+    s
+}
+
+fn split(raw: &[u8]) -> (serde_json::Value, String) {
+    let text = std::str::from_utf8(raw).unwrap();
+    let mut lines = text.split('\n');
+    let body = serde_json::from_str(lines.next().unwrap()).unwrap();
+    (body, lines.next().unwrap().to_string())
+}
+
+/// Re-serializes `body` and MACs it with the real key: a file the key holder could have
+/// written. Used to reach the checks that come after the MAC.
+fn remac(body: &serde_json::Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let mac = keys().mac_hex(&bytes).unwrap();
+    let mut out = bytes;
+    out.push(b'\n');
+    out.extend_from_slice(mac.as_bytes());
+    out.push(b'\n');
+    out
+}
+
+fn load_err(fx: &Fx) -> PendingError {
+    match fx.load() {
+        Ok(_) => panic!("the load was expected to refuse"),
+        Err(e) => e,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+
+/// HMAC-SHA256(key = bytes 0..64, msg = label), computed independently with Python's `hmac`.
+const KAT_LEDGER: &str = "a31ff42096e5dd9b414cc1559b2f19b95a93ddc5b070122741955a862c70d090";
+const KAT_ID: &str = "8a0580fe3888696ad294d9260c6392b40e3824df6a03321434dec86c200ca195";
+const KAT_SEAL: &str = "0a9dc73ec839316641e4d632b8c5637b7ba5066d2bc0988624ad3470cefe19bb";
+const KAT_MAC: &str = "c5922ec88c0c8724c358703729e278e1f29ce753c03e36692ab5545dccbc0627";
+
+#[test]
+fn the_three_keys_match_their_known_answer_vectors() {
+    let k = keys();
+    assert_eq!(hex::encode(*k.id.0), KAT_ID);
+    assert_eq!(hex::encode(*k.seal.0), KAT_SEAL);
+    assert_eq!(hex::encode(*k.mac.0), KAT_MAC);
+}
+
+#[test]
+fn the_four_seed_derived_keys_are_pairwise_distinct() {
+    // The ledger vector is pinned by zenvoy-guard's own known-answer test.
+    let all = [KAT_LEDGER, KAT_ID, KAT_SEAL, KAT_MAC];
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    let k = keys();
+    assert_ne!(*k.id.0, *k.seal.0);
+    assert_ne!(*k.id.0, *k.mac.0);
+    assert_ne!(*k.seal.0, *k.mac.0);
+}
+
+#[test]
+fn the_entry_id_matches_its_known_answer_vector_and_upper_cases_the_method() {
+    // HMAC(k_id, len64(method) || method || len64(url) || url || len64(payTo) || payTo ||
+    // len64(32) || SHA-256(body)), computed independently with Python.
+    let k = keys();
+    let id = k.entry_id(
+        "post",
+        "https://shop.example/a?q=1",
+        "utest1payee",
+        br#"{"x":1}"#,
+    );
+    assert_eq!(
+        hex::encode(id.0),
+        "430feaf9908578fec00bfef623d768829ee8cc951fc9a2ce3b33b83694dc9b88"
+    );
+    assert_eq!(
+        id,
+        k.entry_id(
+            "POST",
+            "https://shop.example/a?q=1",
+            "utest1payee",
+            br#"{"x":1}"#
+        )
+    );
+}
+
+#[test]
+fn the_entry_id_separates_every_field() {
+    let k = keys();
+    let base = k.entry_id("GET", "https://a.example/x", "utest1p", b"b");
+    for other in [
+        k.entry_id("POST", "https://a.example/x", "utest1p", b"b"),
+        k.entry_id("GET", "https://a.example/y", "utest1p", b"b"),
+        k.entry_id("GET", "https://a.example/x", "utest1q", b"b"),
+        k.entry_id("GET", "https://a.example/x", "utest1p", b"c"),
+        // Length prefixes: moving bytes between fields changes the id.
+        k.entry_id("GET", "https://a.example/xutest1", "p", b"b"),
+    ] {
+        assert_ne!(base, other);
+    }
+    let other_seed = PendingKeys::derive(&[9u8; 64]).unwrap();
+    assert_ne!(
+        base,
+        other_seed.entry_id("GET", "https://a.example/x", "utest1p", b"b")
+    );
+}
+
+#[test]
+fn a_short_seed_is_refused() {
+    assert!(matches!(
+        PendingKeys::derive(&[1u8; 8]),
+        Err(PendingError::Key)
+    ));
+}
+
+#[test]
+fn key_types_and_the_store_have_redacted_debug() {
+    let k = keys();
+    assert_eq!(format!("{:?}", k.id), "PendingIdKey([REDACTED])");
+    assert_eq!(format!("{:?}", k.seal), "PendingSealKey([REDACTED])");
+    assert_eq!(format!("{:?}", k.mac), "PendingMacKey([REDACTED])");
+    let all = format!("{k:?}");
+    for kat in [KAT_ID, KAT_SEAL, KAT_MAC] {
+        assert!(!all.contains(kat));
+    }
+    assert_eq!(format!("{:?}", id_of(1)), "EntryId([REDACTED])");
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let shown = format!("{s:?}");
+    assert!(
+        !shown.contains(TXID) && !shown.contains("proof-one"),
+        "{shown}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round trip, load, missing file, leftovers
+
+#[test]
+fn every_field_round_trips_through_the_file() {
+    let fx = Fx::new();
+    let max = vec![b'p'; MAX_PAYMENT_PROOF_BYTES];
+    {
+        let s = fx.store();
+        add(&s, id_of(1), 2, TXID, Some(&max)).unwrap();
+        add(&s, id_of(2), 3, TXID2, Some(b"x")).unwrap();
+        add(&s, id_of(3), 4, "not-a-txid", None).unwrap();
+    }
+    let (s, report) = fx.load().unwrap();
+    assert!(!report.created);
+    assert_eq!(s.len(), 3);
+    let at = Instant::now();
+    let e = s.get(&id_of(1), at).unwrap();
+    assert_eq!(
+        (e.reservation, e.txid.as_deref(), e.amount_zats, e.tor),
+        (2, Some(TXID), 1_002, true)
+    );
+    assert_eq!((e.created_at, e.expires_at), (T0 + 20, T0 + 620));
+    let e = s.get(&id_of(3), at).unwrap();
+    assert_eq!(
+        (e.reservation, e.txid.as_deref(), e.tor),
+        (4, Some("not-a-txid"), true)
+    );
+    let e = s.get(&id_of(2), at).unwrap();
+    assert!(!e.tor);
+    match s.open_proof(&id_of(1)).unwrap() {
+        Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), max.as_slice()),
+        _ => panic!("the 4096-byte proof did not round-trip"),
+    }
+    match s.open_proof(&id_of(2)).unwrap() {
+        Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), b"x"),
+        _ => panic!("the 1-byte proof did not round-trip"),
+    }
+    assert!(matches!(
+        s.open_proof(&id_of(3)).unwrap(),
+        Some(Opened::NoProof)
+    ));
+    assert!(s.open_proof(&id_of(9)).unwrap().is_none());
+}
+
+#[test]
+fn a_proof_ending_in_zero_bytes_keeps_its_length() {
+    // The explicit length field, not the padding, says where the content ends.
+    let fx = Fx::new();
+    let proof = b"proof\0\0\0";
+    let full_of_zeros = vec![0u8; MAX_PAYMENT_PROOF_BYTES];
+    {
+        let s = fx.store();
+        add(&s, id_of(1), 2, TXID, Some(proof)).unwrap();
+        add(&s, id_of(2), 3, TXID, Some(&full_of_zeros)).unwrap();
+        add(&s, id_of(3), 4, TXID, Some(b"")).unwrap();
+    }
+    let s = fx.store();
+    for (n, want) in [(1, &proof[..]), (2, &full_of_zeros[..]), (3, &b""[..])] {
+        match s.open_proof(&id_of(n)).unwrap() {
+            Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), want, "entry {n}"),
+            _ => panic!("entry {n} did not open as a proof"),
+        }
+    }
+}
+
+#[test]
+fn a_missing_file_loads_empty_and_is_created() {
+    let fx = Fx::new();
+    let (s, report) = fx.load().unwrap();
+    assert!(report.created);
+    assert_eq!(s.len(), 0);
+    assert!(fx.file().exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(fx.file()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let (s, report) = fx.load().unwrap();
+    assert!(!report.created);
+    assert_eq!(s.len(), 0);
+}
+
+#[test]
+fn a_leftover_new_file_is_removed_at_load_and_never_read() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let leftover = fx.dir.join(format!("{PENDING_FILE}.new"));
+    std::fs::write(
+        &leftover,
+        b"garbage that would refuse the start if it were read",
+    )
+    .unwrap();
+    let (s, _) = fx.load().unwrap();
+    assert_eq!(s.len(), 2);
+    assert!(!leftover.exists());
+}
+
+#[test]
+fn the_file_is_two_lines_body_then_mac_over_its_exact_bytes() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let raw = fx.raw();
+    let text = std::str::from_utf8(&raw).unwrap();
+    let (body, mac) = text.trim_end_matches('\n').split_once('\n').unwrap();
+    assert!(text.ends_with('\n') && text.matches('\n').count() == 2);
+    assert_eq!(mac, keys().mac_hex(body.as_bytes()).unwrap());
+    assert_eq!(mac.len(), 64);
+    assert!(mac
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["format"], 1);
+    assert_eq!(v["network"], "testnet");
+    assert_eq!(v["chain"], hex::encode(fx.ledger.chain_id()));
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tampering: every case refuses
+
+#[test]
+fn a_flipped_byte_in_any_field_or_in_the_mac_refuses() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let good = fx.raw();
+    for key in [
+        "\"format\":",
+        "\"network\":\"",
+        "\"chain\":\"",
+        "\"id\":\"",
+        "\"reservation\":",
+        "\"txid\":\"",
+        "\"amount_zats\":",
+        "\"created_at\":",
+        "\"expires_at\":",
+        "\"tor\":",
+        "\"sealed\":\"",
+    ] {
+        let pos = good
+            .windows(key.len())
+            .position(|w| w == key.as_bytes())
+            .unwrap_or_else(|| panic!("{key} not in the file"));
+        let mut bad = good.clone();
+        bad[pos + key.len()] ^= 0x01;
+        fx.put_raw(&bad);
+        assert!(matches!(load_err(&fx), PendingError::Mac), "flip in {key}");
+    }
+    // A flip in the MAC line, kept a lowercase hex digit.
+    let mut bad = good.clone();
+    let mac_start = good.iter().position(|b| *b == b'\n').unwrap() + 1;
+    bad[mac_start] = if good[mac_start] == b'0' { b'1' } else { b'0' };
+    fx.put_raw(&bad);
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+}
+
+#[test]
+fn the_mac_covers_the_stored_bytes_not_a_reserialization() {
+    // Whitespace or a reordered key leaves the parsed value the same; the MAC still fails.
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let good = fx.raw();
+    let nl = good.iter().position(|b| *b == b'\n').unwrap();
+    let spaced = [&good[..1], b" ", &good[1..]].concat();
+    fx.put_raw(&spaced);
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+    let body = std::str::from_utf8(&good[..nl]).unwrap();
+    let reordered = body.replacen(
+        "\"format\":1,\"network\":\"testnet\"",
+        "\"network\":\"testnet\",\"format\":1",
+        1,
+    );
+    assert_ne!(reordered, body);
+    fx.put_raw(&[reordered.as_bytes(), &good[nl..]].concat());
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+}
+
+#[test]
+fn a_removed_or_swapped_entry_refuses() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (body, mac) = split(&fx.raw());
+    let reframe = |v: &serde_json::Value| {
+        let mut out = serde_json::to_vec(v).unwrap();
+        out.push(b'\n');
+        out.extend_from_slice(mac.as_bytes());
+        out.push(b'\n');
+        out
+    };
+    let mut removed = body.clone();
+    removed["entries"].as_array_mut().unwrap().remove(0);
+    fx.put_raw(&reframe(&removed));
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+    let mut swapped = body.clone();
+    swapped["entries"].as_array_mut().unwrap().swap(0, 1);
+    fx.put_raw(&reframe(&swapped));
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+}
+
+#[test]
+fn truncated_empty_extra_line_and_oversized_files_refuse() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let good = fx.raw();
+    for (what, bytes) in [
+        ("truncated", good[..good.len() / 2].to_vec()),
+        ("without the final newline", good[..good.len() - 1].to_vec()),
+        ("empty", Vec::new()),
+        ("extra line", [good.as_slice(), b"x\n"].concat()),
+        ("extra empty line", [good.as_slice(), b"\n"].concat()),
+        (
+            "body only",
+            good[..good.iter().position(|b| *b == b'\n').unwrap() + 1].to_vec(),
+        ),
+    ] {
+        fx.put_raw(&bytes);
+        assert!(
+            matches!(load_err(&fx), PendingError::Malformed(_)),
+            "{what}: {}",
+            load_err(&fx)
+        );
+    }
+    let mut big = vec![b' '; MAX_FILE_BYTES + 1];
+    big[MAX_FILE_BYTES] = b'\n';
+    fx.put_raw(&big);
+    assert!(matches!(load_err(&fx), PendingError::Oversized { .. }));
+}
+
+#[test]
+fn a_file_written_under_another_seed_refuses() {
+    let fx = Fx::new();
+    let other = PendingKeys::derive(&[9u8; 64]).unwrap();
+    let (s, _) = PendingStore::load(
+        &fx.dir,
+        other,
+        NetworkKind::Testnet,
+        &fx.ledger,
+        MAX_WAIT,
+        T0 + 20,
+        Instant::now(),
+    )
+    .unwrap();
+    add(&s, id_of(1), 2, TXID, Some(b"p")).unwrap();
+    drop(s);
+    assert!(matches!(load_err(&fx), PendingError::Mac));
+}
+
+#[test]
+fn a_newer_format_with_a_valid_mac_is_unsupported_not_tampering() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (mut body, _) = split(&fx.raw());
+    body["format"] = 2.into();
+    body["something_new"] = "x".into();
+    fx.put_raw(&remac(&body));
+    assert!(matches!(
+        load_err(&fx),
+        PendingError::UnsupportedFormat {
+            found: 2,
+            supported: 1
+        }
+    ));
+    body["format"] = 0.into();
+    fx.put_raw(&remac(&body));
+    assert!(matches!(load_err(&fx), PendingError::Invalid(_)));
+}
+
+#[test]
+fn unknown_or_missing_fields_with_a_valid_mac_refuse() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (body, _) = split(&fx.raw());
+    let mut extra = body.clone();
+    extra["entries"][0]["url"] = "https://shop.example/".into();
+    fx.put_raw(&remac(&extra));
+    assert!(matches!(load_err(&fx), PendingError::Invalid(_)));
+    let mut missing = body.clone();
+    missing["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("txid");
+    fx.put_raw(&remac(&missing));
+    assert!(matches!(load_err(&fx), PendingError::Invalid(_)));
+}
+
+#[test]
+fn a_sealed_blob_moved_to_another_entry_refuses_at_the_aead_step() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (mut body, _) = split(&fx.raw());
+    let entries = body["entries"].as_array_mut().unwrap();
+    let a = entries[0]["sealed"].clone();
+    let b = entries[1]["sealed"].clone();
+    entries[0]["sealed"] = b;
+    entries[1]["sealed"] = a;
+    fx.put_raw(&remac(&body));
+    assert!(matches!(load_err(&fx), PendingError::Sealed));
+}
+
+#[test]
+fn a_txid_changed_under_a_valid_mac_refuses_at_the_aead_step() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (mut body, _) = split(&fx.raw());
+    body["entries"][0]["txid"] = TXID2.into();
+    fx.put_raw(&remac(&body));
+    assert!(matches!(load_err(&fx), PendingError::Sealed));
+}
+
+#[test]
+fn a_file_of_another_ledger_under_the_same_seed_refuses_at_the_chain_check() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let other = ledger_at(&fx.dir.join("other.jsonl"), T0 + 1);
+    let err = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &other,
+        MAX_WAIT,
+        T0 + 20,
+        Instant::now(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, PendingError::WrongChain), "{err}");
+}
+
+#[test]
+fn a_file_of_the_other_network_refuses() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let err = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Mainnet,
+        &fx.ledger,
+        MAX_WAIT,
+        T0 + 20,
+        Instant::now(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, PendingError::WrongNetwork), "{err}");
+}
+
+#[test]
+fn a_reservation_that_is_not_a_reserve_entry_refuses() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (body, _) = split(&fx.raw());
+    // 0 genesis, 9 commit, 10 internal, 11 pause, 12 and beyond past the end.
+    for bad in [0u64, 9, 10, 11, 12, 1_000, u64::MAX] {
+        let mut b = body.clone();
+        b["entries"][0]["reservation"] = bad.into();
+        fx.put_raw(&remac(&b));
+        assert!(
+            matches!(load_err(&fx), PendingError::UnknownReservation(r) if r == bad),
+            "reservation {bad}"
+        );
+    }
+}
+
+type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+
+#[test]
+fn shape_violations_under_a_valid_mac_refuse() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (body, _) = split(&fx.raw());
+    let cases: Vec<(&str, Edit)> = vec![
+        (
+            "short id",
+            Box::new(|b| b["entries"][0]["id"] = "abcd".into()),
+        ),
+        (
+            "upper-case id",
+            Box::new(|b| {
+                let id = b["entries"][0]["id"].as_str().unwrap().to_uppercase();
+                b["entries"][0]["id"] = id.into();
+            }),
+        ),
+        (
+            "duplicate id",
+            Box::new(|b| {
+                let id = b["entries"][0]["id"].clone();
+                b["entries"][1]["id"] = id;
+            }),
+        ),
+        (
+            "ids out of order",
+            Box::new(|b| {
+                let (x, y) = (b["entries"][0]["id"].clone(), b["entries"][1]["id"].clone());
+                b["entries"][0]["id"] = y;
+                b["entries"][1]["id"] = x;
+            }),
+        ),
+        (
+            "empty txid",
+            Box::new(|b| b["entries"][0]["txid"] = "".into()),
+        ),
+        (
+            "txid with a space",
+            Box::new(|b| b["entries"][0]["txid"] = "a b".into()),
+        ),
+        (
+            "txid over the bound",
+            Box::new(|b| b["entries"][0]["txid"] = "a".repeat(MAX_TXID_BYTES + 1).into()),
+        ),
+        (
+            "created after expiry",
+            Box::new(|b| b["entries"][0]["created_at"] = (T0 + 10_000).into()),
+        ),
+        (
+            "lifetime over the bound",
+            Box::new(|b| {
+                b["entries"][0]["expires_at"] = (T0 + 20 + MAX_LIFETIME_SECS + 1).into();
+            }),
+        ),
+        (
+            "sealed too short",
+            Box::new(|b| b["entries"][0]["sealed"] = "AAAA".into()),
+        ),
+        (
+            "sealed not base64",
+            Box::new(|b| {
+                let s = b["entries"][0]["sealed"]
+                    .as_str()
+                    .unwrap()
+                    .replacen('A', "*", 1);
+                b["entries"][0]["sealed"] = s.into();
+            }),
+        ),
+    ];
+    for (what, edit) in cases {
+        let mut b = body.clone();
+        edit(&mut b);
+        fx.put_raw(&remac(&b));
+        let err = load_err(&fx);
+        assert!(matches!(err, PendingError::Invalid(_)), "{what}: {err}");
+    }
+}
+
+#[test]
+fn more_entries_than_the_cap_refuse() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let (mut body, _) = split(&fx.raw());
+    let one = body["entries"][0].clone();
+    body["entries"] = serde_json::Value::Array(vec![one; ENTRY_CAP + 1]);
+    fx.put_raw(&remac(&body));
+    assert!(matches!(load_err(&fx), PendingError::Invalid(_)));
+}
+
+#[test]
+fn every_load_refusal_names_the_discard_command() {
+    for e in [
+        PendingError::Oversized { limit: 1 },
+        PendingError::Malformed("x"),
+        PendingError::Mac,
+        PendingError::UnsupportedFormat {
+            found: 2,
+            supported: 1,
+        },
+        PendingError::Invalid("x"),
+        PendingError::WrongNetwork,
+        PendingError::WrongChain,
+        PendingError::UnknownReservation(3),
+        PendingError::Sealed,
+        PendingError::Read(std::io::Error::other("x")),
+    ] {
+        assert!(
+            e.to_string()
+                .contains("zenvoyd pending discard --confirm-may-pay-again"),
+            "{e}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Expiry
+
+#[test]
+fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
+    let fx = Fx::new();
+    drop(two_entries(&fx)); // both expire at T0 + 620
+    let s = fx.store();
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(3),
+            reservation: 4,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: 5_000,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    let (s, report) = fx.load_at(T0 + 620, MAX_WAIT).unwrap();
+    assert_eq!(report.expired_dropped, 2);
+    assert_eq!(s.len(), 1);
+    let (body, _) = split(&fx.raw());
+    assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn downtime_counts_against_the_remaining_time() {
+    let fx = Fx::new();
+    drop(two_entries(&fx)); // expires at T0 + 620
+    let at = Instant::now();
+    let (s, _) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        MAX_WAIT,
+        T0 + 220,
+        at,
+    )
+    .unwrap();
+    let e = s.get(&id_of(1), at).unwrap();
+    assert_eq!(e.remaining, Duration::from_secs(400));
+    assert!(s.get(&id_of(1), at + Duration::from_secs(400)).is_none());
+}
+
+#[test]
+fn a_clock_that_went_backwards_is_clamped_to_the_maximum_lifetime() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: 2,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: MAX_LIFETIME_SECS,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    // The ledger's last time (T0 + 11) is the floor; the wall clock says much earlier, and
+    // this run's max-wait is small.
+    let at = Instant::now();
+    let (s, _) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        10,
+        T0 - 100_000,
+        at,
+    )
+    .unwrap();
+    let e = s.get(&id_of(1), at).unwrap();
+    assert_eq!(
+        e.remaining,
+        Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + 10)
+    );
+}
+
+#[test]
+fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Every ledger entry is dated around T0 + 1_000.
+    let ledger = ledger_at(&tmp.path().join(LEDGER_FILE), T0 + 1_000);
+    let (s, _) = PendingStore::load(
+        tmp.path(),
+        keys(),
+        NetworkKind::Testnet,
+        &ledger,
+        MAX_WAIT,
+        T0,
+        Instant::now(),
+    )
+    .unwrap();
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: 2,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0,
+            lifetime_secs: 500,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    // The wall clock (T0 + 100) says the entry has 400 s left; the ledger's last time
+    // (T0 + 1_011) says it expired.
+    let (s, report) = PendingStore::load(
+        tmp.path(),
+        keys(),
+        NetworkKind::Testnet,
+        &ledger,
+        MAX_WAIT,
+        T0 + 100,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!((s.len(), report.expired_dropped), (0, 1));
+    assert_eq!(store_now(T0 + 100, &ledger), T0 + 1_011);
+    assert_eq!(store_now(T0 + 5_000, &ledger), T0 + 5_000);
+}
+
+#[test]
+fn a_creation_time_far_ahead_of_the_clock_is_reported() {
+    let fx = Fx::new();
+    drop(two_entries(&fx)); // created at T0 + 20
+    let (_s, report) = fx.load_at(T0 - 1_000, MAX_WAIT).unwrap();
+    // The floor is the ledger's T0 + 11: 9 s ahead, not reported.
+    assert_eq!(report.clock_ahead, 0);
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = ledger_at(&tmp.path().join(LEDGER_FILE), T0 - 10_000);
+    let (s, _) = PendingStore::load(
+        tmp.path(),
+        keys(),
+        NetworkKind::Testnet,
+        &ledger,
+        MAX_WAIT,
+        T0,
+        Instant::now(),
+    )
+    .unwrap();
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // created at T0 + 20
+    drop(s);
+    let (_s, report) = PendingStore::load(
+        tmp.path(),
+        keys(),
+        NetworkKind::Testnet,
+        &ledger,
+        MAX_WAIT,
+        T0 - 400,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(report.clock_ahead, 1);
+}
+
+#[test]
+fn the_sweep_removes_expired_entries_from_the_file() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let at = Instant::now();
+    assert_eq!(s.sweep(at).unwrap(), 0);
+    assert_eq!(s.sweep(at + Duration::from_secs(601)).unwrap(), 2);
+    assert_eq!(s.len(), 0);
+    let (body, _) = split(&fx.raw());
+    assert!(body["entries"].as_array().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Removal
+
+#[test]
+fn removal_needs_the_recorded_txid() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    assert!(!s.remove_if(&id_of(1), TXID2).unwrap());
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(!s.remove_if(&id_of(9), TXID).unwrap());
+    assert!(s.remove_if(&id_of(1), TXID).unwrap());
+    assert!(s.get(&id_of(1), Instant::now()).is_none());
+    drop(s);
+    let s = fx.store();
+    assert_eq!(s.len(), 1);
+    assert!(s.get(&id_of(2), Instant::now()).is_some());
+}
+
+#[test]
+fn a_new_entry_under_the_same_id_replaces_the_old_one() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    add(&s, id_of(1), 4, TXID2, Some(b"later")).unwrap();
+    assert_eq!(s.len(), 2);
+    assert!(
+        !s.remove_if(&id_of(1), TXID).unwrap(),
+        "the old txid no longer matches"
+    );
+    let e = s.get(&id_of(1), Instant::now()).unwrap();
+    assert_eq!((e.reservation, e.txid.as_deref()), (4, Some(TXID2)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Write failure: degraded until a write succeeds
+
+#[test]
+fn a_failed_write_degrades_the_store_keeps_the_old_file_and_recovers() {
+    for fail in [Fail::Write, Fail::Sync] {
+        let fx = Fx::new();
+        let s = two_entries(&fx);
+        let before = fx.raw();
+        FAIL.with(|f| f.set(Some(fail)));
+        let err = add(&s, id_of(3), 4, TXID, Some(b"p")).unwrap_err();
+        assert!(matches!(err, PendingError::Write(_)), "{err}");
+        assert!(s.is_degraded());
+        assert_eq!(fx.raw(), before, "the old file stays whole");
+        assert!(!fx.dir.join(format!("{PENDING_FILE}.new")).exists());
+        // The entry is kept in memory: a retry within this run reuses it.
+        assert!(s.get(&id_of(3), Instant::now()).is_some());
+        // New payments are refused before reserving.
+        assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+        // The next sweep retries the whole-file write and clears the state.
+        s.sweep(Instant::now()).unwrap();
+        assert!(!s.is_degraded());
+        assert!(s.reserve_slot().is_ok());
+        drop(s);
+        assert_eq!(fx.store().len(), 3);
+    }
+}
+
+#[test]
+fn a_failed_write_on_removal_degrades_and_the_retry_removes_from_disk() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let before = fx.raw();
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    assert!(matches!(
+        s.remove_if(&id_of(1), TXID),
+        Err(PendingError::Write(_))
+    ));
+    assert!(s.is_degraded());
+    assert!(s.get(&id_of(1), Instant::now()).is_none());
+    assert_eq!(fx.raw(), before);
+    s.retry_write().unwrap();
+    assert!(!s.is_degraded());
+    drop(s);
+    assert_eq!(fx.store().len(), 1);
+}
+
+#[test]
+fn the_writer_never_writes_a_file_it_would_refuse() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let before = fx.raw();
+    // A bug elsewhere put an entry into memory that the validator rejects.
+    s.inject_unvalidated(id_of(7), 5, Some("a b".into()));
+    assert!(matches!(s.retry_write(), Err(PendingError::Write(_))));
+    assert!(s.is_degraded());
+    assert_eq!(fx.raw(), before);
+    assert!(fx.load().is_ok());
+}
+
+#[test]
+fn a_store_whose_creation_write_fails_starts_degraded() {
+    let fx = Fx::new();
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    let (s, report) = fx.load().unwrap();
+    assert!(report.created && report.write_failed);
+    assert!(s.is_degraded());
+    assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+    s.retry_write().unwrap();
+    assert!(fx.file().exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cap
+
+#[test]
+fn a_slot_is_taken_atomically_and_returned_when_unused() {
+    let fx = Fx::new();
+    assert_eq!(fx.store().cap(), ENTRY_CAP);
+    let s = fx.store().with_cap(3);
+    add(&s, id_of(1), 2, TXID, None).unwrap();
+    let a = s.reserve_slot().unwrap();
+    let b = s.reserve_slot().unwrap();
+    assert!(matches!(
+        s.reserve_slot(),
+        Err(PendingError::Full { cap: 3 })
+    ));
+    drop(a); // nothing was paid: the slot comes back
+    let c = s.reserve_slot().unwrap();
+    // Filling at the cap never fails because of the cap.
+    b.fill(
+        NewEntry {
+            id: id_of(2),
+            reservation: 3,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: 60,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    c.fill(
+        NewEntry {
+            id: id_of(3),
+            reservation: 4,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: 60,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(s.len(), 3);
+    assert!(matches!(s.reserve_slot(), Err(PendingError::Full { .. })));
+}
+
+#[test]
+fn the_cap_holds_under_concurrent_slot_requests() {
+    let fx = Fx::new();
+    let s = Arc::new(fx.store().with_cap(5));
+    add(&s, id_of(1), 2, TXID, None).unwrap();
+    let n = 32;
+    let barrier = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let s = Arc::clone(&s);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                match s.reserve_slot() {
+                    Ok(slot) => {
+                        // Hold the slot until every thread has tried.
+                        std::thread::sleep(Duration::from_millis(200));
+                        drop(slot);
+                        true
+                    }
+                    Err(PendingError::Full { .. }) => false,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        })
+        .collect();
+    let won = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|w| *w)
+        .count();
+    assert_eq!(won, 4);
+    assert_eq!(s.len(), 1);
+    assert!(s.reserve_slot().is_ok());
+}
+
+#[test]
+fn an_invalid_new_entry_is_refused_and_returns_its_slot() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(1);
+    let too_long = vec![0u8; MAX_PAYMENT_PROOF_BYTES + 1];
+    let slot = s.reserve_slot().unwrap();
+    let err = slot
+        .fill(
+            NewEntry {
+                id: id_of(1),
+                reservation: 2,
+                txid: TXID,
+                amount_zats: 1,
+                created_at: T0 + 20,
+                lifetime_secs: 60,
+                tor: false,
+                content: Content::Proof(&too_long),
+            },
+            Instant::now(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, PendingError::Entry(_)));
+    assert_eq!(s.len(), 0);
+    for bad_txid in ["", "a b", &"a".repeat(MAX_TXID_BYTES + 1)] {
+        let slot = s.reserve_slot().unwrap();
+        assert!(matches!(
+            slot.fill(
+                NewEntry {
+                    id: id_of(1),
+                    reservation: 2,
+                    txid: bad_txid,
+                    amount_zats: 1,
+                    created_at: T0 + 20,
+                    lifetime_secs: 60,
+                    tor: false,
+                    content: Content::NoProof,
+                },
+                Instant::now(),
+            ),
+            Err(PendingError::Entry(_))
+        ));
+    }
+    assert!(s.reserve_slot().is_ok());
+}
+
+#[test]
+fn a_lifetime_beyond_the_maximum_is_clamped_not_refused() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: 2,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: u64::MAX,
+            tor: false,
+            content: Content::NoProof,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let e = s.get(&id_of(1), Instant::now()).unwrap();
+    assert_eq!(e.expires_at, T0 + 20 + MAX_LIFETIME_SECS);
+    drop(s);
+    assert_eq!(fx.store().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Privacy
+
+#[test]
+fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let url = "https://needle-host-71.example/needle-path-q3?needle_query=k9#needle-frag-x2";
+    let body = b"needle-body-55";
+    let payee = "utest1needlepayee88";
+    let nonce = "needle-nonce-31";
+    let resource = "https://needle-host-71.example/needle-path-q3?needle_query=k9";
+    let proof_json = format!(
+        r#"{{"x402Version":2,"resource":{{"url":"{resource}"}},"accepted":{{"payTo":"{payee}","extra":{{"memoNonce":"{nonce}"}}}},"payload":{{"txid":"{TXID}"}}}}"#
+    );
+    let proof = base64::engine::general_purpose::STANDARD.encode(&proof_json);
+    let id = keys().entry_id("POST", url, payee, body);
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id,
+            reservation: 2,
+            txid: TXID,
+            amount_zats: 1,
+            created_at: T0 + 20,
+            lifetime_secs: 60,
+            tor: true,
+            content: Content::Proof(proof.as_bytes()),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    // The same request with a much shorter resource URL.
+    let short = format!(r#"{{"resource":{{"url":"https://a.b/"}},"payload":{{"txid":"{TXID}"}}}}"#);
+    add(&s, id_of(2), 3, TXID, Some(short.as_bytes())).unwrap();
+    let raw = String::from_utf8(fx.raw()).unwrap();
+    use sha2::{Digest, Sha256};
+    let body_hash = hex::encode(Sha256::digest(body));
+    for needle in [
+        "needle",
+        "needle-host-71",
+        "needle-path-q3",
+        "needle_query",
+        "needle-frag-x2",
+        "needle-body-55",
+        payee,
+        nonce,
+        "memoNonce",
+        "resource",
+        "x402Version",
+        "POST",
+        &body_hash,
+        &proof,
+        &proof[..32],
+    ] {
+        assert!(!raw.contains(needle), "the file contains {needle:?}");
+    }
+    let (body_v, _) = split(raw.as_bytes());
+    let lens: Vec<usize> = body_v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["sealed"].as_str().unwrap().len())
+        .collect();
+    assert_eq!(lens, [lens[0], lens[0]]);
+    assert_eq!(lens[0], SEALED_B64_LEN);
+}
+
+#[test]
+fn the_maximal_entry_fits_the_read_bound() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let max = vec![b'p'; MAX_PAYMENT_PROOF_BYTES];
+    // A txid of escaped characters at its bound.
+    let txid = "\"".repeat(MAX_TXID_BYTES);
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: u64::MAX >> 1,
+            txid: &txid,
+            amount_zats: u64::MAX,
+            created_at: u64::MAX - MAX_LIFETIME_SECS,
+            lifetime_secs: MAX_LIFETIME_SECS,
+            tor: false,
+            content: Content::Proof(&max),
+        },
+        Instant::now(),
+    )
+    .unwrap(); // `fill` does not consult the ledger; only the size matters here.
+    let (body, _) = split(&fx.raw());
+    let entry = serde_json::to_vec(&body["entries"][0]).unwrap();
+    assert!(
+        entry.len() < ENTRY_JSON_MAX,
+        "{} > {ENTRY_JSON_MAX}",
+        entry.len()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loads what it writes
+
+fn arb_txid() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        Just(None),
+        Just(Some("x".repeat(MAX_TXID_BYTES))),
+        "[!-~]{1,128}".prop_map(Some),
+    ]
+}
+
+fn arb_content() -> impl Strategy<Value = (u8, Vec<u8>)> {
+    prop_oneof![
+        Just((KIND_PROOF, Vec::new())),
+        Just((KIND_PROOF, vec![0xab; MAX_PAYMENT_PROOF_BYTES])),
+        proptest::collection::vec(any::<u8>(), 1..MAX_PAYMENT_PROOF_BYTES)
+            .prop_map(|v| (KIND_PROOF, v)),
+        Just((KIND_NO_PROOF, Vec::new())),
+        (2u8..=255, proptest::collection::vec(any::<u8>(), 0..64)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    #[test]
+    fn the_daemon_loads_every_file_it_writes(
+        entries in proptest::collection::vec(
+            (any::<u8>(), 1u64..=8, arb_txid(), any::<u64>(), 0u64..=MAX_LIFETIME_SECS, any::<bool>(), arb_content()),
+            0..6,
+        ),
+        load_max_wait in 0u64..=MAX_ALLOWED_MAX_WAIT,
+    ) {
+        let fx = Fx::new();
+        let now = T0 + 20;
+        let s = fx.store();
+        let mut expected = std::collections::BTreeMap::new();
+        for (n, reservation, txid, amount, lifetime, tor, (kind, content)) in entries {
+            let id = id_of(n);
+            s.inject_raw(id, reservation, txid.clone(), amount, now, now + lifetime, tor, kind, &content);
+            expected.insert(id, (reservation, txid, amount, lifetime, tor, kind, content));
+        }
+        s.retry_write().unwrap();
+        prop_assert!(!s.is_degraded());
+        drop(s);
+        let at = Instant::now();
+        let (s, _) = PendingStore::load(
+            &fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, load_max_wait, now, at,
+        ).unwrap();
+        let live: Vec<_> = expected.iter().filter(|(_, v)| v.3 > 0).collect();
+        prop_assert_eq!(s.len(), live.len());
+        for (id, (reservation, txid, amount, lifetime, tor, kind, content)) in live {
+            let e = s.get(id, at).unwrap();
+            prop_assert_eq!(e.reservation, *reservation);
+            prop_assert_eq!(&e.txid, txid);
+            prop_assert_eq!(e.amount_zats, *amount);
+            prop_assert_eq!(e.expires_at, now + lifetime);
+            prop_assert_eq!(e.tor, *tor);
+            let cap = Duration::from_secs((*lifetime).min(zenvoy_x402::MAX_TIMEOUT_SECS + load_max_wait));
+            prop_assert_eq!(e.remaining, cap);
+            match (s.open_proof(id).unwrap().unwrap(), *kind) {
+                (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
+                (Opened::NoProof, KIND_NO_PROOF) => {}
+                (Opened::Unusable, k) if k > KIND_PROOF => {}
+                _ => prop_assert!(false, "kind {} opened as something else", kind),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Measurement (run by hand: see results/*pending-store-write-cost.md)
+
+#[test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+fn measure_the_whole_file_rewrite() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let proof = vec![b'p'; 1_200];
+    let mut filled = 0usize;
+    for (n, samples) in [(1usize, 200usize), (100, 100), (ENTRY_CAP, 50)] {
+        while filled < n {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(filled as u64).to_be_bytes());
+            s.inject_raw(
+                EntryId(id),
+                1 + (filled as u64 % 8),
+                Some(TXID.into()),
+                1_000,
+                T0 + 20,
+                T0 + 3_740,
+                false,
+                KIND_PROOF,
+                &proof,
+            );
+            filled += 1;
+        }
+        s.retry_write().unwrap();
+        let mut ms: Vec<f64> = (0..samples)
+            .map(|_| {
+                let t = Instant::now();
+                s.retry_write().unwrap();
+                t.elapsed().as_secs_f64() * 1_000.0
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        let pct = |p: f64| ms[((ms.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+        let size = std::fs::metadata(fx.file()).unwrap().len();
+        println!(
+            "entries={n} samples={samples} file_bytes={size} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            pct(0.50),
+            pct(0.95),
+            ms[ms.len() - 1]
+        );
+    }
+}

@@ -1,0 +1,1107 @@
+//! The pending-payment store (#74, plan v2 PR 1; ADR-0030 to follow with the wiring).
+//!
+//! A payment the merchant has not accepted yet is kept as an entry, so that the same request
+//! retried later, also after a restart, presents the same proof instead of paying again. The
+//! entries live in memory and in `pending.json` in the data directory, a file the daemon
+//! rewrites whole and atomically. Nothing in this module is wired into the flow yet.
+//!
+//! File format 1 is an envelope of two lines:
+//!
+//! 1. the body: compact JSON, exactly as written;
+//! 2. the lowercase hex HMAC-SHA256 of the exact bytes of line 1 under the store's MAC key.
+//!
+//! The load checks, in this order: a size bound on the read, the two-line shape, the MAC (in
+//! constant time, before any parse), the format number (a minimal parse of authenticated
+//! bytes), the strict parse, the network, the ledger's chain id, the shape of every entry
+//! ([`validate_body`], the same function the writer runs before every write), that every
+//! reservation is a payment `Reserve` of this ledger, and that every sealed blob opens under
+//! its entry's associated data. Any failure refuses the start with a typed [`PendingError`]
+//! naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
+//! a writer of the data directory can delete the file, which loads as an empty store.
+//!
+//! What the file holds per entry: a keyed id (HMAC of the request's method, URL, payee and
+//! body digest), the reservation id, the txid, the amount, the creation and expiry times (wall
+//! seconds), whether the payment went over Tor, and a sealed blob. The blob is
+//! XChaCha20-Poly1305 over a fixed-length plaintext `kind || len (u16 BE) || content || zeros`,
+//! so every blob has the same length whatever the proof's size. The URL, query, host, path,
+//! method, body, payee and challenge are never stored in clear.
+//!
+//! An entry leaves the store on delivery of its own transaction ([`PendingStore::remove_if`]),
+//! on expiry ([`PendingStore::sweep`] and the load), or by the operator's command.
+//!
+//! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
+//! the truth, the old file stays whole, and new payments are refused before reserving
+//! ([`PendingStore::reserve_slot`]).
+
+// Wired into the flow and startup in the next step of #74; until then only the tests use it.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use base64::Engine;
+use chacha20poly1305::{
+    aead::{rand_core::RngCore, Aead, KeyInit, OsRng, Payload},
+    XChaCha20Poly1305, XNonce,
+};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+use zenvoy_guard::{Guard, Ledger};
+use zenvoy_wallet::NetworkKind;
+use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
+use zeroize::Zeroizing;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const PENDING_FILE: &str = "pending.json";
+/// The format this binary writes and the newest it reads.
+pub const PENDING_FORMAT: u32 = 1;
+/// The most entries the store holds. Candidate value, to be confirmed by the founders against
+/// the measured rewrite cost (results/20261120T*-pending-store-write-cost.md).
+pub const ENTRY_CAP: usize = 1024;
+/// The largest `--max-wait` an entry's lifetime may include. The CLI bound that enforces it
+/// comes with the wiring; until then a longer lifetime is clamped (see [`Slot::fill`]).
+pub const MAX_ALLOWED_MAX_WAIT: u64 = 3600;
+/// The longest lifetime an entry may record: the longest `maxTimeoutSeconds` the client
+/// profile accepts plus the largest retry window.
+pub const MAX_LIFETIME_SECS: u64 = MAX_TIMEOUT_SECS + MAX_ALLOWED_MAX_WAIT;
+/// Bound on a stored txid (printable ASCII, no space). Not required to be 64 hex: an entry
+/// without a usable proof may carry a txid that is not a valid one.
+pub const MAX_TXID_BYTES: usize = 128;
+/// An entry created further than this ahead of the store's clock is reported at load.
+pub const CLOCK_AHEAD_SECS: u64 = 300;
+
+const ID_LABEL: &[u8] = b"zenvoy402/pending-id/v1";
+const SEAL_LABEL: &[u8] = b"zenvoy402/pending-seal/v1";
+const MAC_LABEL: &[u8] = b"zenvoy402/pending-mac/v1";
+
+/// Kind byte of the sealed content: no proof could be built (content empty).
+const KIND_NO_PROOF: u8 = 0;
+/// Kind byte of the sealed content: the `PAYMENT-SIGNATURE` value exactly as sent.
+const KIND_PROOF: u8 = 1;
+// Other kind values are reserved for a later format-1 writer; this binary keeps such entries
+// as "no usable proof" ([`Opened::Unusable`]) and never refuses to start because of them.
+
+const NONCE_LEN: usize = 24;
+const TAG_LEN: usize = 16;
+const PLAINTEXT_LEN: usize = 1 + 2 + MAX_PAYMENT_PROOF_BYTES;
+/// Every sealed blob is exactly this long: nonce || ciphertext || tag.
+const SEALED_LEN: usize = NONCE_LEN + PLAINTEXT_LEN + TAG_LEN;
+const SEALED_B64_LEN: usize = SEALED_LEN.div_ceil(3) * 4;
+/// Upper bound on one serialized entry plus its separating comma: field names and punctuation
+/// (under 160 bytes), the id, four integers of at most 20 digits, a txid whose every byte may
+/// be escaped, and the sealed blob.
+const ENTRY_JSON_MAX: usize = 160 + 64 + 4 * 20 + 2 * MAX_TXID_BYTES + SEALED_B64_LEN;
+/// The load reads at most this much; a larger file refuses the start.
+const MAX_FILE_BYTES: usize = ENTRY_CAP * ENTRY_JSON_MAX + 4096;
+
+const DISCARD_HINT: &str = "refusing to start: the operator may run `zenvoyd pending discard --confirm-may-pay-again` (a retry of those requests then pays again)";
+
+/// Store errors. The load variants refuse the start and name the recovery command; none of
+/// them carries a URL, a payee or a proof.
+#[derive(Debug, thiserror::Error)]
+pub enum PendingError {
+    #[error("could not derive the pending-store keys")]
+    Key,
+    #[error("pending-payment store could not be read ({0}); {DISCARD_HINT}")]
+    Read(std::io::Error),
+    #[error("pending-payment store is larger than {limit} bytes; {DISCARD_HINT}")]
+    Oversized { limit: usize },
+    #[error("pending-payment store is malformed ({0}); {DISCARD_HINT}")]
+    Malformed(&'static str),
+    #[error(
+        "pending-payment store failed its integrity check (edited, cut short, or written under another seed); {DISCARD_HINT}"
+    )]
+    Mac,
+    #[error(
+        "pending-payment store is format {found}, newer than this zenvoyd understands (format {supported}); upgrade zenvoyd, or {DISCARD_HINT}"
+    )]
+    UnsupportedFormat { found: u32, supported: u32 },
+    #[error("pending-payment store is invalid ({0}); {DISCARD_HINT}")]
+    Invalid(&'static str),
+    #[error("pending-payment store belongs to the other network; {DISCARD_HINT}")]
+    WrongNetwork,
+    #[error("pending-payment store belongs to another spend ledger; {DISCARD_HINT}")]
+    WrongChain,
+    #[error(
+        "pending-payment store cites reservation {0}, which is not a reservation in the spend ledger; {DISCARD_HINT}"
+    )]
+    UnknownReservation(u64),
+    #[error("a sealed pending-payment entry does not open under its own entry; {DISCARD_HINT}")]
+    Sealed,
+    #[error(
+        "pending-payment store is full ({cap} entries); no new payment until entries are delivered or expire"
+    )]
+    Full { cap: usize },
+    #[error("pending-payment store could not be written; no new payment until a write succeeds")]
+    Degraded,
+    #[error("pending-payment store write failed: {0}")]
+    Write(std::io::Error),
+    #[error("pending-payment entry refused: {0}")]
+    Entry(&'static str),
+}
+
+macro_rules! secret_key {
+    ($name:ident) => {
+        /// A key derived from the wallet seed. Zeroized on drop; never logged, never cloned.
+        pub struct $name(Zeroizing<[u8; 32]>);
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($name), "([REDACTED])"))
+            }
+        }
+    };
+}
+
+secret_key!(PendingIdKey);
+secret_key!(PendingSealKey);
+secret_key!(PendingMacKey);
+
+/// HMAC-SHA256(key = seed, msg = label), like the ledger key.
+fn derive_key(seed: &[u8], label: &[u8]) -> Result<Zeroizing<[u8; 32]>, PendingError> {
+    if seed.len() < 32 {
+        return Err(PendingError::Key);
+    }
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(seed).map_err(|_| PendingError::Key)?;
+    mac.update(label);
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
+}
+
+/// The store's three keys. Derived next to the ledger key, before the seed moves into the
+/// wallet task; the seed itself never reaches the store.
+#[derive(Debug)]
+pub struct PendingKeys {
+    id: PendingIdKey,
+    seal: PendingSealKey,
+    mac: PendingMacKey,
+}
+
+impl PendingKeys {
+    pub fn derive(seed: &[u8]) -> Result<Self, PendingError> {
+        Ok(Self {
+            id: PendingIdKey(derive_key(seed, ID_LABEL)?),
+            seal: PendingSealKey(derive_key(seed, SEAL_LABEL)?),
+            mac: PendingMacKey(derive_key(seed, MAC_LABEL)?),
+        })
+    }
+
+    /// The entry id of a request: HMAC(k_id, a length-prefixed encoding of the upper-cased
+    /// method, the URL, the payee and SHA-256(body)). Keyed, so a guessed request cannot be
+    /// tested against a stored id without the seed.
+    pub fn entry_id(&self, method: &str, url: &str, pay_to: &str, body: &[u8]) -> EntryId {
+        let digest = Sha256::digest(body);
+        let method = method.to_ascii_uppercase();
+        let mut out = [0u8; 32];
+        // A 32-byte key is always accepted by HMAC; the fallback is unreachable.
+        if let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(self.id.0.as_ref()) {
+            for field in [
+                method.as_bytes(),
+                url.as_bytes(),
+                pay_to.as_bytes(),
+                &digest,
+            ] {
+                mac.update(&(field.len() as u64).to_be_bytes());
+                mac.update(field);
+            }
+            out.copy_from_slice(&mac.finalize().into_bytes());
+        }
+        EntryId(out)
+    }
+
+    fn mac_of(&self, body: &[u8]) -> Result<HmacSha256, PendingError> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(self.mac.0.as_ref())
+            .map_err(|_| PendingError::Key)?;
+        mac.update(body);
+        Ok(mac)
+    }
+
+    /// Lowercase hex MAC of the exact body bytes.
+    fn mac_hex(&self, body: &[u8]) -> Result<String, PendingError> {
+        Ok(hex::encode(self.mac_of(body)?.finalize().into_bytes()))
+    }
+
+    fn cipher(&self) -> Result<XChaCha20Poly1305, PendingError> {
+        XChaCha20Poly1305::new_from_slice(self.seal.0.as_ref()).map_err(|_| PendingError::Key)
+    }
+}
+
+/// A keyed request id. Its `Debug` shows nothing: the id is stable for the same request.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryId([u8; 32]);
+
+impl fmt::Debug for EntryId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EntryId([REDACTED])")
+    }
+}
+
+/// What the store needs from the spend ledger. Read-only.
+pub trait LedgerFacts {
+    fn chain_id(&self) -> [u8; 32];
+    fn is_reserve(&self, id: u64) -> bool;
+    fn last_ts(&self) -> u64;
+}
+
+impl LedgerFacts for Ledger {
+    fn chain_id(&self) -> [u8; 32] {
+        Ledger::chain_id(self)
+    }
+    fn is_reserve(&self, id: u64) -> bool {
+        Ledger::is_reserve(self, id)
+    }
+    fn last_ts(&self) -> u64 {
+        Ledger::last_ts(self)
+    }
+}
+
+impl LedgerFacts for Guard {
+    fn chain_id(&self) -> [u8; 32] {
+        self.ledger_chain_id()
+    }
+    fn is_reserve(&self, id: u64) -> bool {
+        Guard::is_reserve(self, id)
+    }
+    fn last_ts(&self) -> u64 {
+        self.ledger_last_ts()
+    }
+}
+
+/// The store's "now": never earlier than the last time recorded in the ledger, the floor the
+/// guard already applies at commit.
+pub fn store_now(wall: u64, ledger: &impl LedgerFacts) -> u64 {
+    wall.max(ledger.last_ts())
+}
+
+/// What a new entry seals.
+pub enum Content<'a> {
+    /// The `PAYMENT-SIGNATURE` value exactly as sent (at most `MAX_PAYMENT_PROOF_BYTES`).
+    Proof(&'a [u8]),
+    /// No proof could be built.
+    NoProof,
+}
+
+/// A sealed blob, opened.
+pub enum Opened {
+    Proof(Zeroizing<Vec<u8>>),
+    NoProof,
+    /// A kind this binary does not know (written by a later format-1 writer): no usable proof.
+    Unusable,
+}
+
+/// A payment to record. This binary always records a txid.
+pub struct NewEntry<'a> {
+    pub id: EntryId,
+    pub reservation: u64,
+    pub txid: &'a str,
+    pub amount_zats: u64,
+    /// The store's now ([`store_now`]) when the payment was made.
+    pub created_at: u64,
+    /// `maxTimeoutSeconds` + `--max-wait`. Clamped to [`MAX_LIFETIME_SECS`].
+    pub lifetime_secs: u64,
+    pub tor: bool,
+    pub content: Content<'a>,
+}
+
+/// An entry's clear fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryView {
+    pub reservation: u64,
+    pub txid: Option<String>,
+    pub amount_zats: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub tor: bool,
+    /// Time left before the entry expires in this run.
+    pub remaining: Duration,
+}
+
+/// What the load did, for the caller's log lines (counts only).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LoadReport {
+    /// There was no file; an empty store was created.
+    pub created: bool,
+    /// Entries already expired at load, removed from the file.
+    pub expired_dropped: usize,
+    /// Entries created more than [`CLOCK_AHEAD_SECS`] ahead of the store's clock.
+    pub clock_ahead: usize,
+    /// The rewrite at load failed: the store starts degraded.
+    pub write_failed: bool,
+}
+
+struct Entry {
+    reservation: u64,
+    txid: Option<String>,
+    amount_zats: u64,
+    created_at: u64,
+    expires_at: u64,
+    tor: bool,
+    /// nonce || ciphertext || tag, the same bytes as on disk. Opened only to send the proof.
+    sealed: Vec<u8>,
+    /// Expiry in this run (monotonic clock).
+    deadline: Instant,
+}
+
+struct Inner {
+    entries: BTreeMap<EntryId, Entry>,
+    /// Slots taken by payments in progress that have no entry yet.
+    slots: usize,
+    /// The last write failed: the file lags the map.
+    degraded: bool,
+}
+
+pub struct PendingStore {
+    path: PathBuf,
+    keys: PendingKeys,
+    network: &'static str,
+    chain: [u8; 32],
+    cap: usize,
+    inner: Mutex<Inner>,
+}
+
+impl fmt::Debug for PendingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("PendingStore")
+            .field("entries", &inner.entries.len())
+            .field("slots", &inner.slots)
+            .field("degraded", &inner.degraded)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A place in the store taken before the guard reserves. Dropped unused, it is returned.
+#[must_use = "a slot is returned when dropped; fill it once the payment is made"]
+pub struct Slot<'a> {
+    store: &'a PendingStore,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.store.lock();
+        inner.slots = inner.slots.saturating_sub(1);
+    }
+}
+
+impl Slot<'_> {
+    /// Records a payment that was made. Never refused because of the cap (the slot holds the
+    /// place). Refused only when the entry itself is malformed (a proof over the bound, a txid
+    /// out of shape), with the slot returned. A failed write keeps the entry in memory, leaves
+    /// the store degraded and returns [`PendingError::Write`]: the entry is then not on disk.
+    pub fn fill(self, e: NewEntry<'_>, at: Instant) -> Result<(), PendingError> {
+        check_txid(e.txid).map_err(PendingError::Entry)?;
+        let (kind, content) = match e.content {
+            Content::Proof(p) => (KIND_PROOF, p),
+            Content::NoProof => (KIND_NO_PROOF, &[][..]),
+        };
+        if content.len() > MAX_PAYMENT_PROOF_BYTES {
+            return Err(PendingError::Entry("proof longer than the bound"));
+        }
+        let lifetime = e.lifetime_secs.min(MAX_LIFETIME_SECS);
+        let expires_at = e.created_at.saturating_add(lifetime);
+        let txid = Some(e.txid.to_string());
+        let sealed = seal(
+            &self.store.keys,
+            &ad(&e.id, e.reservation, txid.as_deref()),
+            kind,
+            content,
+        )?;
+        let entry = Entry {
+            reservation: e.reservation,
+            txid,
+            amount_zats: e.amount_zats,
+            created_at: e.created_at,
+            expires_at,
+            tor: e.tor,
+            sealed,
+            deadline: at + Duration::from_secs(expires_at - e.created_at),
+        };
+        let mut inner = self.store.lock();
+        inner.entries.insert(e.id, entry);
+        // The slot becomes the entry; `drop(self)` then gives the count back under its own lock.
+        let result = self.store.persist(&mut inner);
+        drop(inner);
+        result
+    }
+}
+
+impl PendingStore {
+    /// Loads (or creates) the store of this data directory. Runs after the ledger is open and
+    /// before the wallet. `wall_now` is the wall clock in seconds; the store's clock is
+    /// `max(wall_now, ledger.last_ts())`. Expired entries are dropped and the file rewritten;
+    /// a failed rewrite starts the store degraded, it does not refuse the start.
+    pub fn load(
+        dir: &Path,
+        keys: PendingKeys,
+        network: NetworkKind,
+        ledger: &impl LedgerFacts,
+        max_wait: u64,
+        wall_now: u64,
+        at: Instant,
+    ) -> Result<(Self, LoadReport), PendingError> {
+        let path = dir.join(PENDING_FILE);
+        // A leftover of a write cut short. Safe to remove: only a holder of the ledger lock
+        // touches these files. Never read.
+        match std::fs::remove_file(tmp_path(&path)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(PendingError::Read(e)),
+        }
+        let store = Self {
+            path,
+            keys,
+            network: network_str(network),
+            chain: ledger.chain_id(),
+            cap: ENTRY_CAP,
+            inner: Mutex::new(Inner {
+                entries: BTreeMap::new(),
+                slots: 0,
+                degraded: false,
+            }),
+        };
+        let mut report = LoadReport::default();
+        let raw = match read_bounded(&store.path) {
+            Ok(raw) => Some(raw),
+            Err(PendingError::Read(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let now = store_now(wall_now, ledger);
+        let mut inner = store.lock();
+        let Some(raw) = raw else {
+            report.created = true;
+            report.write_failed = store.persist(&mut inner).is_err();
+            drop(inner);
+            return Ok((store, report));
+        };
+        let body = store.verify_envelope(&raw)?;
+        let parsed = store.parse_checked(body, ledger)?;
+        let max_left = MAX_TIMEOUT_SECS.saturating_add(max_wait);
+        for (id, e) in parsed {
+            if e.expires_at <= now {
+                report.expired_dropped += 1;
+                continue;
+            }
+            if e.created_at > now.saturating_add(CLOCK_AHEAD_SECS) {
+                report.clock_ahead += 1;
+            }
+            let left = (e.expires_at - now).min(max_left);
+            inner.entries.insert(
+                id,
+                Entry {
+                    deadline: at + Duration::from_secs(left),
+                    ..e
+                },
+            );
+        }
+        if report.expired_dropped > 0 {
+            report.write_failed = store.persist(&mut inner).is_err();
+        }
+        drop(inner);
+        Ok((store, report))
+    }
+
+    /// Splits the file into its two lines and checks the MAC over the exact body bytes.
+    fn verify_envelope<'r>(&self, raw: &'r [u8]) -> Result<&'r [u8], PendingError> {
+        let text = raw
+            .strip_suffix(b"\n")
+            .ok_or(PendingError::Malformed("no final newline"))?;
+        let mut lines = text.split(|b| *b == b'\n');
+        let (Some(body), Some(mac), None) = (lines.next(), lines.next(), lines.next()) else {
+            return Err(PendingError::Malformed("not exactly two lines"));
+        };
+        if body.is_empty() || mac.len() != 64 {
+            return Err(PendingError::Malformed(
+                "empty body or MAC of the wrong length",
+            ));
+        }
+        if !mac
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return Err(PendingError::Malformed("MAC is not lowercase hex"));
+        }
+        let given = hex::decode(mac).map_err(|_| PendingError::Malformed("MAC is not hex"))?;
+        self.keys
+            .mac_of(body)?
+            .verify_slice(&given)
+            .map_err(|_| PendingError::Mac)?;
+        Ok(body)
+    }
+
+    /// Everything after the MAC: format, strict parse, network, chain, shapes, reservations,
+    /// and that every sealed blob opens under its own entry.
+    fn parse_checked(
+        &self,
+        body: &[u8],
+        ledger: &impl LedgerFacts,
+    ) -> Result<Vec<(EntryId, Entry)>, PendingError> {
+        #[derive(Deserialize)]
+        struct FormatOnly {
+            format: u64,
+        }
+        let f: FormatOnly =
+            serde_json::from_slice(body).map_err(|_| PendingError::Invalid("no format number"))?;
+        if f.format > u64::from(PENDING_FORMAT) {
+            return Err(PendingError::UnsupportedFormat {
+                found: u32::try_from(f.format).unwrap_or(u32::MAX),
+                supported: PENDING_FORMAT,
+            });
+        }
+        let file: FileBody =
+            serde_json::from_slice(body).map_err(|_| PendingError::Invalid("unparseable body"))?;
+        if file.network != self.network {
+            return Err(PendingError::WrongNetwork);
+        }
+        if file.chain != hex::encode(self.chain) {
+            return Err(PendingError::WrongChain);
+        }
+        let entries = validate_body(&file, self.cap).map_err(PendingError::Invalid)?;
+        if let Some(e) = entries.iter().find(|e| !ledger.is_reserve(e.reservation)) {
+            return Err(PendingError::UnknownReservation(e.reservation));
+        }
+        let mut out = Vec::with_capacity(entries.len());
+        for e in entries {
+            open(
+                &self.keys,
+                &ad(&e.id, e.reservation, e.txid.as_deref()),
+                &e.sealed,
+            )?;
+            out.push((
+                e.id,
+                Entry {
+                    reservation: e.reservation,
+                    txid: e.txid,
+                    amount_zats: e.amount_zats,
+                    created_at: e.created_at,
+                    expires_at: e.expires_at,
+                    tor: e.tor,
+                    sealed: e.sealed,
+                    deadline: Instant::now(),
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes a place for a payment about to be made, before the guard reserves. The check and
+    /// the take are one step under the store's lock. Refused while the store is degraded or
+    /// full; nothing is reserved and no money moves in either case.
+    pub fn reserve_slot(&self) -> Result<Slot<'_>, PendingError> {
+        let mut inner = self.lock();
+        if inner.degraded {
+            return Err(PendingError::Degraded);
+        }
+        if inner.entries.len().saturating_add(inner.slots) >= self.cap {
+            return Err(PendingError::Full { cap: self.cap });
+        }
+        inner.slots += 1;
+        Ok(Slot { store: self })
+    }
+
+    /// The entry of `id`, unless it has expired by `at`.
+    pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
+        let inner = self.lock();
+        let e = inner.entries.get(id)?;
+        let remaining = e
+            .deadline
+            .checked_duration_since(at)
+            .filter(|d| !d.is_zero())?;
+        Some(EntryView {
+            reservation: e.reservation,
+            txid: e.txid.clone(),
+            amount_zats: e.amount_zats,
+            created_at: e.created_at,
+            expires_at: e.expires_at,
+            tor: e.tor,
+            remaining,
+        })
+    }
+
+    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry.
+    pub fn open_proof(&self, id: &EntryId) -> Result<Option<Opened>, PendingError> {
+        let inner = self.lock();
+        let Some(e) = inner.entries.get(id) else {
+            return Ok(None);
+        };
+        open(
+            &self.keys,
+            &ad(id, e.reservation, e.txid.as_deref()),
+            &e.sealed,
+        )
+        .map(Some)
+    }
+
+    /// Removes the entry of `id` only if it records `txid` (the transaction that was
+    /// delivered), in memory and in the file. Returns whether it removed one.
+    pub fn remove_if(&self, id: &EntryId, txid: &str) -> Result<bool, PendingError> {
+        let mut inner = self.lock();
+        if inner.entries.get(id).and_then(|e| e.txid.as_deref()) != Some(txid) {
+            return Ok(false);
+        }
+        inner.entries.remove(id);
+        self.persist(&mut inner)?;
+        Ok(true)
+    }
+
+    /// Drops entries expired by `at` and rewrites the file when any were dropped or the last
+    /// write failed. Run on every sync round. Returns how many were dropped.
+    pub fn sweep(&self, at: Instant) -> Result<usize, PendingError> {
+        let mut inner = self.lock();
+        let before = inner.entries.len();
+        inner.entries.retain(|_, e| e.deadline > at);
+        let dropped = before - inner.entries.len();
+        if dropped > 0 || inner.degraded {
+            self.persist(&mut inner)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Writes the current state to disk now (clears the degraded state on success).
+    pub fn retry_write(&self) -> Result<(), PendingError> {
+        let mut inner = self.lock();
+        self.persist(&mut inner)
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.lock().degraded
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Serializes, validates with the loader's own function, MACs and writes atomically.
+    /// Any failure (validation included: the daemon never writes a file it would refuse)
+    /// leaves the store degraded and the old file whole.
+    fn persist(&self, inner: &mut Inner) -> Result<(), PendingError> {
+        let result = self
+            .encode(inner)
+            .and_then(|bytes| write_atomically(&self.path, &bytes).map_err(PendingError::Write));
+        inner.degraded = result.is_err();
+        result
+    }
+
+    fn encode(&self, inner: &Inner) -> Result<Vec<u8>, PendingError> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let file = FileBody {
+            format: PENDING_FORMAT,
+            network: self.network.to_string(),
+            chain: hex::encode(self.chain),
+            entries: inner
+                .entries
+                .iter()
+                .map(|(id, e)| FileEntry {
+                    id: hex::encode(id.0),
+                    reservation: e.reservation,
+                    txid: e.txid.clone(),
+                    amount_zats: e.amount_zats,
+                    created_at: e.created_at,
+                    expires_at: e.expires_at,
+                    tor: e.tor,
+                    sealed: b64.encode(&e.sealed),
+                })
+                .collect(),
+        };
+        validate_body(&file, self.cap).map_err(|why| {
+            PendingError::Write(std::io::Error::other(format!(
+                "refusing to write an entry the load would refuse: {why}"
+            )))
+        })?;
+        let mut bytes = serde_json::to_vec(&file)
+            .map_err(|e| PendingError::Write(std::io::Error::other(e.to_string())))?;
+        let mac = self.keys.mac_hex(&bytes)?;
+        bytes.push(b'\n');
+        bytes.extend_from_slice(mac.as_bytes());
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    fn with_cap(mut self, cap: usize) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    /// Puts an entry into memory without any check, as a bug elsewhere could.
+    #[cfg(test)]
+    fn inject_unvalidated(&self, id: EntryId, reservation: u64, txid: Option<String>) {
+        let mut inner = self.lock();
+        inner.entries.insert(
+            id,
+            Entry {
+                reservation,
+                txid,
+                amount_zats: 1,
+                created_at: 0,
+                expires_at: 1,
+                tor: false,
+                sealed: vec![0; SEALED_LEN],
+                deadline: Instant::now() + Duration::from_secs(1),
+            },
+        );
+    }
+
+    /// Puts an entry into memory the way any format-1 writer could, including the shapes this
+    /// binary never writes itself (no txid, a reserved kind). Not persisted.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn inject_raw(
+        &self,
+        id: EntryId,
+        reservation: u64,
+        txid: Option<String>,
+        amount_zats: u64,
+        created_at: u64,
+        expires_at: u64,
+        tor: bool,
+        kind: u8,
+        content: &[u8],
+    ) {
+        let sealed = seal(
+            &self.keys,
+            &ad(&id, reservation, txid.as_deref()),
+            kind,
+            content,
+        )
+        .unwrap_or_default();
+        let mut inner = self.lock();
+        inner.entries.insert(
+            id,
+            Entry {
+                reservation,
+                txid,
+                amount_zats,
+                created_at,
+                expires_at,
+                tor,
+                sealed,
+                deadline: Instant::now() + Duration::from_secs(expires_at - created_at),
+            },
+        );
+    }
+}
+
+fn network_str(n: NetworkKind) -> &'static str {
+    match n {
+        NetworkKind::Testnet => "testnet",
+        NetworkKind::Mainnet => "mainnet",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// File body and the one validation shared by the writer and the loader
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBody {
+    format: u32,
+    network: String,
+    chain: String,
+    entries: Vec<FileEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntry {
+    id: String,
+    reservation: u64,
+    /// Present in every entry, `null` allowed (a later writer's entry without a txid yet).
+    #[serde(deserialize_with = "required_option")]
+    txid: Option<String>,
+    amount_zats: u64,
+    created_at: u64,
+    expires_at: u64,
+    tor: bool,
+    sealed: String,
+}
+
+/// Makes an `Option` field required (serde otherwise reads a missing one as `None`).
+fn required_option<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
+}
+
+/// An entry as decoded by [`validate_body`].
+struct Checked {
+    id: EntryId,
+    reservation: u64,
+    txid: Option<String>,
+    amount_zats: u64,
+    created_at: u64,
+    expires_at: u64,
+    tor: bool,
+    sealed: Vec<u8>,
+}
+
+/// Shapes and bounds only. Never depends on the current time or the current `--max-wait`:
+/// expiry is applied after it, by clamping, never by refusing.
+fn validate_body(file: &FileBody, cap: usize) -> Result<Vec<Checked>, &'static str> {
+    if file.format != PENDING_FORMAT {
+        return Err("unknown format");
+    }
+    if file.network != "testnet" && file.network != "mainnet" {
+        return Err("unknown network");
+    }
+    if decode_hex32(&file.chain).is_none() {
+        return Err("chain id is not 32 bytes of lowercase hex");
+    }
+    if file.entries.len() > cap {
+        return Err("more entries than the cap");
+    }
+    let mut out: Vec<Checked> = Vec::with_capacity(file.entries.len());
+    for e in &file.entries {
+        let c = validate_entry(e)?;
+        if out.last().is_some_and(|prev| prev.id >= c.id) {
+            return Err("entry ids not strictly ascending");
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+fn validate_entry(e: &FileEntry) -> Result<Checked, &'static str> {
+    let id = decode_hex32(&e.id).ok_or("id is not 32 bytes of lowercase hex")?;
+    if let Some(t) = &e.txid {
+        check_txid(t)?;
+    }
+    if e.created_at > e.expires_at {
+        return Err("created after it expires");
+    }
+    if e.expires_at - e.created_at > MAX_LIFETIME_SECS {
+        return Err("lifetime over the bound");
+    }
+    if e.sealed.len() != SEALED_B64_LEN {
+        return Err("sealed content of the wrong length");
+    }
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(&e.sealed)
+        .map_err(|_| "sealed content is not base64")?;
+    if sealed.len() != SEALED_LEN {
+        return Err("sealed content of the wrong length");
+    }
+    Ok(Checked {
+        id: EntryId(id),
+        reservation: e.reservation,
+        txid: e.txid.clone(),
+        amount_zats: e.amount_zats,
+        created_at: e.created_at,
+        expires_at: e.expires_at,
+        tor: e.tor,
+        sealed,
+    })
+}
+
+fn check_txid(t: &str) -> Result<(), &'static str> {
+    if t.is_empty() || t.len() > MAX_TXID_BYTES || !t.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("txid out of shape (1 to 128 printable ASCII bytes, no space)");
+    }
+    Ok(())
+}
+
+fn decode_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sealing
+
+/// Associated data: id (32) || reservation (8, BE) || txid flag (1) || txid length (2, BE) ||
+/// txid. A blob cannot move between entries, nor survive a change of its txid.
+fn ad(id: &EntryId, reservation: u64, txid: Option<&str>) -> Vec<u8> {
+    let t = txid.unwrap_or_default().as_bytes();
+    let mut out = Vec::with_capacity(32 + 8 + 3 + t.len());
+    out.extend_from_slice(&id.0);
+    out.extend_from_slice(&reservation.to_be_bytes());
+    out.push(u8::from(txid.is_some()));
+    // The txid is bounded far below u16::MAX by validation; saturate rather than wrap.
+    out.extend_from_slice(&u16::try_from(t.len()).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(t);
+    out
+}
+
+fn seal(keys: &PendingKeys, ad: &[u8], kind: u8, content: &[u8]) -> Result<Vec<u8>, PendingError> {
+    let len = u16::try_from(content.len())
+        .ok()
+        .filter(|l| usize::from(*l) <= MAX_PAYMENT_PROOF_BYTES)
+        .ok_or(PendingError::Entry("proof longer than the bound"))?;
+    let mut plain = Zeroizing::new(vec![0u8; PLAINTEXT_LEN]);
+    plain[0] = kind;
+    plain[1..3].copy_from_slice(&len.to_be_bytes());
+    plain[3..3 + content.len()].copy_from_slice(content);
+    let mut nonce = [0u8; NONCE_LEN];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| PendingError::Entry("the OS random source failed"))?;
+    let ct = keys
+        .cipher()?
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: plain.as_slice(),
+                aad: ad,
+            },
+        )
+        .map_err(|_| PendingError::Entry("sealing failed"))?;
+    let mut out = Vec::with_capacity(SEALED_LEN);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn open(keys: &PendingKeys, ad: &[u8], sealed: &[u8]) -> Result<Opened, PendingError> {
+    if sealed.len() != SEALED_LEN {
+        return Err(PendingError::Sealed);
+    }
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    let plain = Zeroizing::new(
+        keys.cipher()?
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: ad })
+            .map_err(|_| PendingError::Sealed)?,
+    );
+    let (Some(&kind), Some(len)) = (plain.first(), plain.get(1..3)) else {
+        return Err(PendingError::Sealed);
+    };
+    let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+    let Some(content) = plain.get(3..3 + len) else {
+        return Err(PendingError::Sealed);
+    };
+    if plain
+        .get(3 + len..)
+        .is_some_and(|pad| pad.iter().any(|b| *b != 0))
+    {
+        return Err(PendingError::Sealed);
+    }
+    Ok(match kind {
+        KIND_PROOF => Opened::Proof(Zeroizing::new(content.to_vec())),
+        KIND_NO_PROOF if len == 0 => Opened::NoProof,
+        KIND_NO_PROOF => return Err(PendingError::Sealed),
+        _ => Opened::Unusable,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// File I/O
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".new");
+    PathBuf::from(p)
+}
+
+/// Reads at most [`MAX_FILE_BYTES`]; a larger file is refused before anything is parsed.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, PendingError> {
+    let f = std::fs::File::open(path).map_err(PendingError::Read)?;
+    let mut raw = Vec::new();
+    f.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(PendingError::Read)?;
+    if raw.len() > MAX_FILE_BYTES {
+        return Err(PendingError::Oversized {
+            limit: MAX_FILE_BYTES,
+        });
+    }
+    Ok(raw)
+}
+
+/// `<file>.new` (created new, 0600 on Unix), written and fsynced, renamed over the file, and
+/// the directory fsynced on Unix. The file is the old version or the new one, never a mix.
+/// Durability is claimed for Linux only (ADR-0007); Windows has no directory fsync.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = tmp_path(path);
+    // A leftover of an earlier failed write in this run; only the ledger-lock holder writes.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let result = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        write_and_sync(&mut f, bytes)?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(not(test))]
+fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Test builds can make the write fail the way a full disk does.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Fail {
+    /// Half the bytes reach the temporary file, then the write errors.
+    Write,
+    /// Everything is written, then the fsync errors.
+    Sync,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    match FAIL.with(std::cell::Cell::take) {
+        Some(Fail::Write) => {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            Err(std::io::Error::other("injected: disk full"))
+        }
+        Some(Fail::Sync) => {
+            f.write_all(bytes)?;
+            Err(std::io::Error::other("injected: fsync failed"))
+        }
+        None => {
+            f.write_all(bytes)?;
+            f.sync_all()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
