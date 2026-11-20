@@ -614,9 +614,9 @@ fn sock04(sys: &dyn Sys, view: &UnitView) -> Check {
 /// with it. A service account with uid 0, named by `--service-user` or the unit's `User=`, is
 /// FAIL in every such check: root owns everything, so the comparison shows nothing, and the
 /// daemon would run as root. A service account taken from the data dir's owner makes the owner
-/// half of FILE-01, FILE-03 and FILE-04 compare the directory with itself, so their PASS
-/// becomes NOT CHECKED; a FAIL (a mode, a type, an owner that differs from the directory's)
-/// stays.
+/// half of FILE-01, FILE-03, FILE-04, SOCK-01 and SOCK-03 compare with the directory's own
+/// owner, so their PASS becomes NOT CHECKED; a FAIL (a mode, a type, an owner that differs from
+/// the directory's) stays. FILE-02's root half follows the same rule in `observe`.
 fn judge_service(c: Check, ctx: &Context, svc: &Result<u32, Why>) -> Check {
     let Some(service) = &ctx.service else {
         return c;
@@ -626,11 +626,11 @@ fn judge_service(c: Check, ctx: &Context, svc: &Result<u32, Why>) -> Check {
         return c;
     }
     if service.from_dir_owner {
-        if owner_checks.contains(&c.def.id) && c.status == Status::Pass {
+        if c.status == Status::Pass {
             return c.not_checked(
                 "service_from_dir_owner",
                 format!(
-                    "the service account was taken from the {}, so comparing owners with it compares the directory with itself; pass --service-user (or check the unit)",
+                    "the service account was taken from the {}, so comparing owners with it compares with the directory's own owner; pass --service-user (or check the unit)",
                     service.source
                 ),
             );

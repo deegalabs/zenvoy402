@@ -193,9 +193,9 @@ mod linux {
 
     /// Opens `path` one level at a time: `/`, then each component relative to the handle of the
     /// one before, as a directory and without following a link, and the last with `last`. No
-    /// link at any level is followed and no level can be swapped for another between the
-    /// caller's `lstat` and the open. A relative path, or one with a `.` or `..` component, is
-    /// refused (ADR-0028).
+    /// link at any level is followed, and the caller checks that the last handle is the object
+    /// its `lstat` saw. A relative path, or one with a `..` component, is refused (a `.`
+    /// component is dropped by `Path::components` before the walk) (ADR-0028).
     fn open_by_levels(
         path: &Path,
         last: rustix::fs::OFlags,
@@ -211,11 +211,7 @@ mod linux {
             match c {
                 std::path::Component::RootDir => {}
                 std::path::Component::Normal(n) => names.push(n),
-                _ => {
-                    return Err(SysError::Failed(
-                        "the path has a '.' or '..' component".into(),
-                    ))
-                }
+                _ => return Err(SysError::Failed("the path has a '..' component".into())),
             }
         }
         let dir = OFlags::RDONLY

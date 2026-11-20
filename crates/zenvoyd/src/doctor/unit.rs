@@ -763,10 +763,19 @@ impl UnitView {
     }
 
     /// The file the unit reads as stdin (`StandardInput=file:<path>`), from the unit files.
+    /// The path is read only when it is literal: systemd expands specifiers (`%t`, `%T`, `%p`,
+    /// ...) and simplifies the path before it opens it, so a value with a `%`, or with a `.` or
+    /// `..` component, is not read (NOT CHECKED), never compared as written.
     pub fn stdin_file(&self) -> Result<PathBuf, Why> {
         let files = self.files.as_ref().map_err(Clone::clone)?;
         match one_assignment(files, "StandardInput")?.filter(|v| !v.is_empty()) {
             Some(v) => match v.strip_prefix("file:") {
+                Some(p) if p.contains('%') || p.split('/').any(|c| c == "." || c == "..") => {
+                    Err((
+                        "unparseable",
+                        format!("StandardInput={v} in the unit files holds a specifier or a '.' or '..' component, which systemd expands or simplifies; the path is read only when literal"),
+                    ))
+                }
                 Some(p) if p.starts_with('/') && !p.contains(char::is_whitespace) => {
                     Ok(PathBuf::from(p))
                 }
@@ -1102,7 +1111,7 @@ pub fn unit01_root(sys: &dyn Sys, view: &UnitView) -> (Vec<Finding>, super::as_a
 /// "Description", the paragraphs on drop-in directories (`<unit>.d`, the template's
 /// `<prefix>@.<type>.d`, the names cut after each dash, `foo-.service.d`, and the per-type
 /// `service.d`). The order and the details follow systemd's `unit_file_expand_dropin_names`
-/// (src/shared/dropin.c, the same in v255 and on main, read 2026-11-20): the name; for an
+/// (src/shared/dropin.c on main; in v255 the same steps are in `unit_file_find_dirs`; read 2026-11-20): the name; for an
 /// instance, its template, expanded the same way; then the prefix (the part before `@`) cut
 /// after its last dash (a trailing dash is cut once first, a leading dash ends the chain), with
 /// the instance kept, expanded the same way. The instance's own dashes are never cut. Names that
@@ -1234,6 +1243,23 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
             "User= is root (reference: the service account)",
         )),
         Ok(u) => {
+            // `User=` counts only when the service account resolved: the comparison and the
+            // uid-0 rule need its entry.
+            match ctx.service.as_ref().map(|s| &s.lookup) {
+                Some(Lookup::Found(_)) => {}
+                Some(Lookup::Unknown(e)) => findings.push(Finding::not_checked(
+                    "lookup_failed",
+                    format!("User={u}: {e}"),
+                )),
+                Some(Lookup::Absent) => findings.push(Finding::not_checked(
+                    "unknown_service",
+                    format!("User={u}: no such account"),
+                )),
+                None => findings.push(Finding::not_checked(
+                    "no_service",
+                    format!("User={u}: the service account is not identified"),
+                )),
+            }
             if let Some(svc) = ctx.service_pw() {
                 if svc.uid == 0 && (svc.name == u || svc.uid.to_string() == u) {
                     findings.push(Finding::fail(

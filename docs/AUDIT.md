@@ -20,7 +20,7 @@ The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](I
 | Guard | `crates/zenvoy-guard` | ~1,800 | **Yes** | Every spend decision: policy, payee pinning, budgets, HMAC-chained ledger, kill switch |
 | Wallet | `crates/zenvoy-wallet` | ~1,000 | **Yes** | librustzcash integration: recipient checks, transaction building, wallet-DB permissions, Tor transport |
 | x402 client | `crates/zenvoy-x402` | ~480 | **Yes** | Strict parsing of untrusted merchant headers, memo binding |
-| Daemon | `crates/zenvoyd` | ~20,200 (of which `doctor` ~13,900, tests included) | **Yes** | Agent API (socket), payment flow, merchant fetchers, wallet-owner task, CLI, `unlock-service`, `doctor` (deployment self-test; runs as root and reads account data, rule files, unit files, `systemctl show` and `/proc`; its probe child is the only code that changes privilege; ADR-0028) |
+| Daemon | `crates/zenvoyd` | ~20,200 (of which `doctor` ~15,300, tests included) | **Yes** | Agent API (socket), payment flow, merchant fetchers, wallet-owner task, CLI, `unlock-service`, `doctor` (deployment self-test; runs as root and reads account data, rule files, unit files, `systemctl show` and `/proc`; its probe child is the only code that changes privilege; ADR-0028) |
 | Deployment | `deploy/systemd`, `deploy/docker` | config | **Yes** | The isolation boundary in practice |
 | SDKs / MCP adapter | `sdk/` | ~800 (Py/TS) | Light | Thin clients of the socket API. They hold no secrets and are part of the untrusted side |
 | Benchmarks, demo merchant, spikes | `crates/zenvoy-bench`, `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |

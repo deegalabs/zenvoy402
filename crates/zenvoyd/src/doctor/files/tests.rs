@@ -472,8 +472,41 @@ fn a_service_account_with_uid_0_is_fail() {
         &unit_show(&[("User", Some("toor"))]),
     );
     let r = go(&s, &o);
-    assert_eq!(code(&r, "FILE-01"), "FAIL:service_uid_0");
+    for id in ["FILE-01", "SOCK-01", "SOCK-03"] {
+        assert_eq!(
+            code(&r, id),
+            "FAIL:service_uid_0",
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
     assert_eq!(code(&r, "UNIT-03"), "FAIL:root_user");
+}
+
+#[test]
+fn a_root_owned_deployment_with_the_service_account_from_the_dir_owner_is_not_checked() {
+    // Everything root's, no unit and no --service-user: the service account is root, taken
+    // from the data dir's owner. No owner comparison passes, the socket's included.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    s.dir(DATA_DIR, 0, 0, 0o700);
+    for f in data_files() {
+        s.file(&data(&f), 0, 0, 0o600, "");
+    }
+    s.dir("/run/zenvoy", 0, 1500, 0o2750)
+        .socket(SOCKET, 0, 1500, 0o660);
+    let r = go(&s, &o);
+    for id in [
+        "FILE-01", "FILE-02", "FILE-03", "FILE-04", "SOCK-01", "SOCK-03",
+    ] {
+        assert_eq!(
+            code(&r, id),
+            "NC:service_from_dir_owner",
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
 }
 
 #[test]

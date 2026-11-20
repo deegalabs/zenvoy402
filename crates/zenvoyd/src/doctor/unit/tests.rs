@@ -847,7 +847,8 @@ fn drop_in_directory_names_follow_the_unit_name() {
 
 #[test]
 fn drop_in_names_of_a_templated_unit_with_dashes_follow_systemd() {
-    // systemd's unit_file_expand_dropin_names (src/shared/dropin.c, v255 and main): the name,
+    // systemd's unit_file_expand_dropin_names (src/shared/dropin.c on main; unit_file_find_dirs
+    // in v255, same steps): the name,
     // its template, then the dash chain of the prefix, which keeps the instance; the instance's
     // own dashes are never cut.
     assert_eq!(
@@ -1038,4 +1039,113 @@ fn a_command_prefix_in_the_unit_file_is_fail() {
         by_id(&r, "UNIT-03").reason
     );
     assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+}
+
+#[test]
+fn an_unlock_path_with_specifiers_or_dot_components_is_not_read() {
+    // systemd expands specifiers and simplifies the path; the doctor reads it only when literal.
+    for value in [
+        "file:/%T/zv-unlock/socket",
+        "file:/run/%p-unlock/socket",
+        "file:/run/./zv-unlock/socket",
+        "file:/run/x/../zv-unlock/socket",
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/tmp", 0, 0, 0o1777)
+            .dir("/tmp/zv-unlock", 1001, 1001, 0o755)
+            .file(
+                UNIT_PATH,
+                0,
+                0,
+                0o644,
+                &UNIT_FILE.replace(
+                    "StandardInput=file:/run/zenvoy-unlock/socket",
+                    &format!("StandardInput={value}"),
+                ),
+            );
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "SOCK-04"),
+            Status::NotChecked,
+            "{value}: {}",
+            by_id(&r, "SOCK-04").reason
+        );
+        assert_eq!(
+            st(&r, "UNIT-03"),
+            Status::NotChecked,
+            "{value}: {}",
+            by_id(&r, "UNIT-03").reason
+        );
+    }
+    // A relative value with a specifier is not read either: NOT CHECKED, not FAIL.
+    let (mut s, o) = reference();
+    s.file(
+        UNIT_PATH,
+        0,
+        0,
+        0o644,
+        &UNIT_FILE.replace(
+            "StandardInput=file:/run/zenvoy-unlock/socket",
+            "StandardInput=file:%t/zenvoy-unlock/socket",
+        ),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+}
+
+#[test]
+fn unit03_user_must_resolve_to_be_counted() {
+    // User=ghost: no such account.
+    let (s, mut o) = with_show(&[("User", Some("ghost"))]);
+    o.service_user = None;
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    // NSS says uid 0, the local file says otherwise: the lookup is unknown.
+    let (mut s, mut o) = with_show(&[("User", Some("toor"))]);
+    o.service_user = None;
+    let nss_passwd = format!(
+        "{}toor:x:0:0::/root:/bin/sh\n",
+        crate::doctor::tests::PASSWD
+    );
+    s.nss = Some((nss_passwd, crate::doctor::tests::GROUP.to_string()));
+    s.file(
+        "/etc/passwd",
+        0,
+        0,
+        0o644,
+        &format!(
+            "{}toor:x:4321:4321::/root:/bin/sh\n",
+            crate::doctor::tests::PASSWD
+        ),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+}
+
+#[test]
+fn drop_in_names_with_two_dashes_in_a_row() {
+    assert_eq!(
+        dropin_dirs("a--b.service"),
+        vec![
+            "a--b.service.d",
+            "a--.service.d",
+            "a-.service.d",
+            "service.d"
+        ]
+    );
 }
