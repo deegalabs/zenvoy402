@@ -163,7 +163,8 @@ enum Cmd {
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
     /// from the operator's login, never through the agent. Exit 0 only with no FAIL and every
-    /// NOT CHECKED allowed; any other exit, or death by a signal, means "not proven".
+    /// NOT CHECKED allowed; any other exit, or death by a signal, means "not proven". Partial in
+    /// this version (#34): see the Not covered block.
     Doctor(doctor::DoctorCli),
 }
 

@@ -2,7 +2,8 @@
 //!
 //! Core rule: every check starts as NOT CHECKED and becomes PASS only when an observation ran
 //! and positively showed the condition. There is no overall verdict. The report is built in
-//! memory and printed with one write; every string the doctor did not write is escaped.
+//! memory and printed only once it is complete; every string the doctor did not write is
+//! escaped.
 //!
 //! This version covers the platform, accounts and operator sections. The files, trust, unit,
 //! memory and logs sections and the probes run as the agent are not built yet (#34); the
@@ -111,7 +112,7 @@ pub static PLAT_01: CheckDef = CheckDef {
 pub static PLAT_02: CheckDef = CheckDef {
     id: "PLAT-02",
     section: Section::Platform,
-    title: "The doctor runs in the host's namespaces, unconfined",
+    title: "The doctor runs in PID 1's mount namespace and the initial PID and user namespaces, with no syscall filter and an unconfined label",
     refs: &["ADR-0028"],
 };
 pub static PLAT_03: CheckDef = CheckDef {
@@ -123,7 +124,7 @@ pub static PLAT_03: CheckDef = CheckDef {
 pub static AGNT_01: CheckDef = CheckDef {
     id: "AGNT-01",
     section: Section::Accounts,
-    title: "The agent set can be complete",
+    title: "The agents group was listed from local account sources",
     refs: &["ADR-0028"],
 };
 pub static ACCT_01: CheckDef = CheckDef {
@@ -200,10 +201,9 @@ pub static NOT_COVERED: &[&str] = &[
     "ledger structure: not read by the doctor",
     "files, trust, unit, memory and logs sections: not built in this version (#34)",
     "checks run as the agent account: not built in this version (#34)",
-    "what the doctor cannot see: kernel and network paths to root; container runtimes reached \
-     other than through known sockets; setuid and file-capability binaries; polkit beyond file \
-     ownership and mentions; LSM policy; library-loading configuration; binary provenance; \
-     changes after the run; an operator session that can edit the doctor (ADR-0028)",
+    "what the doctor cannot see: kernel-level and network-level paths to root, anything it has \
+     no check for, changes after the run, and an operator session that can edit the doctor; it \
+     cannot enumerate every path to root (ADR-0028)",
 ];
 
 #[derive(Clone, Debug)]
@@ -512,7 +512,7 @@ impl Report {
             out.push_str(&format!("\n[{}]\n", section.name()));
             for check in self.checks.iter().filter(|c| c.def.section == *section) {
                 out.push_str(&format!(
-                    "{:<11}  {}  {} — {}\n",
+                    "{:<11}  {}  {} - {}\n",
                     check.status.label(),
                     check.def.id,
                     check.def.title,
@@ -625,10 +625,15 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
         .facts
         .push(("doctor euid".into(), sys.euid().to_string()));
     report.facts.push((
-        "data dir checked".into(),
+        "data dir given".into(),
         opts.dir.as_ref().map_or_else(
-            || "none (no --dir given; files section not built in this version)".to_string(),
-            |d| format!("{} (from --dir)", d.display()),
+            || "none (no --dir given)".to_string(),
+            |d| {
+                format!(
+                    "{} (from --dir; only its owner is read, to find the service account)",
+                    d.display()
+                )
+            },
         ),
     ));
 

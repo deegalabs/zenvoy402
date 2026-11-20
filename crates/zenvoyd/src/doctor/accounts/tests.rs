@@ -327,15 +327,19 @@ fn only_quotes_and_continuations_stop_a_word_from_being_a_keyword() {
         doas_verdict("\"permit\" agent\n", &vector_names),
         DoasVerdict::Unparsed(_)
     ));
-    // A quoted option is the identity, as doas reads it.
+    // A quoted option is read as the identity, so the next word is a syntax error in doas.
     assert!(matches!(
         doas_verdict("permit \"nopass\" agent\n", &vector_names),
-        DoasVerdict::None
+        DoasVerdict::Unparsed(_)
     ));
-    // A backslash-newline inside the word also makes it a plain word.
+    // A backslash-newline inside the word, or between words, makes the next word plain.
     assert!(matches!(
         doas_verdict("permit nop\\\nass agent\n", &vector_names),
-        DoasVerdict::None
+        DoasVerdict::Unparsed(_)
+    ));
+    assert!(matches!(
+        doas_verdict("permit \\\nnopass agent\n", &vector_names),
+        DoasVerdict::Unparsed(_)
     ));
     // An ordinary escaped letter changes nothing: still the keyword.
     assert!(matches!(

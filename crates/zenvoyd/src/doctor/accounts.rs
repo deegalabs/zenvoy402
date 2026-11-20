@@ -2,8 +2,9 @@
 //!
 //! Account data comes from two sources: NSS through `getent` and `id` (run by absolute path
 //! only after the consumed-path trust walk passes for the tool), and the local `/etc/passwd`
-//! and `/etc/group` files. When NSS cannot be used, the files are enough only if
-//! `nsswitch.conf` lists local sources alone.
+//! and `/etc/group` files. The files stand in for a tool only when the tool does not exist and
+//! `nsswitch.conf` names exactly `files` for both databases; an untrusted or failing tool is
+//! never replaced.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -135,7 +136,7 @@ pub enum Tool {
 impl Tool {
     pub fn describe(&self) -> String {
         match self {
-            Tool::Trusted(p) => format!("{}: used (root-controlled at every step)", p.display()),
+            Tool::Trusted(p) => format!("{}: trusted (root-controlled at every step)", p.display()),
             Tool::Missing(e) | Tool::Untrusted(e) => format!("not used: {e}"),
         }
     }
@@ -177,7 +178,7 @@ fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, String> {
         .map_err(|e| format!("{path}: {}", e.describe()))
 }
 
-/// TRUST-03 for the doctor's own tools: a tool is used only if its path, as consumed, is
+/// The doctor's own tools: a tool is used only if its path, as consumed, is
 /// root-controlled at every step.
 fn trusted_tool(sys: &dyn Sys, path: &str) -> Tool {
     match walk_consumed(sys, Path::new(path)) {
@@ -913,18 +914,17 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
                     keyword: *keyword,
                 });
                 *in_tok = false;
+                *keyword = true;
             }
-            *keyword = true;
         };
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                // Dropped; inside a word it makes the word a plain word (doas does the same).
+                // Dropped; it makes the word it is in, or the next word, a plain word (doas
+                // does the same).
                 Some('\n') => {
                     line += 1;
-                    if in_tok {
-                        keyword = false;
-                    }
+                    keyword = false;
                 }
                 // An ordinary escaped character is just that character: still a keyword. An
                 // escaped brace is part of a word, never the delimiter of a `setenv` block.
@@ -968,6 +968,7 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
             '\n' => {
                 line += 1;
                 end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword);
+                keyword = true;
                 if !rule.is_empty() {
                     rules.push(std::mem::take(&mut rule));
                 }
@@ -978,6 +979,7 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
                     text: c.to_string(),
                     keyword: true,
                 });
+                keyword = true;
             }
             c if c.is_whitespace() => end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword),
             c => {
@@ -1038,6 +1040,27 @@ pub fn doas_verdict(
                 _ => break w.text.clone(),
             }
         };
+        // What may follow the identity: [as target] [cmd command [args ...]]. Anything else is
+        // a syntax error for doas, which then refuses the whole file.
+        let rest: Vec<&Word> = it.collect();
+        let mut k = 0;
+        for key in ["as", "cmd"] {
+            if kw(rest.get(k).copied()) == Some(key) {
+                match rest.get(k + 1) {
+                    Some(w) if !(w.keyword && (w.text == "{" || w.text == "}")) => k += 2,
+                    _ => return DoasVerdict::Unparsed(format!("'{key}' without a word")),
+                }
+                if key == "cmd" && kw(rest.get(k).copied()) == Some("args") {
+                    k = rest.len();
+                }
+            }
+        }
+        if let Some(w) = rest.get(k) {
+            return DoasVerdict::Unparsed(format!(
+                "unexpected word '{}' after the identity",
+                w.text
+            ));
+        }
         let who = match identity.strip_prefix(':') {
             Some(g) => DoasIdentity::Group(g),
             None => DoasIdentity::User(&identity),

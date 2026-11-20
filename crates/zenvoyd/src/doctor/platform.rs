@@ -132,9 +132,17 @@ fn plat01(sys: &dyn Sys, kernel: &Result<String, SysError>) -> Check {
 /// PID 1, the initial PID and user namespaces, no syscall filter and an unconfined LSM label.
 fn plat02(sys: &dyn Sys, wsl: bool) -> (Check, bool, bool) {
     let check = Check::new(&PLAT_02);
-    let mut container = CONTAINER_FILES
-        .iter()
-        .any(|f| sys.lstat(Path::new(f)).is_ok());
+    // A marker counts as absent only when lstat says it does not exist; any other error leaves
+    // the question open.
+    let mut container = false;
+    let mut marker_error = None;
+    for f in CONTAINER_FILES {
+        match sys.lstat(Path::new(f)) {
+            Ok(_) => container = true,
+            Err(SysError::NotFound) => {}
+            Err(e) => marker_error = Some(format!("{f}: {}", e.describe())),
+        }
+    }
     let pid_ns = ns(sys, "/proc/self/ns/pid");
     if let Ok(p) = &pid_ns {
         if p != INIT_PID_NS && !wsl {
@@ -148,6 +156,9 @@ fn plat02(sys: &dyn Sys, wsl: bool) -> (Check, bool, bool) {
             container,
         )
     };
+    if let Some(e) = marker_error {
+        return not_observed("unreadable", e);
+    }
     let self_mnt = match ns(sys, "/proc/self/ns/mnt") {
         Ok(v) => v,
         Err(e) => {
@@ -256,7 +267,7 @@ fn plat03(sys: &dyn Sys) -> Check {
         Ok(_) => check.not_checked("unexpected_type", format!("{p} is not a regular file")),
         Err(SysError::NotFound) => check.fail(
             "no_cgroup_v2",
-            format!("{p} does not exist; the unit's memory and swap limits are not enforced as configured"),
+            format!("{p} does not exist; cgroup v2 is not mounted at /sys/fs/cgroup (memory limits set in a systemd unit depend on it)"),
         ),
         Err(e) => check.not_checked("unreadable", format!("{p}: {}", e.describe())),
     }
@@ -416,6 +427,12 @@ pub(crate) mod tests {
                 "no lsm label",
                 Box::new(|s| {
                     s.error("/proc/self/attr/current", SysError::Failed("EINVAL".into()));
+                }),
+            ),
+            (
+                "container marker unreadable",
+                Box::new(|s| {
+                    s.error("/run/.containerenv", SysError::Denied);
                 }),
             ),
             (

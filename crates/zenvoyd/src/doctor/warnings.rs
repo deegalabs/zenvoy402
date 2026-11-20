@@ -1,7 +1,7 @@
 //! Start-up warnings for `zenvoyd run` (ADR-0028, #34).
 //!
 //! Negative only: a warning names a condition under which there is no boundary between the
-//! daemon and an agent. When no condition matches, nothing about isolation is logged; silence
+//! daemon and an agent, or the isolation claim is not made. When no condition matches, nothing about isolation is logged; silence
 //! is not a claim. The daemon never refuses to start because of these (ADR-0023).
 
 use super::{operator::parse_loginuid, platform::osrelease_is_wsl};
@@ -21,18 +21,17 @@ pub fn startup_warnings(f: &StartupFacts) -> Vec<String> {
     let mut w = Vec::new();
     if f.os != "linux" {
         w.push(format!(
-            "no isolation: no isolation checks exist for {}; the claim is not made here; run `zenvoyd doctor`",
+            "the claim is not made here: no isolation checks exist for {}; run `zenvoyd doctor`",
             f.os
         ));
     }
     if f.osrelease.as_deref().is_some_and(osrelease_is_wsl) {
-        w.push(
-            "no isolation: this is WSL, where the claim is not made (#32); run `zenvoyd doctor`"
-                .into(),
-        );
+        w.push("the claim is not made here: this is WSL (#32); run `zenvoyd doctor`".into());
     }
     if f.euid == Some(0) {
-        w.push("no isolation: the daemon runs as root; run `zenvoyd doctor`".into());
+        w.push(
+            "outside the tested deployment: the daemon runs as root; run `zenvoyd doctor`".into(),
+        );
     }
     if f.socket_mode == 0o600 {
         w.push(
@@ -150,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn the_login_account_warning_is_conditional_and_others_say_no_isolation() {
+    fn the_login_account_warning_is_conditional_and_only_mode_600_says_no_isolation() {
         let w = startup_warnings(&StartupFacts {
             loginuid: Some(998),
             ..quiet()
@@ -162,7 +161,8 @@ mod tests {
             ..quiet()
         });
         assert_eq!(w.len(), 2);
-        assert!(w.iter().all(|l| l.starts_with("no isolation: ")));
+        assert!(w[0].starts_with("outside the tested deployment: "), "{w:?}");
+        assert!(w[1].starts_with("no isolation: "), "{w:?}");
     }
 
     #[test]

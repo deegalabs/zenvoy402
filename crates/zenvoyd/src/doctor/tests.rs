@@ -312,8 +312,8 @@ fn hostile_strings_cannot_forge_lines_or_reach_the_terminal() {
     assert_eq!(status_lines(&text), CHECKS.len(), "{text}");
     assert!(
         text.bytes()
-            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b) || b >= 0x80),
-        "control byte in output"
+            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b)),
+        "byte outside printable ASCII in human output"
     );
     assert!(!text.contains('\u{1b}'));
     assert!(text.contains("\\x1b[2J"));
@@ -370,7 +370,7 @@ fn json_output_follows_the_schema() {
 }
 
 #[test]
-fn check_ids_are_unique_and_titles_avoid_verdict_words() {
+fn check_ids_are_unique() {
     let ids: BTreeSet<&str> = CHECKS.iter().map(|c| c.id).collect();
     assert_eq!(ids.len(), CHECKS.len());
 }

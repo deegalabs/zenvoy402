@@ -3,7 +3,7 @@
 //! Every string the doctor did not write itself (paths, account and group names, tool output,
 //! file contents) can carry a newline, an ESC sequence or a bidi control. Printed raw, such a
 //! string could forge a `PASS` line or rewrite the terminal. The human renderer passes every
-//! field through [`escape`]; JSON output relies on `serde_json`'s escaping.
+//! field through [`escape`]; JSON output escapes everything outside printable ASCII on its own.
 
 /// Escape everything outside printable ASCII. Backslash becomes `\\`, newline `\n`, carriage
 /// return `\r`, tab `\t`; any other byte outside 0x20..=0x7e becomes `\xNN`. Non-ASCII text is

@@ -25,3 +25,5 @@ unresolvable-name.conf	unknown
 comment-touching-identity.conf	mention
 escaped-letter-option.conf	mention
 escaped-brace-in-setenv.conf	mention
+continuation-before-option.conf	unparsed
+word-after-identity.conf	unparsed
