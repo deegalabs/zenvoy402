@@ -328,6 +328,11 @@ printf '"a b",ALL ALL=(ALL) ALL\n' > "$R2/a4"
 expect_msg "sudoers: ALL after a quoted name with a blank is refused" "ALL users" rules "$R2/a4" "$N" "$N"
 printf '!! ALL ALL=(ALL) ALL\n' > "$R2/a5"
 expect_msg "sudoers: ALL after '!!' and a blank is refused" "ALL users" rules "$R2/a5" "$N" "$N"
+# agent output printed in full is prefixed, so it cannot pass for a status line
+q102="$(printf 'x\n  PASS  fake\n  FAIL  fake\n' | agent_output_filter | agent_output_quote 2>/dev/null)"
+if grep -qE '^  (PASS|FAIL)  ' <<<"$q102" || ! grep -q '^    |   PASS  fake' <<<"$q102"; then bad "agent output not prefixed: '$q102'"; else ok "agent output printed in full is prefixed"; fi
+grep -qE '^agent_api status \| agent_output_quote$' "$HERE/run-demo.sh" && grep -qE '^agent_output_quote <<<"\$OUT"$' "$HERE/run-demo.sh" \
+  && ok "run-demo.sh prefixes the agent output it prints in full" || bad "run-demo.sh prints agent output without the prefix"
 
 # Shared vectors with `zenvoyd doctor` (crates/zenvoyd/tests/fixtures/isolation/, ADR-0028).
 # While both implementations are live, the shell side is checked against the same files.

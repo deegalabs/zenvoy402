@@ -410,6 +410,10 @@ without_extra_fds() {
   )
 }
 
+# agent_output_quote : stdin to stdout with every line prefixed "    | ", for agent output printed
+# in full, so a line of it cannot pass for one of the script's own status lines.
+agent_output_quote() { sed 's/^/    | /'; }
+
 # agent_output_filter : stdin to stdout with NUL shown as a space, every other non-printable byte
 # (escape sequences included) shown as '?', lines cut at 8192 bytes and at most 200 lines. Reads
 # all input, so the writer never sees a broken pipe.
