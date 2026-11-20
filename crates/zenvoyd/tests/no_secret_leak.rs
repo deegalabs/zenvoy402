@@ -241,7 +241,7 @@ fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
 }
 
 /// ZV-B5R-3: the production default. The binary, started without `--log-payment-detail`,
-/// writes a tag where a refusal would name the host; with the flag it names it. (The unit
+/// writes the fixed marker where a refusal would name the host; with the flag it names it. (The unit
 /// tests pin the switch per thread; this one proves the process starts with it off.)
 #[test]
 fn the_binary_starts_with_payment_detail_off() {
@@ -284,7 +284,9 @@ fn the_binary_starts_with_payment_detail_off() {
         .lines()
         .find(|l| l.contains("guard denied payment"))
         .unwrap_or_else(|| panic!("no denial line:\n{default}"));
-    assert!(line.contains("<redacted:"), "{line}");
+    // #88: the host, amount and refusal text print the fixed marker, never a tag.
+    assert!(line.contains("<redacted>"), "{line}");
+    assert!(!line.contains("<redacted:"), "{line}");
     for needle in ["unlisted-b5", "pathsecret", "QUERYSECRET", "123457"] {
         assert!(
             !line.contains(needle),

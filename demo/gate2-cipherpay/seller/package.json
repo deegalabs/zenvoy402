@@ -1,0 +1,10 @@
+{
+  "name": "zenvoy-gate2-seller",
+  "private": true,
+  "description": "DEMO ONLY: Express wrapper around CipherPay's @cipherpay/x402 middleware for the gate 2 run.",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "dependencies": {
+    "express": "5.3.0"
+  }
+}
