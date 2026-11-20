@@ -21,6 +21,7 @@ use tracing::{info, warn};
 use zeroize::Zeroize;
 
 mod doctor;
+mod errors;
 mod flow;
 mod http;
 mod ipc;
