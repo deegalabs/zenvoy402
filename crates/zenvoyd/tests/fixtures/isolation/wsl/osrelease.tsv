@@ -1,0 +1,7 @@
+# osrelease sample <TAB> expected (wsl|native)
+6.18.40.1-microsoft-standard-WSL2	wsl
+4.4.0-19041-Microsoft	wsl
+5.15.0-1-wsl-custom	wsl
+6.8.0-45-generic	native
+6.12.0-200.fc41.x86_64	native
+6.1.0-26-amd64	native

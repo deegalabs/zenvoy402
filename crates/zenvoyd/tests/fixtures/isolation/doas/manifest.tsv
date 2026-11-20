@@ -1,0 +1,18 @@
+# doas.conf vectors for ACCT-06. The agent is "agent", uid 1001, groups agent(1001) and
+# zenvoy-agents(1500). Columns: file <TAB> expected (mention|none|unparsed).
+permit-user.conf	mention
+permit-group.conf	mention
+other-accounts.conf	none
+similar-names.conf	none
+continuation.conf	mention
+setenv-block.conf	mention
+comment-only.conf	none
+deny-rule.conf	mention
+trailing-comment.conf	mention
+quoted-identity.conf	mention
+numeric-uid.conf	mention
+numeric-gid.conf	mention
+unknown-keyword.conf	unparsed
+unterminated-setenv.conf	unparsed
+unterminated-quote.conf	unparsed
+missing-identity.conf	unparsed
