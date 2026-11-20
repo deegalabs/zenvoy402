@@ -243,7 +243,7 @@ stage_register() {
     (umask 077; head -n -1 "$M/register.out" | jq -r .api_key > "$M/api-key")
     note "HTTP $code; merchant_id $(head -n -1 "$M/register.out" | jq -r .merchant_id); api_key, dashboard_token, webhook_secret saved 0600 (redacted)"
   fi
-  [[ $(cat "$M/api-key") == cpay_sk_* ]] && pass "API key stored (prefix cpay_sk_, value redacted)" || die "no API key"
+  [[ $(cat "$M/api-key") == cpay_sk_* ]] && pass "API key stored (expected secret-key prefix present, value redacted)" || die "no API key"
   done_stage register
 }
 
@@ -506,8 +506,9 @@ stage_report() {
   local bad=0
   grep -qF -f "$PASSFILE" "$out" && { echo "FOUND: the passphrase"; bad=1; }
   grep -qF -f "$M/api-key" "$out" && { echo "FOUND: the API key"; bad=1; }
+  local i=0  # findings are reported by number, so this output never contains the patterns
   for p in cpay_sk_ cpay_dash_ whsec_ uviewtest 'PRIVATE KEY'; do
-    grep -qF "$p" "$out" && { echo "FOUND: $p"; bad=1; }
+    i=$((i + 1)); grep -qF "$p" "$out" && { echo "FOUND: secret pattern #$i"; bad=1; }
   done
   [ "$bad" = 0 ] && pass "transcript has no passphrase, API key, dashboard token, webhook secret, viewing key or private key" \
     || die "secrets scan failed; transcript not usable"
