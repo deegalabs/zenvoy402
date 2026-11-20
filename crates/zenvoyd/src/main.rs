@@ -471,38 +471,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Agent { cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
-            let req = match cmd {
-                AgentCmd::Fetch {
-                    url,
-                    method,
-                    headers,
-                    data,
-                    dry_run,
-                } => {
-                    let mut map = serde_json::Map::new();
-                    for h in headers {
-                        let (k, v) = h
-                            .split_once(':')
-                            .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
-                        map.insert(
-                            k.trim().to_string(),
-                            serde_json::Value::String(v.trim().to_string()),
-                        );
-                    }
-                    let mut params =
-                        serde_json::json!({ "url": url, "method": method, "headers": map });
-                    if let Some(d) = data {
-                        params["body_base64"] = serde_json::Value::String(
-                            base64::engine::general_purpose::STANDARD.encode(d),
-                        );
-                    }
-                    if dry_run {
-                        params["dry_run"] = serde_json::Value::Bool(true);
-                    }
-                    serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
-                }
-                AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
-            };
+            let req = agent_request(cmd)?;
             let mut resp = ipc::request(&endpoint, &req).await?;
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
@@ -1334,6 +1303,79 @@ mod tty_tests {
 
         let plain = tempfile::tempfile().unwrap();
         assert!(super::echo_off(&plain).unwrap().is_none());
+    }
+}
+
+/// The request line the agent client sends for `cmd`. `fetch --dry-run` is the only way it sets
+/// `dry_run`, and it sets it to `true` (#79).
+fn agent_request(cmd: AgentCmd) -> Result<serde_json::Value> {
+    Ok(match cmd {
+        AgentCmd::Fetch {
+            url,
+            method,
+            headers,
+            data,
+            dry_run,
+        } => {
+            let mut map = serde_json::Map::new();
+            for h in headers {
+                let (k, v) = h
+                    .split_once(':')
+                    .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                map.insert(
+                    k.trim().to_string(),
+                    serde_json::Value::String(v.trim().to_string()),
+                );
+            }
+            let mut params = serde_json::json!({ "url": url, "method": method, "headers": map });
+            if let Some(d) = data {
+                params["body_base64"] =
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(d));
+            }
+            if dry_run {
+                params["dry_run"] = serde_json::Value::Bool(true);
+            }
+            serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
+        }
+        AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+    })
+}
+
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.cmd {
+            Cmd::Agent { cmd } => agent_request(cmd).unwrap(),
+            _ => panic!("not an agent command"),
+        }
+    }
+
+    // ZV-79-1: the CLI sends the flag it was given, and only then.
+    #[test]
+    fn fetch_dry_run_sends_dry_run_true_and_a_plain_fetch_sends_no_flag() {
+        let dry = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--dry-run",
+        ]);
+        assert_eq!(dry["method"], "pay_and_fetch");
+        assert_eq!(dry["params"]["dry_run"], serde_json::Value::Bool(true));
+        assert_eq!(dry["params"]["url"], "https://x.example/r");
+        let plain = request(&["zenvoyd", "agent", "fetch", "https://x.example/r"]);
+        assert_eq!(plain["method"], "pay_and_fetch");
+        assert!(plain["params"].get("dry_run").is_none(), "{plain}");
+        // The daemon's parser reads both lines as the CLI meant them.
+        for (line, want) in [(dry, true), (plain, false)] {
+            match wire::parse_request(&line.to_string()).unwrap().call {
+                wire::Call::PayAndFetch(p) => assert_eq!(p.dry_run, want),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }
 

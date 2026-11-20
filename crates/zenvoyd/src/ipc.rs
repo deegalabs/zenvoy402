@@ -31,7 +31,7 @@ use zenvoy_guard::Guard;
 use zenvoy_x402::ZcashNetwork;
 
 use crate::{
-    flow::{AgentError, DryRunOutcome, FetchOutcome, Flow, HttpRequest},
+    flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
     http::MerchantFetcher,
     service::WalletHandle,
     wire::{self, Call},
@@ -120,18 +120,7 @@ impl Api {
     }
 
     async fn pay_and_fetch(&self, p: wire::PayAndFetch) -> Result<Value, AgentError> {
-        let req = HttpRequest {
-            url: p.url,
-            method: p.method,
-            headers: p.headers,
-            body: p.body,
-        };
-        if p.dry_run {
-            let out = self.flow.dry_run(req).await?;
-            return Ok(dry_run_json(&out));
-        }
-        let out = self.flow.pay_and_fetch(req).await?;
-        Ok(outcome_json(&out))
+        call_pay_and_fetch(&self.flow, p).await
     }
 
     async fn status(&self) -> Result<Value, AgentError> {
@@ -200,6 +189,27 @@ impl AgentError {
     pub fn coarse(code: &'static str, message: impl Into<String>) -> Self {
         AgentError::new(code, message)
     }
+}
+
+/// One parsed `pay_and_fetch` call, routed: a dry run goes to [`Flow::dry_run`], which never
+/// pays; every other call to [`Flow::pay_and_fetch`]. Generic so the routing is tested with the
+/// flow's fakes (#79).
+pub(crate) async fn call_pay_and_fetch<F: Fetcher, P: Payer>(
+    flow: &Flow<F, P>,
+    p: wire::PayAndFetch,
+) -> Result<Value, AgentError> {
+    let req = HttpRequest {
+        url: p.url,
+        method: p.method,
+        headers: p.headers,
+        body: p.body,
+    };
+    if p.dry_run {
+        let out = flow.dry_run(req).await?;
+        return Ok(dry_run_json(&out));
+    }
+    let out = flow.pay_and_fetch(req).await?;
+    Ok(outcome_json(&out))
 }
 
 /// The result of a `pay_and_fetch`.

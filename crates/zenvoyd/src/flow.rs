@@ -1694,6 +1694,43 @@ mod tests {
         );
     }
 
+    /// #79, ZV-79-1: the agent API's routing of a parsed request line. A line with
+    /// `dry_run: true` never reaches the payer; the same line without it pays once.
+    #[tokio::test]
+    async fn a_dry_run_line_never_reaches_the_payer_and_a_plain_line_pays_once() {
+        use crate::wire::{parse_request, Call};
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let call = |line: &str| match parse_request(line).unwrap().call {
+            Call::PayAndFetch(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let dry = crate::ipc::call_pay_and_fetch(
+            &flow,
+            call(r#"{"id":1,"method":"pay_and_fetch","params":{"url":"https://api.example.com/report","dry_run":true}}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dry["verdict"],
+            json!({ "allowed": true, "amount_zats": 50_000 })
+        );
+        assert_eq!(dry["payment"], serde_json::Value::Null);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before);
+        let real = crate::ipc::call_pay_and_fetch(
+            &flow,
+            call(r#"{"id":2,"method":"pay_and_fetch","params":{"url":"https://api.example.com/report"}}"#),
+        )
+        .await
+        .unwrap();
+        assert!(real.get("verdict").is_none());
+        assert_eq!(real["payment"]["txid"], TXID);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn a_dry_run_of_a_free_resource_answers_like_pay_and_fetch() {
         struct Plain;
