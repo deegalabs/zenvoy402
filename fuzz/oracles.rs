@@ -105,16 +105,24 @@ thread_local! {
     static HOST_GUARD: HostGuard = host_guard();
 }
 
-/// A new directory under the temp dir with a name nobody can guess, created by this call (never
-/// one that already existed), mode 0700 on Unix. The name comes from `RandomState`, whose keys
-/// std seeds from the OS random source, so no crate is added for it; on a collision another
-/// name is tried, and an existing path is never removed or reused.
-fn fresh_temp_dir() -> std::path::PathBuf {
+/// A name nobody can guess: `zenvoy-oracle-` and 16 hex digits from `RandomState`, whose keys
+/// std seeds from the OS random source, so no crate is added for it.
+pub fn random_dir_name() -> String {
     use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    format!("zenvoy-oracle-{:016x}", h.finish())
+}
+
+/// A new directory under `parent`, created by this call, mode 0700 on Unix. A name that
+/// already exists (file, directory or symlink) is skipped and another is asked of `name`; an
+/// existing path is never removed or reused, and after 16 taken names this refuses (panics).
+pub fn fresh_dir_in(
+    parent: &std::path::Path,
+    mut name: impl FnMut() -> String,
+) -> std::path::PathBuf {
     for _ in 0..16 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u32(std::process::id());
-        let dir = std::env::temp_dir().join(format!("zenvoy-oracle-{:016x}", h.finish()));
+        let dir = parent.join(name());
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -128,7 +136,7 @@ fn fresh_temp_dir() -> std::path::PathBuf {
 }
 
 fn host_guard() -> HostGuard {
-    let dir = fresh_temp_dir();
+    let dir = fresh_dir_in(&std::env::temp_dir(), random_dir_name);
     let key = LedgerKey::derive(&[5u8; 64]).expect("key");
     let ledger = Ledger::create(&dir.join(LEDGER_FILE), key, 1_800_000_000).expect("ledger");
     let policy = Policy::from_toml(

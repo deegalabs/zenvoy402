@@ -104,18 +104,55 @@ fn the_tor_planning_reads_the_guards_host_on_the_seeds() {
     );
 }
 
-/// The oracle's ledger directory has a name nobody can guess: a file planted at the name the
-/// first version used (`zenvoy-oracle-<pid>` in the temp dir) neither stops the oracle nor is
-/// removed by it.
+/// The oracle's ledger directory (#93), tested inside a private directory so the test itself
+/// never touches a shared, guessable path: names are random and distinct, the directory is new
+/// and 0700, and an existing entry (file, directory, symlink) is skipped, never reused or
+/// removed; when every name tried exists the oracle refuses instead of reusing one.
 #[test]
-fn the_oracle_temp_dir_name_is_not_predictable() {
-    let planted = std::env::temp_dir().join(format!("zenvoy-oracle-{}", std::process::id()));
-    fs::write(&planted, b"planted").unwrap();
-    let run = std::thread::spawn(|| oracles::url_host(b"https://api.example.com/x")).join();
-    let survived = fs::read(&planted).ok();
-    let _ = fs::remove_file(&planted);
-    assert!(run.is_ok(), "the oracle failed next to a planted file");
-    assert_eq!(survived.as_deref(), Some(&b"planted"[..]));
+fn the_oracle_temp_dir_is_random_private_and_new() {
+    let parent = tempfile::tempdir().unwrap();
+    let parent = parent.path();
+    let names: std::collections::HashSet<String> =
+        (0..64).map(|_| oracles::random_dir_name()).collect();
+    assert_eq!(names.len(), 64, "random names repeat");
+    for n in &names {
+        let hex = n.strip_prefix("zenvoy-oracle-").unwrap();
+        assert!(
+            hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{n}"
+        );
+    }
+    let a = oracles::fresh_dir_in(parent, oracles::random_dir_name);
+    let b = oracles::fresh_dir_in(parent, oracles::random_dir_name);
+    assert_ne!(a, b);
+    for d in [&a, &b] {
+        assert!(d.is_dir() && d.parent() == Some(parent));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+    }
+
+    fs::write(parent.join("taken-file"), b"file").unwrap();
+    fs::create_dir(parent.join("taken-dir")).unwrap();
+    fs::write(parent.join("taken-dir/inner"), b"inner").unwrap();
+    let mut taken = vec!["taken-file", "taken-dir"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(parent.join("taken-dir"), parent.join("taken-link")).unwrap();
+        taken.push("taken-link");
+    }
+    let mut queue = taken.iter().copied().chain(["new"]);
+    let got = oracles::fresh_dir_in(parent, || queue.next().unwrap().to_string());
+    assert_eq!(got, parent.join("new"));
+    let all_taken =
+        std::panic::catch_unwind(|| oracles::fresh_dir_in(parent, || "taken-dir".to_string()));
+    assert!(all_taken.is_err(), "an existing directory was reused");
+    assert_eq!(fs::read(parent.join("taken-file")).unwrap(), b"file");
+    assert_eq!(fs::read(parent.join("taken-dir/inner")).unwrap(), b"inner");
+    assert_eq!(fs::read_dir(parent.join("taken-dir")).unwrap().count(), 1);
 }
 
 /// `name version` of every package in a `Cargo.lock` (v3/v4 layout: `name` then `version`).
