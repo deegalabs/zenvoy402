@@ -484,6 +484,17 @@ mod fake {
             self
         }
 
+        pub fn run_ok(&mut self, cmd: &str, code: i32, stdout: &str) -> &mut Self {
+            self.runs.insert(
+                cmd.to_string(),
+                Ok(Output {
+                    code: Some(code),
+                    stdout: stdout.as_bytes().to_vec(),
+                }),
+            );
+            self
+        }
+
         pub fn run_err(&mut self, cmd: &str, e: SysError) -> &mut Self {
             self.runs.insert(cmd.to_string(), Err(e));
             self

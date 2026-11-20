@@ -98,9 +98,10 @@ pub fn parse_group(text: &str) -> Vec<Gr> {
         .collect()
 }
 
-/// Sources of one `nsswitch.conf` database (`[...]` actions dropped), or None when absent.
+/// Sources of one `nsswitch.conf` database (`[...]` actions dropped), or None when the line
+/// is absent or appears more than once (which line the C library uses is not assumed).
 pub fn nss_sources(conf: &str, db: &str) -> Option<Vec<String>> {
-    conf.lines().find_map(|line| {
+    let mut found = conf.lines().filter_map(|line| {
         let line = line.split('#').next().unwrap_or("");
         let (name, rest) = line.split_once(':')?;
         if name.trim() != db {
@@ -110,9 +111,34 @@ pub fn nss_sources(conf: &str, db: &str) -> Option<Vec<String>> {
             rest.split_whitespace()
                 .filter(|t| !t.starts_with('[') && !t.ends_with(']'))
                 .map(String::from)
-                .collect(),
+                .collect::<Vec<String>>(),
         )
-    })
+    });
+    let first = found.next()?;
+    match found.next() {
+        Some(_) => None,
+        None => Some(first),
+    }
+}
+
+/// Whether a tool can be used, and if not, why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tool {
+    /// The path, walked as consumed, is root-controlled at every step.
+    Trusted(PathBuf),
+    /// The tool does not exist (seen by `lstat`).
+    Missing(String),
+    /// Not root-controlled, or the walk could not be completed: never run, never replaced.
+    Untrusted(String),
+}
+
+impl Tool {
+    pub fn describe(&self) -> String {
+        match self {
+            Tool::Trusted(p) => format!("{}: used (root-controlled at every step)", p.display()),
+            Tool::Missing(e) | Tool::Untrusted(e) => format!("not used: {e}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,9 +165,10 @@ pub struct AccountDb<'a> {
     group: Result<Vec<Gr>, String>,
     pub nss_passwd: Option<Vec<String>>,
     pub nss_group: Option<Vec<String>>,
+    pub nss_initgroups: Option<Vec<String>>,
     nsswitch: Result<(), String>,
-    getent: Result<PathBuf, String>,
-    id: Result<PathBuf, String>,
+    pub getent: Tool,
+    pub id: Tool,
 }
 
 fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, String> {
@@ -152,11 +179,16 @@ fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, String> {
 
 /// TRUST-03 for the doctor's own tools: a tool is used only if its path, as consumed, is
 /// root-controlled at every step.
-fn trusted_tool(sys: &dyn Sys, path: &str) -> Result<PathBuf, String> {
+fn trusted_tool(sys: &dyn Sys, path: &str) -> Tool {
     match walk_consumed(sys, Path::new(path)) {
-        Walk::Trusted => Ok(PathBuf::from(path)),
-        w => Err(format!("{path} not used: {}", w.describe())),
+        Walk::Trusted => Tool::Trusted(PathBuf::from(path)),
+        Walk::Missing(e) => Tool::Missing(e),
+        w => Tool::Untrusted(format!("{path}: {}", w.describe())),
     }
+}
+
+fn exactly_files(sources: &Option<Vec<String>>) -> bool {
+    matches!(sources, Some(s) if s.len() == 1 && s[0] == "files")
 }
 
 fn all_local(sources: &Option<Vec<String>>) -> bool {
@@ -166,9 +198,30 @@ fn all_local(sources: &Option<Vec<String>>) -> bool {
 impl<'a> AccountDb<'a> {
     pub fn load(sys: &'a dyn Sys) -> AccountDb<'a> {
         let conf = read_text(sys, "/etc/nsswitch.conf", 64 * 1024);
-        let (nss_passwd, nss_group) = match &conf {
-            Ok(c) => (nss_sources(c, "passwd"), nss_sources(c, "group")),
-            Err(_) => (None, None),
+        let (nss_passwd, nss_group, nss_initgroups) = match &conf {
+            Ok(c) => (
+                nss_sources(c, "passwd"),
+                nss_sources(c, "group"),
+                nss_sources(c, "initgroups"),
+            ),
+            Err(_) => (None, None, None),
+        };
+        // An initgroups line changes where group lists come from; it is accepted only when it
+        // agrees with the group line.
+        let nss_group = match (&conf, &nss_initgroups) {
+            (Ok(c), None)
+                if c.lines().any(|l| {
+                    l.split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim_start()
+                        .starts_with("initgroups")
+                }) =>
+            {
+                None
+            }
+            (_, Some(i)) if Some(i) != nss_group.as_ref() => None,
+            _ => nss_group,
         };
         AccountDb {
             sys,
@@ -176,6 +229,7 @@ impl<'a> AccountDb<'a> {
             group: read_text(sys, "/etc/group", FILE_MAX).map(|t| parse_group(&t)),
             nss_passwd,
             nss_group,
+            nss_initgroups,
             nsswitch: conf.map(|_| ()),
             getent: trusted_tool(sys, GETENT),
             id: trusted_tool(sys, ID),
@@ -190,6 +244,29 @@ impl<'a> AccountDb<'a> {
         all_local(&self.nss_group)
     }
 
+    /// The local files may stand in for a tool only when the tool does not exist and both
+    /// databases name exactly `files`. An untrusted tool, or one that failed, is never replaced.
+    fn files_stand_in(&self, tool: &Tool) -> bool {
+        matches!(tool, Tool::Missing(_))
+            && exactly_files(&self.nss_passwd)
+            && exactly_files(&self.nss_group)
+    }
+
+    /// Fact lines naming each tool and whether it was used.
+    pub fn tool_facts(&self) -> Vec<(String, String)> {
+        vec![
+            (format!("tool {GETENT}"), self.getent.describe()),
+            (format!("tool {ID}"), self.id.describe()),
+        ]
+    }
+
+    fn tool_path<'t>(tool: &'t Tool, name: &str) -> Result<&'t Path, String> {
+        match tool {
+            Tool::Trusted(p) => Ok(p),
+            Tool::Missing(e) | Tool::Untrusted(e) => Err(format!("{name} not used: {e}")),
+        }
+    }
+
     /// AGNT-01's observation: Ok(sources) when both databases are local only.
     pub fn sources_summary(&self) -> Result<String, String> {
         if let Err(e) = &self.nsswitch {
@@ -199,11 +276,14 @@ impl<'a> AccountDb<'a> {
             s.as_ref()
                 .map_or_else(|| "(no line)".to_string(), |v| v.join(" "))
         };
-        let text = format!(
+        let mut text = format!(
             "passwd: {}; group: {}",
             show(&self.nss_passwd),
             show(&self.nss_group)
         );
+        if let Some(i) = &self.nss_initgroups {
+            text.push_str(&format!("; initgroups: {}", i.join(" ")));
+        }
         if self.passwd_local_only() && self.group_local_only() {
             Ok(text)
         } else {
@@ -214,7 +294,7 @@ impl<'a> AccountDb<'a> {
     }
 
     fn getent(&self, db: &str, key: Option<&str>) -> Result<Option<String>, String> {
-        let tool = self.getent.as_ref().map_err(Clone::clone)?;
+        let tool = Self::tool_path(&self.getent, "getent")?;
         let mut args = vec![db];
         if let Some(k) = key {
             args.push("--");
@@ -234,7 +314,7 @@ impl<'a> AccountDb<'a> {
     fn combine<T: Clone + PartialEq>(
         nss: Result<Option<T>, String>,
         file: Result<Option<T>, String>,
-        local_only: bool,
+        stand_in: bool,
         what: &str,
     ) -> Lookup<T> {
         match (nss, file) {
@@ -246,18 +326,22 @@ impl<'a> AccountDb<'a> {
                 Lookup::Unknown(format!("{what}: in the local file but not returned by NSS"))
             }
             (Ok(None), _) => Lookup::Absent,
-            (Err(_), Ok(f)) if local_only => f.map_or(Lookup::Absent, Lookup::Found),
-            (Err(e), _) => Lookup::Unknown(format!(
-                "{what}: {e}, and the local files are not known to be the only source"
-            )),
+            (Err(_), Ok(f)) if stand_in => f.map_or(Lookup::Absent, Lookup::Found),
+            (Err(e), _) => Lookup::Unknown(format!("{what}: {e}")),
         }
     }
 
     /// A user by name or numeric uid.
     pub fn user(&self, key: &str) -> Lookup<Pw> {
-        let nss = self
-            .getent("passwd", Some(key))
-            .map(|o| o.and_then(|t| parse_passwd(&t).into_iter().next()));
+        // A success answer must contain the entry asked for; an empty one is not an answer.
+        let nss = self.getent("passwd", Some(key)).and_then(|o| match o {
+            None => Ok(None),
+            Some(t) => parse_passwd(&t)
+                .into_iter()
+                .find(|p| p.name == key || p.uid.to_string() == key)
+                .map(Some)
+                .ok_or_else(|| format!("getent passwd {key}: success without the entry")),
+        });
         let file = self.passwd.clone().map(|all| {
             all.into_iter()
                 .find(|p| p.name == key || p.uid.to_string() == key)
@@ -265,16 +349,21 @@ impl<'a> AccountDb<'a> {
         Self::combine(
             nss,
             file,
-            self.passwd_local_only(),
+            self.files_stand_in(&self.getent),
             &format!("account {key}"),
         )
     }
 
     /// A group by name or numeric gid. Members are the union of both sources' lists.
     pub fn group(&self, key: &str) -> Lookup<Gr> {
-        let nss = self
-            .getent("group", Some(key))
-            .map(|o| o.and_then(|t| parse_group(&t).into_iter().next()));
+        let nss = self.getent("group", Some(key)).and_then(|o| match o {
+            None => Ok(None),
+            Some(t) => parse_group(&t)
+                .into_iter()
+                .find(|g| g.name == key || g.gid.to_string() == key)
+                .map(Some)
+                .ok_or_else(|| format!("getent group {key}: success without the entry")),
+        });
         let file = self.group.clone().map(|all| {
             all.into_iter()
                 .find(|g| g.name == key || g.gid.to_string() == key)
@@ -284,7 +373,12 @@ impl<'a> AccountDb<'a> {
             nss.as_ref().map(strip).map_err(Clone::clone),
             file.as_ref().map(strip).map_err(Clone::clone),
         );
-        match Self::combine(n_id, f_id, self.group_local_only(), &format!("group {key}")) {
+        match Self::combine(
+            n_id,
+            f_id,
+            self.files_stand_in(&self.getent),
+            &format!("group {key}"),
+        ) {
             Lookup::Found((name, gid)) => {
                 let mut members = BTreeSet::new();
                 for g in [nss.ok().flatten(), file.ok().flatten()]
@@ -307,7 +401,7 @@ impl<'a> AccountDb<'a> {
     /// Every gid of an account: primary, NSS (`id -G`) and the local group file.
     pub fn gids_of(&self, pw: &Pw) -> Result<BTreeSet<u32>, String> {
         let mut gids = BTreeSet::from([pw.gid]);
-        let nss = self.id.as_ref().map_err(Clone::clone).and_then(|tool| {
+        let nss = Self::tool_path(&self.id, "id").and_then(|tool| {
             let out = self
                 .sys
                 .run(tool, &["-G", "--", &pw.name], TOOL_MAX, TOOL_TIMEOUT)
@@ -315,13 +409,21 @@ impl<'a> AccountDb<'a> {
             if out.code != Some(0) {
                 return Err(format!("id -G {}: exit {:?}", pw.name, out.code));
             }
-            String::from_utf8_lossy(&out.stdout)
+            let gids = String::from_utf8_lossy(&out.stdout)
                 .split_whitespace()
                 .map(|g| {
                     g.parse::<u32>()
                         .map_err(|_| format!("id -G {}: unparseable output", pw.name))
                 })
-                .collect::<Result<Vec<u32>, String>>()
+                .collect::<Result<Vec<u32>, String>>()?;
+            // `id -G` always lists at least the primary group; anything else is not an answer.
+            if !gids.contains(&pw.gid) {
+                return Err(format!(
+                    "id -G {}: answer without the primary group",
+                    pw.name
+                ));
+            }
+            Ok(gids)
         });
         let file: Result<Vec<u32>, String> = self.group.clone().map(|all| {
             all.into_iter()
@@ -336,12 +438,8 @@ impl<'a> AccountDb<'a> {
                     gids.extend(f);
                 }
             }
-            (Err(_), Ok(f)) if self.group_local_only() => gids.extend(f),
-            (Err(e), _) => {
-                return Err(format!(
-                    "{e}, and the local files are not known to be the only group source"
-                ))
-            }
+            (Err(_), Ok(f)) if self.files_stand_in(&self.id) => gids.extend(f),
+            (Err(e), _) => return Err(e),
         }
         Ok(gids)
     }
@@ -356,6 +454,9 @@ impl<'a> AccountDb<'a> {
                 .collect::<Vec<_>>()
         });
         match self.getent("passwd", None) {
+            Ok(Some(t)) if parse_passwd(&t).is_empty() => {
+                return Err("getent passwd: success with no entry".into())
+            }
             Ok(Some(t)) => {
                 names.extend(
                     parse_passwd(&t)
@@ -369,12 +470,8 @@ impl<'a> AccountDb<'a> {
             }
             Ok(None) => {}
             Err(e) => match file {
-                Ok(f) if self.passwd_local_only() => names.extend(f),
-                _ => {
-                    return Err(format!(
-                        "{e}, and the local files are not known to be the only account source"
-                    ))
-                }
+                Ok(f) if self.files_stand_in(&self.getent) => names.extend(f),
+                _ => return Err(e),
             },
         }
         Ok(names.into_iter().collect())
@@ -519,6 +616,7 @@ impl<'a> Context<'a> {
             },
         ));
         f.push(("operator source".into(), self.operator.source_name()));
+        f.extend(self.db.tool_facts());
         f
     }
 

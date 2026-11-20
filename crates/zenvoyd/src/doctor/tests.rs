@@ -533,18 +533,162 @@ fn options_reject_unknown_and_unbuilt_sections_ids_and_bad_names() {
     assert_eq!(cli(&|_| {}).unwrap().sections.len(), Section::ALL.len());
 }
 
+fn fact<'a>(r: &'a Report, key: &str) -> Option<&'a str> {
+    r.facts
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
 #[test]
-fn untrusted_tools_are_never_run() {
+fn untrusted_tools_are_never_run_and_their_checks_are_not_checked() {
     let (mut s, o) = reference();
     s.file("/usr/bin/getent", 1000, 1000, 0o755, "");
     s.dir("/usr/bin", 0, 0, 0o775);
     let r = run(&s, &o, "linux");
     assert!(s.calls.borrow().is_empty(), "{:?}", s.calls.borrow());
-    // Local-only sources: the files still answer.
+    for id in ["ACCT-01", "ACCT-03", "ACCT-04", "OPER-02"] {
+        assert_eq!(
+            by_id(&r, id).status,
+            Status::NotChecked,
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    let f = fact(&r, "tool /usr/bin/getent").unwrap_or("");
+    assert!(f.starts_with("not used"), "{f}");
+}
+
+#[test]
+fn an_incomplete_walk_of_a_tool_is_not_checked() {
+    let (mut s, mut o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    s.error("/usr/bin", SysError::Failed("EIO".into()));
+    o.agents_group = None;
+    o.agent_users = vec!["agent".into()];
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+    assert!(fact(&r, "tool /usr/bin/id")
+        .unwrap_or("")
+        .starts_with("not used"));
+}
+
+#[test]
+fn missing_tools_fall_back_to_the_files_only_when_both_databases_are_exactly_files() {
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/getent").remove("/usr/bin/id");
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    let r = run(&s, &o, "linux");
+    for id in ["ACCT-01", "ACCT-03", "ACCT-04", "OPER-02"] {
+        assert_eq!(
+            by_id(&r, id).status,
+            Status::Pass,
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    // "files systemd" can name accounts the files do not hold.
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files systemd\n",
+    );
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+}
+
+#[test]
+fn a_tool_that_fails_at_run_time_is_never_replaced_by_the_files() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    s.run_err("/usr/bin/id -G -- agent", SysError::Timeout);
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+}
+
+#[test]
+fn empty_success_answers_are_not_answers() {
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent passwd -- agent", 0, "");
+    let r = run(&s, &o, "linux");
+    assert_eq!(
+        by_id(&r, "ACCT-01").status,
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "ACCT-01").reason
+    );
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/id -G -- agent", 0, "\n");
+    let r = run(&s, &o, "linux");
     assert_eq!(
         by_id(&r, "ACCT-03").status,
-        Status::Pass,
+        Status::NotChecked,
         "{}",
         by_id(&r, "ACCT-03").reason
     );
+    let (mut s, o) = reference();
+    s.run_ok(
+        "/usr/bin/getent passwd -- agent",
+        0,
+        "someoneelse:x:1001:1001::/:/bin/sh\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "ACCT-01").status,
+        Status::NotChecked
+    );
+}
+
+#[test]
+fn duplicate_or_disagreeing_nsswitch_lines_are_not_checked() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\npasswd: ldap\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "AGNT-01").status,
+        Status::NotChecked
+    );
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\ninitgroups: files ldap\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "AGNT-01").status,
+        Status::NotChecked
+    );
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\ninitgroups: files\n",
+    );
+    assert_eq!(by_id(&run(&s, &o, "linux"), "AGNT-01").status, Status::Pass);
 }
