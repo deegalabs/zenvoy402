@@ -1186,70 +1186,152 @@ fn acct06(ctx: &Context) -> Check {
 struct RuleTree {
     path: &'static str,
     polkit: bool,
+    /// sudo reads include lines in every file it loads from this tree.
+    sudoers: bool,
 }
 
 const RULE_TREES: &[RuleTree] = &[
     RuleTree {
         path: "/etc/sudoers",
         polkit: false,
+        sudoers: true,
     },
     RuleTree {
         path: "/etc/sudoers.d",
         polkit: false,
+        sudoers: true,
     },
     RuleTree {
         path: "/etc/doas.conf",
         polkit: false,
+        sudoers: false,
     },
     RuleTree {
         path: "/usr/local/etc/doas.conf",
         polkit: false,
+        sudoers: false,
     },
     RuleTree {
         path: "/etc/polkit-1/rules.d",
         polkit: true,
+        sudoers: false,
     },
     RuleTree {
         path: "/etc/doas.d",
         polkit: false,
+        sudoers: false,
     },
     RuleTree {
         path: "/run/polkit-1/rules.d",
         polkit: true,
+        sudoers: false,
     },
     RuleTree {
         path: "/usr/local/share/polkit-1/rules.d",
         polkit: true,
+        sudoers: false,
     },
     RuleTree {
         path: "/usr/share/polkit-1/rules.d",
         polkit: true,
+        sudoers: false,
     },
     RuleTree {
         path: "/etc/polkit-1/localauthority",
         polkit: true,
+        sudoers: false,
     },
     RuleTree {
         path: "/var/lib/polkit-1/localauthority",
         polkit: true,
+        sudoers: false,
     },
 ];
 
-/// Paths named by `@include`, `#include`, `@includedir` and `#includedir` lines of a sudoers
-/// file (sudoers(5)); relative paths are returned as written.
-pub fn sudoers_includes(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| {
-            let l = l.trim_start();
-            let rest = ["@includedir", "#includedir", "@include", "#include"]
-                .iter()
-                .find_map(|k| l.strip_prefix(k))?;
-            if !rest.starts_with([' ', '\t']) {
-                return None;
-            }
-            Some(rest.trim().trim_matches('"').to_string())
+/// An include line of a sudoers file (sudoers(5)).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SudoersInclude {
+    /// The path of a line in the plain form, as written (relative paths stay relative).
+    Path(String),
+    /// A line the doctor does not read; carries its 1-based line number.
+    NotUnderstood(usize),
+}
+
+const INCLUDE_KEYWORDS: [&str; 4] = ["@includedir", "#includedir", "@include", "#include"];
+
+/// Whether sudo could read `line` as an include line. A line whose first non-blank character
+/// is `#` is one when it starts with `#include` or `#includedir` followed by a blank, a quote
+/// or the end of the line (otherwise it is a comment). Any other line is one when it contains
+/// `@include` anywhere.
+fn is_include_line(line: &str) -> bool {
+    let l = line.trim_start();
+    if l.starts_with('#') {
+        ["#includedir", "#include"].iter().any(|k| {
+            l.strip_prefix(k)
+                .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '"']))
         })
-        .collect()
+    } else {
+        l.contains("@include")
+    }
+}
+
+/// The path of an include line in the plain form: trimmed at both ends, the line is exactly a
+/// keyword, blanks and a path made of ASCII letters, digits, `/`, `.`, `_` and `-`.
+fn plain_include_path(line: &str) -> Option<&str> {
+    let l = line.trim_matches([' ', '\t']);
+    let rest = INCLUDE_KEYWORDS.iter().find_map(|k| l.strip_prefix(k))?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let path = rest.trim_start_matches([' ', '\t']);
+    let plain = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+    plain.then_some(path)
+}
+
+/// Whether `line` ends in a backslash, possibly followed by blanks (a continued line).
+fn continues(line: &str) -> bool {
+    line.trim_end_matches([' ', '\t']).ends_with('\\')
+}
+
+/// The include lines of a sudoers file. Only the plain form is read (see
+/// `plain_include_path`); any other include line, and any continued line that holds an include
+/// line, is `NotUnderstood`.
+pub fn sudoers_includes(text: &str) -> Vec<SudoersInclude> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().enumerate();
+    while let Some((idx, first)) = lines.next() {
+        let mut parts = vec![first];
+        while parts.last().is_some_and(|l| continues(l)) {
+            match lines.next() {
+                Some((_, next)) => parts.push(next),
+                None => break,
+            }
+        }
+        if continues(first) {
+            let joined: String = parts
+                .iter()
+                .map(|p| {
+                    let t = p.trim_end_matches([' ', '\t']);
+                    t.strip_suffix('\\').unwrap_or(p)
+                })
+                .collect();
+            if parts.iter().any(|p| is_include_line(p)) || is_include_line(&joined) {
+                out.push(SudoersInclude::NotUnderstood(idx + 1));
+            }
+            continue;
+        }
+        if !is_include_line(first) {
+            continue;
+        }
+        out.push(match plain_include_path(first) {
+            Some(path) => SudoersInclude::Path(path.to_string()),
+            None => SudoersInclude::NotUnderstood(idx + 1),
+        });
+    }
+    out
 }
 
 /// An include path counts as inside `/etc/sudoers.d` only when it is written absolute and
@@ -1336,7 +1418,7 @@ fn acct07(ctx: &Context) -> Check {
             let owner_ok = m.uid == 0 || (tree.polkit && polkit_uids.contains(&m.uid));
             if m.kind == Kind::Symlink {
                 match walk_consumed(ctx.sys, &p) {
-                    Walk::Trusted if depth == 0 || tree.polkit => {
+                    Walk::Trusted => {
                         // What the link reaches is not walked or scanned here.
                         findings.push(Finding::not_checked(
                             "reached_through_link",
@@ -1346,7 +1428,6 @@ fn acct07(ctx: &Context) -> Check {
                             ),
                         ))
                     }
-                    Walk::Trusted => {}
                     Walk::NotChecked(e) => {
                         findings.push(Finding::not_checked("walk_incomplete", e))
                     }
@@ -1375,21 +1456,34 @@ fn acct07(ctx: &Context) -> Check {
             if findings.len() > failed_before {
                 continue;
             }
-            if m.kind == Kind::File && p == Path::new("/etc/sudoers") {
+            if m.kind == Kind::File && tree.sudoers {
                 match ctx.sys.read_file(&p, FILE_MAX) {
                     Ok(b) => {
                         for inc in sudoers_includes(&String::from_utf8_lossy(&b)) {
-                            if !include_inside_sudoers_d(&inc) {
-                                findings.push(Finding::not_checked(
+                            match inc {
+                                SudoersInclude::Path(inc) if include_inside_sudoers_d(&inc) => {}
+                                SudoersInclude::Path(inc) => findings.push(Finding::not_checked(
                                     "include_not_examined",
-                                    format!("/etc/sudoers includes {inc}, which was not examined"),
-                                ));
+                                    format!(
+                                        "{} includes {inc}, which was not examined",
+                                        p.display()
+                                    ),
+                                )),
+                                SudoersInclude::NotUnderstood(n) => {
+                                    findings.push(Finding::not_checked(
+                                        "include_not_understood",
+                                        format!(
+                                            "{} line {n}: include line not understood",
+                                            p.display()
+                                        ),
+                                    ))
+                                }
                             }
                         }
                     }
                     Err(e) => findings.push(Finding::not_checked(
                         "unreadable",
-                        format!("/etc/sudoers: {}", e.describe()),
+                        format!("{}: {}", p.display(), e.describe()),
                     )),
                 }
             }
@@ -1448,7 +1542,7 @@ fn acct07(ctx: &Context) -> Check {
         Check::new(&ACCT_07).pass(
             "root_controlled",
             format!(
-                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths); absent: {}",
+                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths) and none is a link; every include line found in the sudoers files is in the plain form and names a path written under /etc/sudoers.d (ADR-0028, decision 9); absent: {}",
                 if absent.is_empty() { "none".to_string() } else { absent.join(", ") }
             ),
         )
