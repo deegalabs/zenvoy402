@@ -156,22 +156,40 @@ export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
 
 /**
- * How long the socket may stay silent while waiting for zenvoyd's answer (#118). A paid call
- * under `--tor` with the daemon's defaults, each step at its own limit: the first merchant fetch
- * 150 s (Tor connect + TLS 30 s, headers 60 s, body 60 s, no retries), the wallet step 152 s
- * (lightwalletd connect 30 s, one sync call 60 s, proving ~2 s, broadcast 60 s), then the paid
- * retries up to `--max-wait` 120 s + one 5 s interval + one more fetch 150 s: 577 s. The wallet
- * step has no overall bound in the daemon (a long sync, a queue behind a sync round or another
- * payment), so this keeps a 1.5x margin; pass `socketTransport(endpoint, ms)` to change it, and
- * raise it when the operator raises `--max-wait`. A wait that runs out after the request was
- * written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+ * How long the socket may stay silent while waiting for zenvoyd's answer (#118): 1200 s, above
+ * the worst case of a paid call under `--tor` with the daemon's defaults (derived in
+ * docs/API.md, "How long a call can take"). Pass `socketTransport(endpoint, ms)` to change it,
+ * and raise it when the operator raises `--max-wait`. A wait that runs out after the request
+ * was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
  */
-export const DEFAULT_TIMEOUT_MS = 900_000;
+export const DEFAULT_TIMEOUT_MS = 1_200_000;
+
+/** The largest timeout Node's socket timer takes (2^31 - 1 ms); a longer one is truncated. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * How long the client waits after connecting before it writes the request, so that an answer
+ * zenvoyd sends without reading the request (`busy` when its connections are in use) is read
+ * first (#118): Node discards unread input once a write fails, and a refused connection makes
+ * the write fail. Measured on an i7-8750H (WSL2) against a refusing server in another process,
+ * 2026-11-20: with 25 ms, 0 lost of 3 x 1000 calls (1 B, 100 KiB, 4 MiB bodies, load average
+ * about 20) and 0 of 2 x 1000 large calls with 16 CPU spinners added; with 10 ms, up to 9 of 500
+ * 4 MiB calls lost under that load; with no wait, 33 % of 100 KiB and 40 % of 4 MiB calls lost.
+ * Every call pays this delay once (a paid call takes seconds).
+ */
+const EARLY_ANSWER_WAIT_MS = 25;
 
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
 export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Transport {
+  // 0 means "never" to Node, and NaN or a negative value would throw once the socket exists.
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new RangeError(`timeoutMs must be a number of milliseconds above 0 and at most ${MAX_TIMEOUT_MS}, got ${String(timeoutMs)}`);
+  }
   return (request) =>
     new Promise((resolve, reject) => {
+      // Encoded before connecting: for a large body this takes milliseconds, during which an
+      // early answer would otherwise go unread.
+      const payload = Buffer.from(JSON.stringify(request) + "\n", "utf8");
       const conn = createConnection({ path: endpoint });
       let buf = Buffer.alloc(0);
       let done = false;
@@ -189,21 +207,21 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
       };
       conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
       conn.on("connect", () => {
-        // zenvoyd answers and closes without reading when it refuses a connection (`busy`), and
-        // Node discards what is unread once a write fails. Letting the event loop poll the
-        // socket once before the first write reads such an answer first; after that, libuv
-        // reads before it writes on each event, so an answer to an oversized request is read
-        // too (#118). Left: a refusal that lands between that poll and the write.
-        setImmediate(() =>
-          setImmediate(() => {
-            if (done) return;
-            // Before the write, not in its callback: the SDK cannot tell how much of a failed
-            // or timed-out write the daemon read, so a write cut short with no answer stays the
-            // cautious lost-answer case (tested, #118).
-            written = true;
-            conn.write(JSON.stringify(request) + "\n");
-          }),
-        );
+        // zenvoyd answers and closes without reading when it refuses a connection (`busy`),
+        // and Node discards what is unread once a write fails, so the client waits
+        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Residual: a refusal
+        // sent later than that (a daemon not scheduled within 25 ms of the connect), or one
+        // sent while a large request is being written (an oversized request, answered after
+        // the daemon read 1 MiB), can still be reported as a lost answer: the cautious side.
+        // Closing that gap for every client needs the daemon to drain before it closes.
+        setTimeout(() => {
+          if (done) return;
+          // Before the write, not in its callback: the SDK cannot tell how much of a failed
+          // or timed-out write the daemon read, so a write cut short with no answer stays the
+          // cautious lost-answer case (tested, #118).
+          written = true;
+          conn.write(payload);
+        }, EARLY_ANSWER_WAIT_MS);
       });
       conn.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
