@@ -25,6 +25,7 @@ mod http;
 mod ipc;
 mod redact;
 mod service;
+mod wire;
 
 use zenvoy_guard::{
     Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,

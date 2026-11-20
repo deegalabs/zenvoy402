@@ -8231,6 +8231,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "url",
  "zeroize",
 ]
 
@@ -8307,6 +8308,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zcash_client_backend",
  "zenvoy-guard",
  "zenvoy-keystore",

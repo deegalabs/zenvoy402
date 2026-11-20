@@ -39,6 +39,7 @@ Stop the daemon first for anything that touches the ledger: `$C stop zenvoyd`.
   $C --profile operator run --rm operator policy-check
   ```
 - **Run any other one-off container on the data volume** with `--log-driver none --network none` too (the keystore and the policy are the content). Do not bind-mount the data into a home directory.
+- **Upgrading to a build with ADR-0025 (stricter domain keys):** a `policy.toml` domain key is now refused at load if the HTTP client's URL parser would not read it unchanged: a label starting with `xn--` that is not valid punycode, or a last label that is all digits or a `0x` number (the name is an address; a dotted quad such as `192.0.2.1` still loads, but the guard never pays an address host). Before restarting the daemon on the new image, run `policy-check` with the new binary (`$C --profile operator run --rm operator policy-check`); it names the offending key. A daemon that is restarted without this check refuses to start on such a key (fail closed).
 - **Upgrading from the earlier image (uid 65532):** a volume that already holds files keeps their owner, and the daemon (now 10499) refuses to start. Fix the owner once, with the same restricted flags as the policy recipe, and no group bits:
   ```sh
   docker run --rm --log-driver none --network none --cap-drop ALL --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \

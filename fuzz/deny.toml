@@ -1,0 +1,39 @@
+# cargo-deny configuration for the fuzz crate (own workspace, own lockfile; ADR-0025). Used by
+# the deny job in ci.yml and the daily advisories workflow. The fuzz tree never ships.
+
+[graph]
+all-features = false
+
+[advisories]
+# No exceptions: none of the crates the root deny.toml excepts is in this tree.
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "CC0-1.0",
+  "Unicode-3.0",
+  # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA": the NCSA part is LLVM's libFuzzer source,
+  # a permissive OSI-approved license. Only the fuzz tool links it; nothing that ships does.
+  "NCSA",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# The fuzz package itself is `publish = false` and carries no license field.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

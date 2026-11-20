@@ -159,6 +159,56 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
         with:
           command: check
+      # fuzz/ is its own workspace with its own lockfile and fuzz/deny.toml (ADR-0025).
+      - name: Fuzz crate
+        uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check
+
+  # Fuzz targets (ADR-0025): build on a dated nightly and run each for 60 s from the seed
+  # corpus. A smoke test of the hostile-input parsers, not coverage. The same entry functions
+  # run on the pinned stable toolchain in the `test` job (crates/zenvoyd/tests/fuzz_corpus.rs).
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x402_challenge, x402_memo, policy, url_host, ipc_line]
+    env:
+      NIGHTLY: nightly-2026-11-18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the nightly toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      # cargo-fuzz has no --locked flag: fail here if fuzz/Cargo.lock is out of date, so the
+      # build below cannot resolve anything new.
+      - name: Check the fuzz lockfile is current
+        working-directory: fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Build every target
+        working-directory: fuzz
+        run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .
+      # libFuzzer writes new inputs into the corpus directory, so the committed seeds are
+      # copied there first and never written to.
+      - name: Run ${{ matrix.target }} for 60 s
+        working-directory: fuzz
+        run: |
+          mkdir -p "corpus/${{ matrix.target }}"
+          cp seeds/${{ matrix.target }}/* "corpus/${{ matrix.target }}/"
+          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
 
   docker:
     needs: changes
@@ -181,7 +231,7 @@ jobs:
   # skipped otherwise; `changes` must succeed. Anything else fails this job.
   ci-ok:
     if: always()
-    needs: [changes, test, lint, sdk, deny, docker]
+    needs: [changes, test, lint, sdk, deny, fuzz, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
