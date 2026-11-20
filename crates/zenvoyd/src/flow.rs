@@ -341,10 +341,11 @@ struct Pending {
 
 /// Payments broadcast but not yet accepted, found by what was asked and who is paid
 /// (method, URL, request body and payee; not the challenge bytes or the price, which a
-/// merchant may change with every challenge), so a retried `pay_and_fetch` reuses the transaction instead of paying
-/// again. Held in memory: a daemon restart forgets them, and so does their expiry
-/// (`max_timeout_seconds` + the retry window). One lock per key serializes the stretch from
-/// the lookup to the entry being written, so two identical calls never both pay.
+/// merchant may change with every challenge), so a retried `pay_and_fetch` reuses the
+/// transaction instead of paying again. Request headers are not part of it. Held in memory:
+/// a daemon restart forgets them, and so does their expiry (`max_timeout_seconds` + the retry
+/// window). One lock per key serializes the stretch from the lookup to the entry being
+/// written, so two identical calls never both pay.
 #[derive(Default)]
 pub struct PendingPayments {
     entries: Mutex<HashMap<String, Pending>>,
@@ -556,7 +557,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 warn!(txid = %Meta(&txid), status = resp.status, "merchant answered the paid request with an error");
                 return Err(AgentError {
                     code: "not_accepted",
-                    message: "payment broadcast but the merchant did not deliver the content; retry the same request later (the daemon reuses the payment while it remembers it)".into(),
+                    message: "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
                     txid: Some(txid),
                 });
             }
@@ -564,7 +565,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 warn!(txid = %Meta(&txid), "merchant did not accept the payment before the deadline");
                 return Err(AgentError {
                     code: "not_accepted",
-                    message: "payment broadcast but not yet accepted by the merchant; retry the same request later (the daemon reuses the payment while it remembers it)".into(),
+                    message: "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
                     txid: Some(txid),
                 });
             }
@@ -618,7 +619,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             // flow remembers it, so retrying the same request does not pay again.
             Err(SpendError::MaybeSent { txid: Some(txid), .. }) => Err(AgentError {
                 code: "payment_failed",
-                message: "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request later and the daemon reuses it".into(),
+                message: "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request (same method, URL and body bytes) later and the daemon reuses it".into(),
                 txid: Some(txid),
             }),
             Err(SpendError::MaybeSent { txid: None, .. }) => Err(AgentError::new(
@@ -1752,7 +1753,12 @@ mod tests {
     async fn bodies_are_compared_byte_for_byte() {
         let (_d, _merchant, payer, flow) =
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
-        for body in [&b"{\"q\":1}"[..], b"{ \"q\": 1 }", b"{\"Q\":1}", b"{\"q\":1}\n"] {
+        for body in [
+            &b"{\"q\":1}"[..],
+            b"{ \"q\": 1 }",
+            b"{\"Q\":1}",
+            b"{\"q\":1}\n",
+        ] {
             let _ = flow.pay_and_fetch(with_body(post(URL), Some(body))).await;
         }
         assert_eq!(payer.calls.load(Ordering::SeqCst), 4);
