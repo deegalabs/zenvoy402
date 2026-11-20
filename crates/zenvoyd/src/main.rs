@@ -121,6 +121,10 @@ enum Cmd {
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
+        /// Seconds to wait for the daemon's answer (default 900, above a paid call's worst case
+        /// under `--tor` with the daemon's defaults; raise it when `--max-wait` is raised).
+        #[arg(long, default_value_t = ipc::DEFAULT_AGENT_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
         #[command(subcommand)]
         cmd: AgentCmd,
     },
@@ -469,7 +473,7 @@ async fn run(cli: Cli) -> Result<()> {
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
         }
-        Cmd::Agent { cmd } => {
+        Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
             let req = match cmd {
                 AgentCmd::Fetch {
@@ -502,7 +506,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }),
                 AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
             };
-            let mut resp = ipc::request(&endpoint, &req).await?;
+            let mut resp = ipc::request(&endpoint, &req, Duration::from_secs(timeout)).await?;
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
