@@ -104,7 +104,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 - **Merchant trust:** a merchant can take the payment and refuse to serve. x402 has no escrow. The memo nonce binds a payment to one challenge; it does not force delivery.
 - **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste, humantime via Arti): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18, #66.
 - **Single account; no seed-restore flow** yet. When one is added, it must not ask for an exact birthday (ADR-0015).
-- `unlock-service` reads the effective uid from the owner of `/proc/self` (std has no safe `getuid`, and `unsafe` is denied). Reviewers may want to confirm this is sound in containers and user namespaces.
+- `unlock-service` checks the unlock socket's directory before the passphrase prompt, with the same trust walk as the doctor's SOCK-04 (`doctor::trust::unlock_dir`): the directory is owned by root with no group or other bits, and every directory above it, walked as consumed, is owned by root with no group or other write. It then holds the directory open (no link followed, matched against what was checked) and binds a root-owned 0600 socket through that handle (ADR-0014, amendment 2026-11-20; I-176). Residual: the credentials of the peer that connects are not checked. The root-only directory and socket limit the peer to root, which is out of scope (ADR-0003).
 
 ## 7. Reproducing
 
