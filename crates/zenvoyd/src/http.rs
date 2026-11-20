@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::flow::{Fetcher, HttpRequest, HttpResponse};
+use crate::flow::{is_bodyless, Fetcher, HttpRequest, HttpResponse};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
@@ -82,6 +82,20 @@ fn outgoing_headers(headers: &[(String, String)]) -> Result<Vec<(&'static str, S
     Ok(out)
 }
 
+/// The body both fetchers send, by one rule (#108): none for GET or HEAD (a non-empty one is an
+/// error, never dropped, so what is sent is what the pending key describes; the flow refuses it
+/// earlier with `invalid_request`), the given bytes for any other method.
+fn request_body(req: &HttpRequest) -> Result<Option<&[u8]>, String> {
+    let body = req.body.as_deref();
+    if is_bodyless(&req.method) {
+        if body.is_some_and(|b| !b.is_empty()) {
+            return Err("a GET or HEAD request cannot carry a body; request not sent".into());
+        }
+        return Ok(None);
+    }
+    Ok(body)
+}
+
 pub struct HttpsFetcher {
     client: reqwest::Client,
 }
@@ -117,12 +131,13 @@ impl Fetcher for HttpsFetcher {
             "HEAD" => reqwest::Method::HEAD,
             other => return Err(format!("method {other} not supported")),
         };
+        let body = request_body(req)?;
         let mut builder = self.client.request(method, &req.url);
         for (k, v) in outgoing_headers(&req.headers)? {
             builder = builder.header(k, v);
         }
-        if let Some(body) = &req.body {
-            builder = builder.body(body.clone());
+        if let Some(body) = body {
+            builder = builder.body(body.to_vec());
         }
         let mut resp = builder.send().await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
@@ -211,8 +226,10 @@ enum TorMethod {
     Post,
 }
 
-/// Validates a request before any Tor traffic: https only, GET/POST only, a host present.
+/// Validates a request before any Tor traffic: https only, GET/POST only, a host present, no
+/// body on a GET (`request_body`, the clearnet rule; the GET path sends none).
 fn plan_tor_request(req: &HttpRequest) -> Result<(hyper::Uri, String, TorMethod), String> {
+    request_body(req)?;
     let uri: hyper::Uri = req.url.parse().map_err(|_| "invalid URL".to_string())?;
     if uri.scheme_str() != Some("https") {
         return Err("only https URLs are fetched".into());
@@ -513,6 +530,35 @@ mod tests {
             .unwrap_err()
             .contains("not supported over Tor"));
         assert!(plan_tor_request(&req("not a url", "GET")).is_err());
+    }
+
+    // #108: neither fetcher sends a GET or HEAD with a body; both refuse it before any traffic
+    // (the flow refuses it earlier still, with `invalid_request`). An empty body is no body.
+    #[tokio::test]
+    async fn a_get_or_head_with_a_body_is_refused_by_both_fetchers() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        for method in ["GET", "head"] {
+            let mut req = get(format!("https://localhost:{port}/x"));
+            req.method = method.into();
+            req.body = Some(b"x".to_vec());
+            let err = fetcher.fetch(&req).await.unwrap_err();
+            assert!(err.to_string().contains("cannot carry a body"), "{err}");
+            let err = plan_tor_request(&req).unwrap_err();
+            assert!(err.contains("cannot carry a body"), "{err}");
+        }
+        assert!(cap.lock().unwrap().is_empty(), "nothing reached the server");
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.body = Some(Vec::new());
+        assert_eq!(plan_tor_request(&req).unwrap().2, TorMethod::Get);
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        assert!(
+            !names(&raw).contains(&"content-length".to_string()),
+            "an empty body on GET goes out as no body, as on the Tor path: {:?}",
+            lines(&raw)
+        );
     }
 
     #[test]

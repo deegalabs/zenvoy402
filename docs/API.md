@@ -76,6 +76,8 @@ Success:
 
 Of the request `headers`, only `Accept`, `Accept-Language`, `Content-Type` and `Authorization` are forwarded to the merchant. A value must be 1 to 2048 bytes of visible ASCII, space or tab; otherwise that occurrence is dropped. For each name the first valid occurrence is sent. If you send no `Accept`, `Accept: */*` is sent. Every other header, including `User-Agent` and any payment header, is dropped; the daemon sends its own generic `User-Agent` and its own `PAYMENT-SIGNATURE` on the paid retry.
 
+A `GET` or `HEAD` (in any case) with a non-empty `body_base64` is refused with `invalid_request` and the message "a GET or HEAD request cannot carry a body" before anything is sent or paid; an empty body counts as no body. The body is part of what identifies a paid request (below), so the daemon accepts only a body it sends the same way over clearnet and Tor.
+
 Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmation):
 
 ```json
@@ -141,7 +143,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Code | Meaning | Money moved? | `retryable` | `owner_action` |
 |---|---|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no | false | false |
+| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD` | no | false | false |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |

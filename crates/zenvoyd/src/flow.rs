@@ -417,6 +417,12 @@ fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> Strin
     key
 }
 
+/// GET and HEAD, in any case: the methods that never carry a request body (#108), and the
+/// ones polled until the deadline after paying.
+pub fn is_bodyless(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
 pub struct Flow<F: Fetcher, P: Payer> {
     pub fetcher: F,
     pub payer: P,
@@ -436,6 +442,15 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             return Err(AgentError::new(
                 "invalid_request",
                 "only https URLs are supported",
+            ));
+        }
+        // A body on GET or HEAD is refused here, before anything is sent (#108): the fetchers
+        // would not send it alike (the Tor path cannot), and the pending key holds the body's
+        // digest, so the key and the bytes on the wire must agree. An empty body is no body.
+        if is_bodyless(&req.method) && req.body.as_deref().is_some_and(|b| !b.is_empty()) {
+            return Err(AgentError::new(
+                "invalid_request",
+                "a GET or HEAD request cannot carry a body",
             ));
         }
         // The daemon contacts only hosts the operator listed, and only while payments are not
@@ -538,8 +553,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let deadline = Instant::now() + wait;
         // A request that may change something at the merchant is not resent every interval:
         // with the payment it goes out at most twice. A GET or HEAD is polled until the deadline.
-        let max_sends: usize = if matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
-        {
+        let max_sends: usize = if is_bodyless(&req.method) {
             usize::MAX
         } else {
             2
@@ -2249,8 +2263,8 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    // No body and an empty body both send zero body bytes, so they are the same request; any
-    // non-empty body is another request, whatever the method.
+    // No body and an empty body both send zero body bytes, so they are the same request,
+    // whatever the method; a non-empty body is another request (and is refused on GET/HEAD).
     #[tokio::test]
     async fn no_body_and_an_empty_body_are_the_same_request() {
         let (_d, _merchant, payer, flow) =
@@ -2258,8 +2272,37 @@ mod tests {
         let _ = flow.pay_and_fetch(with_body(get(URL), None)).await;
         let _ = flow.pay_and_fetch(with_body(get(URL), Some(b""))).await;
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
-        let _ = flow.pay_and_fetch(with_body(get(URL), Some(b"x"))).await;
+        let _ = flow.pay_and_fetch(with_body(post(URL), None)).await;
+        let _ = flow.pay_and_fetch(with_body(post(URL), Some(b""))).await;
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+        let _ = flow.pay_and_fetch(with_body(post(URL), Some(b"x"))).await;
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 3);
+    }
+
+    // #108: a GET or HEAD with a non-empty body is refused at the agent API before any
+    // request, whatever the case of the method, so the pending key (which holds the body's
+    // digest) never describes bytes a fetcher would not send. An empty body is no body.
+    #[tokio::test]
+    async fn a_get_or_head_with_a_body_is_refused_before_any_request() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for method in ["GET", "get", "HEAD", "Head"] {
+            let req = HttpRequest {
+                method: method.into(),
+                ..with_body(get(URL), Some(b"x"))
+            };
+            let err = flow.pay_and_fetch(req).await.unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{method}");
+            assert_eq!(err.message, "a GET or HEAD request cannot carry a body");
+            assert_eq!(err.txid, None);
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0, "nothing sent");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        let out = flow
+            .pay_and_fetch(with_body(get(URL), Some(b"")))
+            .await
+            .unwrap();
+        assert_eq!(out.status, 200, "an empty body is no body");
     }
 
     // With the same body, another method is another request.
