@@ -113,7 +113,7 @@ fn the_doctor_as_a_normal_user_leaves_every_probe_check_not_checked() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let probe_ids = [
         "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02",
-        "OPER-03",
+        "OPER-03", "OPER-04",
     ];
     for c in v["checks"].as_array().unwrap() {
         let id = c["id"].as_str().unwrap();

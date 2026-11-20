@@ -12,7 +12,8 @@ use crate::doctor::{
 };
 
 const PROBED_IDS: &[&str] = &[
-    "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02",
+    "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "OPER-03", "FILE-05",
+    "SOCK-02",
 ];
 /// The checks whose answers come from probes other than the controls.
 const JUDGED: &[&str] = &[
@@ -50,8 +51,8 @@ fn the_reference_deployment_passes_every_probe_check_with_the_agents_full_creden
             groups: vec![1001, 1500]
         }]
     );
-    assert_eq!(by_id(&r, "OPER-03").status, Status::NotChecked);
-    assert_eq!(by_id(&r, "OPER-03").reason_code, "not_built");
+    assert_eq!(by_id(&r, "OPER-04").status, Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_built");
 }
 
 // ---- preconditions: no probe runs at all ----
@@ -458,4 +459,167 @@ fn every_data_file_is_probed_for_read_write_and_open() {
     assert!(!asked
         .iter()
         .any(|p| p.access == Access::OpenRead && !p.path.starts_with(DATA_DIR)));
+}
+
+// ---- R1: the system precondition (T2) ----
+
+#[test]
+fn a_refused_system_precondition_runs_no_probe() {
+    for bad in ["1\n", "", "3\n", "0\n0\n"] {
+        let (mut s, o) = reference();
+        s.file("/proc/sys/fs/suid_dumpable", 0, 0, 0o644, bad);
+        let r = go(&s, &o);
+        assert_all(
+            &r,
+            PROBED_IDS,
+            Status::NotChecked,
+            crate::doctor::probe::PRECONDITION_CODE,
+        );
+        assert!(s.probe_targets.borrow().is_empty(), "{bad:?}");
+        assert!(s.probes_asked.borrow().is_empty());
+    }
+    let (mut s, o) = reference();
+    s.remove("/proc/sys/fs/suid_dumpable");
+    let r = go(&s, &o);
+    assert_all(
+        &r,
+        PROBED_IDS,
+        Status::NotChecked,
+        crate::doctor::probe::PRECONDITION_CODE,
+    );
+    let (mut s, o) = reference();
+    s.file("/proc/sys/fs/suid_dumpable", 0, 0, 0o644, "1\n");
+    let r = go(&s, &o);
+    assert!(r
+        .facts
+        .iter()
+        .any(|(k, v)| k == "fs.suid_dumpable" && v == "1"));
+}
+
+// ---- ZV-DOC2-3: paths of the probed account itself ----
+
+#[test]
+fn a_denial_or_absence_on_the_agents_own_paths_is_not_counted() {
+    let (mut s, o) = reference();
+    s.dir("/run/user", 0, 0, 0o755)
+        .dir("/run/user/1001", 1001, 1001, 0o700)
+        .probe("/run/user/1001", Access::Exec, Ok(()))
+        .special("/run/user/1001/docker.sock", 1001, 1001, 0o000)
+        .probe("/run/user/1001/docker.sock", Access::Write, Err(13));
+    let r = go(&s, &o);
+    assert_ne!(
+        st(&r, "ACCT-08"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-08").reason
+    );
+    // Allowed on its own path stays FAIL.
+    let (mut s, o) = reference();
+    s.dir("/run/user", 0, 0, 0o755)
+        .dir("/run/user/1001", 1001, 1001, 0o700)
+        .special("/run/user/1001/docker.sock", 1001, 1001, 0o600)
+        .probe("/run/user/1001/docker.sock", Access::Write, Ok(()));
+    assert_eq!(st(&go(&s, &o), "ACCT-08"), Status::Fail);
+    // Absent under its own directory: not counted, and said so.
+    let (mut s, o) = reference();
+    s.dir("/run/user", 0, 0, 0o755)
+        .dir("/run/user/1001", 1001, 1001, 0o700);
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-08"), Status::Pass);
+    assert!(by_id(&r, "ACCT-08")
+        .reason
+        .contains("own directory not counted"));
+}
+
+// ---- ZV-DOC2-4: FILE-05 without the daemon's files ----
+
+#[test]
+fn file05_needs_the_keystore_and_policy_and_names_what_is_absent() {
+    let (mut s, o) = reference();
+    for f in DATA_FILES {
+        s.remove(&format!("{DATA_DIR}/{f}"));
+    }
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "FILE-05"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "FILE-05").reason
+    );
+    assert_eq!(by_id(&r, "FILE-05").reason_code, "data_file_absent");
+
+    // Before the first run the ledger and wallet DB may be missing: PASS, naming them.
+    let (mut s, o) = reference();
+    s.remove(&format!("{DATA_DIR}/ledger.jsonl"))
+        .remove(&format!("{DATA_DIR}/wallet.sqlite"));
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "FILE-05"), Status::Pass);
+    assert!(by_id(&r, "FILE-05").reason.contains("ledger.jsonl absent"));
+    assert!(by_id(&r, "FILE-05").reason.contains("wallet.sqlite absent"));
+}
+
+// ---- ZV-DOC2-5: nothing in a journal directory is skipped without a record ----
+
+#[test]
+fn acct09_records_journal_entries_it_does_not_read() {
+    let (mut s, o) = reference();
+    s.link("/var/log/journal/feedbeef", 0, "/tmp/elsewhere");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-09"), Status::NotChecked);
+    assert_eq!(by_id(&r, "ACCT-09").reason_code, "unexpected_entry");
+
+    let (mut s, o) = reference();
+    s.file("/var/log/journal/0123abcd/notes.txt", 0, 0, 0o644, "");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-09"), Status::Pass);
+    assert!(by_id(&r, "ACCT-09")
+        .reason
+        .contains("1 entr(y/ies) in journal directories"));
+}
+
+// ---- OPER-03: the operator's home directory; OPER-04 not built ----
+
+#[test]
+fn oper03_pass_fail_and_not_checked_and_oper04_not_built() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "OPER-03"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "OPER-03").reason
+    );
+    assert_eq!(st(&r, "OPER-04"), Status::NotChecked);
+
+    // A 0755 home: the agent can enter and list it.
+    let (mut s, o) = reference();
+    s.dir("/home/daniel", 1000, 1000, 0o755)
+        .probe("/home/daniel", Access::Read, Ok(()))
+        .probe("/home/daniel", Access::Exec, Ok(()));
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-03"), Status::Fail);
+    assert!(by_id(&r, "OPER-03").reason.contains("0755"));
+
+    let (mut s, o) = reference();
+    s.probe("/home/daniel", Access::Write, Ok(()));
+    assert_eq!(st(&go(&s, &o), "OPER-03"), Status::Fail);
+
+    // Operator unknown.
+    let (mut s, o) = reference();
+    s.remove("/proc/self/loginuid");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-03"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-03").reason_code, "unknown_operator");
+
+    // Home absent: NOT CHECKED, never a PASS on absence.
+    let (mut s, o) = reference();
+    s.remove("/home/daniel");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-03"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-03").reason_code, "home_absent");
+
+    // EPERM is not a denial.
+    let (mut s, o) = reference();
+    s.probe("/home/daniel", Access::Exec, Err(1));
+    assert_eq!(st(&go(&s, &o), "OPER-03"), Status::NotChecked);
 }

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::doctor::sys::SysError;
 
 const AGENT: u32 = 1001;
 
@@ -198,6 +199,7 @@ fn the_child_must_lead_its_own_session_without_a_terminal() {
 struct Script {
     recv: VecDeque<Result<String, String>>,
     statuses: VecDeque<String>,
+    owners: VecDeque<(u32, u32)>,
     stat: String,
     exit: Result<Option<i32>, String>,
     sent: Vec<String>,
@@ -210,6 +212,7 @@ impl Script {
         Script {
             recv: VecDeque::from([Ok(SWITCHED.to_string()), Ok(results_line(answers))]),
             statuses: VecDeque::from([good_status(), good_status()]),
+            owners: VecDeque::from([(0, 0), (0, 0)]),
             stat: GOOD_STAT.into(),
             exit: Ok(Some(0)),
             sent: Vec::new(),
@@ -232,10 +235,20 @@ impl ChildIo for Script {
             .pop_front()
             .unwrap_or_else(|| Err("the probe child closed its output".into()))
     }
-    fn status(&mut self) -> Result<String, String> {
-        self.statuses
+    fn status(&mut self) -> Result<(String, u32, u32), String> {
+        let s = self
+            .statuses
             .pop_front()
-            .ok_or_else(|| "/proc/4321/status: NotFound".to_string())
+            .ok_or_else(|| "/proc/4321/status: NotFound".to_string())?;
+        let (u, g) = self.owners.pop_front().unwrap_or((0, 0));
+        Ok((s, u, g))
+    }
+    fn end(&mut self, _until: Instant) -> Result<(), String> {
+        match self.recv.pop_front() {
+            None => Ok(()),
+            Some(Ok(_)) => Err("the probe child sent more after its answers".into()),
+            Some(Err(e)) => Err(e),
+        }
     }
     fn stat(&mut self) -> Result<String, String> {
         Ok(self.stat.clone())
@@ -351,6 +364,20 @@ fn every_child_anomaly_is_an_error_and_kills_the_child() {
             Box::new(|s| s.exit = Err("the probe child did not exit before the deadline".into())),
         ),
         ("cannot write", Box::new(|s| s.send_fails = true)),
+        // R3: the status entry owned by the agent while the content shows the agent's ids.
+        (
+            "status owned by the agent before the go-ahead",
+            Box::new(|s| s.owners[0] = (AGENT, AGENT)),
+        ),
+        (
+            "status owned by the agent after the probes",
+            Box::new(|s| s.owners[1] = (AGENT, 0)),
+        ),
+        // R5: a line after the answers.
+        (
+            "an extra line after the answers",
+            Box::new(|s| s.recv.push_back(Ok(results_line(&[Ok(()), Ok(())])))),
+        ),
     ];
     for (what, edit) in cases {
         let mut s = Script::good(&[Ok(()), Err(13)]);
@@ -361,39 +388,41 @@ fn every_child_anomaly_is_an_error_and_kills_the_child() {
     }
 }
 
-/// The zenvoyd binary cargo builds next to this test binary (`target/<profile>/zenvoyd`);
-/// `ZENVOYD_BIN` overrides it for the root run in CI.
+/// R1, the decision (T1).
+#[test]
+fn the_system_precondition_accepts_only_0_or_2() {
+    for ok in [&b"0\n"[..], b"2\n", b"0", b"2"] {
+        assert_eq!(suid_dumpable_ok(&Ok(ok.to_vec())), Ok(()), "{ok:?}");
+    }
+    for bad in [
+        &b"1\n"[..],
+        b"",
+        b"3\n",
+        b"x",
+        b"0\n0\n",
+        b" 0\n",
+        b"0\n\n",
+        b"\n",
+    ] {
+        let e = suid_dumpable_ok(&Ok(bad.to_vec())).unwrap_err();
+        assert!(e.contains("fs.suid_dumpable"), "{bad:?}: {e}");
+    }
+    for err in [SysError::NotFound, SysError::Denied, SysError::TooLarge] {
+        assert!(suid_dumpable_ok(&Err(err)).is_err());
+    }
+}
+
+/// The zenvoyd binary for the root test: `ZENVOYD_BIN` must name it (never guessed by path).
 #[cfg(target_os = "linux")]
 fn zenvoyd_bin() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("ZENVOYD_BIN") {
-        return p.into();
-    }
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().join("zenvoyd")
+    std::env::var_os("ZENVOYD_BIN")
+        .expect("set ZENVOYD_BIN to the zenvoyd binary built from this tree")
+        .into()
 }
 
-/// Unprivileged, the real child cannot switch identity: it refuses, and the engine gives an
-/// error (every probe check NOT CHECKED), never answers. Run as root, this case is covered by
-/// `root_probe_engine_*` instead.
-#[cfg(target_os = "linux")]
-#[test]
-fn unprivileged_the_real_child_refuses_and_the_engine_gives_no_answer() {
-    if rustix::process::geteuid().is_root() {
-        return;
-    }
-    let bin = zenvoyd_bin();
-    assert!(bin.exists(), "{} not built", bin.display());
-    let mut child = RealChild::spawn(&bin).unwrap();
-    let t = Target {
-        uid: 54320,
-        gid: 54320,
-        groups: vec![54320, 54321],
-    };
-    let e = drive(&mut child, &t, &[Probe::new("/", Access::Exec)], until()).unwrap_err();
-    assert!(e.contains("cannot switch identity"), "{e}");
-}
-
-/// Root only (`sudo <test binary> --ignored root_probe_engine`, run by the doctor-live CI job):
+/// Root only (`sudo env ZENVOYD_BIN=<built zenvoyd> <test binary> --ignored root_probe_engine`,
+/// run by the doctor-live CI job). It goes through the production entry, so the system
+/// precondition is read first; it prints the value the runner has (T6, first part).
 /// the real child with a supplementary group is allowed a 0640 file of that group, denied a
 /// 0600 file, and denied the 0640 file without the group; the engine's outside checks (all
 /// four ids, groups as a set, no capabilities, one thread, its own session, no terminal) pass
@@ -428,8 +457,14 @@ fn root_probe_engine_sees_supplementary_groups_and_denials() {
         gid: 54320,
         groups: vec![54320, 54321],
     };
-    let mut child = RealChild::spawn(&zenvoyd_bin()).unwrap();
-    let got = drive(&mut child, &with_group, &probes, until()).unwrap();
+    let sys = crate::doctor::sys::LinuxSys;
+    println!(
+        "fs.suid_dumpable on this host: {}",
+        suid_dumpable_fact(&sys)
+    );
+    let before = children_started();
+    let got = run_child(&sys, &zenvoyd_bin(), &with_group, &probes).unwrap();
+    assert_eq!(children_started(), before + 1);
     assert_eq!(
         got,
         vec![
@@ -444,8 +479,7 @@ fn root_probe_engine_sees_supplementary_groups_and_denials() {
         groups: vec![54320],
         ..with_group
     };
-    let mut child = RealChild::spawn(&zenvoyd_bin()).unwrap();
-    let got = drive(&mut child, &without, &probes[..2], until()).unwrap();
+    let got = run_child(&sys, &zenvoyd_bin(), &without, &probes[..2]).unwrap();
     assert_eq!(
         got,
         vec![Answer::Denied("EACCES"), Answer::Denied("EACCES")]
@@ -456,7 +490,6 @@ fn root_probe_engine_sees_supplementary_groups_and_denials() {
         gid: 0,
         groups: vec![0],
     };
-    let mut child = RealChild::spawn(&zenvoyd_bin()).unwrap();
-    let e = drive(&mut child, &root, &probes[..1], until()).unwrap_err();
+    let e = run_child(&sys, &zenvoyd_bin(), &root, &probes[..1]).unwrap_err();
     assert!(e.contains("uid 0 or gid 0"), "{e}");
 }

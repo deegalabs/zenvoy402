@@ -14,11 +14,67 @@
 
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
-use super::accounts::parse_proc_status;
+use super::{
+    accounts::parse_proc_status,
+    sys::{Sys, SysError},
+};
+
+/// The system setting read before every probe child is created (R1 of the security review).
+pub const SUID_DUMPABLE: &str = "/proc/sys/fs/suid_dumpable";
+/// The reason code every probe check carries when that precondition refuses.
+pub const PRECONDITION_CODE: &str = "precondition_suid_dumpable";
+
+/// Probe children created by this process (the root test reads it).
+static CHILDREN_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub fn children_started() -> usize {
+    CHILDREN_STARTED.load(Ordering::SeqCst)
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(200).collect()
+}
+
+/// R1, the decision: the content of `fs.suid_dumpable` must be exactly `0` or `2`, with or
+/// without one trailing newline. Anything else, and any read error, refuses.
+pub fn suid_dumpable_ok(read: &Result<Vec<u8>, SysError>) -> Result<(), String> {
+    let bytes = match read {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(format!(
+                "{SUID_DUMPABLE} (fs.suid_dumpable) could not be read: {}; no probe was run",
+                e.describe()
+            ))
+        }
+    };
+    let value = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if value == b"0" || value == b"2" {
+        return Ok(());
+    }
+    Err(format!(
+        "fs.suid_dumpable is '{}', not 0 or 2; no probe was run",
+        short(&String::from_utf8_lossy(bytes))
+    ))
+}
+
+/// R1, the read: bounded, through `Sys`, before every probe child is created.
+pub fn precondition(sys: &dyn Sys) -> Result<(), String> {
+    suid_dumpable_ok(&sys.read_file(Path::new(SUID_DUMPABLE), 16))
+}
+
+/// The observed value, for the Facts block.
+pub fn suid_dumpable_fact(sys: &dyn Sys) -> String {
+    match sys.read_file(Path::new(SUID_DUMPABLE), 16) {
+        Ok(b) => short(String::from_utf8_lossy(&b).trim_end()),
+        Err(e) => format!("not read: {}", e.describe()),
+    }
+}
 
 /// How long one probe child may take, from spawn to exit.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(20);
@@ -227,7 +283,7 @@ pub fn parse_hello(line: &str) -> Result<(), String> {
         Some("switched") if v.as_object().is_some_and(|o| o.len() == 1) => Ok(()),
         Some("refused") => Err(format!(
             "the probe child refused: {}",
-            v["reason"].as_str().unwrap_or("no reason given")
+            short(v["reason"].as_str().unwrap_or("no reason given"))
         )),
         _ => Err("the probe child sent an unexpected first line".into()),
     }
@@ -341,18 +397,26 @@ pub trait ChildIo {
     fn send(&mut self, line: &str) -> Result<(), String>;
     /// The next line from the child, or an error at `until`.
     fn recv(&mut self, until: Instant) -> Result<String, String>;
-    /// `/proc/<child>/status`, read from outside.
-    fn status(&mut self) -> Result<String, String>;
+    /// `/proc/<child>/status`, read from outside, with the uid and gid that own it, taken by
+    /// `fstat` from the same open handle.
+    fn status(&mut self) -> Result<(String, u32, u32), String>;
     /// `/proc/<child>/stat`, read from outside.
     fn stat(&mut self) -> Result<String, String>;
     /// Closes the child's stdin and waits for it until `until`: its exit code, `None` for a
     /// signal.
     fn finish(&mut self, until: Instant) -> Result<Option<i32>, String>;
+    /// After the child exited: `Ok` only when its output ends with no further line.
+    fn end(&mut self, until: Instant) -> Result<(), String>;
     fn kill(&mut self);
 }
 
 fn check_child(io: &mut dyn ChildIo, target: &Target) -> Result<(), String> {
-    credentials_match(&io.status()?, target)?;
+    let (status, uid, gid) = io.status()?;
+    credentials_match(&status, target)?;
+    // R3: while the content shows the agent's ids, the entry must stay owned by root.
+    if (uid, gid) != (0, 0) {
+        return Err(format!("its status entry is owned by {uid}:{gid}, not 0:0"));
+    }
     session_ok(&io.stat()?)
 }
 
@@ -369,10 +433,13 @@ fn drive_inner(
     let answers = parse_answers(&io.recv(until)?, probes)?;
     check_child(io, target).map_err(|e| format!("probe child after the probes: {e}"))?;
     match io.finish(until)? {
-        Some(0) => Ok(answers),
-        Some(c) => Err(format!("the probe child exited with {c}")),
-        None => Err("the probe child was killed by a signal".into()),
+        Some(0) => {}
+        Some(c) => return Err(format!("the probe child exited with {c}")),
+        None => return Err("the probe child was killed by a signal".into()),
     }
+    // R5: nothing after the answer line.
+    io.end(until)?;
+    Ok(answers)
 }
 
 /// Runs `probes` through a started child. Any error kills the child.
@@ -389,15 +456,20 @@ pub fn drive(
     r
 }
 
-/// The precondition on a system setting that the security review of the probe design requires
-/// before any probe child is spawned (ADR-0028). It is not evaluated in this build, so it
-/// refuses: on a real host every probe check is NOT CHECKED until it is wired in.
-pub fn system_precondition() -> Result<(), String> {
-    Err("the probe precondition on a system setting is not evaluated in this build (#34); no probe was run".into())
-}
-
+/// The only way a probe child is created (R4): the precondition first, then the child, then
+/// the engine. `exe` is `/proc/self/exe` in production; the root test passes the built binary.
 #[cfg(target_os = "linux")]
-pub use real::RealChild;
+pub fn run_child(
+    sys: &dyn Sys,
+    exe: &Path,
+    target: &Target,
+    probes: &[Probe],
+) -> Result<Vec<Answer>, String> {
+    precondition(sys)?;
+    CHILDREN_STARTED.fetch_add(1, Ordering::SeqCst);
+    let mut child = real::RealChild::spawn(exe)?;
+    drive(&mut child, target, probes, Instant::now() + PROBE_DEADLINE)
+}
 
 #[cfg(target_os = "linux")]
 mod real {
@@ -409,30 +481,45 @@ mod real {
         time::{Duration, Instant},
     };
 
+    use std::os::unix::fs::MetadataExt;
+
     use super::{ChildIo, MAX_LINE};
+
+    enum Msg {
+        Line(String),
+        Eof,
+        Fail(String),
+    }
 
     /// A probe child: `<exe> doctor --probe-child` with an empty environment, cwd `/`, stdin
     /// and stdout as pipes and stderr discarded. The `Child` is kept until it is reaped, so its
     /// pid cannot be reused while `/proc/<pid>` is read.
-    pub struct RealChild {
+    pub(super) struct RealChild {
         child: Child,
         pid: u32,
         stdin: Option<ChildStdin>,
-        lines: mpsc::Receiver<Result<String, String>>,
+        lines: mpsc::Receiver<Msg>,
         reaped: bool,
     }
 
-    fn read_bounded(path: &str) -> Result<String, String> {
+    /// Reads a `/proc` entry and the owner of the open handle (`fstat`).
+    fn read_bounded(path: &str) -> Result<(String, u32, u32), String> {
         let f = std::fs::File::open(path).map_err(|e| format!("{path}: {}", e.kind()))?;
+        let meta = f.metadata().map_err(|e| format!("{path}: {}", e.kind()))?;
         let mut buf = Vec::new();
         f.take(64 * 1024)
             .read_to_end(&mut buf)
             .map_err(|e| format!("{path}: {}", e.kind()))?;
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        Ok((
+            String::from_utf8_lossy(&buf).into_owned(),
+            meta.uid(),
+            meta.gid(),
+        ))
     }
 
     impl RealChild {
-        pub fn spawn(exe: &Path) -> Result<RealChild, String> {
+        /// Private on purpose (R4): only `run_child` creates a child.
+        pub(super) fn spawn(exe: &Path) -> Result<RealChild, String> {
             let mut child = Command::new(exe)
                 .args(["doctor", "--probe-child"])
                 .env_clear()
@@ -451,13 +538,15 @@ mod real {
                         let mut reader = BufReader::new(out.take(MAX_LINE as u64 * 2));
                         loop {
                             let mut line = String::new();
-                            let r = match reader.read_line(&mut line) {
-                                Ok(0) => Err("the probe child closed its output".to_string()),
-                                Ok(_) => Ok(line),
-                                Err(e) => Err(format!("reading the probe child: {}", e.kind())),
+                            let m = match reader.read_line(&mut line) {
+                                Ok(0) => Msg::Eof,
+                                Ok(_) => Msg::Line(line),
+                                Err(e) => {
+                                    Msg::Fail(format!("reading the probe child: {}", e.kind()))
+                                }
                             };
-                            let end = r.is_err();
-                            if tx.send(r).is_err() || end {
+                            let end = !matches!(m, Msg::Line(_));
+                            if tx.send(m).is_err() || end {
                                 break;
                             }
                         }
@@ -495,19 +584,30 @@ mod real {
         fn recv(&mut self, until: Instant) -> Result<String, String> {
             let wait = until.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(wait) {
-                Ok(Ok(line)) if line.len() <= MAX_LINE => Ok(line),
-                Ok(Ok(_)) => Err("the probe child sent a line over the bound".into()),
-                Ok(Err(e)) => Err(e),
+                Ok(Msg::Line(line)) if line.len() <= MAX_LINE => Ok(line),
+                Ok(Msg::Line(_)) => Err("the probe child sent a line over the bound".into()),
+                Ok(Msg::Eof) => Err("the probe child closed its output".into()),
+                Ok(Msg::Fail(e)) => Err(e),
                 Err(_) => Err("the probe child did not answer before the deadline".into()),
             }
         }
 
-        fn status(&mut self) -> Result<String, String> {
+        fn end(&mut self, until: Instant) -> Result<(), String> {
+            let wait = until.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(wait) {
+                Ok(Msg::Eof) => Ok(()),
+                Ok(Msg::Line(_)) => Err("the probe child sent more after its answers".into()),
+                Ok(Msg::Fail(e)) => Err(e),
+                Err(_) => Err("the probe child's output did not end before the deadline".into()),
+            }
+        }
+
+        fn status(&mut self) -> Result<(String, u32, u32), String> {
             read_bounded(&format!("/proc/{}/status", self.pid))
         }
 
         fn stat(&mut self) -> Result<String, String> {
-            read_bounded(&format!("/proc/{}/stat", self.pid))
+            read_bounded(&format!("/proc/{}/stat", self.pid)).map(|(s, _, _)| s)
         }
 
         fn finish(&mut self, until: Instant) -> Result<Option<i32>, String> {

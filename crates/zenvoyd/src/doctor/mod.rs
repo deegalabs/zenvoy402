@@ -241,7 +241,13 @@ pub static OPER_02: CheckDef = CheckDef {
 pub static OPER_03: CheckDef = CheckDef {
     id: "OPER-03",
     section: Section::Operator,
-    title: "The agent cannot read or write the operator's login surfaces",
+    title: "Tested as the agent: it cannot list, enter or write the operator's home directory",
+    refs: &["ADR-0023"],
+};
+pub static OPER_04: CheckDef = CheckDef {
+    id: "OPER-04",
+    section: Section::Operator,
+    title: "The operator's other session resources: not built",
     refs: &["ADR-0023"],
 };
 pub static FILE_05: CheckDef = CheckDef {
@@ -261,7 +267,7 @@ pub static SOCK_02: CheckDef = CheckDef {
 pub static CHECKS: &[&CheckDef] = &[
     &PLAT_01, &PLAT_02, &PLAT_03, &PROBE_01, &PROBE_02, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03,
     &ACCT_04, &ACCT_05, &ACCT_06, &ACCT_07, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &ACCT_12,
-    &OPER_01, &OPER_02, &OPER_03, &FILE_05, &SOCK_02,
+    &OPER_01, &OPER_02, &OPER_03, &OPER_04, &FILE_05, &SOCK_02,
 ];
 
 /// What the doctor never checks by design, or does not check yet. Printed on every run and
@@ -710,6 +716,9 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     report
         .facts
         .push(("doctor euid".into(), sys.euid().to_string()));
+    report
+        .facts
+        .push(("fs.suid_dumpable".into(), probe::suid_dumpable_fact(sys)));
     report.facts.push((
         "data dir given".into(),
         opts.dir.as_ref().map_or_else(

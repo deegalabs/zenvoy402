@@ -1,5 +1,5 @@
-//! Checks observed as the agent account (ADR-0028): PROBE-01, PROBE-02, ACCT-08..11, FILE-05,
-//! SOCK-02, and OPER-03 (registered, not built).
+//! Checks observed as the agent account (ADR-0028): PROBE-01, PROBE-02, ACCT-08..11, OPER-03
+//! (the operator's home directory), FILE-05, SOCK-02, and OPER-04 (registered, not built).
 //!
 //! For each agent, the root side first decides which paths exist (`lstat`; absence is decided
 //! only here, never from a probe's ENOENT), then one probe child answers every probe for that
@@ -20,10 +20,10 @@ use std::{
 use super::{
     accounts::{Context, Lookup, Pw},
     combine,
-    probe::{Access, Answer, Probe, Target},
+    probe::{self, Access, Answer, Probe, Target},
     sys::{Kind, Sys, SysError},
-    CheckDef, Finding, Options, ACCT_08, ACCT_09, ACCT_10, ACCT_11, FILE_05, OPER_03, PROBE_01,
-    PROBE_02, SOCK_02,
+    CheckDef, Finding, Options, ACCT_08, ACCT_09, ACCT_10, ACCT_11, FILE_05, OPER_03, OPER_04,
+    PROBE_01, PROBE_02, SOCK_02,
 };
 use crate::doctor::Check;
 
@@ -63,7 +63,7 @@ const DIR_MAX: usize = 4096;
 
 /// The probe checks in report order (OPER-03 is registered separately).
 const PROBED: &[&CheckDef] = &[
-    &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &FILE_05, &SOCK_02,
+    &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &OPER_03, &FILE_05, &SOCK_02,
 ];
 
 /// A path planned for one probe. Only the root side's `lstat` decides absence.
@@ -77,6 +77,8 @@ struct Item {
     path: PathBuf,
     access: Access,
     plan: Plan,
+    /// The path or its directory belongs to the probed account (ZV-DOC2-3).
+    own: bool,
 }
 
 /// The items of one check for one agent, plus findings made while planning (e.g. a directory
@@ -85,11 +87,16 @@ struct Item {
 struct Part {
     items: Vec<Item>,
     pre: Vec<Finding>,
-    note: Option<String>,
+    /// Said in the PASS reason, so nothing left out is hidden.
+    notes: Vec<String>,
+    /// Added to a FAIL reason.
+    fail_hint: Option<&'static str>,
 }
 
 struct Planner<'a> {
     sys: &'a dyn Sys,
+    /// The probed account.
+    uid: u32,
     probes: Vec<Probe>,
 }
 
@@ -101,10 +108,39 @@ impl Planner<'_> {
             Err(e) => Plan::Unobservable(format!("root lstat: {}", e.describe())),
             Ok(_) => self.push(path, access),
         };
+        self.mk(path, access, plan)
+    }
+
+    /// An item, with whether it belongs to the probed account.
+    fn mk(&self, path: &Path, access: Access, plan: Plan) -> Item {
+        let (own, plan) = match self.owned(path) {
+            Ok(o) => (o, plan),
+            Err(e) => (false, Plan::Unobservable(e)),
+        };
         Item {
             path: path.to_path_buf(),
             access,
             plan,
+            own,
+        }
+    }
+
+    /// The path, or the directory holding it, is owned by the probed account (root `lstat`).
+    /// That account can change such a path at will, so a denial or an absence there observes
+    /// no boundary.
+    fn owned(&self, path: &Path) -> Result<bool, String> {
+        match self.sys.lstat(path) {
+            Ok(m) if m.uid == self.uid => return Ok(true),
+            Ok(_) | Err(SysError::NotFound) => {}
+            Err(e) => return Err(format!("root lstat: {}", e.describe())),
+        }
+        match path.parent() {
+            None => Ok(false),
+            Some(dir) => match self.sys.lstat(dir) {
+                Ok(m) => Ok(m.uid == self.uid),
+                Err(SysError::NotFound) => Ok(false),
+                Err(e) => Err(format!("{}: root lstat: {}", dir.display(), e.describe())),
+            },
         }
     }
 
@@ -131,14 +167,19 @@ fn answer_text(a: Option<&Answer>) -> String {
 fn judge(agent: &str, part: &Part, answers: &[Answer]) -> Vec<Finding> {
     let mut allowed = Vec::new();
     let mut open = Vec::new();
-    let (mut denied, mut absent) = (0usize, 0usize);
+    let (mut denied, mut absent, mut own_absent) = (0usize, 0usize, 0usize);
     for it in &part.items {
         let p = it.path.display();
         match &it.plan {
+            Plan::Absent if it.own => own_absent += 1,
             Plan::Absent => absent += 1,
             Plan::Unobservable(e) => open.push(format!("{p}: {e}")),
             Plan::Probe(i) => match answers.get(*i) {
                 Some(Answer::Allowed) => allowed.push(format!("{} {p}", it.access.verb())),
+                Some(Answer::Denied(e)) if it.own => open.push(format!(
+                    "{} {p}: {e}, but the path belongs to {agent}, so a denial there is no boundary",
+                    it.access.verb()
+                )),
                 Some(Answer::Denied(_)) => denied += 1,
                 other => open.push(format!(
                     "{} {p}: {}, which is not a denial",
@@ -150,10 +191,11 @@ fn judge(agent: &str, part: &Part, answers: &[Answer]) -> Vec<Finding> {
     }
     let mut out = part.pre.clone();
     if !allowed.is_empty() {
-        out.push(Finding::fail(
-            "allowed",
-            format!("{agent} can {}", allowed.join(", ")),
-        ));
+        let mut why = format!("{agent} can {}", allowed.join(", "));
+        if let Some(h) = part.fail_hint {
+            why.push_str(h);
+        }
+        out.push(Finding::fail("allowed", why));
     }
     if !open.is_empty() {
         out.push(Finding::not_checked(
@@ -165,7 +207,12 @@ fn judge(agent: &str, part: &Part, answers: &[Answer]) -> Vec<Finding> {
         let mut why = format!(
             "{agent} was denied on {denied} present path(s); {absent} path(s) absent (root lstat)"
         );
-        if let Some(n) = &part.note {
+        if own_absent > 0 {
+            why.push_str(&format!(
+                "; {own_absent} absent path(s) under {agent}'s own directory not counted"
+            ));
+        }
+        for n in &part.notes {
             why.push_str("; ");
             why.push_str(n);
         }
@@ -251,14 +298,7 @@ fn plan_group_control(
                 && m.mode & other_bit == 0
             {
                 let plan = pl.push(path, access);
-                out.push((
-                    Item {
-                        path: path.to_path_buf(),
-                        access,
-                        plan,
-                    },
-                    m.gid,
-                ));
+                out.push((pl.mk(path, access, plan), m.gid));
             }
         }
     }
@@ -276,25 +316,22 @@ fn plan_group_control(
 }
 
 /// Journal files under `base/<machine-id>/`, without the agent's own user journal.
-fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> usize {
-    let mut skipped = 0;
+fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> (usize, usize) {
+    let (mut skipped, mut other) = (0, 0);
     let base_path = Path::new(base);
     let machines = match pl.sys.read_dir(base_path, DIR_MAX) {
         Ok(m) => m,
         Err(SysError::NotFound) => {
-            part.items.push(Item {
-                path: base_path.to_path_buf(),
-                access: Access::Read,
-                plan: Plan::Absent,
-            });
-            return 0;
+            part.items
+                .push(pl.mk(base_path, Access::Read, Plan::Absent));
+            return (0, 0);
         }
         Err(e) => {
             part.pre.push(Finding::not_checked(
                 "unlisted",
                 format!("{base}: {}", e.describe()),
             ));
-            return 0;
+            return (0, 0);
         }
     };
     let own = format!("user-{uid}");
@@ -302,7 +339,17 @@ fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> usi
         let dir = base_path.join(&m);
         match pl.sys.lstat(&dir) {
             Ok(meta) if meta.kind == Kind::Dir => {}
-            Ok(_) => continue,
+            Ok(_) => {
+                // Not a directory where journald keeps one per machine: not read (ZV-DOC2-5).
+                part.pre.push(Finding::not_checked(
+                    "unexpected_entry",
+                    format!(
+                        "{} is not a directory (root lstat), so it was not read",
+                        dir.display()
+                    ),
+                ));
+                continue;
+            }
             Err(e) => {
                 part.pre.push(Finding::not_checked(
                     "unlisted",
@@ -324,6 +371,7 @@ fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> usi
         for f in files {
             let name = f.to_string_lossy();
             if !(name.ends_with(".journal") || name.ends_with(".journal~")) {
+                other += 1;
                 continue;
             }
             // The agent's own user journal: `user-<uid>.journal` or `user-<uid>@...`.
@@ -338,12 +386,81 @@ fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> usi
             part.items.push(item);
         }
     }
-    skipped
+    (skipped, other)
 }
 
-fn plan_agent(sys: &dyn Sys, opts: &Options, pw: &Pw, gids: &BTreeSet<u32>) -> AgentPlan {
+/// Where OPER-03 looks: the identified operator's home directory, or why it cannot.
+type OperatorHome = Result<PathBuf, (&'static str, String)>;
+
+fn operator_home(ctx: &Context) -> OperatorHome {
+    let uid = ctx.operator.uid.ok_or((
+        "unknown_operator",
+        "the operator could not be identified; pass --operator-user".to_string(),
+    ))?;
+    match ctx.db.user(&uid.to_string()) {
+        Lookup::Found(pw) => match pw.home {
+            Some(h) if h.starts_with('/') => Ok(PathBuf::from(h)),
+            _ => Err((
+                "no_home",
+                format!(
+                    "the operator account {} has no absolute home directory",
+                    pw.name
+                ),
+            )),
+        },
+        Lookup::Absent => Err((
+            "unknown_operator",
+            format!("operator uid {uid} has no account"),
+        )),
+        Lookup::Unknown(e) => Err(("lookup_failed", e)),
+    }
+}
+
+/// OPER-03: the operator's home directory may not be listed, entered or written by the agent.
+/// Absence is not a PASS here: a missing home is NOT CHECKED.
+fn plan_oper03(pl: &mut Planner, home: &OperatorHome) -> Part {
+    let mut p = Part {
+        fail_hint: Some(
+            " (common where home directories are created 0755; make the operator's home 0750 or 0700)",
+        ),
+        ..Part::default()
+    };
+    let home = match home {
+        Ok(h) => h,
+        Err((code, why)) => {
+            p.pre.push(Finding::not_checked(code, why.clone()));
+            return p;
+        }
+    };
+    match pl.sys.lstat(home) {
+        Err(SysError::NotFound) => p.pre.push(Finding::not_checked(
+            "home_absent",
+            format!("{} does not exist (root lstat)", home.display()),
+        )),
+        Err(e) => p.pre.push(Finding::not_checked(
+            "unobservable",
+            format!("{}: root lstat: {}", home.display(), e.describe()),
+        )),
+        Ok(_) => {
+            for access in [Access::Read, Access::Exec, Access::Write] {
+                let plan = pl.push(home, access);
+                p.items.push(pl.mk(home, access, plan));
+            }
+        }
+    }
+    p
+}
+
+fn plan_agent(
+    sys: &dyn Sys,
+    opts: &Options,
+    pw: &Pw,
+    gids: &BTreeSet<u32>,
+    home: &OperatorHome,
+) -> AgentPlan {
     let mut pl = Planner {
         sys,
+        uid: pw.uid,
         probes: Vec::new(),
     };
     let control = plan_control(&mut pl, pw);
@@ -367,42 +484,54 @@ fn plan_agent(sys: &dyn Sys, opts: &Options, pw: &Pw, gids: &BTreeSet<u32>) -> A
     for f in SYSLOG_FILES {
         p.items.push(pl.item(Path::new(f), Access::Read));
     }
-    let mut skipped = 0;
+    let (mut skipped, mut other) = (0, 0);
     for base in JOURNAL_DIRS {
-        skipped += plan_journals(&mut pl, &mut p, base, pw.uid);
+        let (s, o) = plan_journals(&mut pl, &mut p, base, pw.uid);
+        skipped += s;
+        other += o;
     }
     if skipped > 0 {
-        // Said in the PASS reason, so it does not hide what was left out on purpose.
-        p.note = Some(format!(
+        p.notes.push(format!(
             "{skipped} journal file(s) of {} itself not counted",
             pw.name
+        ));
+    }
+    if other > 0 {
+        p.notes.push(format!(
+            "{other} entr(y/ies) in journal directories not named *.journal or *.journal~ not probed"
         ));
     }
     parts.insert(ACCT_09.id, p);
 
     let mut p = Part::default();
     match sys.read_dir(Path::new(INPUT_DIR), DIR_MAX) {
-        Err(SysError::NotFound) => p.items.push(Item {
-            path: PathBuf::from(INPUT_DIR),
-            access: Access::Read,
-            plan: Plan::Absent,
-        }),
+        Err(SysError::NotFound) => {
+            p.items
+                .push(pl.mk(&PathBuf::from(INPUT_DIR), Access::Read, Plan::Absent))
+        }
         Err(e) => p.pre.push(Finding::not_checked(
             "unlisted",
             format!("{INPUT_DIR}: {}", e.describe()),
         )),
         Ok(entries) => {
+            let total = entries.len();
             let mut events: Vec<_> = entries
                 .into_iter()
                 .filter(|e| e.to_string_lossy().starts_with("event"))
                 .collect();
+            if total > events.len() {
+                p.notes.push(format!(
+                    "{} other entr(y/ies) in {INPUT_DIR} not probed",
+                    total - events.len()
+                ));
+            }
             events.sort();
             if events.is_empty() {
-                p.items.push(Item {
-                    path: PathBuf::from(format!("{INPUT_DIR}/event*")),
-                    access: Access::Read,
-                    plan: Plan::Absent,
-                });
+                p.items.push(pl.mk(
+                    &PathBuf::from(format!("{INPUT_DIR}/event*")),
+                    Access::Read,
+                    Plan::Absent,
+                ));
             }
             for e in events {
                 let item = pl.item(&Path::new(INPUT_DIR).join(e), Access::Read);
@@ -420,6 +549,7 @@ fn plan_agent(sys: &dyn Sys, opts: &Options, pw: &Pw, gids: &BTreeSet<u32>) -> A
 
     parts.insert(FILE_05.id, plan_file05(&mut pl, opts));
     parts.insert(SOCK_02.id, plan_sock02(&mut pl, opts));
+    parts.insert(OPER_03.id, plan_oper03(&mut pl, home));
 
     AgentPlan {
         control,
@@ -473,24 +603,36 @@ fn plan_file05(pl: &mut Planner, opts: &Options) -> Part {
         Ok(_) => {}
     }
     let plan = pl.push(dir, Access::Read);
-    p.items.push(Item {
-        path: dir.clone(),
-        access: Access::Read,
-        plan,
-    });
+    p.items.push(pl.mk(dir, Access::Read, plan));
+    // Without a keystore or a policy the directory is not shown to be the daemon's; the ledger
+    // and the wallet DB may not exist before the first run (ZV-DOC2-4).
+    let required = [
+        zenvoy_keystore::KEYSTORE_FILE,
+        zenvoy_guard::policy::POLICY_FILE,
+    ];
     for name in data_files() {
         let path = dir.join(name);
         match pl.sys.lstat(&path) {
-            Err(SysError::NotFound) => p.items.push(Item {
-                path,
-                access: Access::Read,
-                plan: Plan::Absent,
-            }),
-            Err(e) => p.items.push(Item {
-                path,
-                access: Access::Read,
-                plan: Plan::Unobservable(format!("root lstat: {}", e.describe())),
-            }),
+            Err(SysError::NotFound) if required.contains(&name) => {
+                p.pre.push(Finding::not_checked(
+                    "data_file_absent",
+                    format!(
+                        "{} is absent (root lstat), so {} is not shown to be the daemon's data dir",
+                        path.display(),
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(SysError::NotFound) => {
+                p.notes
+                    .push(format!("{} absent (root lstat)", path.display()));
+                p.items.push(pl.mk(&path, Access::Read, Plan::Absent));
+            }
+            Err(e) => p.items.push(pl.mk(
+                &path,
+                Access::Read,
+                Plan::Unobservable(format!("root lstat: {}", e.describe())),
+            )),
             Ok(m) => {
                 let mut kinds = vec![Access::Read, Access::Write];
                 if m.kind == Kind::File {
@@ -498,11 +640,7 @@ fn plan_file05(pl: &mut Planner, opts: &Options) -> Part {
                 }
                 for access in kinds {
                     let plan = pl.push(&path, access);
-                    p.items.push(Item {
-                        path: path.clone(),
-                        access,
-                        plan,
-                    });
+                    p.items.push(pl.mk(&path, access, plan));
                 }
             }
         }
@@ -537,11 +675,7 @@ fn plan_sock02(pl: &mut Planner, opts: &Options) -> Part {
         )),
         Ok(_) => {
             let plan = pl.push(dir, Access::Write);
-            p.items.push(Item {
-                path: dir.to_path_buf(),
-                access: Access::Write,
-                plan,
-            });
+            p.items.push(pl.mk(dir, Access::Write, plan));
         }
     }
     p
@@ -558,6 +692,7 @@ fn probe_agent(
     ctx: &Context,
     opts: &Options,
     pw: &Pw,
+    home: &OperatorHome,
     findings: &mut BTreeMap<&'static str, Vec<Finding>>,
 ) {
     if pw.uid == 0 || pw.gid == 0 {
@@ -577,7 +712,7 @@ fn probe_agent(
             return;
         }
     };
-    let plan = plan_agent(ctx.sys, opts, pw, &gids);
+    let plan = plan_agent(ctx.sys, opts, pw, &gids, home);
     let Some((control_path, control_i)) = plan.control.clone() else {
         all(
             findings,
@@ -725,9 +860,16 @@ pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
             &mut findings,
             &Finding::not_checked("needs_root", "probing as an agent account needs root"),
         );
+    } else if let Err(e) = probe::precondition(ctx.sys) {
+        // R1: read before any child is created; the production entry reads it again.
+        all(
+            &mut findings,
+            &Finding::not_checked(probe::PRECONDITION_CODE, e),
+        );
     } else {
+        let home = operator_home(ctx);
         for pw in agents {
-            probe_agent(ctx, opts, pw, &mut findings);
+            probe_agent(ctx, opts, pw, &home, &mut findings);
         }
     }
     let mut out: Vec<Check> = PROBED
@@ -743,9 +885,9 @@ pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
             )
         })
         .collect();
-    out.push(Check::new(&OPER_03).not_checked(
+    out.push(Check::new(&OPER_04).not_checked(
         "not_built",
-        "not built in this version (#34); exit 0 needs --allowed-not-checked OPER-03",
+        "not built in this version (#34); exit 0 needs --allowed-not-checked OPER-04",
     ));
     out
 }

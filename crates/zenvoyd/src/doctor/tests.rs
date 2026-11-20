@@ -132,7 +132,12 @@ const EACCES: Result<(), i32> = Err(13);
 /// 0700 data dir, a system journal, a syslog file, an input device and the root-executed
 /// locations that exist; every probe denied with EACCES except the controls.
 fn probe_host(s: &mut FakeSys) {
-    s.dir("/home", 0, 0, 0o755)
+    s.file("/proc/sys/fs/suid_dumpable", 0, 0, 0o644, "2\n")
+        .dir("/home", 0, 0, 0o755)
+        .dir("/home/daniel", 1000, 1000, 0o750)
+        .probe("/home/daniel", Access::Read, EACCES)
+        .probe("/home/daniel", Access::Exec, EACCES)
+        .probe("/home/daniel", Access::Write, EACCES)
         .dir("/home/agent", 1001, 1001, 0o750)
         .probe("/home/agent", Access::Exec, Ok(()))
         .dir("/run", 0, 0, 0o755)
@@ -204,7 +209,7 @@ pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
 
 /// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
 /// --allowed-not-checked for each.
-pub const NOT_BUILT: &[&str] = &["OPER-03"];
+pub const NOT_BUILT: &[&str] = &["OPER-04"];
 
 #[test]
 fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
@@ -222,7 +227,7 @@ fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
             c.def.id, c.reason_code, c.reason
         );
     }
-    assert_eq!(by_id(&r, "OPER-03").reason_code, "not_built");
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_built");
     assert_eq!(r.checks.len(), CHECKS.len());
     assert_eq!(
         r.exit_code(),

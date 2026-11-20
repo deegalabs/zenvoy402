@@ -9,7 +9,8 @@
 //! 3. Read the spec line (target credentials and probes) from stdin. Refuse uid 0 and gid 0.
 //! 4. Set the supplementary groups, then real/effective/saved gid, then real/effective/saved
 //!    uid, with the raw per-thread calls (the process has one thread, so that is the process).
-//! 5. Check itself with the same rule the parent applies from outside.
+//! 5. Check itself with the same rule the parent applies from outside, and read its process
+//!    attribute (R2 of the security review), again before it writes the answers.
 //! 6. Write "switched", then wait for the parent's go-ahead (the parent checks this process
 //!    from outside in between).
 //! 7. Run the probes, write the raw answers, and wait for the parent to close stdin.
@@ -21,7 +22,7 @@ use std::io::{BufRead, Read, Write};
 
 use rustix::{
     fs::{Access as FsAccess, Mode, OFlags},
-    process::{Gid, Uid},
+    process::{dumpable_behavior, DumpableBehavior, Gid, Uid},
     thread::{set_thread_groups, set_thread_res_gid, set_thread_res_uid},
 };
 
@@ -33,6 +34,21 @@ use super::{EXIT_INTERNAL, EXIT_OK};
 
 fn errno(e: rustix::io::Errno) -> String {
     errno_name(e.raw_os_error())
+}
+
+/// R2: the process attribute read from inside must be "not dumpable" or "readable only by
+/// root"; "dumpable" or a failed read refuses.
+pub fn dumpable_ok(r: Result<DumpableBehavior, rustix::io::Errno>) -> Result<(), String> {
+    match r {
+        Ok(DumpableBehavior::NotDumpable | DumpableBehavior::DumpableReadableOnlyByRoot) => Ok(()),
+        Ok(DumpableBehavior::Dumpable) => {
+            Err("the process attribute reads as dumpable after the switch".into())
+        }
+        Err(e) => Err(format!(
+            "the process attribute could not be read: {}",
+            errno(e)
+        )),
+    }
 }
 
 fn read_status() -> Result<String, String> {
@@ -121,11 +137,13 @@ fn child(input: &mut dyn BufRead, out: &mut dyn Write) -> Result<(), String> {
     set_thread_res_uid(uid, uid, uid)
         .map_err(|e| format!("cannot switch identity: setresuid: {}", errno(e)))?;
     credentials_match(&read_status()?, &target).map_err(|e| format!("self-check: {e}"))?;
+    dumpable_ok(dumpable_behavior()).map_err(|e| format!("self-check: {e}"))?;
     write_line(out, SWITCHED)?;
     if read_line(input, 16)?.trim_end() != GO {
         return Err("unexpected go-ahead line".into());
     }
     let raw: Vec<Result<(), i32>> = probes.iter().map(run_probe).collect();
+    dumpable_ok(dumpable_behavior()).map_err(|e| format!("self-check after the probes: {e}"))?;
     write_line(out, &results_line(&raw))?;
     // Stay alive until the parent has checked this process again and closes the pipe.
     let mut sink = [0u8; 256];
@@ -152,5 +170,21 @@ pub fn main() -> i32 {
             let _ = write_line(&mut out, &refused_line(&reason));
             EXIT_INTERNAL
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_child_accepts_only_a_non_dumpable_attribute() {
+        assert_eq!(dumpable_ok(Ok(DumpableBehavior::NotDumpable)), Ok(()));
+        assert_eq!(
+            dumpable_ok(Ok(DumpableBehavior::DumpableReadableOnlyByRoot)),
+            Ok(())
+        );
+        assert!(dumpable_ok(Ok(DumpableBehavior::Dumpable)).is_err());
+        assert!(dumpable_ok(Err(rustix::io::Errno::INVAL)).is_err());
     }
 }

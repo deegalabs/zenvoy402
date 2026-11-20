@@ -310,14 +310,7 @@ mod linux {
             if self.euid() != 0 {
                 return Err("probing as an agent account needs root".into());
             }
-            probe::system_precondition()?;
-            let mut child = probe::RealChild::spawn(Path::new("/proc/self/exe"))?;
-            probe::drive(
-                &mut child,
-                target,
-                probes,
-                Instant::now() + probe::PROBE_DEADLINE,
-            )
+            probe::run_child(self, Path::new("/proc/self/exe"), target, probes)
         }
     }
 
