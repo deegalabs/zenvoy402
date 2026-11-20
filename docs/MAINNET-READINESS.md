@@ -26,7 +26,7 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 - The policy is deny-all by default. The guard runs before network access, and every spend path goes through it.
 - The HMAC-chained ledger fails closed when it is missing or corrupt. Truncating it cannot reopen budgets, because the wallet's own outgoing payments of the last 24 h still count (I-034).
 - An interrupted reservation is released automatically only against the wallet database the ledger recorded before the reservation was made; a database recreated from the seed after it leaves the reservation counting (I-162, ADR-0032).
-- A clock moved forward cannot reopen budgets: the guard's clock never runs more than 2 h ahead of the wallet's chain view, payments are refused while the system clock is further ahead, and the operator log says so once (I-161, ADR-0031). The chain view rests on block times from lightwalletd.
+- A clock moved forward or back cannot reopen budgets: payments are decided only while the clock and the ledger agree with the wallet's chain view within 2 h, on both sides, and the operator log names the disagreement and the way out once (I-161, ADR-0031). The chain view rests on block times from lightwalletd.
 
 ## Before you pass `--allow-mainnet`
 
