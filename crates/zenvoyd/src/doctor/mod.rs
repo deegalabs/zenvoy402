@@ -372,19 +372,19 @@ pub static MEM_01: CheckDef = CheckDef {
     id: "MEM-01",
     section: Section::Memory,
     title: "The effective memory limit holds this keystore's unlock: not built",
-    refs: &["#86"],
+    refs: &["ADR-0024"],
 };
 pub static MEM_02: CheckDef = CheckDef {
     id: "MEM-02",
     section: Section::Memory,
     title: "The configured memory limit is in the documented range: not built",
-    refs: &["#86"],
+    refs: &["ADR-0024"],
 };
 pub static MEM_03: CheckDef = CheckDef {
     id: "MEM-03",
     section: Section::Memory,
     title: "No swap; TasksMax set: not built",
-    refs: &["#86"],
+    refs: &["ADR-0024"],
 };
 pub static LOG_01: CheckDef = CheckDef {
     id: "LOG-01",
@@ -398,15 +398,15 @@ pub static LOG_01: CheckDef = CheckDef {
 pub static WAITING: &[(&CheckDef, &str)] = &[
     (
         &MEM_01,
-        "not built: it needs the unit memory limits of PR #86, not merged",
+        "not built yet: it judges the unit memory and task limits of ADR-0024",
     ),
     (
         &MEM_02,
-        "not built: it needs the unit memory limits of PR #86, not merged",
+        "not built yet: it judges the unit memory and task limits of ADR-0024",
     ),
     (
         &MEM_03,
-        "not built: it needs the unit memory limits of PR #86, not merged",
+        "not built yet: it judges the unit memory and task limits of ADR-0024",
     ),
     (
         &LOG_01,
@@ -428,7 +428,7 @@ pub static CHECKS: &[&CheckDef] = &[
 pub static NOT_COVERED: &[&str] = &[
     "ledger integrity chain: needs the passphrase; run `zenvoyd ledger verify`",
     "ledger structure: not read by the doctor",
-    "memory and logs sections: registered, not built (MEM-* wait for PR #86, LOG-01 for PR #85)",
+    "memory and logs sections: registered, not built (MEM-* are not built yet, LOG-01 waits for PR #85)",
     "unit properties outside UNIT-03's reference table: not compared",
     "binary provenance: TRUST-01 and TRUST-02 show who controls a path, not what was built",
     "what the doctor cannot see: kernel-level and network-level paths to root, anything it has \

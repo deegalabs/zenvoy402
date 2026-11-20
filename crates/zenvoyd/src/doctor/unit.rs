@@ -83,13 +83,17 @@ pub const REFERENCE: &[(&str, &[&str])] = &[
 /// `[Service]` settings of the reference unit that UNIT-03 does not compare, because their
 /// `systemctl show` format is not known well enough to compare without false results. A test
 /// keeps this list and `REFERENCE` together covering every `[Service]` key of the shipped unit.
-/// `TimeoutStartSec` is left out because the two accepted units differ in it.
+/// `TimeoutStartSec` is left out because the two accepted units differ in it. `MemoryMax`,
+/// `MemorySwapMax` and `TasksMax` are judged by MEM-01 to MEM-03, not built yet (ADR-0024).
 pub const NOT_COMPARED: &[&str] = &[
     "ReadWritePaths",
     "SystemCallFilter",
     "RestrictAddressFamilies",
     "RestrictNamespaces",
     "TimeoutStartSec",
+    "MemoryMax",
+    "MemorySwapMax",
+    "TasksMax",
 ];
 
 /// Properties systemd omits when empty, even with `--all`, so absent reads as empty (seen with
