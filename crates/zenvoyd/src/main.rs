@@ -206,17 +206,10 @@ enum AgentCmd {
         /// Request body (sent as-is).
         #[arg(long)]
         data: Option<String>,
-    },
-    /// Ask whether the payment a merchant just asked for would be allowed (no payment, nothing
-    /// reserved). Answers only for a host, payee and amount from a challenge the daemon saw in
-    /// the last ten minutes; anything else is `no_challenge`.
-    Check {
+        /// Send the unpaid request only: on a 402, print the policy's verdict for that
+        /// challenge and the merchant's price, and never pay (#79).
         #[arg(long)]
-        url: String,
-        #[arg(long)]
-        pay_to: String,
-        #[arg(long)]
-        zats: u64,
+        dry_run: bool,
     },
     /// Coarse daemon status: paused, synced, spendable notes.
     Status,
@@ -484,6 +477,7 @@ async fn run(cli: Cli) -> Result<()> {
                     method,
                     headers,
                     data,
+                    dry_run,
                 } => {
                     let mut map = serde_json::Map::new();
                     for h in headers {
@@ -502,11 +496,11 @@ async fn run(cli: Cli) -> Result<()> {
                             base64::engine::general_purpose::STANDARD.encode(d),
                         );
                     }
+                    if dry_run {
+                        params["dry_run"] = serde_json::Value::Bool(true);
+                    }
                     serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
                 }
-                AgentCmd::Check { url, pay_to, zats } => serde_json::json!({
-                    "id": 1, "method": "check", "params": { "url": url, "pay_to": pay_to, "amount_zats": zats }
-                }),
                 AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
             };
             let mut resp = ipc::request(&endpoint, &req).await?;

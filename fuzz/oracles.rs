@@ -167,7 +167,6 @@ pub fn ipc(data: &[u8]) {
         Ok(req) => {
             let url = match &req.call {
                 Call::PayAndFetch(p) => Some(&p.url),
-                Call::Check(c) => Some(&c.url),
                 Call::Status => None,
             };
             if let Some(u) = url {

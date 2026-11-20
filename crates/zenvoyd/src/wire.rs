@@ -20,19 +20,13 @@ pub struct PayAndFetch {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Check {
-    pub url: String,
-    pub pay_to: String,
-    pub amount_zats: u64,
+    /// Stop at the challenge and return the guard's verdict; never pay (#79).
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     PayAndFetch(PayAndFetch),
-    Check(Check),
     Status,
 }
 
@@ -87,24 +81,20 @@ pub fn parse_request(line: &str) -> Result<Request, Reject> {
                 ),
                 None => None,
             };
+            // Absent is false. Any value other than a JSON boolean is refused, never read as
+            // false: a dry run spelled `"true"` must not turn into a payment (#79).
+            let dry_run = match params.get("dry_run") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| reject("dry_run must be a boolean"))?,
+            };
             Call::PayAndFetch(PayAndFetch {
                 url,
                 method,
                 headers,
                 body,
-            })
-        }
-        Some("check") => {
-            let url = text("url", "missing url")?;
-            let pay_to = text("pay_to", "missing pay_to")?;
-            let amount_zats = params
-                .get("amount_zats")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| reject("missing amount_zats"))?;
-            Call::Check(Check {
-                url,
-                pay_to,
-                amount_zats,
+                dry_run,
             })
         }
         Some("status") => Call::Status,
@@ -185,29 +175,30 @@ mod tests {
                 "body_base64 is not base64",
             ),
             (
-                r#"{"id":3,"method":"check","params":{"pay_to":"u","amount_zats":1}}"#,
-                json!(3),
-                "missing url",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","amount_zats":1}}"#,
-                json!(3),
-                "missing pay_to",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u"}}"#,
-                json!(3),
-                "missing amount_zats",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u","amount_zats":-1}}"#,
-                json!(3),
-                "missing amount_zats",
-            ),
-            (
                 r#"{"id":3,"method":"check","params":[]}"#,
                 json!(3),
-                "missing url",
+                "unknown method",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":"true"}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":1}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":null}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            // #79: `check` was removed before the first release; it is an unknown method now.
+            (
+                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u","amount_zats":1}}"#,
+                json!(3),
+                "unknown method",
             ),
         ];
         for (line, id, message) in table {
@@ -229,9 +220,19 @@ mod tests {
                 url: "https://a.example".into(),
                 method: "GET".into(),
                 headers: vec![],
-                body: None
+                body: None,
+                dry_run: false,
             })
         );
+        for (flag, want) in [("true", true), ("false", false)] {
+            let line = format!(
+                r#"{{"id":1,"method":"pay_and_fetch","params":{{"url":"https://a.example","dry_run":{flag}}}}}"#
+            );
+            match parse_request(&line).unwrap().call {
+                Call::PayAndFetch(p) => assert_eq!(p.dry_run, want, "{line}"),
+                other => panic!("{other:?}"),
+            }
+        }
         assert_eq!(
             parse_request(r#"{"method":"status"}"#).unwrap().id,
             Value::Null

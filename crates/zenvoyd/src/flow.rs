@@ -363,6 +363,24 @@ pub struct FetchOutcome {
     pub payment: Option<PaymentInfo>,
 }
 
+/// The guard's answer for the challenge a dry run received (#79): what a payment of that
+/// challenge would get right now. `code` is the coarse denial code when not allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub code: Option<&'static str>,
+    /// The merchant's price in the challenge.
+    pub amount_zats: u64,
+}
+
+/// What a dry run returns: the merchant's answer to the unpaid request and, when that answer
+/// was a 402 with a compatible Zcash option, the guard's verdict for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunOutcome {
+    pub response: FetchOutcome,
+    pub verdict: Option<Verdict>,
+}
+
 pub struct FlowConfig {
     pub network: ZcashNetwork,
     /// Upper bound on how long we keep retrying after paying (also capped by the challenge).
@@ -479,8 +497,27 @@ pub struct Flow<F: Fetcher, P: Payer> {
 
 pub use crate::wire::{parse_url, UrlTarget};
 
+/// Where the unpaid first request of a call ended: an answer that needs no payment, or a 402
+/// with a compatible Zcash option.
+enum FirstAnswer {
+    Done(FetchOutcome),
+    Challenge(Box<Challenge>),
+}
+
+/// A 402 with a compatible Zcash option, and what led to it.
+struct Challenge {
+    target: UrlTarget,
+    req: HttpRequest,
+    option: zenvoy_x402::SelectedOption,
+    /// The 402 itself, which a dry run returns.
+    first: HttpResponse,
+}
+
 impl<F: Fetcher, P: Payer> Flow<F, P> {
-    pub async fn pay_and_fetch(&self, mut req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+    /// The part `pay_and_fetch` and its dry run share (#79): the checks before any request,
+    /// the unpaid first request and the reading of a 402. Nothing here pays, reserves, writes
+    /// the ledger or looks at pending payments.
+    async fn first_answer(&self, mut req: HttpRequest) -> Result<FirstAnswer, AgentError> {
         let target = parse_url(&req.url).map_err(|m| AgentError::new("invalid_request", m))?;
         if !target.https {
             return Err(AgentError::new(
@@ -516,7 +553,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
         let first = self.fetch(&req, None).await?;
         if first.status != 402 {
-            return Ok(outcome(first, None));
+            return Ok(FirstAnswer::Done(outcome(first, None)));
         }
 
         let header = first.header(HEADER_PAYMENT_REQUIRED).ok_or_else(|| {
@@ -540,16 +577,57 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
 
-        // Remembered so `check` can answer about this challenge and no other.
-        self.guard
+        Ok(FirstAnswer::Challenge(Box::new(Challenge {
+            target,
+            req,
+            option,
+            first,
+        })))
+    }
+
+    /// Dry run (#79): sends the same unpaid first request `pay_and_fetch` sends and, on a 402
+    /// with a compatible Zcash option, returns the guard's verdict for that challenge and stops.
+    /// It never pays, reserves, sends a proof, writes the ledger (not even a denial) or touches
+    /// pending payments. Any other answer is returned as `pay_and_fetch` returns it. The verdict
+    /// covers only the challenge received in this call and can change before a real payment.
+    pub async fn dry_run(&self, req: HttpRequest) -> Result<DryRunOutcome, AgentError> {
+        let (target, option, first) = match self.first_answer(req).await? {
+            FirstAnswer::Done(response) => {
+                return Ok(DryRunOutcome {
+                    response,
+                    verdict: None,
+                })
+            }
+            FirstAnswer::Challenge(c) => (c.target, c.option, c.first),
+        };
+        let intent = SpendIntent {
+            https: target.https,
+            host: &target.host,
+            resource: &target.resource,
+            pay_to: &option.pay_to,
+            amount_zats: option.amount_zats,
+        };
+        let decision = self
+            .guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .note_challenge(
-                &target.host,
-                &option.pay_to,
-                option.amount_zats,
-                (self.now)(),
-            );
+            .check(&intent, (self.now)());
+        info!(host = %Meta(clip(&target.host)), zats = %Meta(option.amount_zats), allowed = decision.is_ok(), "dry run: guard verdict returned, nothing paid");
+        Ok(DryRunOutcome {
+            response: outcome(first, None),
+            verdict: Some(Verdict {
+                allowed: decision.is_ok(),
+                code: decision.err().map(|d| d.code()),
+                amount_zats: option.amount_zats,
+            }),
+        })
+    }
+
+    pub async fn pay_and_fetch(&self, req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+        let (target, req, option) = match self.first_answer(req).await? {
+            FirstAnswer::Done(out) => return Ok(out),
+            FirstAnswer::Challenge(c) => (c.target, c.req, c.option),
+        };
 
         let url = key_url(&target).ok_or_else(|| {
             AgentError::new(
@@ -1492,34 +1570,187 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_challenge_seen_is_the_only_thing_check_answers_about() {
-        let (_d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 0, false, 60_000);
-        let i = SpendIntent {
-            https: true,
-            host: "api.example.com",
-            resource: "/data",
-            pay_to: PAY_TO,
-            amount_zats: 50_000,
-        };
-        let seen = |f: &Flow<_, _>| {
-            f.guard
-                .lock()
-                .unwrap()
-                .check_challenge(&i, 1_800_000_000)
-                .is_some()
-        };
-        assert!(!seen(&flow));
-        flow.pay_and_fetch(get(URL)).await.unwrap();
-        assert!(seen(&flow));
-    }
-
-    #[tokio::test]
     async fn payee_swap_in_challenge_is_refused_before_paying() {
         let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
         let (_d, _m, payer, flow) =
             setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(err.code, "payee_mismatch");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn ledger_text(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap()
+    }
+
+    // #79, I-167: a dry run sends the unpaid request, returns the guard's verdict and the
+    // merchant's price for the challenge it received, and stops: no payer call, no proof sent,
+    // no ledger line (not even a reservation), whatever the verdict.
+    #[tokio::test]
+    async fn a_dry_run_returns_the_verdict_and_price_and_pays_nothing() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: true,
+                code: None,
+                amount_zats: 50_000
+            })
+        );
+        assert_eq!((out.response.status, out.response.payment), (402, None));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0, "no payment");
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            1,
+            "one unpaid request"
+        );
+        assert!(
+            merchant.seen_signatures.lock().unwrap().is_empty(),
+            "no proof"
+        );
+        assert_eq!(
+            ledger_text(d.path()),
+            before,
+            "nothing reserved or recorded"
+        );
+        assert_eq!(flow.guard.lock().unwrap().usage(1_800_000_000).total, 0);
+        assert!(flow.pending.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_dry_run_gives_the_coarse_code_and_writes_no_denial() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "70000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: false,
+                code: Some("price_not_allowed"),
+                amount_zats: 70_000
+            })
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before, "a dry run records no denial");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_payee_swap_answers_payee_mismatch_and_sends_no_proof() {
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (d, merchant, payer, flow) =
+            setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        let v = out.verdict.unwrap();
+        assert_eq!((v.allowed, v.code), (false, Some("payee_mismatch")));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before);
+    }
+
+    /// A payment an earlier call made for the same request stays pending as it was: the dry run
+    /// neither sends its proof again nor removes, extends or replaces the entry, and the next
+    /// real call still reuses it.
+    #[tokio::test]
+    async fn a_dry_run_leaves_a_pending_payment_for_the_same_request_untouched() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        let entries = |f: &Flow<_, _>| -> Vec<(String, String, Instant)> {
+            f.pending
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, p)| (k.clone(), p.txid.clone(), p.expires))
+                .collect()
+        };
+        let pending = entries(&flow);
+        assert_eq!(pending.len(), 1);
+        let proofs = merchant.seen_signatures.lock().unwrap().len();
+        let ledger = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert!(out.verdict.is_some());
+        assert_eq!(entries(&flow), pending, "the pending entry is untouched");
+        assert_eq!(
+            merchant.seen_signatures.lock().unwrap().len(),
+            proofs,
+            "no proof sent"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger_text(d.path()), ledger);
+        let _ = flow.pay_and_fetch(get(URL)).await;
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            1,
+            "the real call still reuses it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_free_resource_answers_like_pay_and_fetch() {
+        struct Plain;
+        #[async_trait]
+        impl Fetcher for Plain {
+            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/plain".into())],
+                    body: b"free".to_vec(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
+            fail: false,
+        });
+        let flow = Flow {
+            fetcher: Plain,
+            payer: payer.clone(),
+            guard: guard(dir.path(), 60_000),
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1,
+        };
+        let real = flow.pay_and_fetch(get(URL)).await.unwrap();
+        let dry = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(dry.response, real);
+        assert_eq!(dry.verdict, None);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The checks before any request and the challenge parsing are the same as pay_and_fetch's.
+    #[tokio::test]
+    async fn a_dry_run_refuses_what_pay_and_fetch_refuses_before_paying() {
+        let (_d, merchant, payer, flow) = setup("bm90IGpzb24=".into(), 1, false, 60_000);
+        let err = flow.dry_run(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "unsupported_challenge");
+        let err = flow
+            .dry_run(get("https://nobody.example.net/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
+        let err = flow
+            .dry_run(get("http://api.example.com/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 1);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
