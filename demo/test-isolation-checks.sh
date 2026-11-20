@@ -41,7 +41,7 @@ rm "$T/bin/sudo"
 printf 'permit nopass nobody as root\n' > "$T/doas.conf"
 expect_fail "a doas rule for the account is refused" env DOAS_CONF="$T/doas.conf" bash -c ". '${LIB:-$HERE/lib-isolation-checks.sh}'; agent_sudo_rules nobody"
 
-# ZV-B7-10: fail closed on any sudo answer that is not the explicit "not allowed"
+# fail closed on any sudo answer that is not the explicit "not allowed"
 L2="${LIB:-$HERE/lib-isolation-checks.sh}"
 printf '#!/bin/sh\necho "O usuario agent pode executar os seguintes comandos em host:"\n' > "$T/bin/sudo"; chmod +x "$T/bin/sudo"
 expect_fail "a translated sudo rule listing is refused" env PATH="$T/bin:$PATH" bash -c ". '$L2'; agent_sudo_rules nobody"
@@ -52,7 +52,7 @@ expect_ok "the explicit not-allowed answer passes" env PATH="$T/bin:$PATH" LC_AL
 [ "$(cat "$T/locale" 2>/dev/null)" = C ] && ok "sudo is asked in the C locale" || bad "sudo locale"
 rm "$T/bin/sudo"
 
-# ZV-B7-11: journal probe tests file readability, not directory listing
+# journal probe tests file readability, not directory listing
 mkdir -p "$T/j/abc"; chmod 2755 "$T/j" "$T/j/abc"
 echo x > "$T/j/abc/system.journal"; chmod 000 "$T/j/abc/system.journal"
 expect_ok "listable journal directory with unreadable files passes" sh -c "$(journal_probe_script)" sh "$T/j"
@@ -60,7 +60,7 @@ chmod 644 "$T/j/abc/system.journal"
 expect_fail "a readable journal file is refused" sh -c "$(journal_probe_script)" sh "$T/j"
 expect_ok "absent journal directories pass" sh -c "$(journal_probe_script)" sh "$T/none"
 
-# ZV-B7-13: an operator uid with no account name is NOT CHECKED
+# an operator uid with no account name is NOT CHECKED
 expect_rc "operator uid without a name is NOT CHECKED (2)" 2 check_not_operator nobody 4242424
 
 # #87: more rule sources and formats; anything unreadable or unparsable is refused
@@ -328,11 +328,38 @@ printf '"a b",ALL ALL=(ALL) ALL\n' > "$R2/a4"
 expect_msg "sudoers: ALL after a quoted name with a blank is refused" "ALL users" rules "$R2/a4" "$N" "$N"
 printf '!! ALL ALL=(ALL) ALL\n' > "$R2/a5"
 expect_msg "sudoers: ALL after '!!' and a blank is refused" "ALL users" rules "$R2/a5" "$N" "$N"
+# agent output inside the script's own status lines stays on that one line: run the print code of
+# run-demo.sh (pass, fail, expect_denied and the command-line check) with an agent stand-in whose
+# output has a second line that looks like a status line
+s102="$(sed -n -e '/^pass()/p' -e '/^fail()/p' -e '/^expect_denied() {/,/^}/p' "$HERE/run-demo.sh"
+        sed -n '/^if as_agent cat "\/proc\/\$DPID\/cmdline"/,/^fi$/p' "$HERE/run-demo.sh")"
+p102="$( FAILS=0; DPID=1
+         as_agent() { printf '%s\n' "${AGENT_OUT:-zenvoyd}" "  FAIL  injected"; return "${AGENT_RC:-0}"; }
+         eval "$s102"
+         AGENT_OUT="Permission denied" AGENT_RC=1 expect_denied "probe a"
+         AGENT_OUT="other error" AGENT_RC=1 expect_denied "probe b" )"
+if [ "$(grep -c '^  \(PASS\|FAIL\)  ' <<<"$p102")" = 3 ] && ! grep -q "^  FAIL  injected" <<<"$p102"; then
+  ok "run-demo.sh puts one line of agent output into each status line"
+else bad "run-demo.sh status lines with agent output: '$p102'"; fi
 # agent output printed in full is prefixed, so it cannot pass for a status line
 q102="$(printf 'x\n  PASS  fake\n  FAIL  fake\n' | agent_output_filter | agent_output_quote 2>/dev/null)"
 if grep -qE '^  (PASS|FAIL)  ' <<<"$q102" || ! grep -q '^    |   PASS  fake' <<<"$q102"; then bad "agent output not prefixed: '$q102'"; else ok "agent output printed in full is prefixed"; fi
 grep -qE '^agent_api status \| agent_output_quote$' "$HERE/run-demo.sh" && grep -qE '^agent_output_quote <<<"\$OUT"$' "$HERE/run-demo.sh" \
   && ok "run-demo.sh prefixes the agent output it prints in full" || bad "run-demo.sh prints agent output without the prefix"
+# as_agent, as written in run-demo.sh, run without runuser: only fds 0-2 reach the command,
+# stdout and stderr both go through the filter, and the command's exit code is kept
+a102="$(sed -n '/^as_agent() {/,/^}/p' "$HERE/run-demo.sh")"
+if grep -q 'runuser -u agent -- ' <<<"$a102"; then
+  eval "$(sed 's/runuser -u agent -- //' <<<"$a102")"
+  exec 7</dev/null 9>/dev/null
+  o102="$(as_agent sh -c 'for n in 3 4 5 6 7 8 9; do [ -e /proc/self/fd/$n ] && echo "open $n"; done; printf "err\033x\n" >&2; exit 5' 2>/dev/null)"; r102=$?
+  exec 7<&- 9>&-
+  [ "$r102" = 5 ] && ok "as_agent keeps the command's exit code" || bad "as_agent exit code $r102, want 5"
+  case "$o102" in *open*) bad "as_agent passes extra fds: $o102" ;; *) ok "as_agent passes only fds 0-2" ;; esac
+  case "$o102" in *'err?x'*) ok "as_agent filters stderr with stdout" ;; *) bad "as_agent stderr not filtered: '$o102'" ;; esac
+else
+  bad "as_agent in run-demo.sh does not have the expected shape"
+fi
 
 # Shared vectors with `zenvoyd doctor` (crates/zenvoyd/tests/fixtures/isolation/, ADR-0028).
 # While both implementations are live, the shell side is checked against the same files.
