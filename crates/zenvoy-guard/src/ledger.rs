@@ -209,10 +209,26 @@ pub struct Ledger {
     poisoned: bool,
     /// Exclusive advisory lock on `<ledger>.lock`, held for the lifetime of this value so two
     /// processes can never append to (and fork) the same HMAC chain.
-    _lock: std::fs::File,
+    _lock: LockFile,
 }
 
-fn acquire_lock(path: &Path) -> Result<std::fs::File, LedgerError> {
+/// The handle on `<ledger>.lock`. The lock belongs to the open file description, and a child
+/// process started by any thread holds a copy of that description from its fork until its exec
+/// closes it (the handle is close-on-exec, but not before the exec). Closing alone would leave
+/// the lock held by that copy for a moment after the drop, so a restart could see
+/// [`LedgerError::Locked`] (#107). The drop unlocks explicitly first, which releases the lock
+/// whatever copies still exist. On a handle that never took the lock (`load_locked`, while
+/// `reset` holds it through another description) the unlock does nothing.
+struct LockFile(std::fs::File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // Nothing to do on failure: the close that follows releases the lock as before.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_lock(path: &Path) -> Result<LockFile, LedgerError> {
     let lock_path = path.with_extension("lock");
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).write(true);
@@ -223,7 +239,7 @@ fn acquire_lock(path: &Path) -> Result<std::fs::File, LedgerError> {
     }
     let f = opts.open(&lock_path)?;
     match f.try_lock() {
-        Ok(()) => Ok(f),
+        Ok(()) => Ok(LockFile(f)),
         Err(std::fs::TryLockError::WouldBlock) => Err(LedgerError::Locked),
         Err(std::fs::TryLockError::Error(e)) => Err(LedgerError::Io(e)),
     }
@@ -274,7 +290,7 @@ impl Ledger {
         path: &Path,
         key: LedgerKey,
         now: u64,
-        lock: std::fs::File,
+        lock: LockFile,
         format: Option<u32>,
     ) -> Result<Self, LedgerError> {
         let mut opts = OpenOptions::new();
@@ -432,14 +448,10 @@ impl Ledger {
         let lock = OpenOptions::new()
             .write(true)
             .open(path.with_extension("lock"))?;
-        Self::load_with_lock(path, key, lock)
+        Self::load_with_lock(path, key, LockFile(lock))
     }
 
-    fn load_with_lock(
-        path: &Path,
-        key: LedgerKey,
-        lock: std::fs::File,
-    ) -> Result<Loaded, LedgerError> {
+    fn load_with_lock(path: &Path, key: LedgerKey, lock: LockFile) -> Result<Loaded, LedgerError> {
         let data = std::fs::read(path)?;
         let complete_len = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         let torn_bytes = data.len() - complete_len;
@@ -761,6 +773,59 @@ mod tests {
         assert!(Ledger::open(&path, key()).is_ok());
     }
 
+    /// A child process holds a copy of every descriptor from its fork until its exec closes
+    /// the close-on-exec ones; the copy of the lock file shares the parent's open file
+    /// description, so a lock released only by closing would outlive the parent's drop
+    /// (#107). Here the copy is made directly: the drop must still release the lock.
+    #[test]
+    fn a_copy_of_the_lock_descriptor_does_not_outlive_the_drop() {
+        let (_d, path) = setup();
+        let first = Ledger::open(&path, key()).unwrap();
+        let inherited = first._lock.0.try_clone().unwrap();
+        drop(first);
+        assert!(
+            Ledger::open(&path, key()).is_ok(),
+            "a copy of the descriptor kept the lock"
+        );
+        drop(inherited);
+    }
+
+    /// The same with real child processes started next to the drop and reopen, as other tests
+    /// in a binary and the daemon's own helpers do (#107).
+    #[cfg(unix)]
+    #[test]
+    fn child_processes_started_meanwhile_never_keep_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_d, path) = setup();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+        let mut locked = 0;
+        for _ in 0..2000 {
+            match Ledger::open(&path, key()) {
+                Ok(l) => drop(l),
+                Err(LedgerError::Locked) => locked += 1,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for s in spawners {
+            s.join().unwrap();
+        }
+        assert_eq!(
+            locked, 0,
+            "reopen right after a drop saw Locked {locked} times"
+        );
+    }
+
     fn create_format(path: &Path, format: Option<u32>) -> Ledger {
         let lock = acquire_lock(path).unwrap();
         Ledger::create_locked(path, key(), 1000, lock, format).unwrap()
@@ -935,6 +1000,20 @@ mod tests {
         assert!(!backup.exists());
         drop(held);
         assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 4);
+    }
+
+    /// `reset` reads the old ledger through a second, unlocked handle on the lock file and
+    /// drops it before returning; its unlock must not release the lock `reset` holds.
+    #[test]
+    fn the_ledger_returned_by_reset_still_holds_the_lock() {
+        let (d, path) = setup();
+        let (l, _) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Locked)
+        ));
+        drop(l);
+        assert!(Ledger::open(&path, key()).is_ok());
     }
 
     #[test]
