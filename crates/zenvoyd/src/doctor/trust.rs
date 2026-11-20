@@ -17,7 +17,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use super::sys::{Kind, Sys, SysError};
+use super::sys::{Kind, Meta, Sys, SysError};
 
 /// Symlinks followed before the walk gives up (the kernel's own limit is 40).
 const MAX_LINKS: usize = 40;
@@ -197,6 +197,83 @@ pub fn walk_owned(sys: &dyn Sys, path: &Path, owners: &[u32]) -> WalkOut {
     out
 }
 
+/// The unlock socket directory as judged by the one rule `unlock-service` and the doctor's
+/// SOCK-04 share (ADR-0014, issue #111).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnlockDir {
+    /// A directory (not a link) owned by root with no group or other bits, and every directory
+    /// above it, walked as consumed, root-controlled. `meta` is the directory's `lstat`.
+    Trusted(Meta),
+    /// The directory does not exist (root's `lstat`) and every directory above it is
+    /// root-controlled.
+    Absent,
+    /// The path's last component is not a directory (a link to one included).
+    NotADirectory,
+    /// The directory is not root's or has group or other bits.
+    BadDir { uid: u32, mode: u32 },
+    /// A directory above it is not root-controlled; the string says which and why.
+    UntrustedAncestor(String),
+    /// The rule could not be applied (not absolute, unreadable step, missing ancestor).
+    NotChecked(String),
+}
+
+impl UnlockDir {
+    pub fn describe(&self, dir: &Path) -> String {
+        let d = dir.display();
+        match self {
+            UnlockDir::Trusted(m) => format!("{d}: owned by root, mode {:04o}", m.mode),
+            UnlockDir::Absent => format!("{d} does not exist (root lstat)"),
+            UnlockDir::NotADirectory => format!("{d} is not a directory"),
+            UnlockDir::BadDir { uid, mode } => format!(
+                "{d}: owner uid {uid}, mode {mode:04o} (expected root, no group or other bits)"
+            ),
+            UnlockDir::UntrustedAncestor(s) => format!("above {d}: {s}"),
+            UnlockDir::NotChecked(s) => s.clone(),
+        }
+    }
+}
+
+/// Judges the unlock socket directory `dir`: every directory above it walked as consumed
+/// (root-owned, no group or other write, links followed by the same rule), then `dir` itself by
+/// `lstat`, never through a link: a root-owned directory with no group or other bits.
+pub fn unlock_dir(sys: &dyn Sys, dir: &Path) -> UnlockDir {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return UnlockDir::NotChecked(format!("{} has no parent directory", dir.display()));
+    };
+    let above = walk_owned(sys, parent, &[0]);
+    match above.walk {
+        Walk::Trusted => {}
+        Walk::Untrusted(s) => return UnlockDir::UntrustedAncestor(s),
+        Walk::Missing(s) | Walk::NotChecked(s) => return UnlockDir::NotChecked(s),
+    }
+    // Where the kernel resolves the parent to; the last component is never followed.
+    match sys.lstat(&above.end.join(name)) {
+        Err(SysError::NotFound) => UnlockDir::Absent,
+        Err(e) => UnlockDir::NotChecked(format!("{}: {}", dir.display(), e.describe())),
+        Ok(m) if m.kind != Kind::Dir => UnlockDir::NotADirectory,
+        Ok(m) if m.uid != 0 || m.mode & 0o077 != 0 => UnlockDir::BadDir {
+            uid: m.uid,
+            mode: m.mode,
+        },
+        Ok(m) => UnlockDir::Trusted(m),
+    }
+}
+
+/// Judges the unlock socket `unlock-service` bound, by `lstat`: a socket owned by root (systemd,
+/// as root, is the only peer the unit expects) with no group or other bits. `Err` says why not.
+pub fn unlock_socket(sys: &dyn Sys, socket: &Path) -> Result<(), String> {
+    let s = socket.display();
+    match sys.lstat(socket) {
+        Err(e) => Err(format!("{s}: {}", e.describe())),
+        Ok(m) if m.kind != Kind::Socket => Err(format!("{s} is not a socket")),
+        Ok(m) if m.uid != 0 || m.mode & 0o077 != 0 => Err(format!(
+            "{s}: owner uid {}, mode {:04o} (expected root, no group or other bits)",
+            m.uid, m.mode
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Normal components and `..`; `.` and the root are dropped.
 fn components(path: &Path) -> VecDeque<OsString> {
     path.components()
@@ -308,6 +385,104 @@ pub(crate) mod tests {
             walk_consumed(&sys, Path::new("usr/bin/id")),
             Walk::NotChecked(_)
         ));
+    }
+
+    /// The unlock socket rule shared by SOCK-04 and `unlock-service` (#111).
+    #[test]
+    fn the_unlock_dir_rule_judges_the_directory_and_every_step_above_it() {
+        let base = "run:d:0:755;var:d:0:755";
+        let cases: &[(&str, &str)] = &[
+            ("run/u:d:0:700", "trusted"),
+            ("", "absent"),
+            ("run/u:d:0:750", "bad"),
+            ("run/u:d:0:701", "bad"),
+            ("run/u:d:1000:700", "bad"),
+            ("run/u:f:0:600", "not_dir"),
+            ("var/u:d:0:700;run/u:l:0:777:@var/u", "not_dir"),
+            // A root-owned link above, into a root-controlled directory, is walked through.
+            (
+                "var/r:d:0:755;var/r/u:d:0:700;lnk:l:0:777:@var/r",
+                "trusted",
+            ),
+            (
+                "home:d:0:755;home/me:d:1000:755;home/me/u:d:0:700;lnk:l:0:777:@home/me",
+                "ancestor",
+            ),
+        ];
+        for (extra, want) in cases {
+            let sys = fake_tree(&format!("{base};{extra}"));
+            let dir = if extra.contains("lnk") {
+                "/lnk/u"
+            } else {
+                "/run/u"
+            };
+            let got = unlock_dir(&sys, Path::new(dir));
+            let name = match &got {
+                UnlockDir::Trusted(_) => "trusted",
+                UnlockDir::Absent => "absent",
+                UnlockDir::NotADirectory => "not_dir",
+                UnlockDir::BadDir { .. } => "bad",
+                UnlockDir::UntrustedAncestor(_) => "ancestor",
+                UnlockDir::NotChecked(_) => "not_checked",
+            };
+            assert_eq!(name, *want, "{extra}: {got:?}");
+        }
+        for run in ["run:d:0:777", "run:d:0:775", "run:d:1000:755"] {
+            let sys = fake_tree(&format!("{run};run/u:d:0:700"));
+            assert!(matches!(
+                unlock_dir(&sys, Path::new("/run/u")),
+                UnlockDir::UntrustedAncestor(_)
+            ));
+            // An absent directory under an untrusted chain is not "absent".
+            let sys = fake_tree(run);
+            assert!(matches!(
+                unlock_dir(&sys, Path::new("/run/u")),
+                UnlockDir::UntrustedAncestor(_)
+            ));
+        }
+        // Missing ancestor, unreadable step, relative path, no parent: never trusted or absent.
+        let sys = fake_tree("");
+        assert!(matches!(
+            unlock_dir(&sys, Path::new("/run/u")),
+            UnlockDir::NotChecked(_)
+        ));
+        let mut sys = fake_tree("run:d:0:755");
+        sys.error("/run/u", SysError::Denied);
+        assert!(matches!(
+            unlock_dir(&sys, Path::new("/run/u")),
+            UnlockDir::NotChecked(_)
+        ));
+        for p in ["run/u", "/"] {
+            assert!(matches!(
+                unlock_dir(&sys, Path::new(p)),
+                UnlockDir::NotChecked(_)
+            ));
+        }
+        let sys = FakeSys {
+            fail_everything: true,
+            ..FakeSys::default()
+        };
+        assert!(matches!(
+            unlock_dir(&sys, Path::new("/run/u")),
+            UnlockDir::NotChecked(_)
+        ));
+    }
+
+    #[test]
+    fn the_unlock_socket_must_be_a_root_socket_with_no_group_or_other_bits() {
+        let mut sys = fake_tree("run:d:0:755;run/u:d:0:700");
+        sys.socket("/run/u/s", 0, 0, 0o600);
+        assert_eq!(unlock_socket(&sys, Path::new("/run/u/s")), Ok(()));
+        for (uid, mode) in [(1000, 0o600), (0, 0o660), (0, 0o604)] {
+            sys.socket("/run/u/s", uid, 0, mode);
+            assert!(unlock_socket(&sys, Path::new("/run/u/s")).is_err());
+        }
+        sys.file("/run/u/s", 0, 0, 0o600, "");
+        assert!(unlock_socket(&sys, Path::new("/run/u/s")).is_err());
+        sys.link("/run/u/s", 0, "/run/u/t");
+        assert!(unlock_socket(&sys, Path::new("/run/u/s")).is_err());
+        sys.remove("/run/u/s");
+        assert!(unlock_socket(&sys, Path::new("/run/u/s")).is_err());
     }
 
     #[test]

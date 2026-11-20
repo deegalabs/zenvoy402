@@ -12,7 +12,7 @@ use super::{
     as_agent::Targets,
     combine,
     sys::{Kind, Meta, Sys, SysError},
-    trust::{walk_owned, Walk},
+    trust::{unlock_dir, walk_owned, UnlockDir, Walk},
     unit::UnitView,
     Check, CheckDef, Finding, Options, FILE_01, FILE_03, FILE_04, SOCK_01, SOCK_03, SOCK_04,
 };
@@ -582,7 +582,9 @@ fn sock03(ctx: &Context, opts: &Options, svc: &Result<u32, Why>) -> (Check, bool
     (c, mode_600)
 }
 
-/// SOCK-04: the unlock socket's directory, when present, is root's with no group or other bits.
+/// SOCK-04: the unlock socket's directory, when present, is root's with no group or other bits,
+/// and every directory above it is root-controlled: the rule `unlock-service` applies before it
+/// hands the passphrase over ([`unlock_dir`], issue #111).
 fn sock04(sys: &dyn Sys, view: &UnitView) -> Check {
     let check = Check::new(&SOCK_04);
     let file = match view.stdin_file() {
@@ -592,29 +594,18 @@ fn sock04(sys: &dyn Sys, view: &UnitView) -> Check {
     let Some(dir) = file.parent() else {
         return check.not_checked("no_parent", format!("{} has no directory", file.display()));
     };
-    let d = dir.display();
-    match sys.lstat(dir) {
-        Err(SysError::NotFound) => check.pass(
+    let verdict = unlock_dir(sys, dir);
+    let why = verdict.describe(dir);
+    match verdict {
+        UnlockDir::Absent => check.pass(
             "absent",
-            format!(
-                "{d} does not exist (root lstat); unlock-service creates it at the first unlock"
-            ),
+            format!("{why}; unlock-service creates it at the first unlock"),
         ),
-        Err(e) => check.not_checked("unobservable", format!("{d}: {}", e.describe())),
-        Ok(m) if m.kind != Kind::Dir => {
-            check.fail("not_a_directory", format!("{d} is not a directory"))
-        }
-        Ok(m) if m.uid != 0 || m.mode & 0o077 != 0 => check.fail(
-            "bad_unlock_dir",
-            format!(
-                "{d}: owner uid {}, mode {:04o} (expected root, no group or other bits)",
-                m.uid, m.mode
-            ),
-        ),
-        Ok(m) => check.pass(
-            "root_only",
-            format!("{d}: owned by root, mode {:04o}", m.mode),
-        ),
+        UnlockDir::Trusted(_) => check.pass("root_only", why),
+        UnlockDir::NotADirectory => check.fail("not_a_directory", why),
+        UnlockDir::BadDir { .. } => check.fail("bad_unlock_dir", why),
+        UnlockDir::UntrustedAncestor(_) => check.fail("untrusted_ancestor", why),
+        UnlockDir::NotChecked(_) => check.not_checked("unobservable", why),
     }
 }
 
