@@ -6,7 +6,9 @@
 //! directory without following a link, and the handle must be the directory `lstat` judged.
 //! The socket is bound, checked and removed through that handle (`/proc/self/fd/<n>/<name>`),
 //! so a path swapped after the check cannot move the socket elsewhere. The socket is created
-//! with mode 0600 (umask), never widened, and must then be a root-owned socket.
+//! with mode 0600 set on its descriptor before the bind (the process umask is never changed),
+//! must then be a root-owned socket, and the passphrase goes only to a peer whose kernel
+//! credentials (`SO_PEERCRED`) show root.
 
 use std::{
     ffi::OsString,
@@ -123,13 +125,12 @@ impl PinnedDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("checking {}", self.shown.display())),
         }
-        // The socket is born 0600: no window with wider bits and no chmod by path afterwards.
-        // The mask is process-wide but only narrows: a file another thread creates meanwhile
-        // gets fewer bits, never more. The previous mask is restored at once.
-        let old = rustix::process::umask(Mode::from_raw_mode(0o177));
-        let bound = UnixListener::bind(&inner);
-        rustix::process::umask(old);
-        let listener = bound.with_context(|| format!("binding {}", self.shown.display()))?;
+        // The socket is born 0600 without touching the process umask: Linux creates the
+        // socket file with the unbound socket inode's mode minus the umask (af_unix.c,
+        // `unix_bind`), so the mode set on the descriptor is an upper bound. unix(7) documents
+        // only the umask part; the check below, not this, is what refuses anything wider.
+        let listener = unix_listener_0600(&inner)
+            .with_context(|| format!("binding {}", self.shown.display()))?;
         let bound = Bound {
             listener,
             inner,
@@ -138,6 +139,46 @@ impl PinnedDir {
         };
         bound.check(sys)?;
         Ok(bound)
+    }
+}
+
+/// A listening Unix socket at `path`, its mode set to 0600 on the descriptor before `bind`.
+fn unix_listener_0600(path: &Path) -> std::io::Result<UnixListener> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o600))?;
+    rustix::net::bind(&fd, &SocketAddrUnix::new(path)?)?;
+    rustix::net::listen(&fd, 1)?;
+    Ok(UnixListener::from(fd))
+}
+
+/// The uid of the process at the other end of `stream` (`SO_PEERCRED`, taken by the kernel when
+/// it connected).
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    Ok(rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw())
+}
+
+/// Whether the passphrase may be written to the peer whose uid is `peer`: only root, which is
+/// what systemd connects as for `StandardInput=file:` (ADR-0014). An unreadable credential is a
+/// refusal.
+pub fn check_peer(peer: std::io::Result<u32>, socket: &Path) -> Result<()> {
+    let s = socket.display();
+    match peer {
+        Ok(0) => Ok(()),
+        Ok(uid) => Err(anyhow!(
+            "refusing to hand over the passphrase: the process that connected to {s} runs as \
+             uid {uid}, not root; systemd connects as root for StandardInput=file:{s}, so find \
+             what else uses that path and start the unit again"
+        )),
+        Err(e) => Err(anyhow!(
+            "refusing to hand over the passphrase: cannot read the credentials of the process \
+             that connected to {s} ({e})"
+        )),
     }
 }
 
@@ -390,5 +431,70 @@ mod tests {
                 "{uid:?} {mode:o}: the refused socket is removed"
             );
         }
+    }
+
+    /// ZV-111-6: overlapping binds (threads, each in its own directory) all give 0600 sockets
+    /// and leave the process umask as it was.
+    #[test]
+    fn overlapping_binds_give_0600_sockets_and_leave_the_umask_alone() {
+        // Read from procfs: reading it with umask(2) would change it, racing other tests.
+        let umask = || {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Umask:").map(|v| v.trim().to_string()))
+                .unwrap()
+        };
+        let before = umask();
+        let t = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let dir = t.path().join(format!("{round}-{i}"));
+                    std::fs::create_dir(&dir).unwrap();
+                    std::thread::spawn(move || {
+                        let p = pinned(&dir, "socket");
+                        let view = root_view(&p);
+                        let bound = p.bind(&view).unwrap();
+                        let m = std::fs::symlink_metadata(dir.join("socket")).unwrap();
+                        drop(bound);
+                        m.mode() & 0o777
+                    })
+                })
+                .collect();
+            for h in handles {
+                assert_eq!(h.join().unwrap(), 0o600, "round {round}");
+            }
+            assert_eq!(umask(), before, "round {round}: the umask changed");
+        }
+    }
+
+    #[test]
+    fn only_a_root_peer_gets_the_passphrase() {
+        let sock = Path::new("/run/zenvoy-unlock/socket");
+        check_peer(Ok(0), sock).unwrap();
+        for uid in [1, 998, 1000, u32::MAX] {
+            let msg = format!("{:#}", check_peer(Ok(uid), sock).unwrap_err());
+            assert!(
+                msg.contains("refusing to hand over the passphrase"),
+                "{msg}"
+            );
+            assert!(msg.contains(&format!("uid {uid}")), "{msg}");
+            assert!(msg.contains("/run/zenvoy-unlock/socket"), "{msg}");
+        }
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(
+            check_peer(Err(err), sock).is_err(),
+            "unreadable credentials"
+        );
+    }
+
+    #[test]
+    fn the_peer_uid_is_the_connecting_process_uid() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let me = rustix::process::geteuid().as_raw();
+        assert_eq!(peer_uid(&a).unwrap(), me);
+        // As a normal user, the real kernel credential is refused.
+        assert_eq!(check_peer(peer_uid(&a), Path::new("/s")).is_ok(), me == 0);
     }
 }
