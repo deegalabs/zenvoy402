@@ -104,10 +104,30 @@ thread_local! {
     static HOST_GUARD: HostGuard = host_guard();
 }
 
+/// A new directory under the temp dir with a name nobody can guess, created by this call (never
+/// one that already existed), mode 0700 on Unix. The name comes from `RandomState`, whose keys
+/// std seeds from the OS random source, so no crate is added for it; on a collision another
+/// name is tried, and an existing path is never removed or reused.
+fn fresh_temp_dir() -> std::path::PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..16 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let dir = std::env::temp_dir().join(format!("zenvoy-oracle-{:016x}", h.finish()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("oracle temp dir: {e}"),
+        }
+    }
+    panic!("oracle temp dir: no free name after 16 tries");
+}
+
 fn host_guard() -> HostGuard {
-    let dir = std::env::temp_dir().join(format!("zenvoy-oracle-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("oracle temp dir");
+    let dir = fresh_temp_dir();
     let key = LedgerKey::derive(&[5u8; 64]).expect("key");
     let ledger = Ledger::create(&dir.join(LEDGER_FILE), key, 1_800_000_000).expect("ledger");
     let policy = Policy::from_toml(

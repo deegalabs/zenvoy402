@@ -70,6 +70,20 @@ fn ipc_line_corpus() {
     replay("ipc_line", 12, oracles::ipc);
 }
 
+/// The oracle's ledger directory has a name nobody can guess: a file planted at the name the
+/// first version used (`zenvoy-oracle-<pid>` in the temp dir) neither stops the oracle nor is
+/// removed by it.
+#[test]
+fn the_oracle_temp_dir_name_is_not_predictable() {
+    let planted = std::env::temp_dir().join(format!("zenvoy-oracle-{}", std::process::id()));
+    fs::write(&planted, b"planted").unwrap();
+    let run = std::thread::spawn(|| oracles::url_host(b"https://api.example.com/x")).join();
+    let survived = fs::read(&planted).ok();
+    let _ = fs::remove_file(&planted);
+    assert!(run.is_ok(), "the oracle failed next to a planted file");
+    assert_eq!(survived.as_deref(), Some(&b"planted"[..]));
+}
+
 /// `name version` of every package in a `Cargo.lock` (v3/v4 layout: `name` then `version`).
 fn locked_packages(lockfile: &str) -> Vec<(String, String)> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
