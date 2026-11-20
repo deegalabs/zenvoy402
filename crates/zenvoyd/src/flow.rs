@@ -561,6 +561,17 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                     txid: Some(txid),
                 });
             }
+            // A refusal the profile marks as terminal (spec section 4) ends the call now: the
+            // same proof would be refused again. The payment stays pending, so the same
+            // request is never paid again; any other 402 means "not yet".
+            if let Some(refusal) = terminal_refusal(&resp) {
+                warn!(txid = %TxidTag(&txid), category = refusal.category(), "merchant refused the payment proof for good");
+                return Err(AgentError {
+                    code: "not_accepted",
+                    message: refusal.message().into(),
+                    txid: Some(txid),
+                });
+            }
             if Instant::now() >= deadline || sends >= max_sends {
                 warn!(txid = %TxidTag(&txid), "merchant did not accept the payment before the deadline");
                 return Err(AgentError {
@@ -637,6 +648,94 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
     }
 }
 
+/// Why a merchant refused a payment proof for good (spec section 4). The agent is told only
+/// the category, never the merchant's text, which is untrusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalRefusal {
+    /// The proof was already used (the txid or the nonce was consumed).
+    Replayed,
+    /// The proof was rejected as malformed or for a network, scheme or version the merchant
+    /// does not support.
+    Invalid,
+}
+
+impl TerminalRefusal {
+    fn category(self) -> &'static str {
+        match self {
+            Self::Replayed => "replayed",
+            Self::Invalid => "invalid",
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::Replayed => "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon keeps the payment pending and does not pay the same request (same method, URL and body bytes) again while it remembers it; ask the operator to reconcile the transaction id with the merchant",
+            Self::Invalid => "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon keeps the payment pending and does not pay the same request (same method, URL and body bytes) again while it remembers it; ask the operator to reconcile the transaction id with the merchant",
+        }
+    }
+}
+
+/// The error codes that make a 402 to a paid request terminal (spec section 4), written
+/// lowercase with `-` (an `_` in the merchant's code reads as `-`). Every other code, and a
+/// 402 without one, means "not yet": the flow keeps retrying, it never pays again.
+/// Sources: `payment-replayed` / `payment_replayed`, cipherpay-x402 f9b944a
+/// src/middleware.ts and the demo merchant; the rest, x402 v2 specification section 9.
+const TERMINAL_CODES: &[(&str, TerminalRefusal)] = &[
+    ("payment-replayed", TerminalRefusal::Replayed),
+    ("invalid-payload", TerminalRefusal::Invalid),
+    ("invalid-network", TerminalRefusal::Invalid),
+    ("invalid-scheme", TerminalRefusal::Invalid),
+    ("unsupported-scheme", TerminalRefusal::Invalid),
+    ("invalid-x402-version", TerminalRefusal::Invalid),
+    ("invalid-payment-requirements", TerminalRefusal::Invalid),
+];
+
+/// Longest code read from a merchant's text; anything longer is not a code.
+const MAX_CODE_BYTES: usize = 64;
+/// Largest 402 body parsed for a problem `type`; a larger body is not read.
+const MAX_PROBLEM_BODY_BYTES: usize = 16 * 1024;
+
+/// The terminal category of one code: the text up to its first `:` (so `code: detail` counts),
+/// trimmed, compared without case and with `_` read as `-`. Lookalikes are not codes.
+fn terminal_code(text: &str) -> Option<TerminalRefusal> {
+    let code = text.split(':').next().unwrap_or_default().trim();
+    if code.is_empty() || code.len() > MAX_CODE_BYTES {
+        return None;
+    }
+    let code: String = code
+        .chars()
+        .map(|c| {
+            if c == '_' {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    TERMINAL_CODES
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, refusal)| *refusal)
+}
+
+/// Whether a 402 to a paid request is a terminal refusal: the `error` of its PAYMENT-REQUIRED,
+/// or the last path segment of the `type` of a JSON problem body (RFC 9457, as CipherPay
+/// sends), names a code in [`TERMINAL_CODES`]. Either source is enough.
+fn terminal_refusal(resp: &HttpResponse) -> Option<TerminalRefusal> {
+    let from_header = resp
+        .header(HEADER_PAYMENT_REQUIRED)
+        .and_then(|h| parse_payment_required(h).ok())
+        .and_then(|r| r.error)
+        .and_then(|e| terminal_code(&e));
+    from_header.or_else(|| {
+        if resp.body.len() > MAX_PROBLEM_BODY_BYTES {
+            return None;
+        }
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+        let kind = body.get("type")?.as_str()?;
+        terminal_code(kind.rsplit('/').next().unwrap_or_default())
+    })
+}
+
 fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
     FetchOutcome {
         status: resp.status,
@@ -709,6 +808,10 @@ mod tests {
         paid_status: Mutex<Option<u16>>,
         /// When set, replaces `challenge` from now on.
         challenge_override: Mutex<Option<String>>,
+        /// When set, the 402 to a paid request carries this `error` in its PAYMENT-REQUIRED.
+        paid_error: Mutex<Option<String>>,
+        /// When set, the 402 to a paid request carries this body.
+        paid_body: Mutex<Option<Vec<u8>>>,
     }
 
     impl FakeMerchant {
@@ -763,10 +866,17 @@ mod tests {
                             body: b"{\"data\":42}".to_vec(),
                         })
                     } else {
+                        let mut header = self.next_challenge();
+                        if let Some(error) = self.paid_error.lock().unwrap().clone() {
+                            let mut v: serde_json::Value =
+                                serde_json::from_slice(&STANDARD.decode(&header).unwrap()).unwrap();
+                            v["error"] = json!(error);
+                            header = STANDARD.encode(serde_json::to_vec(&v).unwrap());
+                        }
                         Ok(HttpResponse {
                             status: 402,
-                            headers: vec![(HEADER_PAYMENT_REQUIRED.into(), self.next_challenge())],
-                            body: vec![],
+                            headers: vec![(HEADER_PAYMENT_REQUIRED.into(), header)],
+                            body: self.paid_body.lock().unwrap().clone().unwrap_or_default(),
                         })
                     }
                 }
@@ -841,6 +951,8 @@ mod tests {
             issued: AtomicUsize::new(0),
             paid_status: Mutex::new(None),
             challenge_override: Mutex::new(None),
+            paid_error: Mutex::new(None),
+            paid_body: Mutex::new(None),
         });
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
@@ -946,6 +1058,190 @@ mod tests {
             1,
             "identical challenge must not be paid twice"
         );
+    }
+
+    // #97, spec section 4: a 402 whose PAYMENT-REQUIRED `error` names a replay ends the call
+    // at the first answer, with the txid and a fixed message that does not repeat the
+    // merchant's text; the payment stays pending, so the same request does not pay again.
+    #[tokio::test]
+    async fn a_replayed_proof_stops_the_retries_at_once_and_keeps_the_payment() {
+        let (_d, merchant, payer, flow) = setup(
+            challenge(PAY_TO, "50000", json!({})),
+            usize::MAX,
+            false,
+            60_000,
+        );
+        *merchant.paid_error.lock().unwrap() =
+            Some("payment-replayed: MERCHANT-TEXT nonce already used".into());
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 1, "no retry");
+        assert!(err.message.contains("already used"), "{}", err.message);
+        assert!(!err.message.contains("MERCHANT-TEXT"), "{}", err.message);
+        // The pending payment is kept: the same request presents the proof again, unpaid.
+        let again = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(again.txid.as_deref(), Some(TXID));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "never paid twice");
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 2);
+    }
+
+    // CipherPay's middleware (cipherpay-x402 f9b944a, src/middleware.ts) answers a replay with
+    // a 402 whose problem body has `type` `https://cipherpay.app/errors/payment-replayed` and
+    // whose PAYMENT-REQUIRED carries no `error`.
+    #[tokio::test]
+    async fn a_replay_named_by_the_problem_body_type_stops_at_once() {
+        let (_d, merchant, payer, flow) = setup(
+            challenge(PAY_TO, "50000", json!({})),
+            usize::MAX,
+            false,
+            60_000,
+        );
+        *merchant.paid_body.lock().unwrap() = Some(
+            serde_json::to_vec(
+                &json!({ "type": "https://cipherpay.app/errors/payment-replayed",
+                "title": "Payment Replayed", "status": 402, "x402Version": 2 }),
+            )
+            .unwrap(),
+        );
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 1, "no retry");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // A proof the merchant rejects as malformed or unsupported is not sent again either.
+    #[tokio::test]
+    async fn an_invalid_proof_stops_at_once_with_its_own_category() {
+        let (_d, merchant, _p, flow) = setup(
+            challenge(PAY_TO, "50000", json!({})),
+            usize::MAX,
+            false,
+            60_000,
+        );
+        *merchant.paid_error.lock().unwrap() = Some("invalid_payload".into());
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 1, "no retry");
+        assert!(err.message.contains("invalid"), "{}", err.message);
+        assert!(!err.message.contains("already used"), "{}", err.message);
+    }
+
+    // "Not yet": CipherPay answers a proof whose transaction is not confirmed with the same
+    // `payment-invalid` 402 it uses for a wrong payment, and its facilitator says
+    // `payment_not_confirmed`; the demo merchant says "needs N confirmations". All keep the
+    // retries going until the merchant accepts, and the payment is made once.
+    #[tokio::test]
+    async fn a_not_confirmed_402_keeps_retrying_until_accepted() {
+        for (error, body) in [
+            (Some("payment_not_confirmed"), None),
+            (Some("needs 1 confirmations, has 0"), None),
+            (
+                None,
+                Some(json!({ "type": "https://cipherpay.app/errors/payment-invalid" })),
+            ),
+        ] {
+            let (_d, merchant, payer, flow) =
+                setup(challenge(PAY_TO, "50000", json!({})), 3, false, 60_000);
+            *merchant.paid_error.lock().unwrap() = error.map(str::to_string);
+            *merchant.paid_body.lock().unwrap() = body.map(|b| serde_json::to_vec(&b).unwrap());
+            let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+            assert_eq!(out.status, 200, "{error:?}");
+            assert_eq!(
+                merchant.paid_requests.load(Ordering::SeqCst),
+                3,
+                "{error:?}"
+            );
+            assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    // An error the profile does not list keeps the current behaviour: retry until accepted
+    // or the deadline. Lookalikes of a terminal code are unknown, not terminal.
+    #[tokio::test]
+    async fn an_unknown_error_keeps_retrying() {
+        for error in [
+            "something odd happened",
+            "settlement_pending",
+            "payment-replayed-ish",
+            "not payment-replayed",
+            "insufficient_funds",
+        ] {
+            let (_d, merchant, payer, flow) =
+                setup(challenge(PAY_TO, "50000", json!({})), 3, false, 60_000);
+            *merchant.paid_error.lock().unwrap() = Some(error.into());
+            let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+            assert_eq!(out.status, 200, "{error}");
+            assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 3, "{error}");
+            assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    // The terminal set of spec section 4, its accepted spellings, and what stays "not yet".
+    #[test]
+    fn only_the_listed_codes_are_terminal() {
+        use TerminalRefusal::{Invalid, Replayed};
+        for (text, want) in [
+            ("payment-replayed", Some(Replayed)),
+            ("payment_replayed", Some(Replayed)),
+            ("PAYMENT-REPLAYED", Some(Replayed)),
+            (" payment-replayed : txid already used", Some(Replayed)),
+            ("invalid_payload", Some(Invalid)),
+            ("invalid_network", Some(Invalid)),
+            ("invalid_scheme", Some(Invalid)),
+            ("unsupported_scheme", Some(Invalid)),
+            ("invalid_x402_version", Some(Invalid)),
+            ("invalid_payment_requirements", Some(Invalid)),
+            ("", None),
+            ("payment-invalid", None),
+            ("payment_not_confirmed", None),
+            ("settlement_pending", None),
+            ("insufficient_funds", None),
+            ("invalid_transaction_state", None),
+            ("unexpected_verify_error", None),
+            ("payment-replayedx", None),
+            ("the payment-replayed check", None),
+            ("unknown or expired nonce", None),
+            ("https://cipherpay.app/errors/payment-replayed", None),
+        ] {
+            assert_eq!(terminal_code(text), want, "{text:?}");
+        }
+        let long = format!("payment-replayed{}", " ".repeat(MAX_CODE_BYTES));
+        assert_eq!(
+            terminal_code(&long),
+            Some(Replayed),
+            "trimmed before the bound"
+        );
+        assert_eq!(terminal_code(&"a".repeat(MAX_CODE_BYTES + 1)), None);
+    }
+
+    // The problem body is read only when it is small JSON with a string `type`.
+    #[test]
+    fn the_problem_body_counts_only_when_small_json_with_a_type() {
+        let resp = |body: Vec<u8>| HttpResponse {
+            status: 402,
+            headers: vec![],
+            body,
+        };
+        let replay = br#"{"type":"https://cipherpay.app/errors/payment-replayed"}"#.to_vec();
+        assert_eq!(
+            terminal_refusal(&resp(replay.clone())),
+            Some(TerminalRefusal::Replayed)
+        );
+        let mut padded = replay.clone();
+        padded.truncate(padded.len() - 1);
+        padded.extend(format!(r#","p":"{}"}}"#, "x".repeat(MAX_PROBLEM_BODY_BYTES)).bytes());
+        assert_eq!(terminal_refusal(&resp(padded)), None, "too large to read");
+        for other in [
+            br#"{"type":7}"#.to_vec(),
+            br#"{"title":"payment-replayed"}"#.to_vec(),
+            b"payment-replayed".to_vec(),
+            vec![],
+        ] {
+            assert_eq!(terminal_refusal(&resp(other)), None);
+        }
     }
 
     #[tokio::test]
@@ -1981,7 +2277,7 @@ mod tests {
     }
 
     /// ZV-SEC-L6 / ZV-REV-1 / ZV-A14-4: a payment, a retry, a refusal of each kind, a
-    /// timeout, an unparseable challenge, a challenge with no compatible option, a fetch
+    /// timeout, a terminal refusal by the merchant (#97), an unparseable challenge, a challenge with no compatible option, a fetch
     /// failure and an unknown payment outcome write log lines, and none of them says which
     /// host was paid, how much, to whom, under which txid, or which query the agent sent.
     #[tokio::test]
@@ -2010,6 +2306,16 @@ mod tests {
                 false,
                 60_000,
             );
+            let _ = flow.pay_and_fetch(get(secret_url)).await;
+            // #97: a terminal refusal whose merchant text names the host and the amount.
+            let (_d, merchant, _p, flow) = setup(
+                challenge(PAY_TO, "50000", json!({})),
+                1_000_000,
+                false,
+                60_000,
+            );
+            *merchant.paid_error.lock().unwrap() =
+                Some("payment-replayed: api.example.com 50000 OTHERSECRET".into());
             let _ = flow.pay_and_fetch(get(secret_url)).await;
             // ZV-88-1: the four lines that carry `url=`, or a wallet text, off the paid path.
             // A challenge that does not parse.
@@ -2066,6 +2372,7 @@ mod tests {
             "no compatible option",
             "fetch failed",
             "payment outcome unknown",
+            "refused the payment proof for good",
         ] {
             assert!(raw.contains(line), "the test must write {line:?}: {raw}");
         }
