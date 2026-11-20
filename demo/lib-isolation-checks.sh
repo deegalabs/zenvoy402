@@ -78,34 +78,41 @@ _sudoers_lines() {
     }' "$1"
 }
 
-# _doas_lines FILE : prints one line per doas rule, its words separated by single spaces, read
-# the way doas reads doas.conf(5): a backslash escapes the next character, and a backslash before
-# the end of a line joins the lines; double quotes group a word; outside quotes, space and tab end
-# a word, '{' and '}' are words of their own, and an unescaped '#' starts a comment that runs to the
-# end of the physical line (a trailing backslash does not continue it). An unterminated quote
-# prints a line "!unparsed". Exit code non-zero if the file cannot be read.
+# _doas_lines FILE : prints one line per doas rule, read the way doas reads doas.conf(5) and the
+# way `zenvoyd doctor` reads it (ADR-0028 decision 9): a backslash escapes the next character, and
+# a backslash before the end of a line is dropped, joining the lines; double quotes group a word;
+# outside quotes, space and tab end a word, '{' and '}' are words of their own, and an unescaped
+# '#' starts a comment that runs to the end of the physical line (a trailing backslash does not
+# continue it). Words are separated by the byte 0x1f and start with K (can be a keyword) or W (a
+# plain word: quoted, holding a backslash-newline or an escaped brace, or the word after a
+# backslash-newline between words). An unterminated quote, a trailing backslash at the end of the
+# file or a 0x1f byte prints a line "!unparsed". Exit code non-zero if the file cannot be read.
 _doas_lines() {
   awk '
-    function eow() { if (inword) { out = out (out == "" ? "" : " ") word; word = ""; inword = 0 } }
+    function eow() { if (inword) { out = out (nw++ ? US : "") (kwd ? "K" : "W") word; word = ""; inword = 0; kwd = 1 } }
+    function unparsed() { print "!unparsed"; q = 0; esc = 0; word = ""; inword = 0; out = ""; nw = 0; kwd = 1; cont = 0 }
+    BEGIN { US = sprintf("%c", 31); kwd = 1 }
     {
-      line = $0; n = length(line); com = 0
+      line = $0; n = length(line); com = 0; bad = 0
       for (i = 1; i <= n; i++) {
         c = substr(line, i, 1)
-        if (esc) { word = word c; inword = 1; esc = 0; continue }
+        if (c == US) { bad = 1; break }
+        if (esc) { if (c == "{" || c == "}") kwd = 0; word = word c; inword = 1; esc = 0; continue }
         if (c == "\\") { esc = 1; continue }
         if (q) { if (c == "\"") q = 0; else word = word c; continue }
-        if (c == "\"") { q = 1; inword = 1; continue }
+        if (c == "\"") { q = 1; inword = 1; kwd = 0; continue }
         if (c == " " || c == "\t") { eow(); continue }
-        if (c == "{" || c == "}") { eow(); out = out (out == "" ? "" : " ") c; continue }
+        if (c == "{" || c == "}") { eow(); out = out (nw++ ? US : "") "K" c; continue }
         if (c == "#") { eow(); com = 1; break }
         word = word c; inword = 1
       }
-      if (esc && !com) { esc = 0; next }
-      esc = 0
-      if (q) { print "!unparsed"; q = 0; word = ""; inword = 0; out = ""; next }
-      eow(); if (out != "") print out; out = ""
+      if (bad) { unparsed(); next }
+      if (esc && !com) { esc = 0; if (q) { unparsed(); next } kwd = 0; cont = 1; next }
+      esc = 0; cont = 0
+      if (q) { unparsed(); next }
+      eow(); if (out != "") print out; out = ""; nw = 0; kwd = 1
     }
-    END { eow(); if (out != "") print out }' "$1"
+    END { if (cont) { print "!unparsed"; exit } eow(); if (out != "") print out }' "$1"
 }
 
 # _ident_match TOKEN NAMES NUMS : true if TOKEN (prefixes stripped by the caller) is one of the
@@ -225,24 +232,65 @@ _sudoers_scan() {
   return 0
 }
 
-# _doas_scan FILE NAMES NUMS : returns 1 if FILE cannot be read, has a line that is not a
-# permit/deny rule, or has a rule that names the account, one of its groups, one of its ids, or
-# another name for one of its ids.
+# _doas_ident TOKEN NAMES NUMS : 0 if the doas identity TOKEN (':name' for a group) is not the
+# account, 1 if it is the account, one of its groups or ids, or another name for one of its ids,
+# 2 if the account database cannot resolve it (it may still be the account at run time). A
+# number the database does not know is taken as an id, as doas takes it. Reads uid and gids from
+# agent_sudo_rules (dynamic scope).
+_doas_ident() {
+  local tok="$1" t db=passwd want="${uid:-}" id x
+  t="${tok#:}"; [ "$t" = "$tok" ] || { db=group; want="${gids:-}"; }
+  _ident_match "$t" "$2" "$3" && return 1
+  case "$t" in ''|-*|*/*) return 2 ;; esac
+  id="$(getent "$db" -- "$t" 2>/dev/null | head -1 | cut -d: -f3)"
+  if [ -n "$id" ]; then
+    for x in $want; do [ "$id" = "$x" ] && return 1; done
+    return 0
+  fi
+  case "$t" in *[!0-9]*) return 2 ;; esac
+  return 0
+}
+
+# _doas_scan FILE NAMES NUMS : returns 1 if FILE cannot be read, has a rule doas would not parse
+# (the grammar `permit|deny [options] identity [as target] [cmd command [args ...]]`, as
+# `zenvoyd doctor` reads it), or has a rule whose identity is the account, one of its groups or
+# ids, another name for one of its ids, or a name the account database cannot resolve. The
+# target, the command and its arguments are not identities: naming the account there passes.
 _doas_scan() {
-  local file="$1" names="$2" nums="$3" line tok t first toks kind lines
+  local file="$1" names="$2" nums="$3" line w n i key ident rc lines
   if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read doas rules $file" >&2; return 1; fi
   lines="$(_doas_lines "$file")" || { echo "refusing: could not read doas rules $file" >&2; return 1; }
   while IFS= read -r line; do
     [ -n "$line" ] || continue
-    first="${line%% *}"
-    case "$first" in permit|deny) ;; *) echo "refusing: cannot parse a doas line in $file" >&2; return 1;; esac
-    read -ra toks <<<"$line"
-    for tok in "${toks[@]}"; do
-      t="${tok#:}"; kind=user; case "$tok" in :*) kind=group ;; esac
-      if _ident_match "$t" "$names" "$nums" || _ident_alias "$t" "$kind"; then
-        echo "refusing: $file mentions '$tok' (the account, one of its groups or ids)" >&2; return 1
-      fi
+    [ "$line" != '!unparsed' ] || { echo "refusing: cannot parse a doas line in $file" >&2; return 1; }
+    IFS=$'\037' read -ra w <<<"$line"; n=${#w[@]}
+    case "${w[0]}" in Kpermit|Kdeny) ;; *) echo "refusing: cannot parse a doas line in $file (not a permit or deny rule)" >&2; return 1 ;; esac
+    i=1; ident=""
+    while :; do
+      [ "$i" -lt "$n" ] || { echo "refusing: cannot parse a doas line in $file (rule without an identity)" >&2; return 1; }
+      case "${w[i]}" in
+        Knopass|Knolog|Kpersist|Kkeepenv) i=$((i + 1)) ;;
+        Ksetenv)
+          [ "${w[i + 1]:-}" = 'K{' ] || { echo "refusing: cannot parse a doas line in $file (setenv without '{')" >&2; return 1; }
+          i=$((i + 2)); while [ "$i" -lt "$n" ] && [ "${w[i]}" != 'K}' ]; do i=$((i + 1)); done
+          [ "$i" -lt "$n" ] || { echo "refusing: cannot parse a doas line in $file (setenv without '}')" >&2; return 1; }
+          i=$((i + 1)) ;;
+        'K{'|'K}') echo "refusing: cannot parse a doas line in $file (unexpected brace)" >&2; return 1 ;;
+        *) ident="${w[i]#?}"; i=$((i + 1)); break ;;
+      esac
     done
+    for key in as cmd; do
+      [ "${w[i]:-}" = "K$key" ] || continue
+      case "${w[i + 1]:-}" in ''|'K{'|'K}') echo "refusing: cannot parse a doas line in $file ('$key' without a word)" >&2; return 1 ;; esac
+      i=$((i + 2))
+      if [ "$key" = cmd ] && [ "${w[i]:-}" = Kargs ]; then i=$n; fi
+    done
+    [ "$i" -ge "$n" ] || { echo "refusing: cannot parse a doas line in $file (unexpected word after the identity)" >&2; return 1; }
+    _doas_ident "$ident" "$names" "$nums"; rc=$?
+    case "$rc" in
+      1) echo "refusing: a doas rule in $file is for '$ident' (the account, one of its groups or ids)" >&2; return 1 ;;
+      2) echo "refusing: $file has a doas rule for '$ident', which the account database cannot resolve" >&2; return 1 ;;
+    esac
   done <<<"$lines"
   return 0
 }

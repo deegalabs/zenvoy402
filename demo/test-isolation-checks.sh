@@ -87,7 +87,7 @@ expect_fail "an include path that cannot be resolved is refused" rules "$T/r87/h
 printf 'x\n' > "$T/r87/sudoers.d/locked"; chmod 000 "$T/r87/sudoers.d/locked"
 expect_fail "an unreadable sudoers drop-in is refused" rules "$S" "$N" "$N"
 rm -f "$T/r87/sudoers.d/locked"
-printf 'permit persist :wheel\n' > "$T/r87/doas.conf"
+printf 'permit persist :root\n' > "$T/r87/doas.conf"
 expect_ok "doas.conf without a rule for the account passes" rules "$N" "$T/r87/doas.conf" "$D"
 printf 'permit nopass :nogroup as root\n' > "$D/10-agent.conf"
 expect_fail "a group rule in /etc/doas.d/*.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
@@ -125,7 +125,7 @@ printf 'permit setenv { NOTE="a#b" } nobody\n' > "$D/50.conf"
 expect_fail "doas: a quoted '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
 printf 'permit setenv { NOTE=a\\#b } nobody\n' > "$D/50.conf"
 expect_fail "doas: an escaped '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
-printf '# nobody had a rule here \\\npermit :wheel # nobody\n' > "$D/50.conf"
+printf '# nobody had a rule here \\\npermit :root # nobody\n' > "$D/50.conf"
 expect_ok "doas: the account named only in comments passes" rules "$N" "$T/r87/doas.conf" "$D"
 rm "$D/50.conf"
 cat > "$T/r87/c1" <<'C87'
@@ -273,6 +273,21 @@ expect_msg "sudoers: a broken symlink drop-in is refused and the message says wh
 rm "$R2/d/gone"; ln -s "$R2/missing" "$R2/d/gone~"
 expect_ok "sudoers: a broken symlink sudo skips by name is skipped" rules "$R2/top" "$N" "$N"
 rm "$R2/d/gone~"
+# doas: the identity is read from the rule grammar, as the doctor reads it, so the
+# account as target or inside a quoted argument passes; a deny rule naming the account is
+# refused (kept, as the shared vector deny-rule.conf says)
+printf 'permit nopass root as nobody\n' > "$R2/dt.conf"
+expect_ok "doas: the account only as target passes" rules "$N" "$R2/dt.conf" "$N"
+printf 'permit nopass nobody as root\n' > "$R2/du.conf"
+expect_fail "doas: the account as identity is still refused" rules "$N" "$R2/du.conf" "$N"
+printf 'deny nobody\n' > "$R2/dd.conf"
+expect_fail "doas: a deny rule naming the account is refused" rules "$N" "$R2/dd.conf" "$N"
+printf 'permit nopass root as root cmd /bin/echo args "nobody"\n' > "$R2/da.conf"
+expect_ok "doas: the account only in a quoted command argument passes" rules "$N" "$R2/da.conf" "$N"
+printf 'permit nopass "nobody" as root cmd /bin/echo\n' > "$R2/dq.conf"
+expect_fail "doas: the account quoted as identity is still refused" rules "$N" "$R2/dq.conf" "$N"
+printf 'permit nopass no-such-user-zv102 as root\n' > "$R2/dn.conf"
+expect_msg "doas: an identity the account database cannot resolve is refused" "resolve" rules "$N" "$R2/dn.conf" "$N"
 # after leading '!' and '"' are removed, a netgroup is found in any word before the first '='
 # (the whole line for User_Alias) and ALL in the user list; '#' ids are read only in plain decimal
 printf '"+admins" ALL=(ALL) ALL\n' > "$R2/n1"
@@ -370,6 +385,32 @@ while IFS=$'\t' read -r name entries path shell_exp _doctor_exp; do
          if check_trusted_path "$R/$path" >/dev/null 2>&1; then echo ok; else echo refuse; fi)"
   [ "$got" = "$shell_exp" ] && ok "paths.tsv $name: shell rule gives $shell_exp" || bad "paths.tsv $name: shell rule gave $got, want $shell_exp"
 done < "$VEC/paths.tsv"
+
+# doas/manifest.tsv: the shell reader over the doctor's doas vectors. The vectors' account
+# database (manifest header) is given through a getent stand-in. The shell has one refusal code;
+# the verdict is read from its message: none = passes; mention = "a doas rule ... is for";
+# unparsed = "cannot parse a doas line"; unknown = "cannot resolve". No vector is read
+# differently on purpose.
+vgetent() {
+  case "$1 $3" in
+    "passwd agentalias") echo "agentalias:x:1001:1001::/:/bin/sh" ;;
+    "passwd operator") echo "operator:x:1000:1000::/:/bin/sh" ;;
+    "passwd zenvoy-agent") echo "zenvoy-agent:x:1002:1002::/:/bin/sh" ;;
+    "passwd agent2") echo "agent2:x:1003:1003::/:/bin/sh" ;;
+    "passwd root") echo "root:x:0:0::/:/bin/sh" ;;
+    "group agentsalias") echo "agentsalias:x:1500:" ;;
+    "group wheel") echo "wheel:x:10:" ;;
+    *) return 2 ;;
+  esac
+}
+while IFS=$'\t' read -r vf vexp; do
+  case "$vf" in ''|\#*) continue;; esac
+  vgot="$(getent() { vgetent "$@"; }; uid=1001 gids="1001 1500"
+          if m="$(_doas_scan "$VEC/doas/$vf" "agent agent zenvoy-agents" "1001 1001 1500" 2>&1)"; then echo none
+          else case "$m" in *"a doas rule in"*" is for "*) echo mention ;; *"cannot parse a doas line"*) echo unparsed ;;
+                 *"cannot resolve"*) echo unknown ;; *) echo "other: $m" ;; esac; fi)"
+  [ "$vgot" = "$vexp" ] && ok "doas vector $vf: shell gives $vexp" || bad "doas vector $vf: shell gave $vgot, want $vexp"
+done < "$VEC/doas/manifest.tsv"
 
 if [ "$F" -eq 0 ]; then echo "ALL OK"; else echo "$F FAILED"; fi
 exit "$F"
