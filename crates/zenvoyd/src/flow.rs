@@ -395,19 +395,36 @@ impl PendingPayments {
     }
 }
 
-/// What identifies a payment across calls: the method, the URL, the request body and the
-/// payee, so a proof is sent again only with the request that received the paid challenge.
-/// The body enters as its SHA-256 digest, so an entry's size does not depend on it; no body
-/// and an empty body are the same request (both send zero body bytes), whatever the method.
-/// Not the price, which a merchant may quote differently with every challenge; the proof of
-/// the original payment (with its own amount) is what is sent again.
-fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> String {
+/// First line of every pending key: names the key's format, so a change of format can never
+/// be read as the old one. v2 (#109) put the normalised URL where v1 had the URL as given. The
+/// map is in memory only, so no v1 entry outlives the daemon that wrote it.
+const PENDING_KEY_LABEL: &str = "zenvoy-pending-v2";
+
+/// The URL as the pending key holds it (spec section 4, #109): `https://`, the host as the
+/// guard normalises it (lower case, one trailing dot removed: `normalize_host`), then the path
+/// and query byte for byte, with an empty path read as `/` and the fragment left out (neither
+/// fetcher sends it). No port: the guard refuses any port, `:443` included, before this runs.
+/// `None` for a host the guard would refuse, which `pay_and_fetch` has already ruled out.
+fn key_url(target: &UrlTarget) -> Option<String> {
+    let host = zenvoy_guard::normalize_host(&target.host)?;
+    let resource = target.resource.split('#').next().unwrap_or_default();
+    let slash = if resource.starts_with('/') { "" } else { "/" };
+    Some(format!("https://{host}{slash}{resource}"))
+}
+
+/// What identifies a payment across calls: the method, the URL (normalised by [`key_url`]),
+/// the request body and the payee, so a proof is sent again only with the request that
+/// received the paid challenge. The body enters as its SHA-256 digest, so an entry's size does
+/// not depend on it; no body and an empty body are the same request (both send zero body
+/// bytes), whatever the method. Not the price, which a merchant may quote differently with
+/// every challenge; the proof of the original payment (with its own amount) is what is sent
+/// again.
+fn pending_key(req: &HttpRequest, url: &str, option: &zenvoy_x402::SelectedOption) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let mut key = format!(
-        "{}\n{}\n{}\n",
+        "{PENDING_KEY_LABEL}\n{}\n{url}\n{}\n",
         req.method.to_ascii_uppercase(),
-        req.url,
         option.pay_to,
     );
     for b in Sha256::digest(req.body.as_deref().unwrap_or_default()) {
@@ -507,7 +524,13 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 (self.now)(),
             );
 
-        let key = pending_key(&req, &option);
+        let url = key_url(&target).ok_or_else(|| {
+            AgentError::new(
+                "invalid_request",
+                "the request was refused by the operator's policy",
+            )
+        })?;
+        let key = pending_key(&req, &url, &option);
         // Held from the lookup until the payment is on record: a second identical call waits
         // here and then finds it.
         let key_lock = self.pending.lock(&key).await;
@@ -2333,6 +2356,80 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
     }
 
+    // #109: the URL in the pending key uses the guard's host normalisation (case, one trailing
+    // dot), an empty path reads as `/`, and the fragment, which no fetcher sends, is left out:
+    // spellings that send the same request to the same merchant share one payment.
+    #[tokio::test]
+    async fn equivalent_url_spellings_reuse_the_pending_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        for url in [
+            "https://api.example.com/report?a=1",
+            "https://API.Example.COM/report?a=1",
+            "https://api.example.com./report?a=1",
+            "https://Api.Example.Com./report?a=1#section",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted", "{url}");
+            assert_eq!(err.txid.as_deref(), Some(TXID), "{url}");
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        let sigs = merchant.seen_signatures.lock().unwrap().clone();
+        assert!(sigs.windows(2).all(|w| w[0] == w[1]), "same proof reused");
+        for url in [
+            "https://api.example.com?a=1",
+            "https://API.EXAMPLE.COM./?a=1",
+        ] {
+            let _ = flow.pay_and_fetch(get(url)).await;
+        }
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            2,
+            "an empty path is `/`: one more payment for the two spellings of `/?a=1`"
+        );
+    }
+
+    // #109: path and query are compared byte for byte; the daemon does not decode, reorder or
+    // fold them, so each of these is its own request and its own payment decision.
+    #[tokio::test]
+    async fn different_paths_or_queries_are_different_payments() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let urls = [
+            "https://api.example.com/report",
+            "https://api.example.com/Report",
+            "https://api.example.com/report/",
+            "https://api.example.com/%72eport",
+            "https://api.example.com/report?",
+            "https://api.example.com/report?a=1&b=2",
+            "https://api.example.com/report?b=2&a=1",
+            "https://api.example.com/report?A=1&b=2",
+        ];
+        for url in urls {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted", "{url}");
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), urls.len());
+    }
+
+    // #109: an explicit port, even the default 443, is refused by the guard's host check
+    // before any request, so a port never reaches the pending key.
+    #[tokio::test]
+    async fn a_url_with_a_port_is_refused_before_any_request() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for url in [
+            "https://api.example.com:443/report",
+            "https://api.example.com:/report",
+            "https://api.example.com:8443/report",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{url}");
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
     // Bodies are compared byte for byte: whitespace or letter case that a reader might call
     // the same JSON still makes another request.
     #[tokio::test]
@@ -2350,22 +2447,59 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 4);
     }
 
-    // The key's exact shape: upper-case method, URL, payee and the full SHA-256 of the body,
-    // one per line.
+    // The key's exact shape: the format label, upper-case method, normalised URL, payee and
+    // the full SHA-256 of the body, one per line.
     #[test]
     fn the_pending_key_has_a_fixed_shape() {
         let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
         let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
         let req = HttpRequest {
             method: "post".into(),
-            ..with_body(post(URL), Some(b"abc"))
+            ..with_body(
+                post("https://API.Example.com./report?q=A#frag"),
+                Some(b"abc"),
+            )
         };
+        let url = key_url(&parse_url(&req.url).unwrap()).unwrap();
+        assert_eq!(url, "https://api.example.com/report?q=A");
         assert_eq!(
-            pending_key(&req, &option),
+            pending_key(&req, &url, &option),
             format!(
-                "POST\n{URL}\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                "zenvoy-pending-v2\nPOST\nhttps://api.example.com/report?q=A\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
             )
         );
+    }
+
+    // #109: the URL rule on its own, spelling by spelling.
+    #[test]
+    fn the_key_url_normalises_only_the_host_the_empty_path_and_the_fragment() {
+        let k = |u: &str| key_url(&parse_url(u).unwrap());
+        let same = [
+            "https://api.example.com/",
+            "https://api.example.com",
+            "https://API.EXAMPLE.COM.",
+            "https://api.example.com#x",
+            "https://api.example.com/#x?y",
+        ];
+        for u in same {
+            assert_eq!(k(u).as_deref(), Some("https://api.example.com/"), "{u}");
+        }
+        assert_eq!(
+            k("https://api.example.com?a=B").as_deref(),
+            Some("https://api.example.com/?a=B")
+        );
+        assert_eq!(
+            k("https://api.example.com/A%2Fb/?x=%41").as_deref(),
+            Some("https://api.example.com/A%2Fb/?x=%41"),
+            "path and query byte for byte"
+        );
+        for refused in [
+            "https://api.example.com:443/",
+            "https://api.example.com../",
+            "https://-api.example.com/",
+        ] {
+            assert_eq!(k(refused), None, "{refused}");
+        }
     }
 
     // The key holds a fixed-size digest of the body, never the body: a pending entry costs
@@ -2374,16 +2508,16 @@ mod tests {
     fn the_pending_key_does_not_grow_with_the_body() {
         let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
         let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
-        let empty = pending_key(&with_body(post(URL), None), &option);
+        let empty = pending_key(&with_body(post(URL), None), URL, &option);
         let big = vec![b'a'; 1024 * 1024];
-        let large = pending_key(&with_body(post(URL), Some(&big)), &option);
+        let large = pending_key(&with_body(post(URL), Some(&big)), URL, &option);
         assert_eq!(empty.len(), large.len());
         assert_ne!(empty, large);
         let mut other = big.clone();
         other[1024 * 1024 - 1] = b'b';
         assert_ne!(
             large,
-            pending_key(&with_body(post(URL), Some(&other)), &option)
+            pending_key(&with_body(post(URL), Some(&other)), URL, &option)
         );
     }
 

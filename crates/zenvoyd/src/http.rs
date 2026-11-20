@@ -532,6 +532,29 @@ mod tests {
         assert!(plan_tor_request(&req("not a url", "GET")).is_err());
     }
 
+    // #109: the pending key leaves the fragment out because neither fetcher sends it: not on
+    // the clearnet request line, not in the URI the Tor path builds its request from.
+    #[tokio::test]
+    async fn neither_fetcher_sends_the_fragment() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let req = get(format!("https://localhost:{port}/r?a=1#frag"));
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        assert!(
+            raw.starts_with(b"GET /r?a=1 HTTP/1.1\r\n"),
+            "{:?}",
+            lines(&raw)
+        );
+        let (uri, _, _) = plan_tor_request(&req).unwrap();
+        assert_eq!(
+            uri.path_and_query().map(|p| p.as_str()),
+            Some("/r?a=1"),
+            "{uri}"
+        );
+    }
+
     // #108: neither fetcher sends a GET or HEAD with a body; both refuse it before any traffic
     // (the flow refuses it earlier still, with `invalid_request`). An empty body is no body.
     #[tokio::test]
