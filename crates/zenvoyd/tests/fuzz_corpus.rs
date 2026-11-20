@@ -70,6 +70,58 @@ fn ipc_line_corpus() {
     replay("ipc_line", 12, oracles::ipc);
 }
 
+/// `name version` of every package in a `Cargo.lock` (v3/v4 layout: `name` then `version`).
+fn locked_packages(lockfile: &str) -> Vec<(String, String)> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(lockfile);
+    let text = fs::read_to_string(&path).unwrap();
+    let field = |line: &str, key: &str| {
+        line.strip_prefix(key)
+            .and_then(|r| r.strip_prefix(" = \""))
+            .and_then(|r| r.strip_suffix('"'))
+            .map(str::to_string)
+    };
+    let mut out = vec![];
+    let mut name = None;
+    for line in text.lines() {
+        if let Some(n) = field(line, "name") {
+            name = Some(n);
+        } else if let (Some(v), Some(n)) = (field(line, "version"), name.take()) {
+            out.push((n, v));
+        }
+    }
+    assert!(out.len() > 10, "{lockfile}: no packages read");
+    out
+}
+
+/// The fuzz tree has its own lockfile (cargo-fuzz builds it outside the workspace). A crate both
+/// trees use must be locked at a version the product also locks, so the fuzzers run the parser
+/// code the daemon ships (the `url`/idna chain behind I-139, `serde_json`, `base64`).
+#[test]
+fn the_fuzz_lockfile_matches_the_product_for_shared_crates() {
+    let product = locked_packages("Cargo.lock");
+    let fuzz = locked_packages("fuzz/Cargo.lock");
+    let differing: Vec<String> = fuzz
+        .iter()
+        .filter(|(n, _)| product.iter().any(|(pn, _)| pn == n))
+        .filter(|p| !product.contains(p))
+        .map(|(n, v)| {
+            let locked: Vec<&str> = product
+                .iter()
+                .filter(|(pn, _)| pn == n)
+                .map(|(_, pv)| pv.as_str())
+                .collect();
+            format!("{n} {v} (product: {})", locked.join(", "))
+        })
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "fuzz/Cargo.lock locks shared crates at versions the product does not: {differing:?}; \
+         align them with `cargo update --manifest-path fuzz/Cargo.toml -p <name> --precise <version>`"
+    );
+}
+
 /// The seeds really reach the interesting paths: a corpus that only hits early returns would
 /// pass the replay and prove nothing.
 #[test]
