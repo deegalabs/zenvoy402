@@ -18,7 +18,7 @@ Wants=network-online.target
 
 [Service]
 # Type=notify (ADR-0027): the unit stays "activating" until the daemon sends READY=1 after the
-# keystore unlocked and the guard opened, so `unlock-service` can report "unlocked" or "stopped
+# keystore unlocked, the guard opened and the wallet was reconciled (before any network step), so `unlock-service` can report "unlocked" or "stopped
 # during unlock" (for example an OOM kill at a memory limit below the scrypt need).
 # TimeoutStartSec bounds that: unlock at the maximum work factor (21) took 5.3 s on a Ryzen 7
 # 5700X3D (ADR-0008); 120 s leaves room for slower hosts. NotifyAccess=main is the default.

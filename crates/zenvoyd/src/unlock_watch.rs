@@ -2,14 +2,19 @@
 //! unlocked or died (issue #89, ADR-0027).
 //!
 //! The unit is `Type=notify`: it stays `activating` until the daemon sends `READY=1` (after the
-//! keystore unlocked and the guard opened), then turns `active`. A daemon killed during the
+//! keystore unlocked, the guard opened and the wallet was opened and reconciled, before any
+//! network access), then turns `active`. A daemon killed during the
 //! unlock (for example by its memory limit) leaves the unit `failed` with a `Result=` such as
 //! `oom-kill` or `signal`. This module only reads `systemctl show` properties; it sees no secret
 //! and needs no privilege beyond what `systemctl start` already needed.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 /// Properties read from `systemctl show`.
 pub const PROPERTIES: &str = "Type,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus";
@@ -53,12 +58,35 @@ pub trait UnitObserver {
     fn show(&mut self, unit: &str) -> Result<UnitState>;
 }
 
+/// Where `systemctl` is looked for, in order.
+const SYSTEMCTL_PATHS: [&str; 2] = ["/usr/bin/systemctl", "/bin/systemctl"];
+
+/// The first of [`SYSTEMCTL_PATHS`] that `exists` accepts.
+fn systemctl_path(exists: &dyn Fn(&Path) -> bool) -> Option<&'static Path> {
+    SYSTEMCTL_PATHS.iter().map(Path::new).find(|p| exists(p))
+}
+
+/// A command for the program at `path`.
+fn command_at(path: &Path) -> Command {
+    let mut c = Command::new(path);
+    c.env_clear().env("LC_ALL", "C");
+    c
+}
+
+/// `systemctl` by absolute path with a clean environment (`LC_ALL=C` only), so neither the
+/// caller's `PATH` nor its environment chooses or changes what runs as root.
+pub fn systemctl() -> Result<Command> {
+    let path = systemctl_path(&|p| p.is_file())
+        .ok_or_else(|| anyhow!("systemctl not found at {}", SYSTEMCTL_PATHS.join(" or ")))?;
+    Ok(command_at(path))
+}
+
 /// The real observer: `systemctl show <unit> -p <PROPERTIES>`.
 pub struct Systemctl;
 
 impl UnitObserver for Systemctl {
     fn show(&mut self, unit: &str) -> Result<UnitState> {
-        let out = std::process::Command::new("systemctl")
+        let out = systemctl()?
             .args(["show", "-p", PROPERTIES, "--", unit])
             .output()
             .context("running systemctl show")?;
@@ -72,7 +100,7 @@ impl UnitObserver for Systemctl {
 /// How the wait ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The daemon sent `READY=1`: the keystore unlocked and the guard opened.
+    /// The daemon sent `READY=1`: every local start step passed (keystore, guard, wallet).
     Unlocked,
     /// The unit left `activating` without becoming active: the daemon stopped during unlock.
     Failed(UnitState),
@@ -92,7 +120,9 @@ pub fn wait_for_unlock(
     now: &mut dyn FnMut() -> Instant,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<Outcome> {
-    let deadline = now() + timeout;
+    let deadline = now()
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow!("--ready-timeout {} s is too large", timeout.as_secs()))?;
     loop {
         let s = observer.show(unit)?;
         // Under Type=simple the unit is `active` from the moment the process starts, so
@@ -131,7 +161,10 @@ pub fn watch(unit: &str, timeout: Duration) -> Result<String> {
 /// The operator-facing result: `Ok(line)` to print on success, an actionable error otherwise.
 pub fn report(outcome: &Outcome, unit: &str, timeout: Duration) -> Result<String> {
     match outcome {
-        Outcome::Unlocked => Ok(format!("{unit} unlocked")),
+        Outcome::Unlocked => Ok(format!(
+            "{unit} unlocked; it connects to lightwalletd and opens the agent socket next, \
+             confirm with `systemctl is-active {unit}`"
+        )),
         Outcome::Failed(s) => bail!(
             "{unit} stopped during unlock (state {}/{}, result {}, main process code {} status {}): \
              check `journalctl -u {unit}` (policy and ledger errors are logged there) and, for \
@@ -145,12 +178,13 @@ pub fn report(outcome: &Outcome, unit: &str, timeout: Duration) -> Result<String
         ),
         Outcome::NotNotify(s) => bail!(
             "cannot confirm that {unit} unlocked: it is Type={}, not Type=notify (ADR-0027); \
-             install the current deploy/systemd/zenvoyd.service and check `systemctl status {unit}`",
+             the passphrase was handed over and the daemon may be running unlocked; install the \
+             current deploy/systemd/zenvoyd.service and check `systemctl status {unit}`",
             if s.service_type.is_empty() { "unknown" } else { &s.service_type }
         ),
         Outcome::TimedOut(s) => bail!(
-            "{unit} was still {} after {} s: check `systemctl status {unit}` and \
-             `journalctl -u {unit}`",
+            "{unit} was still {} after {} s (the passphrase was handed over): check \
+             `systemctl status {unit}` and `journalctl -u {unit}`",
             s.active_state,
             timeout.as_secs()
         ),
@@ -216,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_unit_killed_during_unlock_is_reported_as_failed() {
-        let killed = state("failed", "failed", "oom-kill", "killed", "9");
+        let killed = state("failed", "failed", "oom-kill", "2", "9");
         let (outcome, _, _) = run(
             vec![activating(), activating(), killed.clone()],
             Duration::from_secs(60),
@@ -272,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_failure_message_names_the_cause_and_the_way_out() {
-        let killed = state("failed", "failed", "oom-kill", "killed", "9");
+        let killed = state("failed", "failed", "oom-kill", "2", "9");
         let err = report(&Outcome::Failed(killed), UNIT, Duration::from_secs(60))
             .unwrap_err()
             .to_string();
@@ -299,10 +333,49 @@ mod tests {
         .to_string();
         assert!(err.contains("60 s"), "{err}");
 
-        assert_eq!(
-            report(&Outcome::Unlocked, UNIT, Duration::from_secs(60)).unwrap(),
-            "zenvoyd.service unlocked"
+        let ok = report(&Outcome::Unlocked, UNIT, Duration::from_secs(60)).unwrap();
+        assert!(ok.starts_with("zenvoyd.service unlocked"), "{ok}");
+        assert!(ok.contains("systemctl is-active zenvoyd.service"), "{ok}");
+    }
+
+    #[test]
+    fn a_huge_timeout_is_refused_without_a_panic() {
+        let mut obs = Script(vec![activating()].into(), 0);
+        let start = Instant::now();
+        let r = wait_for_unlock(
+            &mut obs,
+            UNIT,
+            Duration::MAX,
+            Duration::from_millis(500),
+            &mut || start,
+            &mut |_| {},
         );
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn systemctl_is_found_by_absolute_path_only() {
+        assert_eq!(
+            systemctl_path(&|_| true),
+            Some(Path::new("/usr/bin/systemctl"))
+        );
+        assert_eq!(
+            systemctl_path(&|p| p == Path::new("/bin/systemctl")),
+            Some(Path::new("/bin/systemctl"))
+        );
+        assert_eq!(systemctl_path(&|_| false), None);
+    }
+
+    #[test]
+    fn systemctl_runs_with_a_clean_environment() {
+        // /usr/bin/env prints the environment it was given: only LC_ALL=C may reach systemctl.
+        let env = Path::new("/usr/bin/env");
+        if !env.is_file() {
+            return;
+        }
+        let out = command_at(env).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "LC_ALL=C\n");
     }
 
     #[test]

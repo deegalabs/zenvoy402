@@ -1,4 +1,5 @@
-//! Minimal sd_notify(3): tell systemd the daemon has unlocked (ADR-0027, issue #89).
+//! Minimal sd_notify(3): tell systemd the daemon has unlocked and passed its local start steps
+//! (ADR-0027, issue #89).
 //!
 //! The unit is `Type=notify`, so it stays `activating` until this message arrives, and
 //! `unlock-service` can tell an unlocked daemon from one that died during the unlock. Without
@@ -8,7 +9,7 @@
 
 use tracing::warn;
 
-/// Sent once, after the keystore unlocked and the guard opened.
+/// Sent once, after the keystore unlocked, the guard opened and the wallet was reconciled.
 const READY: &[u8] = b"READY=1\nSTATUS=unlocked\n";
 
 /// Sends `READY=1` to `$NOTIFY_SOCKET` when it is set.
