@@ -47,4 +47,6 @@ Requires Node ≥ 22.18 and a running `zenvoyd run` (the daemon, not this adapte
 
 Omit `--socket` to use the default (`~/.zenvoy/testnet/zenvoyd.sock`, or `\\.\pipe\zenvoyd-testnet` on Windows). In the isolated deployment (ADR-0012) run the MCP client as the agent user, which belongs to `zenvoy-agents` and can reach only the socket. That account must not be your login account and must have no path to root ([ADR-0023](../../docs/adr/0023-isolation-precondition-and-trusted-artefacts.md)).
 
+`--timeout <seconds>` (or `--timeout=<seconds>`) sets how long the adapter waits for the daemon's answer (default 1200 s, the SDK's `DEFAULT_TIMEOUT_MS`, above the worst case of a paid call under `--tor` with the daemon's defaults; derived in [docs/API.md](../../docs/API.md), "How long a call can take"). Raise it when the operator raises `--max-wait`. A value under 1 s or over 2147483 s, a flag given twice, a flag without a value and any other argument stop the adapter at start.
+
 Tests: `node --test sdk/mcp/server.test.ts`.

@@ -1,10 +1,12 @@
 import base64
+import inspect
 import json
 import os
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -143,9 +145,13 @@ class ErrorContractTests(unittest.TestCase):
                     t = threading.Thread(target=serve)
                     t.start()
                     z = Zenvoy(path, timeout=0.5)
+                    started = time.monotonic()
                     with self.assertRaises(Unavailable) as cm:
                         z.pay_and_fetch("https://x/") if method == "pay_and_fetch" else z.status()
+                    # ZV-118-8: the client's timeout ends the stall, not the server giving up.
+                    elapsed = time.monotonic() - started
                     release.set()
+                    self.assertLess(elapsed, 2.0, f"{behaviour}: gave up after {elapsed:.2f} s with timeout=0.5")
                     t.join()
                     srv.close()
                     e = cm.exception
@@ -155,6 +161,81 @@ class ErrorContractTests(unittest.TestCase):
                     else:
                         self.assertEqual((e.retryable, e.owner_action), (True, True))
 
+    def _early_close(self, answer, read_bytes):
+        """A daemon that reads at most `read_bytes` of a large pay_and_fetch request, writes
+        `answer` (or nothing) and closes with the rest unread, as zenvoyd does for an
+        oversized request (`invalid_request`) or a refused connection (`busy`, nothing read)."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "zenvoyd.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(1)
+
+            def serve():
+                conn, _ = srv.accept()
+                with conn:
+                    got = 0
+                    while got < read_bytes:
+                        chunk = conn.recv(min(65536, read_bytes - got))
+                        if not chunk:
+                            break
+                        got += len(chunk)
+                    if isinstance(answer, bytes):
+                        conn.sendall(answer)
+                    elif answer is not None:
+                        conn.sendall((json.dumps(answer) + "\n").encode())
+
+            t = threading.Thread(target=serve)
+            t.start()
+            try:
+                Zenvoy(path, timeout=5).pay_and_fetch("https://x/", method="POST", body=b"\0" * (4 * 1024 * 1024))
+            except ZenvoyError as e:
+                return e
+            finally:
+                t.join()
+                srv.close()
+        raise AssertionError("no error raised")
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_an_answer_sent_before_the_request_was_read_is_returned(self):
+        # #118: the daemon answered and closed before reading the whole request; its answer
+        # is the outcome, not "a payment may have been made".
+        too_large = {"id": None, "ok": False, "error": {"code": "invalid_request", "message": "request too large or not UTF-8", "retryable": False, "owner_action": False}}
+        busy = {"id": None, "ok": False, "error": {"code": "busy", "message": "too many agent connections; retry shortly", "retryable": True, "owner_action": False}}
+        for answer, read_bytes, cls in ((too_large, 1024 * 1024, ZenvoyError), (busy, 0, Unavailable)):
+            with self.subTest(code=answer["error"]["code"]):
+                e = self._early_close(answer, read_bytes)
+                self.assertIsInstance(e, cls)
+                self.assertEqual(e.code, answer["error"]["code"])
+                self.assertNotIn("a payment may have been made", e.message)
+                self.assertEqual((e.retryable, e.owner_action), (answer["error"]["retryable"], answer["error"]["owner_action"]))
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_write_cut_short_without_an_answer_is_a_lost_answer(self):
+        # #118: the "written" mark is set before the write starts. A write the daemon cut
+        # short with no answer stays the cautious case; were the mark set after the write
+        # succeeds, this would be reported as a retryable "cannot reach".
+        for read_bytes in (0, 64 * 1024):
+            with self.subTest(read_bytes=read_bytes):
+                e = self._early_close(None, read_bytes)
+                self.assertIsInstance(e, Unavailable)
+                self.assertEqual((e.retryable, e.owner_action), (False, True))
+                self.assertIn("a payment may have been made", e.message)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_partial_or_garbled_answer_after_a_failed_write_stays_lost(self):
+        # ZV-118-4: only a complete, parsable answer counts as the daemon's refusal. Half a
+        # `busy` line, or a line that is not a JSON object, after a write the daemon cut short
+        # may follow a request it read: the lost-answer case.
+        busy = json.dumps({"id": None, "ok": False, "error": {"code": "busy", "message": "too many agent connections; retry shortly", "retryable": True, "owner_action": False}}).encode()
+        for answer in (busy[: len(busy) // 2], b"not json\n", b"[]\n", b"null\n", b"\n"):
+            for read_bytes in (0, 64 * 1024):
+                with self.subTest(answer=answer[:20], read_bytes=read_bytes):
+                    e = self._early_close(answer, read_bytes)
+                    self.assertIsInstance(e, Unavailable)
+                    self.assertEqual((e.retryable, e.owner_action), (False, True))
+                    self.assertIn("a payment may have been made", e.message)
+
     def test_an_unreachable_daemon_is_retryable(self):
         with self.assertRaises(Unavailable) as cm:
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).status()
@@ -162,6 +243,38 @@ class ErrorContractTests(unittest.TestCase):
         with self.assertRaises(Unavailable) as cm:
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).pay_and_fetch("https://x/")
         self.assertEqual((cm.exception.retryable, cm.exception.owner_action), (True, True), "nothing was written")
+
+
+class TimeoutTests(unittest.TestCase):
+    """#118: the default wait and the values the constructor refuses."""
+
+    def test_the_default_timeout_is_1200_seconds(self):
+        # ZV-118-2: above the paid-call worst case under --tor derived once in docs/API.md
+        # ("How long a call can take"); pinned here, not re-derived.
+        self.assertEqual(zenvoy402.DEFAULT_TIMEOUT_SECONDS, 1200.0)
+        self.assertEqual(inspect.signature(Zenvoy).parameters["timeout"].default, zenvoy402.DEFAULT_TIMEOUT_SECONDS)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_timeout_that_is_not_a_positive_finite_number_is_refused_before_connecting(self):
+        # ZV-118-5: 0 made the socket non-blocking (a paid call written, then reported lost at
+        # once while the daemon paid); negative, NaN, infinite or huge values failed later.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "zenvoyd.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(1)
+            srv.settimeout(0.2)
+            try:
+                for bad in (0, 0.0, -1, float("nan"), float("inf"), float("-inf"), 2_147_484, True, "5", None):
+                    with self.subTest(timeout=bad):
+                        with self.assertRaises((ValueError, TypeError)):
+                            Zenvoy(path, timeout=bad)
+                with self.assertRaises(socket.timeout):
+                    srv.accept()
+                Zenvoy(path, timeout=0.5)
+                Zenvoy(path, timeout=2_147_483)
+            finally:
+                srv.close()
 
 
 class ClientTests(unittest.TestCase):

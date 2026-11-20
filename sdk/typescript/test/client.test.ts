@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
+import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { readFileSync } from "node:fs";
 
 import * as SDK from "../src/index.ts";
 import { ERROR_CODES, LOST_ANSWER_MESSAGE, MerchantError, NotAccepted, PaymentFailed, PolicyDenied, Unavailable, Zenvoy, ZenvoyError, socketTransport } from "../src/index.ts";
+import * as sdk from "../src/index.ts";
 
 type Json = Record<string, unknown>;
 const ok = (result: Json) => async (req: Json) => ({ id: req.id, ok: true, result });
@@ -234,15 +236,18 @@ async function withServer(behaviour: "close" | "garbage" | "stall", fn: (endpoin
   }
 }
 
-test("a lost answer to pay_and_fetch is not retryable and says a payment may have been made", async () => {
+// ZV-118-8: the test's own limit makes a missing client timeout a failure, not a hung run.
+test("a lost answer to pay_and_fetch is not retryable and says a payment may have been made", { timeout: 20_000 }, async () => {
   for (const behaviour of ["close", "garbage", "stall"] as const) {
     await withServer(behaviour, async (endpoint) => {
       const z = new Zenvoy(endpoint, socketTransport(endpoint, 300));
-      const pay = await raisedFrom(() => z.payAndFetch("https://x/"));
+      const started = Date.now();
+      const pay = await raisedFrom(() => within(3000, z.payAndFetch("https://x/")));
+      assert.ok(Date.now() - started < 3000, `${behaviour}: gave up after ${Date.now() - started} ms with a 300 ms timeout`);
       assert.ok(pay instanceof Unavailable, behaviour);
       assert.deepEqual([pay.retryable, pay.ownerAction], [false, true], behaviour);
       assert.match(pay.message, /a payment may have been made/, behaviour);
-      const st = await raisedFrom(() => z.status());
+      const st = await raisedFrom(() => within(3000, z.status()));
       assert.deepEqual([st.retryable, st.ownerAction], [true, true], `${behaviour} status`);
     });
   }
@@ -250,6 +255,140 @@ test("a lost answer to pay_and_fetch is not retryable and says a payment may hav
   const e = await raisedFrom(() => new Zenvoy(missing).payAndFetch("https://x/"));
   assert.deepEqual([e.retryable, e.ownerAction], [true, true], "nothing was written");
 });
+
+// #118: a daemon that reads at most `readBytes` of a large pay_and_fetch request, writes `answer`
+// (or nothing) and closes with the rest unread, as zenvoyd does for an oversized request
+// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+async function earlyClose(answer: Json | string | null, readBytes: number, transport: (endpoint: string) => Zenvoy = (e) => new Zenvoy(e, socketTransport(e, 5000))): Promise<ZenvoyError> {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-early-${process.pid}-${readBytes}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    let got = 0;
+    const reply = () => {
+      conn.pause();
+      conn.removeAllListeners("data");
+      if (answer !== null) conn.write(typeof answer === "string" ? answer : JSON.stringify(answer) + "\n", () => conn.destroy());
+      else conn.destroy();
+    };
+    if (readBytes === 0) return reply();
+    conn.on("data", (d: Buffer) => {
+      got += d.length;
+      if (got >= readBytes) reply();
+    });
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    return await raisedFrom(() => transport(endpoint).payAndFetch("https://x/", { method: "POST", body: Buffer.alloc(4 * 1024 * 1024) }));
+  } finally {
+    server.close();
+  }
+}
+
+test("an answer sent before the request was read is returned, not called lost (#118)", async () => {
+  const tooLarge = { id: null, ok: false, error: { code: "invalid_request", message: "request too large or not UTF-8", retryable: false, owner_action: false } };
+  const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };
+  for (const [answer, readBytes] of [[tooLarge, 1024 * 1024], [busy, 0]] as const) {
+    for (let i = 0; i < 5; i++) {
+      const e = await earlyClose(answer, readBytes);
+      assert.equal(e.code, answer.error.code);
+      assert.doesNotMatch(e.message, /a payment may have been made/);
+      assert.deepEqual([e.retryable, e.ownerAction], [answer.error.retryable, answer.error.owner_action]);
+    }
+  }
+});
+
+test("a write cut short with no answer is a lost answer: the written mark is set before the write (#118)", async () => {
+  // The daemon read part of the request, so it was written.
+  for (let i = 0; i < 5; i++) {
+    const e = await earlyClose(null, 64 * 1024);
+    assert.ok(e instanceof Unavailable);
+    assert.deepEqual([e.retryable, e.ownerAction], [false, true]);
+    assert.match(e.message, /a payment may have been made/);
+  }
+});
+
+// ZV-118-4: a partial or garbled answer after a write the daemon cut short is not an answer:
+// the request may have reached it, so it stays the lost-answer case.
+test("a partial or garbled answer after a failed write stays a lost answer (#118)", { timeout: 60_000 }, async () => {
+  const busyLine = JSON.stringify({ id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } });
+  for (const answer of [busyLine.slice(0, busyLine.length >> 1), "not json\n", "[]\n", "null\n"]) {
+    for (let i = 0; i < 3; i++) {
+      const e = await earlyClose(answer, 64 * 1024);
+      assert.ok(e instanceof Unavailable, `${answer}: ${e.code}`);
+      assert.deepEqual([e.retryable, e.ownerAction], [false, true], answer);
+      assert.match(e.message, /a payment may have been made/, answer);
+    }
+  }
+  // With nothing read, a half line is not mistaken for the refusal either.
+  const e = await earlyClose(busyLine.slice(0, busyLine.length >> 1), 0);
+  assert.ok(e instanceof Unavailable);
+  assert.notEqual(e.code, "busy");
+});
+
+// ZV-118-1: zenvoyd's `busy` comes from another process, a few milliseconds after the client's
+// connect completes, and a large request takes milliseconds to encode. The server here runs in
+// a child process, as the daemon does: it writes `busy` and closes, reading nothing.
+const BUSY_SERVER = `
+const line = JSON.stringify({ id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } }) + "\\n";
+const srv = require("node:net").createServer((c) => { c.on("error", () => {}); c.write(line, () => c.destroy()); });
+srv.listen(process.argv[1], () => process.stdout.write("ready\\n"));
+`;
+// Runs per body size, and how many must come back as `busy`. Measured on an i7-8750H (WSL2),
+// 2026-11-20, with this server: with the SDK's 25 ms wait, 0 lost of 2 x 1000 large calls, also
+// with 16 CPU spinners on 16 cores (load average 30); without the wait (the code before the
+// fix), 33 % of 100 KiB and 40 % of 4 MiB calls lost idle and about 6 % under that load. 97 of
+// 100 fails the code without the wait in both conditions and leaves a CI runner that is slow to
+// schedule the child three misses per size before the test flakes.
+const BUSY_RUNS = 100;
+const BUSY_MIN = 97;
+
+test("a busy refusal from another process reaches a large request as busy, not as a lost answer (#118)", { timeout: 120_000 }, async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-busy-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const child = spawn(process.execPath, ["-e", BUSY_SERVER, endpoint], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code) => reject(new Error(`busy server exited with ${code}`)));
+      child.stdout.once("data", () => resolve());
+    });
+    for (const size of [100 * 1024, 4 * 1024 * 1024]) {
+      const tally: Record<string, number> = {};
+      for (let i = 0; i < BUSY_RUNS; i++) {
+        const e = await raisedFrom(() => new Zenvoy(endpoint, socketTransport(endpoint, 5000)).payAndFetch("https://x/", { method: "POST", body: Buffer.alloc(size) }));
+        const k = /a payment may have been made/.test(e.message) ? "lost" : e.code;
+        tally[k] = (tally[k] ?? 0) + 1;
+      }
+      assert.ok((tally.busy ?? 0) >= BUSY_MIN, `${size} bytes: ${JSON.stringify(tally)}`);
+      assert.deepEqual(Object.keys(tally).filter((k) => k !== "busy" && k !== "lost"), [], JSON.stringify(tally));
+    }
+  } finally {
+    child.removeAllListeners("exit");
+    child.kill();
+  }
+});
+
+// ZV-118-5: 0 means "never" to Node, and NaN or a negative value made the call reject with a
+// non-ZenvoyError after the socket existed. Refused when the transport is made.
+test("socketTransport refuses a timeout that is not a finite number of milliseconds above 0", () => {
+  for (const bad of [0, -1, NaN, Infinity, -Infinity, 2_147_483_648, "5" as unknown as number]) {
+    assert.throws(() => socketTransport("/nonexistent/zenvoyd.sock", bad), RangeError, String(bad));
+  }
+  assert.equal(typeof socketTransport("/nonexistent/zenvoyd.sock", 1), "function");
+  assert.equal(typeof socketTransport("/nonexistent/zenvoyd.sock", 2_147_483_647), "function");
+});
+
+/** Rejects (with a plain Error, not a ZenvoyError) when `p` has not settled within `ms`. */
+async function within<T>(ms: number, p: Promise<T>): Promise<T> {
+  let t: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    t = setTimeout(() => reject(new Error(`not settled within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, limit]);
+  } finally {
+    clearTimeout(t);
+  }
+}
 
 async function raisedFrom(f: () => Promise<unknown>): Promise<ZenvoyError> {
   try {
@@ -292,4 +431,10 @@ test("status ignores api_version and network of the wrong type", async () => {
 test("unreachable daemon rejects with Unavailable", async () => {
   const missing = process.platform === "win32" ? "\\\\.\\pipe\\zenvoy-definitely-missing" : join(tmpdir(), "definitely-missing.sock");
   await assert.rejects(socketTransport(missing, 2000)({ id: 1, method: "status" }), Unavailable);
+});
+
+// #118, ZV-118-2: the default wait is 1200 s, above the paid-call worst case under --tor derived
+// once in docs/API.md ("How long a call can take"). Pinned here; the derivation is not re-added.
+test("the default timeout is 1200 s", () => {
+  assert.equal((sdk as Record<string, unknown>).DEFAULT_TIMEOUT_MS, 1_200_000);
 });

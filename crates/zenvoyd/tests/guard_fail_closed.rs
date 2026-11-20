@@ -518,6 +518,100 @@ fn the_agent_client_and_unlock_service_are_exempt_from_the_owner_check() {
     );
 }
 
+/// Serves `sock` from a thread: reads each request line, then sends `answer` (if any) and keeps
+/// the connection open.
+#[cfg(unix)]
+fn agent_api_stand_in(sock: &Path, answer: Option<&'static str>) {
+    use std::io::{BufRead, BufReader};
+    let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            if let Some(a) = answer {
+                let _ = conn.write_all(a.as_bytes());
+            }
+            held.push(conn);
+        }
+    });
+}
+
+/// ZV-118-6: a script around `zenvoyd agent` can tell a lost `pay_and_fetch` answer (exit 3:
+/// a payment may have been made, do not retry) from a daemon that cannot be reached (exit 1,
+/// nothing was sent) and from a refusal (exit 2).
+#[cfg(unix)]
+#[test]
+fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let silent = d.path().join("silent.sock");
+    agent_api_stand_in(&silent, None);
+    let refusing = d.path().join("refusing.sock");
+    agent_api_stand_in(
+        &refusing,
+        Some(
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"retry shortly\"}}\n",
+        ),
+    );
+    let missing = d.path().join("missing.sock");
+    // Its own 30 s limit, not CHILD_TIMEOUT: with `--timeout 1` a client that ignored the flag
+    // (and waited its 1200 s default) fails here within 30 s (ZV-118-8).
+    let agent = |sock: &Path, cmd: &[&str]| {
+        let child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+            .args([
+                "--socket",
+                sock.to_str().unwrap(),
+                "agent",
+                "--timeout",
+                "1",
+            ])
+            .args(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(out) => out.unwrap(),
+            Err(_) => {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                panic!("zenvoyd agent --timeout 1 {cmd:?} did not exit within 30 s");
+            }
+        }
+    };
+    let fetch = ["fetch", "https://x.test/"];
+
+    let out = agent(&silent, &fetch);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a payment may have been made"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&silent, &["status"]);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("a payment may have been made"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&missing, &fetch);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cannot reach zenvoyd"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&refusing, &fetch);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
 #[test]
 fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
     let d = tempfile::tempdir().unwrap();

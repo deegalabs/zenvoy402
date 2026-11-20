@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import itertools
 import json
+import math
 import os
 import socket
 import sys
@@ -29,11 +30,21 @@ __all__ = [
     "Unavailable",
     "ERROR_CODES",
     "LOST_ANSWER_MESSAGE",
+    "DEFAULT_TIMEOUT_SECONDS",
     "DRY_RUN_UNSUPPORTED_MESSAGE",
     "default_endpoint",
 ]
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+# How long to wait for zenvoyd's answer (#118): 1200 s, above the worst case of a paid call
+# under `--tor` with the daemon's defaults (derived in docs/API.md, "How long a call can take").
+# Raise it with `timeout=` when the operator raises `--max-wait`. A wait that runs out after the
+# request was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+DEFAULT_TIMEOUT_SECONDS = 1200.0
+
+# The largest timeout accepted, the same as the TypeScript SDK's (2**31 - 1 ms).
+_MAX_TIMEOUT_SECONDS = 2_147_483.0
 
 
 # The agent API's error codes (docs/API.md, ADR-0029): code -> (exception class, retryable,
@@ -235,6 +246,27 @@ LOST_ANSWER_MESSAGE = (
 )
 
 
+def _write_then_read(write: Callable[[bytes], Any], recv: Callable[[int], bytes], payload: bytes) -> bytes:
+    """Writes the request and reads one answer line.
+
+    zenvoyd answers and closes before reading the whole request when it refuses it (an
+    oversized request: `invalid_request`; a connection over its cap: `busy`), so the write can
+    fail with an answer already waiting. That answer is the outcome (#118); only a failed write
+    with no answer is re-raised.
+    """
+    try:
+        write(payload)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        try:
+            line = _read_line(recv)
+        except OSError:
+            line = b""
+        if line:
+            return line
+        raise
+    return _read_line(recv)
+
+
 def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     def send(request: Dict[str, Any]) -> Dict[str, Any]:
         payload = (json.dumps(request) + "\n").encode()
@@ -248,18 +280,22 @@ def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]
         try:
             if endpoint.startswith("\\\\.\\pipe\\"):
                 with open(endpoint, "r+b", buffering=0) as pipe:
-                    written = True  # from here the daemon may receive the request
-                    pipe.write(payload)
-                    line = _read_line(pipe.read)
+                    # Before the write, not after: the SDK cannot tell how much of a failed or
+                    # timed-out write the daemon read, so a write cut short with no answer
+                    # stays the cautious lost-answer case (tested, #118).
+                    written = True
+                    line = _write_then_read(pipe.write, pipe.read, payload)
             else:
                 if not hasattr(socket, "AF_UNIX"):
                     raise Unavailable("unavailable", "Unix sockets are not available on this platform")
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
                     s.connect(endpoint)
-                    written = True  # from here the daemon may receive the request
-                    s.sendall(payload)
-                    line = _read_line(s.recv)
+                    # Before the write, not after: the SDK cannot tell how much of a failed or
+                    # timed-out write the daemon read, so a write cut short with no answer
+                    # stays the cautious lost-answer case (tested, #118).
+                    written = True
+                    line = _write_then_read(s.sendall, s.recv, payload)
         except Unavailable as e:
             raise lost(e.message) from e
         except OSError as e:
@@ -283,17 +319,27 @@ class Zenvoy:
     >>> z = Zenvoy()                                   # default endpoint for testnet
     >>> r = z.pay_and_fetch("https://api.example.com/premium/report")
     >>> r.status, r.payment
+
+    `timeout`: seconds the Unix socket may stay silent while sending or waiting for the answer
+    (default `DEFAULT_TIMEOUT_SECONDS`, which outlasts a paid call under `--tor` at the daemon's
+    defaults). A number above 0 and at most 2147483; 0, negative, NaN and infinite values are
+    refused with `ValueError` before anything connects. The Windows named pipe has no timeout.
     """
 
     def __init__(
         self,
         endpoint: Optional[str] = None,
         *,
-        timeout: float = 300.0,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
         transport: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ):
+        # 0 would make the socket non-blocking: a paid call written, then reported lost at once.
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError(f"timeout must be a number of seconds, got {type(timeout).__name__}")
+        if not (math.isfinite(timeout) and 0 < timeout <= _MAX_TIMEOUT_SECONDS):
+            raise ValueError(f"timeout must be a number of seconds above 0 and at most {_MAX_TIMEOUT_SECONDS:.0f}, got {timeout!r}")
         self.endpoint = endpoint or default_endpoint()
-        self._send = transport or _socket_transport(self.endpoint, timeout)
+        self._send = transport or _socket_transport(self.endpoint, float(timeout))
         self._ids = itertools.count(1)
         # The daemon's status `features`, read once on the first dry run; None until then.
         self._features: Optional[frozenset] = None
