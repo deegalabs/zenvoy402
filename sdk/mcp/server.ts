@@ -5,10 +5,10 @@
 // exposes exactly two tools: pay_and_fetch (with an optional dry run) and zenvoy_status.
 //
 // Protocol: JSON-RPC 2.0, one message per line on stdin/stdout. Logs go to stderr only.
-// Usage: node sdk/mcp/server.ts [--socket <path-or-pipe>]
+// Usage: node sdk/mcp/server.ts [--socket <path-or-pipe>] [--timeout <seconds>]
 
 import { createInterface } from "node:readline";
-import { Zenvoy, ZenvoyError, defaultEndpoint, type Transport, type FetchResult } from "../typescript/src/index.ts";
+import { DEFAULT_TIMEOUT_MS, Zenvoy, ZenvoyError, defaultEndpoint, socketTransport, type Transport, type FetchResult } from "../typescript/src/index.ts";
 
 const SUPPORTED_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -257,10 +257,56 @@ export function makeClient(endpoint?: string, transport?: Transport): Zenvoy {
   return new Zenvoy(endpoint ?? defaultEndpoint(), transport);
 }
 
+// The largest delay Node's socket timer takes (2^31 - 1 ms); a longer one is truncated.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * `--socket <path-or-pipe>` and `--timeout <seconds>`, each also as `--flag=value` (how long to
+ * wait for zenvoyd's answer; default: the SDK's `DEFAULT_TIMEOUT_MS`, above a paid call's worst
+ * case under `--tor` at the daemon's defaults, docs/API.md, #118). Throws on a timeout that is
+ * not a number of seconds from 1 to 2147483, on a missing value, on a flag given twice and on
+ * any other argument: a misspelt flag must not leave the adapter on the default.
+ */
+export function parseArgs(argv: string[]): { endpoint?: string; timeoutMs?: number } {
+  const seen = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.indexOf("=");
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (name !== "--socket" && name !== "--timeout") throw new Error(`unknown argument ${JSON.stringify(arg)}; usage: [--socket <path-or-pipe>] [--timeout <seconds>]`);
+    if (seen.has(name)) throw new Error(`${name} given more than once`);
+    let value: string | undefined;
+    if (eq >= 0) value = arg.slice(eq + 1);
+    else {
+      value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) value = undefined;
+      else i++;
+    }
+    if (value === undefined) throw new Error(`${name} needs a value`);
+    seen.set(name, value);
+  }
+  const endpoint = seen.get("--socket");
+  if (endpoint === "") throw new Error("--socket needs a value");
+  const raw = seen.get("--timeout");
+  if (raw === undefined) return { endpoint, timeoutMs: undefined };
+  const ms = raw.trim() === "" ? NaN : Number(raw) * 1000;
+  // Under a second, every call would time out right after its request was written: a paid
+  // call reported lost while the daemon pays.
+  if (!Number.isFinite(ms) || ms < 1000 || ms > MAX_TIMEOUT_MS) throw new Error(`--timeout needs a number of seconds from 1 to ${Math.floor(MAX_TIMEOUT_MS / 1000)}, got ${JSON.stringify(raw)}`);
+  return { endpoint, timeoutMs: ms };
+}
+
 // Entry point when run directly.
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("server.ts")) {
-  const i = process.argv.indexOf("--socket");
-  const endpoint = i >= 0 ? process.argv[i + 1] : undefined;
-  process.stderr.write(`zenvoy402 MCP adapter: forwarding to ${endpoint ?? defaultEndpoint()}\n`);
-  void serve(makeClient(endpoint), process.stdin, process.stdout);
+  let args: { endpoint?: string; timeoutMs?: number };
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    process.stderr.write(`zenvoy402 MCP adapter: ${(e as Error).message}\n`);
+    process.exit(2);
+  }
+  const endpoint = args.endpoint ?? defaultEndpoint();
+  const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  process.stderr.write(`zenvoy402 MCP adapter: forwarding to ${endpoint} (timeout ${timeoutMs / 1000} s)\n`);
+  void serve(makeClient(endpoint, socketTransport(endpoint, timeoutMs)), process.stdin, process.stdout);
 }

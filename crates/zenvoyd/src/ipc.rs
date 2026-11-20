@@ -577,8 +577,33 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
     }
 }
 
-/// Client side (used by `zenvoyd agent …`): sends one request, returns the response.
-pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
+/// How long `zenvoyd agent` waits for the daemon's answer by default: 1200 s, the SDKs' default,
+/// above the worst case of a paid call under `--tor` with the daemon's defaults (derived in
+/// docs/API.md, "How long a call can take"; #118).
+pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// The SDKs' fixed message for a `pay_and_fetch` whose request reached zenvoyd but whose answer
+/// was lost (ADR-0029): the daemon may have paid, so it is not "retry later".
+pub const LOST_ANSWER_MESSAGE: &str = "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
+
+/// The error [`request`] returns for a `pay_and_fetch` whose request reached zenvoyd but whose
+/// answer was lost: the daemon may have paid. Its text is [`LOST_ANSWER_MESSAGE`];
+/// `zenvoyd agent` exits with its own code for it (3), so a script does not take it for a
+/// daemon that is not running.
+#[derive(Debug)]
+pub struct LostAnswer;
+
+impl std::fmt::Display for LostAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(LOST_ANSWER_MESSAGE)
+    }
+}
+
+impl std::error::Error for LostAnswer {}
+
+/// Client side (used by `zenvoyd agent …`): sends one request, returns the response, waiting
+/// at most `limit` in total.
+pub async fn request(endpoint: &Path, req: &Value, limit: Duration) -> Result<Value> {
     #[cfg(unix)]
     let stream = tokio::net::UnixStream::connect(endpoint)
         .await
@@ -597,12 +622,53 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
                 endpoint.display()
             )
         })?;
+    exchange(stream, req, limit).await
+}
+
+/// One request and its answer over a connected stream. An answer the daemon sent before it
+/// read the whole request (`busy`, `invalid_request` for an oversized line) is returned even
+/// when the write fails; only a `pay_and_fetch` with no answer after the write started is a
+/// lost answer (#118).
+async fn exchange<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    req: &Value,
+    limit: Duration,
+) -> Result<Value> {
+    // Nothing is written yet, so a limit too large for the clock is a plain error.
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .ok_or_else(|| anyhow!("timeout of {} s is too large", limit.as_secs()))?;
+    let lost = |detail: String| {
+        if req.get("method").and_then(Value::as_str) == Some("pay_and_fetch") {
+            anyhow::Error::new(LostAnswer)
+        } else {
+            anyhow!("{detail}")
+        }
+    };
     let (rd, mut wr) = tokio::io::split(stream);
-    wr.write_all(format!("{req}\n").as_bytes()).await?;
     let mut rd = BufReader::new(rd);
+    // The request may reach the daemon from the first byte written: the client cannot tell how
+    // much of a failed or timed-out write the daemon read, so a write cut short with no
+    // answer is a lost answer (tested).
+    let write_error = match timeout_at(deadline, wr.write_all(format!("{req}\n").as_bytes())).await
+    {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => return Err(lost("timed out sending the request to zenvoyd".into())),
+    };
     let mut line = String::new();
-    rd.read_line(&mut line).await?;
-    Ok(serde_json::from_str(&line)?)
+    match timeout_at(deadline, rd.read_line(&mut line)).await {
+        Ok(Ok(_)) if line.trim().is_empty() => Err(lost(match write_error {
+            Some(e) => format!("zenvoyd closed the connection: {e}"),
+            None => "zenvoyd closed the connection without answering".into(),
+        })),
+        Ok(Ok(_)) => serde_json::from_str::<Value>(&line)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| lost("invalid response from zenvoyd".into())),
+        Ok(Err(e)) => Err(lost(format!("reading zenvoyd's answer: {e}"))),
+        Err(_) => Err(lost("timed out waiting for zenvoyd".into())),
+    }
 }
 
 #[cfg(test)]
@@ -1240,7 +1306,7 @@ mod tests {
     async fn request_within(path: &Path) -> Value {
         timeout(
             Duration::from_secs(5),
-            request(path, &json!({"method": "status"})),
+            request(path, &json!({"method": "status"}), DEFAULT_AGENT_TIMEOUT),
         )
         .await
         .expect("no answer within 5 s")
@@ -1284,6 +1350,161 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(served);
+        server.abort();
+    }
+
+    /// #118: a daemon that reads at most `read_bytes` of the request, writes `answer` (or
+    /// nothing) and closes with the rest unread, as zenvoyd does for an oversized request
+    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+    #[cfg(unix)]
+    async fn early_close(answer: Option<Value>, read_bytes: usize, method: &str) -> Result<Value> {
+        early_close_raw(answer.map(|a| format!("{a}\n")), read_bytes, method).await
+    }
+
+    /// [`early_close`] with the answer's exact bytes, which need not be a whole line.
+    #[cfg(unix)]
+    async fn early_close_raw(
+        answer: Option<String>,
+        read_bytes: usize,
+        method: &str,
+    ) -> Result<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut got = 0;
+            while got < read_bytes {
+                let n = tokio::io::AsyncReadExt::read(&mut conn, &mut buf)
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            if let Some(a) = answer {
+                conn.write_all(a.as_bytes()).await.unwrap();
+            }
+        });
+        let body = STANDARD.encode(vec![0u8; 4 * 1024 * 1024]);
+        let req = json!({"id": 1, "method": method, "params": {"url": "https://x/", "method": "POST", "body_base64": body}});
+        let out = timeout(
+            Duration::from_secs(20),
+            request(&path, &req, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the client did not give up within 20 s");
+        server.await.unwrap();
+        out
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_returns_an_answer_sent_before_the_request_was_read() {
+        for (code, read_bytes) in [("invalid_request", 1024 * 1024), ("busy", 0)] {
+            let answer = error_response(Value::Null, &AgentError::coarse(code, "refused"));
+            let resp = early_close(Some(answer), read_bytes, "pay_and_fetch")
+                .await
+                .unwrap_or_else(|e| panic!("{code}: {e:#}"));
+            assert_eq!(resp["error"]["code"], code);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_calls_a_cut_short_pay_and_fetch_a_lost_answer() {
+        // The written mark is set before the write: a write the daemon cut short with no
+        // answer may have reached it. A status call says only that the daemon did not answer.
+        for read_bytes in [0, 64 * 1024] {
+            let e = early_close(None, read_bytes, "pay_and_fetch")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{e:#}").contains("a payment may have been made"),
+                "{e:#}"
+            );
+            let e = early_close(None, read_bytes, "status").await.unwrap_err();
+            assert!(
+                !format!("{e:#}").contains("a payment may have been made"),
+                "{e:#}"
+            );
+        }
+    }
+
+    /// ZV-118-4: a partial or garbled answer after a write the daemon cut short may follow a
+    /// request it read: a lost answer for `pay_and_fetch`, never the refusal it resembles.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_calls_a_partial_or_garbled_answer_after_a_failed_write_lost() {
+        let busy = format!(
+            "{}",
+            error_response(Value::Null, &AgentError::coarse("busy", "refused"))
+        );
+        let half = busy[..busy.len() / 2].to_string();
+        for answer in [half, "not json\n".into(), "[]\n".into(), "null\n".into()] {
+            for read_bytes in [0, 64 * 1024] {
+                let e = early_close_raw(Some(answer.clone()), read_bytes, "pay_and_fetch")
+                    .await
+                    .unwrap_err();
+                assert!(
+                    e.is::<LostAnswer>(),
+                    "{answer:?} after {read_bytes} bytes: {e:#}"
+                );
+                assert!(
+                    format!("{e:#}").contains("a payment may have been made"),
+                    "{e:#}"
+                );
+            }
+        }
+    }
+
+    /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).
+    #[test]
+    fn the_agent_client_waits_1200_s_by_default() {
+        assert_eq!(DEFAULT_AGENT_TIMEOUT, Duration::from_secs(1200));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_gives_up_after_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            // Reads the request and never answers, keeping the connection open.
+            let mut held = Vec::new();
+            loop {
+                let (conn, _) = listener.accept().await.unwrap();
+                let mut rd = BufReader::new(conn);
+                let mut line = String::new();
+                rd.read_line(&mut line).await.unwrap();
+                held.push(rd);
+            }
+        });
+        for (method, lost) in [("pay_and_fetch", true), ("status", false)] {
+            let started = Instant::now();
+            // The outer limit turns a missing client timeout into a failure, not a hung job.
+            let e = timeout(
+                Duration::from_secs(5),
+                request(
+                    &path,
+                    &json!({"id": 1, "method": method}),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("the client did not give up within 5 s")
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(
+                format!("{e:#}").contains("a payment may have been made"),
+                lost,
+                "{e:#}"
+            );
+            assert_eq!(e.is::<LostAnswer>(), lost, "{e:#}");
+        }
         server.abort();
     }
 }

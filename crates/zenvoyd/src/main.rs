@@ -123,6 +123,12 @@ enum Cmd {
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
+        /// Seconds to wait for the daemon's answer, 1 to 3600 (default 1200, above a paid call's
+        /// worst case under `--tor` with the daemon's defaults, docs/API.md; raise it when
+        /// `--max-wait` is raised). Exit code 3: a `fetch` whose answer was lost (a payment may
+        /// have been made); 2: the daemon answered with an error; 1: anything else.
+        #[arg(long, default_value_t = ipc::DEFAULT_AGENT_TIMEOUT.as_secs(), value_parser = timeout_secs())]
+        timeout: u64,
         #[command(subcommand)]
         cmd: AgentCmd,
     },
@@ -178,12 +184,12 @@ enum Cmd {
         #[arg(long, default_value = doctor::UNLOCK_SOCKET)]
         unlock_socket: PathBuf,
         /// Seconds to wait for systemd to connect (1 to 3600).
-        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, default_value_t = 90, value_parser = timeout_secs())]
         timeout: u64,
         /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
         /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown;
         /// 1 to 3600).
-        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, default_value_t = 180, value_parser = timeout_secs())]
         ready_timeout: u64,
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
@@ -229,6 +235,16 @@ enum LedgerCmd {
         confirm_budget_reset: bool,
     },
 }
+
+/// The bound of every `--timeout`-style flag: whole seconds from 1 to 3600, so a deadline
+/// computed from it cannot overflow the clock (ZV-118-3).
+fn timeout_secs() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(1..=3600)
+}
+
+/// `zenvoyd agent`'s exit code for a `pay_and_fetch` whose answer was lost (ADR-0029): not 1,
+/// which also means "could not reach the daemon, nothing was sent" (ZV-118-6).
+const EXIT_LOST_ANSWER: i32 = 3;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -469,10 +485,17 @@ async fn run(cli: Cli) -> Result<()> {
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
         }
-        Cmd::Agent { cmd } => {
+        Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
             let req = agent_request(cmd)?;
-            let mut resp = ipc::request(&endpoint, &req).await?;
+            let mut resp = match ipc::request(&endpoint, &req, Duration::from_secs(timeout)).await {
+                Ok(resp) => resp,
+                Err(e) if e.is::<ipc::LostAnswer>() => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(EXIT_LOST_ANSWER);
+                }
+                Err(e) => return Err(e),
+            };
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -1423,7 +1446,7 @@ mod agent_cli_tests {
     fn request(args: &[&str]) -> serde_json::Value {
         let cli = Cli::try_parse_from(args).unwrap();
         match cli.cmd {
-            Cmd::Agent { cmd } => agent_request(cmd).unwrap(),
+            Cmd::Agent { cmd, .. } => agent_request(cmd).unwrap(),
             _ => panic!("not an agent command"),
         }
     }
@@ -1444,7 +1467,7 @@ mod agent_cli_tests {
                 second,
             ])
             .unwrap();
-            let Cmd::Agent { cmd } = cli.cmd else {
+            let Cmd::Agent { cmd, .. } = cli.cmd else {
                 panic!("not an agent command")
             };
             let err = agent_request(cmd).unwrap_err().to_string();
@@ -1504,6 +1527,32 @@ mod tests {
             }
             assert!(Cli::try_parse_from(["zenvoyd", "unlock-service", flag, "3600"]).is_ok());
         }
+    }
+
+    /// ZV-118-3: `agent --timeout` takes the same bound as `unlock-service --timeout`, so the
+    /// deadline computed from it cannot overflow (it panicked at 18446744073709551615).
+    /// ZV-118-8: the flag reaches the command, and the default is the SDKs' 1200 s.
+    #[test]
+    fn the_agent_timeout_is_bounded_at_parse_time_and_defaults_to_1200_s() {
+        for bad in ["0", "3601", "9223372036854775807", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["zenvoyd", "agent", "--timeout", bad, "status"]).is_err(),
+                "--timeout {bad} was accepted"
+            );
+        }
+        let timeout_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd {
+            Cmd::Agent { timeout, .. } => timeout,
+            _ => panic!("not the agent command"),
+        };
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "7", "status"]),
+            7
+        );
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "3600", "status"]),
+            3600
+        );
+        assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
     }
 
     #[test]

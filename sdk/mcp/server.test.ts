@@ -2,10 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { createServer } from "node:net";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as server from "./server.ts";
 import { TOOLS, handle, makeClient, serve } from "./server.ts";
 
 type Json = Record<string, unknown>;
@@ -177,6 +180,28 @@ test("a lost answer to pay_and_fetch tells the model not to retry and that a pay
     assert.match(t, /do not retry/i);
     assert.doesNotMatch(t, /retry later/i);
     assert.deepEqual(r.structuredContent, { error: { code: "unavailable", retryable: false, ownerAction: true, txid: null } });
+  } finally {
+    server.close();
+  }
+});
+
+// #118: zenvoyd refused the connection (`busy`) and closed without reading the request; its
+// answer reaches the model, not "a payment may have been made".
+test("a busy refusal sent before the request was read tells the model to retry later", async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-busy-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    conn.write(JSON.stringify(busy) + "\n", () => conn.destroy());
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    const r = await payCall(makeClient(endpoint));
+    assert.equal(r.isError, true);
+    const t = (r.content as Json[])[0].text as string;
+    assert.doesNotMatch(t, /a payment may have been made/);
+    assert.match(t, /You may retry later/);
+    assert.deepEqual(r.structuredContent, { error: { code: "busy", retryable: true, ownerAction: false, txid: null } });
   } finally {
     server.close();
   }
@@ -415,4 +440,65 @@ test("non-object JSON-RPC messages get -32600 and do not kill the adapter", asyn
   const parsed = lines.map((l) => JSON.parse(l));
   assert.equal(parsed[0].error.code, -32600);
   assert.deepEqual(parsed.find((m) => m.id === 2).result, {});
+});
+
+// #118: --socket and --timeout <seconds>; the SDK's default when --timeout is absent.
+// ZV-118-7: the `--flag=value` form, sub-second timeouts, repeated or unknown arguments.
+test("command line: --socket and --timeout, refusing a timeout that is not at least one second", () => {
+  const parseArgs = (server as Record<string, unknown>).parseArgs as (argv: string[]) => { endpoint?: string; timeoutMs?: number };
+  assert.equal(typeof parseArgs, "function");
+  assert.deepEqual(parseArgs([]), { endpoint: undefined, timeoutMs: undefined });
+  assert.deepEqual(parseArgs(["--socket", "/run/z.sock", "--timeout", "1200"]), { endpoint: "/run/z.sock", timeoutMs: 1_200_000 });
+  assert.deepEqual(parseArgs(["--timeout=1200", "--socket=/run/z.sock"]), { endpoint: "/run/z.sock", timeoutMs: 1_200_000 });
+  assert.deepEqual(parseArgs(["--timeout", "1"]), { endpoint: undefined, timeoutMs: 1000 });
+  assert.deepEqual(parseArgs(["--timeout", "2147483"]), { endpoint: undefined, timeoutMs: 2_147_483_000 });
+  for (const bad of ["0", "-5", "abc", "", "1e400", "3000000", "0.5", "0.0004", "Infinity", "NaN"]) {
+    assert.throws(() => parseArgs(["--timeout", bad]), /--timeout/, bad);
+    assert.throws(() => parseArgs([`--timeout=${bad}`]), /--timeout/, `=${bad}`);
+  }
+  assert.throws(() => parseArgs(["--timeout"]), /--timeout/);
+  assert.throws(() => parseArgs(["--timeout", "5", "--timeout", "abc"]), /more than once/);
+  assert.throws(() => parseArgs(["--socket", "--timeout", "5"]), /--socket/);
+  assert.throws(() => parseArgs(["--socket"]), /--socket/);
+  assert.throws(() => parseArgs(["--timeuot", "5"]), /unknown argument/);
+  assert.throws(() => parseArgs(["extra"]), /unknown argument/);
+});
+
+// ZV-118-7: the parsed --timeout reaches the transport. The adapter runs as its own process,
+// as an MCP client starts it, against a daemon that reads the request and never answers.
+test("the adapter's --timeout is the wait it applies to the daemon", { timeout: 60_000 }, async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-wire-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const held: import("node:net").Socket[] = [];
+  const daemon = createServer((conn) => {
+    held.push(conn);
+    conn.on("error", () => {});
+    conn.on("data", () => {});
+  });
+  await new Promise<void>((r) => daemon.listen(endpoint, r));
+  const adapter = spawn(process.execPath, [fileURLToPath(new URL("./server.ts", import.meta.url)), "--socket", endpoint, "--timeout", "1"], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const started = Date.now();
+    // Its own limit, not only the test's, so that the adapter is stopped when it ignores the flag.
+    let limit: NodeJS.Timeout | undefined;
+    const reply = new Promise<Json>((resolve, reject) => {
+      let out = "";
+      adapter.stdout.on("data", (d) => {
+        out += d.toString();
+        const nl = out.indexOf("\n");
+        if (nl >= 0) resolve(JSON.parse(out.slice(0, nl)) as Json);
+      });
+      adapter.once("exit", (code) => reject(new Error(`adapter exited with ${code}`)));
+      limit = setTimeout(() => reject(new Error("no answer within 15 s with --timeout 1")), 15_000);
+    }).finally(() => clearTimeout(limit));
+    adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } }) + "\n");
+    const r = (await reply).result as Json;
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 900 && elapsed < 10_000, `answered after ${elapsed} ms with --timeout 1`);
+    assert.deepEqual(r.structuredContent, { error: { code: "unavailable", retryable: false, ownerAction: true, txid: null } });
+  } finally {
+    adapter.removeAllListeners("exit");
+    adapter.kill();
+    for (const c of held) c.destroy();
+    daemon.close();
+  }
 });
