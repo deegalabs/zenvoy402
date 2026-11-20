@@ -142,6 +142,10 @@ i87="$(grep -n '^install_trusted' "$HERE/setup-isolation.sh" | head -1 | cut -d:
 [ -n "$c87" ] && [ -n "$p87" ] && [ -n "$i87" ] && [ "$c87" -lt "$p87" ] && [ "$p87" -lt "$i87" ] \
   && ok "setup-isolation.sh closes the undo stage between the checks and the first install" || bad "setup-isolation.sh undo stage"
 
+# #87: every faucet command in the repository is pinned (results/ holds past transcripts)
+u87="$(git -C "$HERE/.." grep -nE 'npx zcash-fauce[t]([^@]|$)' -- ':!results' 2>&1)"; r87=$?
+[ "$r87" = 1 ] && ok "faucet commands are version-pinned" || bad "unpinned faucet command or git grep error (rc=$r87): $u87"
+
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
 [ "$(LOGINUID_FILE="$T/loginuid" operator_uid)" = 1000 ] && ok "operator uid from login uid" || bad "operator uid from login uid"

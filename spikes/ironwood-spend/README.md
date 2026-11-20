@@ -21,4 +21,4 @@ $S tx-status --txid <txid>
 $S enhance --txid <txid>                  # recipient-side trial decryption; prints memos
 ```
 
-Fund with `npx zcash-faucet <utest1...>` (Argon2id proof-of-work, no account).
+Fund with `npx zcash-faucet@1.2.1 <utest1...>` (Argon2id proof-of-work, no account).
