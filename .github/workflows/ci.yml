@@ -30,11 +30,11 @@ on:
 permissions:
   contents: read
 
-# One run per PR: a new push cancels the superseded run. A started run on main is never cancelled;
-# during a burst of merges GitHub keeps only the newest pending main run, which tests the
-# cumulative state (the skipped commits show as cancelled).
+# One run per PR: a new push cancels the superseded run. Every other run (main, tags, schedule,
+# dispatch) gets its own group, so no run on main is ever cancelled or replaced while pending: each
+# push is classified against its own `before` and tested.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
