@@ -960,8 +960,7 @@ fn unlock_service(
     dir: unlock_socket::PinnedDir,
     timeout: Duration,
 ) -> Result<()> {
-    let bound = dir.bind()?;
-    bound.check(&doctor::sys::LinuxSys)?;
+    let bound = dir.bind(&doctor::sys::LinuxSys)?;
     let listener = &bound.listener;
     listener.set_nonblocking(true)?;
     let socket = bound.shown();

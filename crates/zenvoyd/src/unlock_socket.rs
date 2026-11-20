@@ -107,8 +107,10 @@ impl PinnedDir {
 
     /// Binds the socket inside the pinned directory with mode 0600. A stale socket left there
     /// is replaced; anything else at the name is refused. The directory must still show what
-    /// was judged.
-    pub fn bind(self) -> Result<Bound> {
+    /// was judged, and the bound socket must then pass the shared rule's socket half in `sys`'s
+    /// view (root-owned, no group or other bits) before a `Bound` exists; on refusal it is
+    /// removed.
+    pub fn bind(self, sys: &dyn Sys) -> Result<Bound> {
         same_as_seen(&self.fd, &self.seen)
             .map_err(|e| refuse(&format!("{}: {e}", self.shown.display())))?;
         let inner = self.inner();
@@ -128,12 +130,14 @@ impl PinnedDir {
         let bound = UnixListener::bind(&inner);
         rustix::process::umask(old);
         let listener = bound.with_context(|| format!("binding {}", self.shown.display()))?;
-        Ok(Bound {
+        let bound = Bound {
             listener,
             inner,
             shown: self.shown,
             _dir: self.fd,
-        })
+        };
+        bound.check(sys)?;
+        Ok(bound)
     }
 }
 
@@ -155,7 +159,7 @@ impl Bound {
 
     /// The bound path must be a root-owned socket with no group or other bits (the shared
     /// rule's socket half).
-    pub fn check(&self, sys: &dyn Sys) -> Result<()> {
+    fn check(&self, sys: &dyn Sys) -> Result<()> {
         unlock_socket(sys, &self.inner).map_err(|why| {
             let why = why.replace(
                 &self.inner.display().to_string(),
@@ -191,6 +195,14 @@ mod tests {
         }
     }
 
+    /// A view in which the socket `p` will bind is root's, mode 0600 (the real one is the
+    /// test user's).
+    fn root_view(p: &PinnedDir) -> FakeSys {
+        let mut s = FakeSys::default();
+        s.socket(p.inner().to_str().unwrap(), 0, 0, 0o600);
+        s
+    }
+
     fn pinned(dir: &Path, name: &str) -> PinnedDir {
         let seen = seen(dir);
         PinnedDir {
@@ -213,7 +225,8 @@ mod tests {
         let moved = t.path().join("moved");
         std::fs::rename(&a, &moved).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &a).unwrap();
-        let bound = p.bind().unwrap();
+        let view = root_view(&p);
+        let bound = p.bind(&view).unwrap();
         assert!(
             !elsewhere.join("socket").exists(),
             "followed the swapped link"
@@ -250,11 +263,14 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let stale = UnixListener::bind(t.path().join("socket")).unwrap();
         drop(stale);
-        let bound = pinned(t.path(), "socket").bind().unwrap();
-        drop(bound);
+        let p = pinned(t.path(), "socket");
+        let view = root_view(&p);
+        drop(p.bind(&view).unwrap());
 
         std::fs::write(t.path().join("socket"), b"").unwrap();
-        let err = pinned(t.path(), "socket").bind().unwrap_err();
+        let p = pinned(t.path(), "socket");
+        let view = root_view(&p);
+        let err = p.bind(&view).unwrap_err();
         assert!(format!("{err:#}").contains("is not a socket"), "{err:#}");
     }
 
@@ -266,7 +282,8 @@ mod tests {
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
         let p = pinned(&a, "socket");
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let err = p.bind().unwrap_err();
+        let view = root_view(&p);
+        let err = p.bind(&view).unwrap_err();
         assert!(format!("{err:#}").contains("refusing"), "{err:#}");
         assert!(!a.join("socket").exists());
     }
@@ -328,10 +345,10 @@ mod tests {
     #[test]
     fn the_bound_socket_must_be_roots() {
         let t = tempfile::tempdir().unwrap();
-        let bound = pinned(t.path(), "socket").bind().unwrap();
-        let mut s = FakeSys::default();
+        let p = pinned(t.path(), "socket");
+        let mut s = root_view(&p);
+        let bound = p.bind(&s).unwrap();
         let inner = bound.inner.to_str().unwrap().to_string();
-        s.socket(&inner, 0, 0, 0o600);
         bound.check(&s).unwrap();
         for (uid, mode) in [(1000, 0o600), (0, 0o660), (0, 0o606)] {
             s.socket(&inner, uid, 0, mode);
@@ -347,5 +364,31 @@ mod tests {
         assert!(format!("{:#}", bound.check(&s).unwrap_err()).contains("is not a socket"));
         s.remove(&inner);
         assert!(bound.check(&s).is_err(), "a missing socket is refused");
+    }
+
+    #[test]
+    fn bind_refuses_a_socket_that_is_not_roots_and_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        for (uid, mode) in [
+            (Some(1000), 0o600),
+            (Some(0), 0o660),
+            (Some(0), 0o602),
+            (None, 0),
+        ] {
+            let p = pinned(t.path(), "socket");
+            let mut view = FakeSys::default();
+            if let Some(uid) = uid {
+                view.socket(p.inner().to_str().unwrap(), uid, 0, mode);
+            }
+            let msg = format!("{:#}", p.bind(&view).unwrap_err());
+            assert!(
+                msg.contains("refusing to hand over the passphrase"),
+                "{msg}"
+            );
+            assert!(
+                !t.path().join("socket").exists(),
+                "{uid:?} {mode:o}: the refused socket is removed"
+            );
+        }
     }
 }
