@@ -54,3 +54,7 @@ What it does not show: a paid x402 payment over Tor (that needs a public merchan
 ## Agent API flood and daemon memory (Compose, live)
 
 [20261119T2030Z-agent-api-flood.md](20261119T2030Z-agent-api-flood.md): the ADR-0017 limits exercised against a running daemon in the Compose deployment, with the daemon's memory by phase (the unlock is the peak: 521 MiB at scrypt work factor 19, 1,033 MiB at 20; 67 MiB at rest) and an OOM kill at unlock under a deliberately low limit. It names what it does not show (no payment, no merchant body, one machine). The throwaway client is [20261119T2030Z-agent-api-flood-client.rs](20261119T2030Z-agent-api-flood-client.rs).
+
+## End-to-end payment time on testnet (gate 2 setup, internal)
+
+[20261120T1032Z-e2e-payment-time.md](20261120T1032Z-e2e-payment-time.md): 20 paid x402 requests from zenvoyd to CipherPay's middleware and a self-hosted facilitator (`demo/gate2-cipherpay/run.sh ... watch fund latency`), with t0..t7 per run in [20261120T1032Z-e2e-payment-time.json](20261120T1032Z-e2e-payment-time.json). Medians after broadcast: 1.2 s to mempool sight, 20.5 s to the first block seen, 22.4 s to the facilitator's decision (p90 44.3 s); buyer side t0 -> t3 median 3.5 s (AMD Ryzen 7 5700X3D, Docker Desktop on WSL2). It names what it does not show (one endpoint, testnet blocks, 1-confirmation request-driven facilitator, no 0-conf acceptance, n=20).
