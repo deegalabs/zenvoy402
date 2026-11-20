@@ -1246,3 +1246,64 @@ fn acct05_pass_fail_and_not_checked() {
     o.agents_group = None;
     assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
 }
+
+#[test]
+fn acct05_a_second_sudo_implementation_is_not_checked() {
+    // A trusted /usr/bin/sudo answers "not allowed", but another sudo binary is installed
+    // (sudo-rs next to classic sudo): only one of them was asked.
+    for other in [
+        "/usr/bin/sudo-rs",
+        "/usr/bin/sudo.ws",
+        "/usr/lib/cargo/bin/sudo",
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/usr/lib", 0, 0, 0o755)
+            .dir("/usr/lib/cargo", 0, 0, 0o755)
+            .dir("/usr/lib/cargo/bin", 0, 0, 0o755)
+            .file(other, 0, 0, 0o4755, "");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-05");
+        assert_eq!(c.status, Status::NotChecked, "{other}: {}", c.reason);
+        assert_eq!(c.reason_code, "several_sudo", "{other}");
+        assert!(c.reason.contains(other), "{}", c.reason);
+    }
+    // The same file reached by two names is one implementation.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.real", 0, 0, 0o4755, "");
+    s.remove("/usr/bin/sudo");
+    s.link("/usr/bin/sudo", 0, "/usr/bin/sudo.real").link(
+        "/usr/bin/sudo-rs",
+        0,
+        "/usr/bin/sudo.real",
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-05"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-05").reason
+    );
+    // A second binary that cannot be observed is not checked either.
+    let (mut s, o) = reference();
+    s.error("/usr/bin/sudo-rs", SysError::Denied);
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+}
+
+#[test]
+fn acct05_without_sudo_looks_at_every_rule_file_location() {
+    // No sudo binary anywhere and no /etc/sudoers*, but sudo-rs's own rules file or the vendor
+    // directory exists: not PASS.
+    for path in ["/etc/sudoers-rs", "/usr/etc/sudoers", "/usr/etc/sudoers.d"] {
+        let (mut s, o) = reference();
+        s.remove("/usr/bin/sudo")
+            .remove("/etc/sudoers")
+            .remove("/etc/sudoers.d/README")
+            .remove("/etc/sudoers.d")
+            .dir("/usr/etc", 0, 0, 0o755)
+            .file(path, 0, 0, 0o440, "");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-05");
+        assert_eq!(c.status, Status::NotChecked, "{path}: {}", c.reason);
+        assert_eq!(c.reason_code, "sudoers_without_sudo", "{path}");
+    }
+}

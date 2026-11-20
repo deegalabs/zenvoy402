@@ -879,16 +879,38 @@ fn acct04(ctx: &Context) -> Check {
 // ---- sudo rules (ACCT-05) ----
 
 pub const SUDO: &str = "/usr/bin/sudo";
-/// Where else a sudo binary may live. Only `/usr/bin/sudo` is run; when it is missing, one found
-/// here leaves ACCT-05 NOT CHECKED.
+/// Where else a sudo binary may live, under the plain name or the names a second
+/// implementation installed next to the first uses. Only `/usr/bin/sudo` is run; any other file
+/// found here (not the same file as `/usr/bin/sudo`) leaves ACCT-05 NOT CHECKED, because its
+/// answer was not asked for and it may read other rule files.
 const SUDO_ELSEWHERE: &[&str] = &[
     "/bin/sudo",
     "/usr/sbin/sudo",
     "/sbin/sudo",
     "/usr/local/bin/sudo",
     "/usr/local/sbin/sudo",
+    // sudo-rs next to classic sudo: Arch, Fedora and Debian install it as `sudo-rs`, Debian
+    // also as /usr/lib/cargo/bin/sudo, FreeBSD's sudo-rs-coexist as `sudo-rs` (sudo-rs
+    // README, "Installing sudo-rs"; Ubuntu 26.04 file list of the sudo-rs package, read
+    // 2026-11-20).
+    "/usr/bin/sudo-rs",
+    "/usr/lib/cargo/bin/sudo",
+    "/usr/local/bin/sudo-rs",
+    // Classic sudo next to sudo-rs: Ubuntu 25.10 and later ship it as `sudo.ws` (Ubuntu 26.04
+    // file list of the sudo package, read 2026-11-20).
+    "/usr/bin/sudo.ws",
 ];
-const SUDOERS_FILES: &[&str] = &["/etc/sudoers", "/etc/sudoers.d"];
+/// Rule files and directories any sudo implementation may read. `/etc/sudoers-rs`: sudo-rs
+/// reads it instead of `/etc/sudoers` when it exists (sudo-rs README). `/usr/etc/sudoers` and
+/// `/usr/etc/sudoers.d`: the vendor configuration directory openSUSE's sudo package uses
+/// (`%{_distconfdir}`, openSUSE Factory sudo.spec, read 2026-11-20).
+const SUDOERS_FILES: &[&str] = &[
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/sudoers-rs",
+    "/usr/etc/sudoers",
+    "/usr/etc/sudoers.d",
+];
 const SUDO_MAX: usize = 64 * 1024;
 
 /// Shared vectors: the whole not-allowed answer, and the stderr lines known to be benign.
@@ -1049,6 +1071,42 @@ fn acct05_without_sudo(ctx: &Context, missing: &str) -> Check {
     )
 }
 
+/// With `/usr/bin/sudo` present: every other sudo binary on the list must be absent or the same
+/// file (device and inode, links followed). Another implementation was not asked and may read
+/// other rule files, so its presence is NOT CHECKED, as is a path that cannot be observed.
+fn no_other_sudo(ctx: &Context) -> Result<(), Check> {
+    let nc = |code: &'static str, why: String| Err(Check::new(&ACCT_05).not_checked(code, why));
+    let main = match ctx.sys.stat(Path::new(SUDO)) {
+        Ok(m) => m,
+        Err(e) => return nc("unreadable", format!("{SUDO}: {}", e.describe())),
+    };
+    let mut others = Vec::new();
+    for p in SUDO_ELSEWHERE {
+        match ctx.sys.lstat(Path::new(p)) {
+            Err(SysError::NotFound) => continue,
+            Err(e) => return nc("unreadable", format!("{p}: {}", e.describe())),
+            Ok(_) => {}
+        }
+        match ctx.sys.stat(Path::new(p)) {
+            // A link to nothing is not a program.
+            Err(SysError::NotFound) => {}
+            Ok(m) if m.dev == main.dev && m.ino == main.ino => {}
+            Ok(_) => others.push(*p),
+            Err(e) => return nc("unreadable", format!("{p}: {}", e.describe())),
+        }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    nc(
+        "several_sudo",
+        format!(
+            "more than one sudo implementation is installed ({SUDO} and {}); only {SUDO} was asked, and another one may read other rule files",
+            others.join(", ")
+        ),
+    )
+}
+
 fn acct05(ctx: &Context) -> Check {
     let check = Check::new(&ACCT_05);
     if ctx.sys.euid() != 0 {
@@ -1081,6 +1139,9 @@ fn acct05(ctx: &Context) -> Check {
             return check.not_checked("untrusted_tool", format!("sudo was not run: {e}"))
         }
     };
+    if let Err(c) = no_other_sudo(ctx) {
+        return c;
+    }
     for p in agents {
         let out = match ctx
             .sys
