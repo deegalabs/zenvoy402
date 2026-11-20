@@ -16,6 +16,8 @@ async-trait.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 serde_json = "1"
 base64 = "0.22"
+# The request-body digest in the pending-payment key. Already in the tree through zenvoy-guard.
+sha2 = "0.10"
 secrecy.workspace = true
 tokio.workspace = true
 rustls.workspace = true
