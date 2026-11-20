@@ -202,11 +202,17 @@ impl Api {
             .unwrap_or_else(|e| e.into_inner())
             .is_paused();
         let s = self.wallet.status().await.map_err(|detail| {
-            warn!(detail = %detail, "status unavailable");
+            log_status_unavailable(&detail);
             AgentError::coarse("unavailable", "wallet status unavailable")
         })?;
         Ok(status_json(paused, self.flow.config.network, &s))
     }
+}
+
+/// The wallet could not report its status. The text can carry wallet values, so it is payment
+/// metadata.
+fn log_status_unavailable(detail: &str) {
+    warn!(detail = %crate::redact::Meta(detail), "status unavailable");
 }
 
 /// Version of the agent API. It changes only when a field or method is removed or changes
@@ -640,6 +646,21 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// ZV-B5R-10: the status failure line carries a tag, not the wallet's text.
+    #[test]
+    fn the_status_unavailable_line_carries_no_wallet_values() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        log_status_unavailable("InsufficientFunds { available: 7654321 }");
+        let logs = thread_logs();
+        assert!(logs.contains("status unavailable"), "{logs}");
+        assert!(
+            !logs.contains("7654321") && !logs.contains("Insufficient"),
+            "{logs}"
+        );
+    }
+
     use super::*;
 
     const PAY_TO: &str = "utest1merchant";
