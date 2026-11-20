@@ -4,6 +4,8 @@
 - **Date:** 2026-11-20
 - **Refs:** #34, #31, #32; amends the "Open" item of ADR-0023 (ADR-0023 itself is not edited)
 
+**Amendment 2026-11-20 (issue #111):** SOCK-04 (decision 39) also walks every directory above the unlock socket's directory as consumed (decision 7, owners root only). An untrusted step above it is FAIL (`untrusted_ancestor`), whether the directory exists or not, so "absent" passes only under a root-controlled chain; a missing or unreadable step is NOT CHECKED. The rule is one function, `doctor::trust::unlock_dir`, which `unlock-service` applies before it hands the passphrase over (ADR-0014, amendment of the same date). Decision 39 is otherwise unchanged.
+
 ## Context
 
 ADR-0023 made the isolation claim carry a deployment requirement (its decision 1). The demo scripts refuse the checkable parts for the demo only. Nothing checked an installed system. ADR-0023 rejected having `zenvoyd run` refuse to start, because the daemon does not know which account is the agent.
