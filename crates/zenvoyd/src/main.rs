@@ -992,9 +992,7 @@ fn unlock_service(
         }
     };
     // Only root (systemd) may receive it; the credential is the kernel's, taken at connect.
-    unlock_socket::check_peer(unlock_socket::peer_uid(&stream), socket)?;
-    stream.set_nonblocking(false)?;
-    pass.write_line_to(&mut stream)?;
+    unlock_socket::hand_over(pass, &mut stream, socket)?;
     Ok(())
 }
 

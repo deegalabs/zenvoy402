@@ -127,7 +127,7 @@ impl PinnedDir {
         }
         // The socket is born 0600 without touching the process umask: Linux creates the
         // socket file with the unbound socket inode's mode minus the umask (af_unix.c,
-        // `unix_bind`), so the mode set on the descriptor is an upper bound. unix(7) documents
+        // `unix_bind_bsd` in Linux 6.18), so the mode set on the descriptor is an upper bound. unix(7) documents
         // only the umask part; the check below, not this, is what refuses anything wider.
         let listener = unix_listener_0600(&inner)
             .with_context(|| format!("binding {}", self.shown.display()))?;
@@ -180,6 +180,19 @@ pub fn check_peer(peer: std::io::Result<u32>, socket: &Path) -> Result<()> {
              that connected to {s} ({e})"
         )),
     }
+}
+
+/// Hands the passphrase line to the peer of `stream`, but only after [`check_peer`] accepted the
+/// peer's kernel credentials: a refused peer receives no byte.
+pub fn hand_over(
+    pass: &zenvoy_keystore::Passphrase,
+    stream: &mut std::os::unix::net::UnixStream,
+    socket: &Path,
+) -> Result<()> {
+    check_peer(peer_uid(stream), socket)?;
+    stream.set_nonblocking(false)?;
+    pass.write_line_to(stream)?;
+    Ok(())
 }
 
 /// The bound socket; removed (through the pinned handle) on every exit path.
@@ -496,5 +509,30 @@ mod tests {
         assert_eq!(peer_uid(&a).unwrap(), me);
         // As a normal user, the real kernel credential is refused.
         assert_eq!(check_peer(peer_uid(&a), Path::new("/s")).is_ok(), me == 0);
+    }
+
+    #[test]
+    fn a_non_root_peer_receives_no_byte_of_the_passphrase() {
+        use std::io::Read;
+        let me = rustix::process::geteuid().as_raw();
+        if me == 0 {
+            eprintln!("skipped: running as root, the peer would be accepted");
+            return;
+        }
+        let (mut ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let pass = zenvoy_keystore::Passphrase::new("correct horse battery".into());
+        let msg = format!(
+            "{:#}",
+            hand_over(&pass, &mut ours, Path::new("/s")).unwrap_err()
+        );
+        assert!(msg.contains(&format!("uid {me}, not root")), "{msg}");
+        drop(ours);
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert!(
+            got.is_empty(),
+            "the refused peer received {} bytes",
+            got.len()
+        );
     }
 }
