@@ -333,6 +333,9 @@ class Zenvoy:
         With `dry_run=True` zenvoyd sends the same unpaid request and, on a 402 with a Zcash
         option, returns the policy's `verdict` for that challenge (allowed, code, the merchant's
         price) and stops: nothing is paid or reserved. Any other answer comes back as usual."""
+        # The dry_run flag is parsed strictly on every route.
+        if not isinstance(dry_run, bool):
+            raise TypeError("dry_run must be a bool")
         params: Dict[str, Any] = {"url": url, "method": method, "headers": headers or {}}
         if body is not None:
             params["body_base64"] = base64.b64encode(body).decode()

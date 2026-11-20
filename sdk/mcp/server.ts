@@ -43,6 +43,9 @@ export const TOOLS = [
   },
 ];
 
+// The arguments the pay_and_fetch tool declares (its inputSchema, additionalProperties false).
+const PAY_AND_FETCH_ARGS = ["url", "method", "headers", "body", "dry_run"];
+
 function textResult(text: string, isError = false): Json {
   return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
 }
@@ -153,7 +156,9 @@ export async function callTool(z: Zenvoy, name: string, args: Json): Promise<Jso
     if (name === "pay_and_fetch") {
       if (typeof args.url !== "string") return textResult("url is required", true);
       const headers = (args.headers as Record<string, string> | undefined) ?? {};
-      // Anything but a boolean is refused, never read as false: a dry run must not turn into a payment.
+      // The dry run flag is parsed strictly: an argument the tool does not declare is refused,
+      // and anything but a boolean dry_run is refused, before the daemon is called.
+      if (Object.keys(args).some((k) => !PAY_AND_FETCH_ARGS.includes(k))) return textResult("unknown argument; nothing was sent", true);
       if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") return textResult("dry_run must be a boolean", true);
       const body = typeof args.body === "string" ? Buffer.from(args.body, "utf8") : undefined;
       const r = await z.payAndFetch(args.url, { method: (args.method as string) ?? "GET", headers, body, dryRun: args.dry_run === true });

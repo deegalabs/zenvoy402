@@ -63,6 +63,21 @@ test("an old daemon without the feature never receives a dry_run call", async ()
   assert.deepEqual(sent.map((q) => q.method), ["status"], "the daemon never received pay_and_fetch");
 });
 
+test("the dry run flag is parsed strictly: an argument the tool does not declare is refused before the daemon is called", async () => {
+  let calls = 0;
+  const z = makeClient("x", async (req) => {
+    calls++;
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", features: ["dry_run"] } };
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } } };
+  });
+  for (const extra of [{ dryRun: true }, { "dry-run": true }, { DRY_RUN: true }, { dry_run: true, extra: 1 }] as Json[]) {
+    const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", ...extra } } })) as Json;
+    assert.equal((r.result as Json).isError, true, JSON.stringify(extra));
+    assert.doesNotMatch(JSON.stringify(r.result), /paid \d+ zats/);
+  }
+  assert.equal(calls, 0, "the daemon received nothing");
+});
+
 test("a dry_run that is not a boolean is refused before the daemon is called", async () => {
   let calls = 0;
   const z = makeClient("x", async (req) => {

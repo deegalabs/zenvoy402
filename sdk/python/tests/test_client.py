@@ -260,6 +260,16 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(e.message, zenvoy402.DRY_RUN_UNSUPPORTED_MESSAGE)
                 self.assertEqual([q["method"] for q in sent], ["status"], "nothing but status was sent")
 
+    def test_the_dry_run_flag_must_be_a_bool(self):
+        # The dry_run flag is parsed strictly on every route (#79).
+        paid = {"status": 200, "content_type": None, "body_base64": "", "payment": {"txid": "ab" * 32, "amount_zats": 1}}
+        for flag in [None, 0, 1, "true", "false", ""]:
+            with self.subTest(flag=flag):
+                z, sent = self.daemon(paid)
+                with self.assertRaises(TypeError):
+                    z.pay_and_fetch("https://x/", dry_run=flag)
+                self.assertEqual(sent, [], "nothing sent")
+
     def test_a_status_failure_refuses_the_dry_run_and_is_not_cached(self):
         z, sent = self.daemon({}, Unavailable("unavailable", "down"))
         for _ in range(2):

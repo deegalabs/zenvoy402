@@ -214,6 +214,9 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
     });
 }
 
+/** The options `payAndFetch` reads; any other is refused. */
+const PAY_AND_FETCH_OPTIONS = ["method", "headers", "body", "dryRun"];
+
 export class Zenvoy {
   private readonly send: Transport;
   private nextId = 1;
@@ -239,6 +242,10 @@ export class Zenvoy {
    * returns the policy's `verdict` for that challenge and stops: nothing is paid or reserved.
    */
   async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer; dryRun?: boolean } = {}): Promise<FetchResult> {
+    // The dry run flag is parsed strictly on every route.
+    if (Object.keys(opts).some((k) => !PAY_AND_FETCH_OPTIONS.includes(k)) || (opts.dryRun !== undefined && typeof opts.dryRun !== "boolean")) {
+      throw new ZenvoyError("invalid_request", "unknown option, or dryRun is not a boolean; nothing was sent", undefined, { retryable: false, owner_action: false });
+    }
     const params: Json = { url, method: opts.method ?? "GET", headers: opts.headers ?? {} };
     if (opts.body) params.body_base64 = opts.body.toString("base64");
     if (opts.dryRun) {

@@ -162,6 +162,19 @@ test("an old daemon without the feature never receives a dry_run call", async ()
   }
 });
 
+test("the dry run flag is parsed strictly: unknown options and non-boolean values are refused, nothing sent", async () => {
+  const paid = { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } };
+  const bad: Json[] = [{ dry_run: true }, { dryrun: true }, { dryRun: null }, { dryRun: 0 }, { dryRun: 1 }, { dryRun: "false" }, { method: "GET", extra: 1 }];
+  for (const opts of bad) {
+    const [z, sent] = daemon(paid);
+    await assert.rejects(z.payAndFetch("https://x/", opts as never), (e: unknown) => e instanceof ZenvoyError && e.code === "invalid_request", JSON.stringify(opts));
+    assert.deepEqual(sent, [], `nothing sent for ${JSON.stringify(opts)}`);
+  }
+  const [z, sent] = daemon(paid);
+  await z.payAndFetch("https://x/", { method: "GET", headers: {}, dryRun: false });
+  assert.deepEqual(sent.map((q) => q.method), ["pay_and_fetch"], "the known options with dryRun false are a plain call");
+});
+
 test("a status failure refuses the dry run and is not cached", async () => {
   const [z, sent] = daemon({}, new Unavailable("unavailable", "down"));
   await assert.rejects(z.payAndFetch("https://x/", { dryRun: true }), Unavailable);
