@@ -71,7 +71,7 @@ A server that offers the extension:
 - S4. MUST keep earlier nonces valid when it issues a new challenge for the same request: a nonce ends only by being used or by expiring. (A client that already paid answers a new challenge with the proof of the payment it made.)
 - S5. MUST require the binding for every payment to a `payTo` on which it offers the extension: it MUST NOT accept a proof without a nonce for that `payTo`, or for any address that shares a receiver with it.
 
-Informative: a client remembers a pending payment for `maxTimeoutSeconds` plus its own retry window (section 4; 120 s by default in `zenvoyd`), so a server that keeps a nonce for exactly the S3 minimum may refuse the client's last presentation of a proof. A server SHOULD keep a nonce valid for at least `maxTimeoutSeconds` plus the client's retry window plus its own confirmation time. The demo merchant issues `maxTimeoutSeconds: 120`, keeps a nonce for 600 s and accepts at most 18 required confirmations (18 × 25 s + 120 s < 600 s).
+Informative: a client remembers a pending payment for `maxTimeoutSeconds` plus its own retry window (section 4; 120 s by default in `zenvoyd`), so a server that keeps a nonce for exactly the S3 minimum may refuse the client's last presentation of a proof. A server SHOULD keep a nonce valid for at least `maxTimeoutSeconds` plus the client's retry window plus its own confirmation time. The demo merchant issues `maxTimeoutSeconds: 120`, keeps a nonce for 600 s and accepts at most 18 required confirmations, which meets S3 (120 s + 18 × 25 s = 570 s < 600 s); the SHOULD above (120 s + 120 s + n × 25 s < 600 s) holds up to 14 confirmations.
 
 ### 3.3 Server rules: verifying
 
@@ -96,7 +96,7 @@ Then:
 Informative:
 
 - A server SHOULD NOT let its answer to a proof depend on whether it has seen the transaction before, unless the proof carries a nonce it issued for that request.
-- When the nonce check (V0–V2) passes and a later check fails (the transaction is not found yet, too few confirmations, too little paid), the nonce is still valid. A server SHOULD answer with the challenge of that nonce (same nonce, `amount` and `payTo`) rather than issue a new one, so that a limit on outstanding challenges never stands between a client and the proof it already paid for.
+- When the nonce check (V0–V2) passes and a later check fails (the transaction is not found yet, too few confirmations, too little paid), the nonce is still valid. A server SHOULD answer with the challenge of that nonce (same nonce, `amount` and `payTo`) rather than issue a new one, so that a limit on outstanding challenges does not refuse a request that carries a proof whose nonce still holds.
 
 A client that does not implement the extension writes no memo, so a server applying S5 refuses its payment; the base scheme cannot mark an extension as required. A server that does not implement the extension ignores the memo.
 
@@ -116,9 +116,9 @@ Each vector is a case a server that follows 3.2 and 3.3 must answer as stated; v
 | SV8 | Nonce past its lifetime; nonce already used | Refused | V1, V6 | `an_expired_or_used_nonce_is_refused` |
 | SV9 | One transaction with an output carrying the memo of nonce A and another carrying the memo of nonce B; outputs without a memo or to another receiver | Only the outputs to the record's `payTo` with the memo of the nonce being checked count toward its amount | V3, V4 | `only_outputs_with_the_bound_memo_count_towards_the_amount` |
 | SV10 | Outstanding challenges at the server's limit (demo) | No new nonce is issued (503) until older ones expire | — | `issued_nonces_are_bounded` |
-| SV11 | Marking: first use, the same nonce again, the same txid with another nonce (demo: a txid is used once, stricter than V4), and a check that fails after the nonce check | Served once; the repeats are refused; a refusal or a later failure marks nothing | V6, V7 | `consuming_marks_a_nonce_and_a_txid_once_and_a_refusal_marks_nothing`, `a_failure_after_the_nonce_check_leaves_the_nonce_unused` |
+| SV11 | Marking: first use, the same nonce again, the same txid with another nonce (demo: a txid is used once, stricter than V4), and a check that fails after the nonce check | The first marking succeeds; the repeats are refused; a refusal or a later failure marks nothing | V6, V7 | `consuming_marks_a_nonce_and_a_txid_once_and_a_refusal_marks_nothing`, `a_failure_after_the_nonce_check_leaves_the_nonce_unused` |
 | SV12 | Two proofs whose nonce was never issued, one naming a txid the server already accepted and one naming another txid (SHOULD) | The same answer | — | `without_a_valid_nonce_the_answer_does_not_depend_on_the_txid` |
-| SV13 | A proof whose nonce still holds for the request, refused by a later check while the challenge table is full (SHOULD) | 402 with the challenge of that nonce; nothing new is recorded | S4 | `a_refused_proof_whose_nonce_still_holds_gets_its_own_challenge_back` |
+| SV13 | A proof whose nonce still holds for the request, refused by a later check while the challenge table is full (SHOULD) | 402 with the challenge of that nonce; nothing new is recorded | — | `a_refused_proof_whose_nonce_still_holds_gets_its_own_challenge_back` |
 | SV14 | A request target (path and query) longer than 2,048 bytes (demo) | 414; nothing is recorded | — | `a_target_longer_than_the_limit_creates_no_record` |
 
 ## 4. Retry and idempotency

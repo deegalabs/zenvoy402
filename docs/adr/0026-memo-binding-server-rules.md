@@ -27,7 +27,7 @@ ADR-0002 (decision 2) adopted the optional memo-binding extension. Its text ([do
 ## Security and privacy trade-offs
 
 - The rules bind payment to challenge and challenge to request on the server side. The buyer cannot check what a server records: the memo carries only the nonce, so a buyer still depends on the server following 3.2 and 3.3.
-- A full challenge table makes the demo answer 503 to new requests without a valid proof until entries expire; that is an availability cost accepted for a demo. A proof whose nonce still holds is answered with its own challenge, so a client that already paid is not refused for lack of room.
+- A full challenge table makes the demo answer 503 to new requests without a valid proof until entries expire; that is an availability cost accepted for a demo. A request that carries a proof whose nonce still holds is answered with that nonce's challenge, so the table being full does not refuse that request. A request without a proof still gets 503 while the table is full.
 - Records live in memory. A demo restart forgets issued and used nonces together, so an old nonce is then unknown rather than reusable.
 
 ## Consequences

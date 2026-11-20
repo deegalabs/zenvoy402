@@ -676,6 +676,17 @@ mod tests {
 
     /// A payment proof whose payer-supplied fields are whatever the caller says.
     fn proof(nonce: Option<&str>, amount: &str, pay_to: &str, url: &str) -> String {
+        proof_naming(TXID, nonce, amount, pay_to, url)
+    }
+
+    /// A payment proof naming `txid`.
+    fn proof_naming(
+        txid: &str,
+        nonce: Option<&str>,
+        amount: &str,
+        pay_to: &str,
+        url: &str,
+    ) -> String {
         let extra = match nonce {
             Some(n) => json!({ "memoBinding": { "version": 1, "nonce": n } }),
             None => json!({}),
@@ -686,7 +697,7 @@ mod tests {
                 "resource": { "url": url, "mimeType": "application/json" },
                 "accepted": { "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
                     "amount": amount, "payTo": pay_to, "maxTimeoutSeconds": 120, "extra": extra },
-                "payload": { "txid": TXID }
+                "payload": { "txid": txid }
             })
             .to_string(),
         )
@@ -978,24 +989,38 @@ mod tests {
         assert!(st.used_nonces.is_empty() && st.used_txids.is_empty());
     }
 
-    #[test]
-    fn without_a_valid_nonce_the_answer_does_not_depend_on_the_txid() {
-        let m = merchant();
-        m.state.lock().unwrap().used_txids.insert(TXID.into());
-        let seen = claim_now(&m, "never-issued", "GET", PREMIUM).unwrap_err();
-        let other = {
-            let st = m.state.lock().unwrap();
-            claim(
-                &st,
-                &m.address,
-                "never-issued",
-                "GET",
-                PREMIUM,
-                Instant::now(),
-            )
-            .unwrap_err()
+    #[tokio::test]
+    async fn without_a_valid_nonce_the_answer_does_not_depend_on_the_txid() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let m = Arc::new(merchant());
+        let accepted = "ab".repeat(32);
+        m.state.lock().unwrap().used_txids.insert(accepted.clone());
+        let url = "https://api.zenvoy-demo.test/premium/report";
+        let seen = proof_naming(&accepted, Some("never-issued"), "50000", &m.address, url);
+        let other = proof_naming(TXID, Some("never-issued"), "50000", &m.address, url);
+
+        let a = verify(&m, &seen, "GET", PREMIUM).await.unwrap_err();
+        let b = verify(&m, &other, "GET", PREMIUM).await.unwrap_err();
+        assert_eq!(a.reason, b.reason);
+        assert!(a.still_valid.is_none() && b.still_valid.is_none());
+
+        // The requester's view: the error carried in the 402 is the same too.
+        let error_of = |resp: &Response| -> Value {
+            let header = resp.headers().get("PAYMENT-REQUIRED").unwrap();
+            let body: Value =
+                serde_json::from_slice(&STANDARD.decode(header.as_bytes()).unwrap()).unwrap();
+            body["error"].clone()
         };
-        assert_eq!(seen, other);
+        let uri: Uri = PREMIUM.parse().unwrap();
+        let ra = premium(
+            State(m.clone()),
+            Method::GET,
+            uri.clone(),
+            sig_headers(&seen),
+        )
+        .await;
+        let rb = premium(State(m.clone()), Method::GET, uri, sig_headers(&other)).await;
+        assert_eq!((ra.status(), error_of(&ra)), (rb.status(), error_of(&rb)));
     }
 
     #[test]
