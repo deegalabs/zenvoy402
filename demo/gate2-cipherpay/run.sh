@@ -613,8 +613,8 @@ lat_meta() { # lat_meta <dir>: machine, network, endpoint, commits and caveats f
     },
     does_not_show: [
       "One machine, one lightwalletd endpoint (testnet.zec.rocks) and one time window on testnet. Mainnet block production, mempool load and propagation differ; nothing here is a mainnet number.",
-      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. During setup the endpoint tip was observed to advance in jumps of up to three blocks, so t5 includes the endpoint lag.",
-      "t5 has a resolution of the 1 s tip poll plus the call time.",
+      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip advanced in steps, often several blocks at once (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
+      "The shim, which asks GetTransaction for the txid, often learned of the block before the tip poll of the watcher did (extra.t3_to_shim_first_mined_seen), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
       "t6 is not the earliest moment a facilitator could decide: cipherpay-api decides only when the middleware asks (each zenvoyd retry, about every 5 s) and requires 1 confirmation through our shim, so t6 measures this request-driven, 1-confirmation pipeline.",
       "Accepting a payment at mempool sight (0 confirmations) was not tested. t3 -> t4 shows what a mempool-watching facilitator could see, not that accepting it is safe (double-spend window).",
       "Runs were sequential, one payment at a time: no concurrent payments and no note contention.",

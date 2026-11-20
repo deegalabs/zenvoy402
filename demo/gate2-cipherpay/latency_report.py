@@ -208,11 +208,16 @@ def build(d):
         "t3_to_shim_first_mined_seen": stats([(r["shim"]["first_mined_seen_ms"] - r["timestamps_ms"]["t3"])
                                               if r["shim"]["first_mined_seen_ms"] and r["timestamps_ms"]["t3"] else None for r in out_runs]),
     }
-    hs = sorted({b["height"]: b for b in blocks}.values(), key=lambda b: b["height"])
+    # Block context: blocks first seen between the stage start and 60 s after its end.
+    lo_w = ms(meta["run_started_utc"])
+    hi_w = ms(meta["run_finished_utc"]) + 60_000
+    in_window = [b for b in blocks if lo_w <= b["t_ms"] <= hi_w]
+    hs = sorted({b["height"]: b for b in reversed(in_window)}.values(), key=lambda b: b["height"])
     gaps = [b2["block_time"] - b1["block_time"] for b1, b2 in zip(hs, hs[1:]) if b2["height"] == b1["height"] + 1]
     seen_gaps = [b2["t_ms"] - b1["t_ms"] for b1, b2 in zip(hs, hs[1:]) if b2["height"] == b1["height"] + 1 and b2["t_ms"] != b1["t_ms"]]
     heights = [r["watcher"]["block"]["height"] for r in out_runs if r["watcher"]["block"]]
     context = {
+        "window_utc": [iso(lo_w), iso(hi_w)],
         "blocks_seen": len(hs),
         "height_range": [hs[0]["height"], hs[-1]["height"]] if hs else None,
         "block_header_time_interval_s": {k.replace("_ms", "_s"): v for k, v in stats(gaps).items()},
@@ -223,7 +228,10 @@ def build(d):
         "watcher_errors": sum(1 for e in watch if e.get("event") == "error"),
         "mempool_stream_reopens": sum(1 for e in watch if e.get("event") == "stream" and e.get("what") == "mempool-open"),
     }
-    return {"meta": meta, "summary": summary, "extra": extra, "context": context, "runs": out_runs}
+    block_list = [{"height": b["height"], "hash": b["hash"], "block_time": b["block_time"], "t_ms": b["t_ms"],
+                   "fetched_ms": b.get("fetched_ms"), "tx_count": len(b.get("txids", []))} for b in hs]
+    return {"meta": meta, "summary": summary, "extra": extra, "context": context, "runs": out_runs,
+            "blocks": block_list}
 
 
 def fmt_s(v):
@@ -239,7 +247,7 @@ def markdown(res, json_name):
         "@cipherpay/x402 middleware -> self-hosted cipherpay-api facilitator -> our explorer shim over",
         f"lightwalletd), plus a mempool/block watcher on the same endpoint. Raw data: `{json_name}`.",
         "",
-        f"- Runs: {len(res['runs'])} paid requests requested {m['n_requested']}, sequential, a random 0-{m['max_gap_s']} s pause before each",
+        f"- Runs: {len(res['runs'])} paid requests of {m['n_requested']} requested, sequential, a random 0-{m['max_gap_s']} s pause before each",
         f"- Network: {m['network']}; lightwalletd: {m['lightwalletd']} (zenvoyd, shim and watcher)",
         f"- Machine: {m['machine']['cpu']}, {m['machine']['docker']}",
         f"- zenvoyd commit {m['zenvoyd_sha']}; tools commit {m['tools_sha']}; cipherpay-api {m['cipherpay_api_sha'][:12]}, cipherpay-x402 {m['cipherpay_x402_sha'][:12]}",

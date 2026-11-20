@@ -67,6 +67,7 @@ eq "facilitator answers for this txid only" "$(j '.runs[0].facilitator.answers |
 eq "shim first confirmation" "$(j '.runs[0].shim.first_confirmations_1_ms')" "1795137354531"
 eq "summary carries t3 -> t6" "$(j '.summary.t3_t6.median_ms')" "33935"
 eq "p90 of one value is that value" "$(j '.summary.t3_t4.p90_ms')" "500"
+eq "every block seen is listed with its first-seen time" "$(j '[.blocks[] | .height] | join(",")')" "4641056,4641057"
 grep -q '^| t3 -> t6 |' "$W/out.md" && ok "markdown has the facilitator row" || bad "markdown has the facilitator row"
 printf '%s failure(s)\n' "$F"
 exit "$F"
