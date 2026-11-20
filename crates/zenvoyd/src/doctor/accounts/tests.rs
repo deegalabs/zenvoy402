@@ -551,6 +551,14 @@ fn acct07_covers_the_other_rule_locations_and_sudoers_includes() {
         0,
         0,
         0o440,
+        "root ALL=(ALL) ALL\n@include /etc/sudoers.d.bak\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+    s.file(
+        "/etc/sudoers",
+        0,
+        0,
+        0o440,
         "root ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n",
     );
     assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::Pass);

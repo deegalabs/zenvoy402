@@ -1363,7 +1363,7 @@ fn acct07(ctx: &Context) -> Check {
                 match ctx.sys.read_file(&p, FILE_MAX) {
                     Ok(b) => {
                         for inc in sudoers_includes(&String::from_utf8_lossy(&b)) {
-                            if !inc.starts_with("/etc/sudoers.d") {
+                            if !Path::new(&inc).starts_with("/etc/sudoers.d") {
                                 findings.push(Finding::not_checked(
                                     "include_not_examined",
                                     format!("/etc/sudoers includes {inc}, which was not examined"),
