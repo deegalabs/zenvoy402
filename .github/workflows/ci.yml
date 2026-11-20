@@ -83,3 +83,38 @@ jobs:
         run: docker compose -f deploy/docker/compose.yaml build zenvoyd
       - name: Isolation smoke test
         run: bash deploy/docker/smoke-test.sh
+
+  # `zenvoyd doctor` on real hosts (issue #34, ADR-0028), phase 1: daemon stopped. The 24.04 leg is
+  # pinned; the 26.04 leg is where the sudo-rs answer is read for the ACCT-05 vectors. The script
+  # creates accounts and sudoers files through sudo, so it runs only on the throwaway runner.
+  # Written for the `changes`/`ci-ok` rules of PR #94: until #94 is merged this job has no
+  # `changes` job to depend on, and `doctor-live` must be added to `ci-ok.needs` when it is.
+  doctor-live:
+    name: doctor-live (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: doctor-live-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build -p zenvoyd --locked
+      - name: Doctor on this host (root engine test, baseline, sudo-rule mutation)
+        run: bash .github/ci/doctor-live.sh doctor-live-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: doctor-live-${{ matrix.os }}
+          path: doctor-live-out
+          if-no-files-found: warn
