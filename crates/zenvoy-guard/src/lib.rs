@@ -266,9 +266,14 @@ pub struct ReconcileReport {
     pub unverifiable: Vec<u64>,
 }
 
-/// The resource as the ledger stores it: at most [`MAX_RESOURCE_BYTES`], cut on a character
-/// boundary. The agent chooses it, so the ledger line must not grow with it.
+/// The resource as the ledger stores it: the path only (the query string and fragment are
+/// cut: they carry search terms, record ids and API keys, and the guard decides per domain,
+/// never per query), at most [`MAX_RESOURCE_BYTES`], cut on a character boundary. The agent
+/// chooses it, so the ledger line must not grow with it.
 fn clip_resource(resource: &str) -> String {
+    let resource = resource
+        .split_once(['?', '#'])
+        .map_or(resource, |(path, _)| path);
     let mut end = resource.len().min(MAX_RESOURCE_BYTES);
     while !resource.is_char_boundary(end) {
         end -= 1;
@@ -1563,6 +1568,26 @@ max_price_zats = 100000
         assert!(!ask("data.example.org", PAY_TO), "another host");
         assert!(!ask("evil.example", PAY_TO), "an unlisted host");
         assert!(!ask("api.example.com", "utest1other"), "another payee");
+    }
+
+    #[test]
+    fn the_ledger_keeps_the_path_but_never_the_query_or_fragment() {
+        let (d, mut g) = guard();
+        let mut i = intent("api.example.com", PAY_TO, 1_000);
+        i.resource = "/search?q=private+term&api_key=SECRET#frag";
+        let _ = g.evaluate(&i, T0).unwrap();
+        let stored: Vec<String> = g
+            .ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reserve { resource, .. } => Some(resource.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored, ["/search"]);
+        let raw = std::fs::read_to_string(d.path().join(LEDGER_FILE)).unwrap();
+        assert!(!raw.contains("SECRET") && !raw.contains("private"), "{raw}");
     }
 
     #[test]
