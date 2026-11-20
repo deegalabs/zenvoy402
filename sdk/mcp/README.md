@@ -29,7 +29,7 @@ HTTP 4xx/5xx responses from the merchant are ordinary results carrying their `st
 
 How a given MCP client displays `image` and `resource` items is up to the client; the bytes are all there.
 
-Errors (policy denial, payment failure, …) are `isError` text results with the error code and, when money moved, the txid.
+Errors (policy denial, payment failure, …) are `isError` results. The text is the error code, the daemon's fixed message and one fixed sentence on what to do next, chosen from the daemon's `retryable` and `owner_action` (docs/API.md): retry later, retry and tell the operator if it persists, do not retry because only the operator can change it, or change the request. A `not_accepted` the merchant refused for good (replayed or invalid proof) says not to retry and to have the operator reconcile the txid; one not yet accepted says to retry the same request soon, which reuses the payment only while the daemon remembers it (a few minutes; not after a restart). If the request reached zenvoyd and its answer was lost (connection closed, timeout), the result says a payment may have been made and not to retry. Against a daemon older than these fields the adapter falls back to the SDK's table and, for `not_accepted`, to the message. `structuredContent` is `{error: {code, retryable, ownerAction, txid}}` (`txid` null when none).
 
 ## Configure
 

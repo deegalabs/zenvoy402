@@ -9,8 +9,10 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import zenvoy402  # noqa: E402
 from zenvoy402 import (  # noqa: E402
     NotAccepted,
+    ZenvoyError,
     PaymentFailed,
     PolicyDenied,
     MerchantError,
@@ -24,14 +26,138 @@ def ok(result):
     return lambda req: {"id": req["id"], "ok": True, "result": result}
 
 
-def err(code, message="m", txid=None):
+def err(code, message="m", txid=None, **extra):
     def f(req):
-        e = {"code": code, "message": message}
+        e = {"code": code, "message": message, **extra}
         if txid:
             e["txid"] = txid
         return {"id": req["id"], "ok": False, "error": e}
 
     return f
+
+
+SHARED_CODES = os.path.join(os.path.dirname(__file__), "..", "..", "..", "crates", "zenvoyd", "agent-error-codes.json")
+NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it"
+REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant"
+INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant"
+
+
+def raised(transport):
+    try:
+        Zenvoy("x", transport=transport).pay_and_fetch("https://x/")
+    except ZenvoyError as e:
+        return e
+    raise AssertionError("no error raised")
+
+
+class ErrorContractTests(unittest.TestCase):
+    """#36 / #113: retryable and owner_action, one list of codes shared with the daemon."""
+
+    def setUp(self):
+        with open(SHARED_CODES, encoding="utf-8") as f:
+            self.shared = {c["code"]: c for c in json.load(f)["codes"]}
+
+    def test_the_sdk_table_is_the_shared_list(self):
+        self.assertEqual(set(zenvoy402.ERROR_CODES), set(self.shared))
+        for code, entry in self.shared.items():
+            with self.subTest(code=code):
+                cls, retryable, owner_action = zenvoy402.ERROR_CODES[code]
+                self.assertEqual(cls, entry["sdk_class"])
+                self.assertEqual((retryable, owner_action), (entry["fallback"]["retryable"], entry["fallback"]["owner_action"]))
+                if cls != "check_only":
+                    e = raised(err(code))
+                    self.assertEqual(type(e).__name__, cls)
+                    self.assertEqual((e.retryable, e.owner_action), (retryable, owner_action), "fallback when the daemon omits the fields")
+
+    def test_the_sdks_lost_answer_case_is_listed(self):
+        sdk_cases = [c for c in self.shared["unavailable"]["cases"] if c.get("sdk_only")]
+        self.assertEqual([(c["retryable"], c["owner_action"]) for c in sdk_cases], [(False, True)])
+        self.assertIn(zenvoy402.LOST_ANSWER_MESSAGE.split(";")[0], sdk_cases[0]["when"])
+
+    def test_the_daemons_fields_win_over_the_fallback(self):
+        for retryable, owner_action in [(True, False), (False, True), (True, True), (False, False)]:
+            e = raised(err("payment_failed", retryable=retryable, owner_action=owner_action))
+            self.assertEqual((e.retryable, e.owner_action), (retryable, owner_action))
+
+    def test_fields_of_the_wrong_type_fall_back(self):
+        e = raised(err("rate_limited", retryable="yes", owner_action=None))
+        self.assertEqual((e.retryable, e.owner_action), (True, False))
+
+    def test_an_older_daemons_payment_failed_is_not_retryable(self):
+        # ZV-36-3: the cautious fallback, with and without a txid; and a non-boolean
+        # "yes" is not read as True.
+        for txid in (None, "cd" * 32):
+            e = raised(err("payment_failed", "the wallet could not confirm the payment", txid))
+            self.assertEqual((e.retryable, e.owner_action), (False, True), txid)
+        e = raised(err("payment_failed", retryable="yes", owner_action="no"))
+        self.assertEqual((e.retryable, e.owner_action), (False, True))
+        e = raised(err("rate_limited", retryable="false", owner_action="true"))
+        self.assertEqual((e.retryable, e.owner_action), (True, False))
+
+    def test_not_accepted_tells_not_yet_from_refused_for_good(self):
+        txid = "cd" * 32
+        for daemon_sends_fields in (True, False):
+            with self.subTest(daemon_sends_fields=daemon_sends_fields):
+                extra_yet = {"retryable": True, "owner_action": False} if daemon_sends_fields else {}
+                extra_final = {"retryable": False, "owner_action": True} if daemon_sends_fields else {}
+                yet = raised(err("not_accepted", NOT_YET, txid, **extra_yet))
+                self.assertIsInstance(yet, NotAccepted)
+                self.assertEqual((yet.retryable, yet.owner_action, yet.refused_for_good), (True, False, False))
+                for message in (REPLAYED, INVALID):
+                    final = raised(err("not_accepted", message, txid, **extra_final))
+                    self.assertIsInstance(final, NotAccepted)
+                    self.assertEqual(final.txid, txid)
+                    self.assertEqual((final.retryable, final.owner_action, final.refused_for_good), (False, True, True))
+
+    def test_an_unknown_code_is_not_retryable_and_needs_the_owner(self):
+        e = raised(err("something_new"))
+        self.assertEqual(type(e), ZenvoyError)
+        self.assertEqual((e.retryable, e.owner_action), (False, True))
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_lost_answer_to_pay_and_fetch_is_not_retryable(self):
+        # ZV-36-1: once the request is written, the daemon may have paid; a lost answer is
+        # not "retry later". A lost answer to status stays retryable.
+        for behaviour in ("close", "garbage", "stall"):
+            for method in ("pay_and_fetch", "status"):
+                with self.subTest(behaviour=behaviour, method=method), tempfile.TemporaryDirectory() as d:
+                    path = os.path.join(d, "zenvoyd.sock")
+                    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    srv.bind(path)
+                    srv.listen(1)
+                    release = threading.Event()
+
+                    def serve():
+                        conn, _ = srv.accept()
+                        with conn:
+                            _read_line(conn.recv)
+                            if behaviour == "garbage":
+                                conn.sendall(b"not json\n")
+                            elif behaviour == "stall":
+                                release.wait(5)
+
+                    t = threading.Thread(target=serve)
+                    t.start()
+                    z = Zenvoy(path, timeout=0.5)
+                    with self.assertRaises(Unavailable) as cm:
+                        z.pay_and_fetch("https://x/") if method == "pay_and_fetch" else z.status()
+                    release.set()
+                    t.join()
+                    srv.close()
+                    e = cm.exception
+                    if method == "pay_and_fetch":
+                        self.assertEqual((e.retryable, e.owner_action), (False, True))
+                        self.assertIn("a payment may have been made", e.message)
+                    else:
+                        self.assertEqual((e.retryable, e.owner_action), (True, True))
+
+    def test_an_unreachable_daemon_is_retryable(self):
+        with self.assertRaises(Unavailable) as cm:
+            Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).status()
+        self.assertEqual((cm.exception.retryable, cm.exception.owner_action), (True, True))
+        with self.assertRaises(Unavailable) as cm:
+            Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).pay_and_fetch("https://x/")
+        self.assertEqual((cm.exception.retryable, cm.exception.owner_action), (True, True), "nothing was written")
 
 
 class ClientTests(unittest.TestCase):

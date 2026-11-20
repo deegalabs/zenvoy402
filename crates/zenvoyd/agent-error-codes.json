@@ -1,0 +1,155 @@
+{
+  "description": "Error codes of the zenvoyd agent API (docs/API.md, ADR-0029). The one list shared by the daemon and the SDKs. It lives under crates/ so that a change to it runs both the Rust and the SDK CI jobs (.github/ci/classify.sh skips docs/). The tests of crates/zenvoyd (errors::tests), sdk/python and sdk/typescript compare their own tables with this file. retryable: retrying the same request later can succeed with nobody changing anything. With a txid, a retry reuses the payment only while the daemon remembers it (maxTimeoutSeconds plus the retry window; forgotten on a restart); after that a retry pays again. owner_action: the operator has to act (or at least look) before it can succeed. cases: every pair the daemon sends for the code, each with the condition the agent already sees (code, message, txid). fallback: the pair an SDK assumes when a daemon older than this contract omits the fields.",
+  "api_version": "1",
+  "codes": [
+    {
+      "code": "invalid_request",
+      "sdk_class": "ZenvoyError",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": false },
+      "cases": [
+        { "when": "always: the request itself has to change", "retryable": false, "owner_action": false }
+      ]
+    },
+    {
+      "code": "unsupported_challenge",
+      "sdk_class": "MerchantError",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": false }
+      ]
+    },
+    {
+      "code": "no_compatible_option",
+      "sdk_class": "MerchantError",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": false }
+      ]
+    },
+    {
+      "code": "merchant_not_allowed",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "no_challenge",
+      "sdk_class": "check_only",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": false },
+      "cases": [
+        { "when": "check result only, never an error", "retryable": false, "owner_action": false }
+      ]
+    },
+    {
+      "code": "payee_mismatch",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "price_not_allowed",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "rate_limited",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": true, "owner_action": false }
+      ]
+    },
+    {
+      "code": "budget_exhausted",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": true, "owner_action": false }
+      ]
+    },
+    {
+      "code": "paused",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "payment_failed",
+      "sdk_class": "PaymentFailed",
+      "money_moved": "maybe",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "no txid, message 'the wallet could not make the payment': not sent", "retryable": true, "owner_action": true },
+        { "when": "txid, message 'the wallet could not confirm the payment; it may have been sent ...': a retry reuses it", "retryable": true, "owner_action": false },
+        { "when": "no txid, message 'the wallet could not confirm the payment': a retry may pay again", "retryable": false, "owner_action": true },
+        { "when": "txid, message 'invalid txid': a retry fails the same way", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "not_accepted",
+      "sdk_class": "NotAccepted",
+      "money_moved": "yes",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "not yet accepted, or an error status: a retry reuses the payment", "retryable": true, "owner_action": false },
+        { "when": "message '... will not accept it ...': refused for good as replayed or invalid", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "fetch_failed",
+      "sdk_class": "MerchantError",
+      "money_moved": "maybe",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "always; with a txid a retry reuses the payment", "retryable": true, "owner_action": false }
+      ]
+    },
+    {
+      "code": "unavailable",
+      "sdk_class": "Unavailable",
+      "money_moved": "no from the daemon; maybe for the SDK case",
+      "fallback": { "retryable": true, "owner_action": true },
+      "cases": [
+        { "when": "sent by the daemon, or raised by an SDK that could not deliver the request (connect failure)", "retryable": true, "owner_action": true },
+        { "when": "raised by an SDK only, never sent by the daemon: a pay_and_fetch request was written and its answer was lost (connection closed, timeout, unreadable answer); fixed message 'the request reached zenvoyd but its answer was lost; a payment may have been made; ...'", "sdk_only": true, "retryable": false, "owner_action": true }
+      ]
+    },
+    {
+      "code": "busy",
+      "sdk_class": "Unavailable",
+      "money_moved": "no",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": true, "owner_action": false }
+      ]
+    },
+    {
+      "code": "too_many_requests",
+      "sdk_class": "Unavailable",
+      "money_moved": "no",
+      "fallback": { "retryable": true, "owner_action": false },
+      "cases": [
+        { "when": "always", "retryable": true, "owner_action": false }
+      ]
+    }
+  ]
+}

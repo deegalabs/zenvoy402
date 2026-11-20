@@ -175,12 +175,31 @@ export async function callTool(z: Zenvoy, name: string, args: Json): Promise<Jso
     }
     return textResult(`unknown tool ${name}`, true);
   } catch (e) {
-    if (e instanceof ZenvoyError) {
-      const txid = e.txid ? ` (txid ${e.txid} — the payment was made or may have been; retrying the same request (same method, URL and body bytes) reuses it while the daemon remembers it)` : "";
-      return textResult(`${e.code}: ${e.message}${txid}`, true);
-    }
+    if (e instanceof ZenvoyError) return errorResult(e);
     return textResult("internal error in the MCP adapter", true);
   }
+}
+
+// What the model should do next, from the daemon's retryable / owner_action (ADR-0029). Fixed
+// sentences: nothing here comes from the merchant, and nothing says which policy rule refused.
+function guidance(e: ZenvoyError): string {
+  if (e.txid) {
+    if (e.retryable) return `The payment was made or may have been (txid ${e.txid}); retry the same request (same method, URL and body bytes) soon: the daemon reuses it without paying again only while it remembers it; after a few minutes or a daemon restart a retry pays again.`;
+    if (e.code === "not_accepted") return `The payment was made (txid ${e.txid}) but the merchant refused it for good. Do not retry: a retry gets the same refusal, or pays again once the daemon has forgotten the payment. Tell the operator (the person running zenvoyd) to reconcile the txid with the merchant.`;
+    return `The payment may have been made (txid ${e.txid}). Do not retry; tell the operator (the person running zenvoyd).`;
+  }
+  if (e.retryable && e.ownerAction) return "You may retry later; if it keeps failing, tell the operator (the person running zenvoyd).";
+  if (e.retryable) return "You may retry later.";
+  if (e.ownerAction) return "Do not retry; only the operator (the person running zenvoyd) can change this.";
+  return "Do not retry as is; change the request.";
+}
+
+function errorResult(e: ZenvoyError): Json {
+  return {
+    content: [{ type: "text", text: `${e.message}. ${guidance(e)}` }],
+    structuredContent: { error: { code: e.code, retryable: e.retryable, ownerAction: e.ownerAction, txid: e.txid ?? null } },
+    isError: true,
+  };
 }
 
 export async function handle(z: Zenvoy, msg: Json): Promise<Json | null> {

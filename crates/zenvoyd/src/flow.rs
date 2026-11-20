@@ -15,6 +15,7 @@ use std::{
 use async_trait::async_trait;
 use tracing::{info, warn};
 
+use crate::errors::{default_contract, Contract, NEEDS_OPERATOR, RETRY_REUSES_PAYMENT};
 use crate::redact::{Meta, TxidTag};
 use zenvoy_guard::{Denial, Guard, SpendIntent};
 use zenvoy_x402::{
@@ -294,15 +295,29 @@ pub struct AgentError {
     pub message: String,
     /// Present when money already moved (so the agent/operator can reconcile).
     pub txid: Option<String>,
+    /// `retryable` and `owner_action` on the wire (ADR-0029). Fixed by the code, unless a
+    /// construction site with its own fixed message sets another listed case.
+    pub contract: Contract,
 }
 
 impl AgentError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             txid: None,
+            contract: default_contract(code),
         }
+    }
+
+    fn with_txid(mut self, txid: String) -> Self {
+        self.txid = Some(txid);
+        self
+    }
+
+    fn with_contract(mut self, contract: Contract) -> Self {
+        self.contract = contract;
+        self
     }
 }
 
@@ -507,10 +522,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
         let signature = match signature {
             Some(s) => s,
-            None => payment_signature(&option, &txid).map_err(|_| AgentError {
-                code: "payment_failed",
-                message: "invalid txid".into(),
-                txid: Some(txid.clone()),
+            // The same request would fail the same way: the operator has to look.
+            None => payment_signature(&option, &txid).map_err(|_| {
+                AgentError::new("payment_failed", "invalid txid")
+                    .with_txid(txid.clone())
+                    .with_contract(NEEDS_OPERATOR)
             })?,
         };
         let mut paid_req = req.clone();
@@ -555,11 +571,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 // Not the content and not "pay first": the payment stays pending, so the
                 // same request later reuses it instead of paying again.
                 warn!(txid = %TxidTag(&txid), status = resp.status, "merchant answered the paid request with an error");
-                return Err(AgentError {
-                    code: "not_accepted",
-                    message: "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
-                    txid: Some(txid),
-                });
+                return Err(AgentError::new(
+                    "not_accepted",
+                    "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it",
+                )
+                .with_txid(txid));
             }
             // A refusal the profile marks as terminal (spec section 4) ends the call now: the
             // same proof would be refused again. The entry is not removed, so the same request
@@ -568,19 +584,17 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             // "not yet".
             if let Some(refusal) = terminal_refusal(&resp) {
                 warn!(txid = %TxidTag(&txid), category = refusal.category(), "merchant refused the payment proof for good");
-                return Err(AgentError {
-                    code: "not_accepted",
-                    message: refusal.message().into(),
-                    txid: Some(txid),
-                });
+                return Err(AgentError::new("not_accepted", refusal.message())
+                    .with_txid(txid)
+                    .with_contract(NEEDS_OPERATOR));
             }
             if Instant::now() >= deadline || sends >= max_sends {
                 warn!(txid = %TxidTag(&txid), "merchant did not accept the payment before the deadline");
-                return Err(AgentError {
-                    code: "not_accepted",
-                    message: "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it".into(),
-                    txid: Some(txid),
-                });
+                return Err(AgentError::new(
+                    "not_accepted",
+                    "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it",
+                )
+                .with_txid(txid));
             }
             tokio::time::sleep(self.config.retry_interval).await;
         }
@@ -630,15 +644,19 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )),
             // The wallet could not confirm it. When its id is known the agent gets it and the
             // flow remembers it, so retrying the same request does not pay again.
-            Err(SpendError::MaybeSent { txid: Some(txid), .. }) => Err(AgentError {
-                code: "payment_failed",
-                message: "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request (same method, URL and body bytes) later and the daemon reuses it".into(),
-                txid: Some(txid),
-            }),
+            Err(SpendError::MaybeSent { txid: Some(txid), .. }) => Err(AgentError::new(
+                "payment_failed",
+                "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request (same method, URL and body bytes) later and the daemon reuses it",
+            )
+            .with_txid(txid)
+            .with_contract(RETRY_REUSES_PAYMENT)),
+            // Nothing to reuse: a retry is a new payment decision, so it may pay again while
+            // this one still counts. The operator reconciles first.
             Err(SpendError::MaybeSent { txid: None, .. }) => Err(AgentError::new(
                 "payment_failed",
                 "the wallet could not confirm the payment",
-            )),
+            )
+            .with_contract(NEEDS_OPERATOR)),
         }
     }
 
@@ -1078,6 +1096,7 @@ mod tests {
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(err.code, "not_accepted");
         assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT, "not yet: retry");
         let _ = flow.pay_and_fetch(get(URL)).await;
         assert_eq!(
             payer.calls.load(Ordering::SeqCst),
@@ -1105,6 +1124,7 @@ mod tests {
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 1, "no retry");
         assert!(err.message.contains("already used"), "{}", err.message);
         assert!(!err.message.contains("MERCHANT-TEXT"), "{}", err.message);
+        assert_eq!(err.contract, NEEDS_OPERATOR, "refused for good: no retry");
         // The pending payment is kept: the same request presents the proof again, unpaid.
         let again = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(again.txid.as_deref(), Some(TXID));
@@ -1153,6 +1173,7 @@ mod tests {
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 1, "no retry");
         assert!(err.message.contains("invalid"), "{}", err.message);
         assert!(!err.message.contains("already used"), "{}", err.message);
+        assert_eq!(err.contract, NEEDS_OPERATOR, "refused for good: no retry");
     }
 
     // "Not yet": CipherPay answers a proof whose transaction is not confirmed with the same
@@ -1402,6 +1423,99 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
+    // #36, ADR-0029: a refusal of the payment stage carries one sentence and its code's pair
+    // whatever rule refused (payee pin, per-call cap, domain price cap, rate limit, domain
+    // budget, daily budget), so the agent learns no more than the code; the two price caps and
+    // the two budgets are one answer each, field for field (ZV-36-2).
+    #[tokio::test]
+    async fn policy_refusals_carry_only_what_their_code_says() {
+        const SENTENCE: &str = "payment refused by the operator's spending policy";
+        const TOP: &str =
+            "max_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10";
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        fn with_policy(pay_to: &str, top: &str, domain: &str, amount: &str) -> Setup {
+            let (dir, merchant, payer, flow) =
+                setup(challenge(pay_to, amount, json!({})), 1, false, 60_000);
+            let policy = Policy::from_toml(
+                &format!("network = \"testnet\"\n{top}\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\n{domain}\n"),
+                "testnet",
+            )
+            .unwrap();
+            let sub = dir.path().join("p");
+            std::fs::create_dir(&sub).unwrap();
+            let ledger = Ledger::create(
+                &sub.join(LEDGER_FILE),
+                LedgerKey::derive(&[5u8; 64]).unwrap(),
+                1,
+            )
+            .unwrap();
+            let guard = Arc::new(Mutex::new(
+                Guard::new(policy, ledger).with_observed_spends(vec![]),
+            ));
+            (dir, merchant, payer, Flow { guard, ..flow })
+        }
+        // (rule, payee asked, top of the policy, domain section, price asked, paid calls
+        // before, code)
+        let cases: &[(&str, &str, &str, &str, &str, usize, &str)] = &[
+            ("payee pin", attacker, TOP, "max_price_zats = 60000", "50000", 0, "payee_mismatch"),
+            ("per-call cap", PAY_TO, TOP, "max_price_zats = 100000", "100001", 0, "price_not_allowed"),
+            ("domain price cap", PAY_TO, TOP, "max_price_zats = 60000", "60001", 0, "price_not_allowed"),
+            (
+                "rate limit",
+                PAY_TO,
+                "max_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 1",
+                "max_price_zats = 60000",
+                "50000",
+                1,
+                "rate_limited",
+            ),
+            (
+                "domain budget",
+                PAY_TO,
+                TOP,
+                "max_price_zats = 60000\ndaily_budget_zats = 70000",
+                "50000",
+                1,
+                "budget_exhausted",
+            ),
+            (
+                "daily budget",
+                PAY_TO,
+                "max_per_call_zats = 60000\ndaily_budget_zats = 70000\nmax_payments_per_minute = 10",
+                "max_price_zats = 60000",
+                "50000",
+                1,
+                "budget_exhausted",
+            ),
+        ];
+        let mut refusals = Vec::new();
+        for (rule, pay_to, top, domain, amount, before, code) in cases {
+            let (_d, _m, payer, flow) = with_policy(pay_to, top, domain, amount);
+            for _ in 0..*before {
+                flow.pay_and_fetch(get(URL)).await.unwrap();
+            }
+            let e = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(payer.calls.load(Ordering::SeqCst), *before, "{rule}");
+            assert_eq!(e.code, *code, "{rule}");
+            assert_eq!(e.message, SENTENCE, "{rule}");
+            assert_eq!(
+                e.contract,
+                crate::errors::default_contract(e.code),
+                "{rule}"
+            );
+            assert_eq!(e.txid, None, "{rule}");
+            refusals.push(e);
+        }
+        assert_eq!(
+            refusals[1], refusals[2],
+            "the two price caps are one answer"
+        );
+        assert_eq!(refusals[4], refusals[5], "the two budgets are one answer");
+        for e in &refusals[..3] {
+            assert_eq!(e.contract, NEEDS_OPERATOR, "{}", e.code);
+        }
+    }
+
     #[tokio::test]
     async fn inflated_price_is_refused_before_paying() {
         let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "90000", json!({})), 1, false, 60_000);
@@ -1430,6 +1544,11 @@ mod tests {
         let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, true, 60_000);
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(err.code, "payment_failed");
+        assert_eq!(
+            (err.contract.retryable, err.contract.owner_action),
+            (true, true),
+            "not sent: may clear by itself, else the operator looks"
+        );
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             flow.guard.lock().unwrap().usage(1_800_000_000).total,
@@ -2278,6 +2397,7 @@ mod tests {
             assert_eq!(err.code, "not_accepted", "{status}");
             assert_eq!(err.txid.as_deref(), Some(TXID), "{status}");
             assert!(!err.message.contains(&status.to_string()), "{status}");
+            assert_eq!(err.contract, RETRY_REUSES_PAYMENT, "{status}");
 
             *merchant.paid_status.lock().unwrap() = None;
             let out = flow.pay_and_fetch(get(URL)).await.unwrap();
@@ -2370,6 +2490,7 @@ mod tests {
             !err.message.contains("timed out"),
             "wallet detail stays in the log"
         );
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
         {
             let g = flow.guard.lock().unwrap();
             assert_eq!(g.open_reservations().len(), 1, "still counting");
@@ -2399,6 +2520,7 @@ mod tests {
             now: flow.now,
         };
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.contract, NEEDS_OPERATOR, "a retry could pay again");
         assert_eq!((err.code, err.txid), ("payment_failed", None));
     }
 
