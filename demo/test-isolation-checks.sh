@@ -126,6 +126,22 @@ expect_fail "another account's readable user journal is refused" sh -c "$(journa
 rm "$J/mid/user-4242424.journal"; chmod 644 "$J/mid/system.journal"
 expect_fail "a readable system journal next to the own user journal is refused" sh -c "$(journal_probe_script)" sh "$J"
 
+# #87: setup-isolation.sh's exit note lists only what this run created, and no undo list is
+# printed once the run is past the precondition checks
+n87="$( (setup_record "group g" "groupdel g"; setup_record "user u" "userdel u"; setup_exit_note 1) 2>&1)"
+case "$n87" in *"userdel u; groupdel g"*) ok "undo note lists what was created, newest first" ;; *) bad "undo note: '$n87'" ;; esac
+n87="$( (setup_record "user u" "userdel u"; setup_exit_note 0) 2>&1)"
+[ -z "$n87" ] && ok "no note on success" || bad "note on success: '$n87'"
+n87="$( (setup_exit_note 1) 2>&1)"
+case "$n87" in *userdel*|*groupdel*) bad "undo commands printed with nothing created: '$n87'" ;; *) ok "nothing created: no undo command" ;; esac
+n87="$( (setup_record "user u" "userdel u"; setup_checks_passed; setup_exit_note 1) 2>&1)"
+case "$n87" in *"userdel u"*|*"To undo"*|*"Nothing else"*) bad "undo list printed after the checks passed: '$n87'" ;; *"checks passed"*) ok "after the checks: a review note, no undo list" ;; *) bad "no note after a later failure" ;; esac
+c87="$(grep -n 'preconditions_report agent' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+p87="$(grep -n '^setup_checks_passed' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+i87="$(grep -n '^install_trusted' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
+[ -n "$c87" ] && [ -n "$p87" ] && [ -n "$i87" ] && [ "$c87" -lt "$p87" ] && [ "$p87" -lt "$i87" ] \
+  && ok "setup-isolation.sh closes the undo stage between the checks and the first install" || bad "setup-isolation.sh undo stage"
+
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
 [ "$(LOGINUID_FILE="$T/loginuid" operator_uid)" = 1000 ] && ok "operator uid from login uid" || bad "operator uid from login uid"

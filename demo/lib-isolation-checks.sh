@@ -283,3 +283,33 @@ preconditions_report() {
   esac
   return 0
 }
+
+# Bookkeeping for setup-isolation.sh: what this run created, and how to undo exactly that. Until
+# setup_checks_passed is called, a failing exit prints the list and its undo commands (newest
+# first); after it, a failing exit prints the list and asks for a review, with no undo commands,
+# because later steps write files this list does not track.
+SETUP_CREATED=""
+SETUP_UNDO=""
+SETUP_STAGE=checks
+
+# setup_record DESC UNDO_COMMAND
+setup_record() {
+  SETUP_CREATED="${SETUP_CREATED:+$SETUP_CREATED, }$1"
+  SETUP_UNDO="$2${SETUP_UNDO:+; $SETUP_UNDO}"
+}
+
+setup_checks_passed() { SETUP_STAGE=installing; }
+
+# setup_exit_note RC : the note for an exit with code RC, on stderr. Nothing on success.
+setup_exit_note() {
+  [ "${1:-1}" -eq 0 ] && return 0
+  if [ "$SETUP_STAGE" = checks ]; then
+    if [ -n "$SETUP_CREATED" ]; then
+      echo "NOTE: setup stopped before installing anything. This run created: $SETUP_CREATED. To undo exactly that: $SETUP_UNDO" >&2
+    else
+      echo "NOTE: setup stopped before installing anything; this run created no account or group." >&2
+    fi
+  else
+    echo "NOTE: setup failed after the precondition checks passed. Accounts and groups this run created: ${SETUP_CREATED:-none}. Later steps may have written to /usr/local/bin, /var/lib/zenvoy, /var/lib/zenvoy-merchant, /etc/zenvoy and /etc/hosts; review them before running again." >&2
+  fi
+}
