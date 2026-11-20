@@ -20,6 +20,8 @@ except NotAccepted as e:
 
 Every error has `code`, `message`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `owner_action` (the operator has to act first). With a `txid`, a retry reuses the payment only while the daemon remembers it (a few minutes; not after a restart). A `pay_and_fetch` whose request reached zenvoyd but whose answer was lost raises `Unavailable` with `retryable` false: a payment may have been made. Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
 
+Timeout: the SDK waits up to `DEFAULT_TIMEOUT_SECONDS` (900 s) for the daemon's answer, above the about 577 s a paid call can take under `--tor` with the daemon's defaults (derivation in [docs/API.md](../../docs/API.md), "How long a call can take"). Change it with `Zenvoy(timeout=1200)`, and raise it when the operator raises `--max-wait`. A wait that runs out after a `pay_and_fetch` request was written is the lost answer above. The Windows named pipe has no timeout.
+
 As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code`, `e.retryable` and `e.owner_action` on errors. Never give the agent anything else.
 
 Tests: `python -m unittest discover -s tests`.
