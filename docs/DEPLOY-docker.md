@@ -51,9 +51,9 @@ Stop the daemon first for anything that touches the ledger: `$C stop zenvoyd`.
   ```sh
   docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
     -v zenvoy402_zenvoy-data:/data busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662 \
-    rm /data/testnet/ledger.jsonl.<unix-ts>.bak
+    rm -- /data/testnet/ledger.jsonl.<unix-ts>.bak
   ```
-  Never remove `ledger.jsonl` or `ledger.lock` (the live ledger and its lock). `rm` does not erase the data on a copy-on-write or journalling filesystem or from volume snapshots; use disk encryption on the host.
+  Never remove `ledger.jsonl` or `ledger.lock` (the live ledger and its lock). `rm` only unlinks the file; the data can remain on the disk and in volume snapshots; use disk encryption on the host.
 - **Resume after a pause:** `$C stop zenvoyd`, `$C --profile operator run --rm operator resume`, `$C up -d zenvoyd`, unlock again.
 - **Kill switch of a running daemon:** `docker kill --signal=SIGUSR1 zenvoy402-zenvoyd-1`.
 - **Wipe everything:** `$C down -v` **deletes the keystore and the ledger**. Back up first.

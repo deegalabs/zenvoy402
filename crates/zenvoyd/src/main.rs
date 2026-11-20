@@ -674,7 +674,13 @@ async fn run(cli: Cli) -> Result<()> {
             }
             // stdout, not only the log: the operator must learn where the old file went and how
             // to remove it (I-163, ADR-0021 amendment of 2026-11-20).
-            print!("{}", reset_backup_notice(report.backup.as_deref()));
+            {
+                use std::io::Write as _;
+                // Not `print!`: it panics on a closed pipe, after the ledger was replaced and
+                // before the lines below; the log line above already names the backup.
+                let _ = std::io::stdout()
+                    .write_all(reset_backup_notice(report.backup.as_deref()).as_bytes());
+            }
             if let Some(reason) = &report.carried_pause {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
@@ -1040,17 +1046,26 @@ fn reset_backup_notice(backup: Option<&Path>) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Inside the reference container the data directory is under `/data`, so the path this
+    // process sees is the path the one-off container sees (whatever `--dir` is); anywhere else
+    // the line names the reference layout.
+    let in_volume = if full.starts_with("/data") {
+        full.to_string_lossy().into_owned()
+    } else {
+        format!("/data/testnet/{name}")
+    };
     format!(
-        "previous ledger moved to {full}\n\
+        "previous ledger moved to {shown}\n\
          zenvoyd never reads it again and never deletes it; remove it once you no longer need \
          its records (it may hold resource query strings, I-121). Removal is safe while the \
          daemon runs:\n  \
-         systemd:  sudo -u zenvoy rm {full}\n  \
+         systemd:  sudo -u zenvoy rm -- {full}\n  \
          Compose:  docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
-         -v zenvoy402_zenvoy-data:/data {BUSYBOX_IMAGE} rm /data/testnet/{name}\n\
+         -v zenvoy402_zenvoy-data:/data {BUSYBOX_IMAGE} rm -- {in_volume}\n\
          {keep}",
+        shown = full.display(),
         full = shell_quote(&full.to_string_lossy()),
-        name = shell_quote(&name),
+        in_volume = shell_quote(&in_volume),
     )
 }
 
@@ -1422,7 +1437,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+// The removal commands are POSIX shell text with POSIX paths (the two deployments are Linux).
+#[cfg(all(test, unix))]
 mod reset_notice_tests {
     use super::*;
 
@@ -1430,7 +1446,11 @@ mod reset_notice_tests {
     fn removal_commands_quote_a_path_the_shell_would_split() {
         let notice = reset_backup_notice(Some(Path::new("/srv/my data/ledger.jsonl.1.bak")));
         assert!(
-            notice.contains("sudo -u zenvoy rm '/srv/my data/ledger.jsonl.1.bak'"),
+            notice.contains("previous ledger moved to /srv/my data/ledger.jsonl.1.bak\n"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("sudo -u zenvoy rm -- '/srv/my data/ledger.jsonl.1.bak'\n"),
             "{notice}"
         );
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
@@ -1438,5 +1458,66 @@ mod reset_notice_tests {
             shell_quote("/var/lib/zenvoy/x.bak"),
             "/var/lib/zenvoy/x.bak"
         );
+    }
+
+    #[test]
+    fn everything_a_shell_would_expand_or_split_is_quoted() {
+        for s in [
+            "a b", "a$b", "a`b`", "$(x)", "a\nb", "a\tb", "a;b", "a&b", "a|b", "a*b", "a?b", "a[b",
+            "~a", "a\"b", "a\\b", "a#b", "a!b", "a<b", "a>b", "a(b", "a{b", "",
+        ] {
+            assert_eq!(shell_quote(s), format!("'{s}'"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_compose_command_names_the_real_path_inside_the_data_volume() {
+        let mainnet = reset_backup_notice(Some(Path::new("/data/mainnet/ledger.jsonl.1.bak")));
+        assert!(
+            mainnet.contains(" rm -- /data/mainnet/ledger.jsonl.1.bak\n"),
+            "{mainnet}"
+        );
+        let host = reset_backup_notice(Some(Path::new("/var/lib/zenvoy/x/ledger.jsonl.1.bak")));
+        assert!(
+            host.contains(" rm -- /data/testnet/ledger.jsonl.1.bak\n"),
+            "{host}"
+        );
+    }
+
+    /// The names in the notice are copies of deploy/ and of the documented recipe: a change
+    /// there (a new uid, volume, image digest or flag) must fail here.
+    #[test]
+    fn removal_commands_name_what_deploy_and_the_docs_name() {
+        let compose = include_str!("../../../deploy/docker/compose.yaml");
+        let dockerfile = include_str!("../../../deploy/docker/Dockerfile");
+        let unit = include_str!("../../../deploy/systemd/zenvoyd.service");
+        let smoke = include_str!("../../../deploy/docker/smoke-test.sh");
+        let doc = include_str!("../../../docs/DEPLOY-docker.md");
+        assert!(compose.lines().any(|l| l == "name: zenvoy402"));
+        assert!(compose.lines().any(|l| l == "  zenvoy-data: {}"));
+        assert!(compose.contains("user: \"10499:10499\""));
+        assert!(dockerfile.contains("USER 10499:10499"));
+        assert!(dockerfile.contains("\"--dir\", \"/data/testnet\""));
+        assert!(unit.lines().any(|l| l == "User=zenvoy"));
+        assert!(smoke.contains(&format!("BUSYBOX={BUSYBOX_IMAGE}\n")));
+
+        let notice =
+            reset_backup_notice(Some(Path::new("/data/testnet/ledger.jsonl.<unix-ts>.bak")));
+        let printed = notice
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("Compose:"))
+            .map(str::trim)
+            .unwrap();
+        // `<unix-ts>` is quoted in the printed form; the recipe shows the placeholder bare.
+        let printed = printed.replace(
+            "'/data/testnet/ledger.jsonl.<unix-ts>.bak'",
+            "/data/testnet/ledger.jsonl.<unix-ts>.bak",
+        );
+        let recipe = doc
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(recipe.contains(&printed), "{printed}");
     }
 }

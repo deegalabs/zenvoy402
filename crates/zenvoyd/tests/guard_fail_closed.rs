@@ -330,12 +330,15 @@ fn ledger_reset_names_the_backup_and_how_to_remove_it() {
         "{stdout}"
     );
     assert!(stdout.contains("zenvoyd never reads"), "{stdout}");
+    // How the path is quoted is `reset_notice_tests`' subject: a temporary directory may hold
+    // characters the shell needs quoted (every Windows path does).
+    let systemd = stdout
+        .lines()
+        .find(|l| l.contains("sudo -u zenvoy rm -- "))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(systemd.contains(&names[0]), "{stdout}");
     assert!(
-        stdout.contains(&format!("sudo -u zenvoy rm {full}")),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!("rm /data/testnet/{}", names[0])),
+        stdout.contains(&format!("rm -- /data/testnet/{}", names[0])),
         "{stdout}"
     );
     assert!(stdout.contains("--user 10499:10499"), "{stdout}");
@@ -363,6 +366,10 @@ fn ledger_reset_without_a_previous_ledger_says_no_backup_was_made() {
         "{stdout}"
     );
     assert!(!stdout.contains(" rm "), "{stdout}");
+    assert!(
+        stdout.contains("never remove ledger.jsonl or ledger.lock"),
+        "{stdout}"
+    );
 }
 
 #[test]
