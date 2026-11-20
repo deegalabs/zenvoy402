@@ -6,7 +6,7 @@
 //! never printed except by the explicit `backup` command on a terminal.
 
 use std::{
-    io::{BufRead, IsTerminal, Write},
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -24,7 +24,10 @@ mod flow;
 mod http;
 mod ipc;
 mod redact;
+mod sd_notify;
 mod service;
+mod stdin_secret;
+mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
@@ -170,9 +173,14 @@ enum Cmd {
         /// Socket the unit names in `StandardInput=file:`; its directory must be root-only.
         #[arg(long, default_value = "/run/zenvoy-unlock/socket")]
         unlock_socket: PathBuf,
-        /// Seconds to wait for systemd to connect.
-        #[arg(long, default_value_t = 90)]
+        /// Seconds to wait for systemd to connect (1 to 3600).
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout: u64,
+        /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
+        /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown;
+        /// 1 to 3600).
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ready_timeout: u64,
     },
 }
 
@@ -352,12 +360,6 @@ async fn run(cli: Cli) -> Result<()> {
             announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
-            let transport = base_transport(cli.tor, &dir).await?;
-            // lightwalletd and merchants never share circuits (ADR-0013).
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: transport.isolated(),
-            };
             let split = NoteSplit::new(target_notes, min_note_zats)?;
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
@@ -365,6 +367,14 @@ async fn run(cli: Cli) -> Result<()> {
             // Load the wallet's view of recent spends and settle reservations a previous
             // process left open, before any payment can be evaluated (issues #8, #22).
             service::prepare_guard(&wallet, &guard, unix_now())?;
+            // Every local start step passed; only the network ones follow (ADR-0027).
+            sd_notify::ready();
+            let transport = base_transport(cli.tor, &dir).await?;
+            // lightwalletd and merchants never share circuits (ADR-0013).
+            let lwd = service::Lightwalletd {
+                server: server.clone(),
+                transport: transport.isolated(),
+            };
             let mut client = lwd.connect().await?;
             wallet.create_account(&mut client, &seed).await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
@@ -691,12 +701,18 @@ async fn run(cli: Cli) -> Result<()> {
             unit,
             unlock_socket,
             timeout,
+            ready_timeout,
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             // Catch typos before starting anything: the passphrase must open this keystore.
             drop(zenvoy_keystore::unlock(&keystore, &pass)?);
             unlock_service(&pass, &unit, &unlock_socket, Duration::from_secs(timeout))?;
-            println!("passphrase handed to {unit}; check `systemctl status {unit}`");
+            drop(pass);
+            println!("passphrase handed to {unit}; waiting for it to unlock");
+            println!(
+                "{}",
+                unlock_watch::watch(&unit, Duration::from_secs(ready_timeout))?
+            );
         }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
@@ -941,14 +957,16 @@ fn unlock_service(pass: &Passphrase, unit: &str, socket: &Path, timeout: Duratio
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    let status = std::process::Command::new("systemctl")
-        .args(["start", "--no-block", unit])
+    let status = unlock_watch::systemctl()?
+        .args(["start", "--no-block", "--", unit])
         .status()
         .context("running systemctl")?;
     if !status.success() {
         bail!("systemctl start {unit} failed ({status})");
     }
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| anyhow!("--timeout {} s is too large", timeout.as_secs()))?;
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -1095,11 +1113,8 @@ fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(prompt)?
     } else {
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        line.zeroize();
-        trimmed
+        // Not through std's buffered Stdin, which would keep a copy for the life of the process.
+        stdin_secret::read_line()?
     };
     if value.is_empty() {
         value.zeroize();
@@ -1318,6 +1333,19 @@ mod tty_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlock_service_timeouts_are_bounded_at_parse_time() {
+        for flag in ["--timeout", "--ready-timeout"] {
+            for bad in ["0", "3601", "18446744073709551615"] {
+                assert!(
+                    Cli::try_parse_from(["zenvoyd", "unlock-service", flag, bad]).is_err(),
+                    "{flag} {bad} was accepted"
+                );
+            }
+            assert!(Cli::try_parse_from(["zenvoyd", "unlock-service", flag, "3600"]).is_ok());
+        }
+    }
 
     #[test]
     fn a_data_dir_owned_by_another_uid_is_refused_with_the_way_out() {
