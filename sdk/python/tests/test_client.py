@@ -151,6 +151,65 @@ class ErrorContractTests(unittest.TestCase):
                     else:
                         self.assertEqual((e.retryable, e.owner_action), (True, True))
 
+    def _early_close(self, answer, read_bytes):
+        """A daemon that reads at most `read_bytes` of a large pay_and_fetch request, writes
+        `answer` (or nothing) and closes with the rest unread, as zenvoyd does for an
+        oversized request (`invalid_request`) or a refused connection (`busy`, nothing read)."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "zenvoyd.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(1)
+
+            def serve():
+                conn, _ = srv.accept()
+                with conn:
+                    got = 0
+                    while got < read_bytes:
+                        chunk = conn.recv(min(65536, read_bytes - got))
+                        if not chunk:
+                            break
+                        got += len(chunk)
+                    if answer is not None:
+                        conn.sendall((json.dumps(answer) + "\n").encode())
+
+            t = threading.Thread(target=serve)
+            t.start()
+            try:
+                Zenvoy(path, timeout=5).pay_and_fetch("https://x/", method="POST", body=b"\0" * (4 * 1024 * 1024))
+            except ZenvoyError as e:
+                return e
+            finally:
+                t.join()
+                srv.close()
+        raise AssertionError("no error raised")
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_an_answer_sent_before_the_request_was_read_is_returned(self):
+        # #118: the daemon answered and closed before reading the whole request; its answer
+        # is the outcome, not "a payment may have been made".
+        too_large = {"id": None, "ok": False, "error": {"code": "invalid_request", "message": "request too large or not UTF-8", "retryable": False, "owner_action": False}}
+        busy = {"id": None, "ok": False, "error": {"code": "busy", "message": "too many agent connections; retry shortly", "retryable": True, "owner_action": False}}
+        for answer, read_bytes, cls in ((too_large, 1024 * 1024, ZenvoyError), (busy, 0, Unavailable)):
+            with self.subTest(code=answer["error"]["code"]):
+                e = self._early_close(answer, read_bytes)
+                self.assertIsInstance(e, cls)
+                self.assertEqual(e.code, answer["error"]["code"])
+                self.assertNotIn("a payment may have been made", e.message)
+                self.assertEqual((e.retryable, e.owner_action), (answer["error"]["retryable"], answer["error"]["owner_action"]))
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_write_cut_short_without_an_answer_is_a_lost_answer(self):
+        # #118: the "written" mark is set before the write starts. A write the daemon cut
+        # short with no answer stays the cautious case; were the mark set after the write
+        # succeeds, this would be reported as a retryable "cannot reach".
+        for read_bytes in (0, 64 * 1024):
+            with self.subTest(read_bytes=read_bytes):
+                e = self._early_close(None, read_bytes)
+                self.assertIsInstance(e, Unavailable)
+                self.assertEqual((e.retryable, e.owner_action), (False, True))
+                self.assertIn("a payment may have been made", e.message)
+
     def test_an_unreachable_daemon_is_retryable(self):
         with self.assertRaises(Unavailable) as cm:
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).status()

@@ -175,8 +175,21 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
       };
       conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
       conn.on("connect", () => {
-        written = true; // from here the daemon may receive the request
-        conn.write(JSON.stringify(request) + "\n");
+        // zenvoyd answers and closes without reading when it refuses a connection (`busy`), and
+        // Node discards what is unread once a write fails. Letting the event loop poll the
+        // socket once before the first write reads such an answer first; after that, libuv
+        // reads before it writes on each event, so an answer to an oversized request is read
+        // too (#118). Left: a refusal that lands between that poll and the write.
+        setImmediate(() =>
+          setImmediate(() => {
+            if (done) return;
+            // Before the write, not in its callback: the SDK cannot tell how much of a failed
+            // or timed-out write the daemon read, so a write cut short with no answer stays the
+            // cautious lost-answer case (tested, #118).
+            written = true;
+            conn.write(JSON.stringify(request) + "\n");
+          }),
+        );
       });
       conn.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);

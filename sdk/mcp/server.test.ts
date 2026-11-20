@@ -119,6 +119,28 @@ test("a lost answer to pay_and_fetch tells the model not to retry and that a pay
   }
 });
 
+// #118: zenvoyd refused the connection (`busy`) and closed without reading the request; its
+// answer reaches the model, not "a payment may have been made".
+test("a busy refusal sent before the request was read tells the model to retry later", async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-busy-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    conn.write(JSON.stringify(busy) + "\n", () => conn.destroy());
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    const r = await payCall(makeClient(endpoint));
+    assert.equal(r.isError, true);
+    const t = (r.content as Json[])[0].text as string;
+    assert.doesNotMatch(t, /a payment may have been made/);
+    assert.match(t, /You may retry later/);
+    assert.deepEqual(r.structuredContent, { error: { code: "busy", retryable: true, ownerAction: false, txid: null } });
+  } finally {
+    server.close();
+  }
+});
+
 test("unknown methods error, notifications get no reply", async () => {
   const r = (await handle(stub({}), { jsonrpc: "2.0", id: 6, method: "wallet/unlock" })) as Json;
   assert.equal((r.error as Json).code, -32601);

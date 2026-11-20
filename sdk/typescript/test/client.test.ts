@@ -178,6 +178,57 @@ test("a lost answer to pay_and_fetch is not retryable and says a payment may hav
   assert.deepEqual([e.retryable, e.ownerAction], [true, true], "nothing was written");
 });
 
+// #118: a daemon that reads at most `readBytes` of a large pay_and_fetch request, writes `answer`
+// (or nothing) and closes with the rest unread, as zenvoyd does for an oversized request
+// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+async function earlyClose(answer: Json | null, readBytes: number, transport: (endpoint: string) => Zenvoy = (e) => new Zenvoy(e, socketTransport(e, 5000))): Promise<ZenvoyError> {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-early-${process.pid}-${readBytes}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    let got = 0;
+    const reply = () => {
+      conn.pause();
+      conn.removeAllListeners("data");
+      if (answer) conn.write(JSON.stringify(answer) + "\n", () => conn.destroy());
+      else conn.destroy();
+    };
+    if (readBytes === 0) return reply();
+    conn.on("data", (d: Buffer) => {
+      got += d.length;
+      if (got >= readBytes) reply();
+    });
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    return await raisedFrom(() => transport(endpoint).payAndFetch("https://x/", { method: "POST", body: Buffer.alloc(4 * 1024 * 1024) }));
+  } finally {
+    server.close();
+  }
+}
+
+test("an answer sent before the request was read is returned, not called lost (#118)", async () => {
+  const tooLarge = { id: null, ok: false, error: { code: "invalid_request", message: "request too large or not UTF-8", retryable: false, owner_action: false } };
+  const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };
+  for (const [answer, readBytes] of [[tooLarge, 1024 * 1024], [busy, 0]] as const) {
+    for (let i = 0; i < 5; i++) {
+      const e = await earlyClose(answer, readBytes);
+      assert.equal(e.code, answer.error.code);
+      assert.doesNotMatch(e.message, /a payment may have been made/);
+      assert.deepEqual([e.retryable, e.ownerAction], [answer.error.retryable, answer.error.owner_action]);
+    }
+  }
+});
+
+test("a write cut short with no answer is a lost answer: the written mark is set before the write (#118)", async () => {
+  // The daemon read part of the request, so it was written.
+  for (let i = 0; i < 5; i++) {
+    const e = await earlyClose(null, 64 * 1024);
+    assert.ok(e instanceof Unavailable);
+    assert.deepEqual([e.retryable, e.ownerAction], [false, true]);
+    assert.match(e.message, /a payment may have been made/);
+  }
+});
+
 async function raisedFrom(f: () => Promise<unknown>): Promise<ZenvoyError> {
   try {
     await f();

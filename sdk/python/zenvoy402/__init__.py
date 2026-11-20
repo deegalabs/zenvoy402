@@ -212,6 +212,27 @@ LOST_ANSWER_MESSAGE = (
 )
 
 
+def _write_then_read(write: Callable[[bytes], Any], recv: Callable[[int], bytes], payload: bytes) -> bytes:
+    """Writes the request and reads one answer line.
+
+    zenvoyd answers and closes before reading the whole request when it refuses it (an
+    oversized request: `invalid_request`; a connection over its cap: `busy`), so the write can
+    fail with an answer already waiting. That answer is the outcome (#118); only a failed write
+    with no answer is re-raised.
+    """
+    try:
+        write(payload)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        try:
+            line = _read_line(recv)
+        except OSError:
+            line = b""
+        if line:
+            return line
+        raise
+    return _read_line(recv)
+
+
 def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
     def send(request: Dict[str, Any]) -> Dict[str, Any]:
         payload = (json.dumps(request) + "\n").encode()
@@ -225,18 +246,22 @@ def _socket_transport(endpoint: str, timeout: float) -> Callable[[Dict[str, Any]
         try:
             if endpoint.startswith("\\\\.\\pipe\\"):
                 with open(endpoint, "r+b", buffering=0) as pipe:
-                    written = True  # from here the daemon may receive the request
-                    pipe.write(payload)
-                    line = _read_line(pipe.read)
+                    # Before the write, not after: the SDK cannot tell how much of a failed or
+                    # timed-out write the daemon read, so a write cut short with no answer
+                    # stays the cautious lost-answer case (tested, #118).
+                    written = True
+                    line = _write_then_read(pipe.write, pipe.read, payload)
             else:
                 if not hasattr(socket, "AF_UNIX"):
                     raise Unavailable("unavailable", "Unix sockets are not available on this platform")
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(timeout)
                     s.connect(endpoint)
-                    written = True  # from here the daemon may receive the request
-                    s.sendall(payload)
-                    line = _read_line(s.recv)
+                    # Before the write, not after: the SDK cannot tell how much of a failed or
+                    # timed-out write the daemon read, so a write cut short with no answer
+                    # stays the cautious lost-answer case (tested, #118).
+                    written = True
+                    line = _write_then_read(s.sendall, s.recv, payload)
         except Unavailable as e:
             raise lost(e.message) from e
         except OSError as e:
