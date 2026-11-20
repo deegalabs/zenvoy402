@@ -85,13 +85,26 @@ pub fn policy(data: &[u8]) {
     }
 }
 
+/// The guard and the directory of its ledger; the directory is removed when the thread ends
+/// (a fuzz process that is killed leaves one small directory, a test thread leaves none).
+struct HostGuard {
+    guard: Guard,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for HostGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 thread_local! {
     /// A guard with an empty allowlist, whose `host_allowed` answers `DomainNotAllowed(name)`
     /// with the name it normalized the host to, or `InvalidHost`.
-    static HOST_GUARD: Guard = host_guard();
+    static HOST_GUARD: HostGuard = host_guard();
 }
 
-fn host_guard() -> Guard {
+fn host_guard() -> HostGuard {
     let dir = std::env::temp_dir().join(format!("zenvoy-oracle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("oracle temp dir");
@@ -102,7 +115,10 @@ fn host_guard() -> Guard {
         "testnet",
     )
     .expect("policy");
-    Guard::new(policy, ledger)
+    HostGuard {
+        guard: Guard::new(policy, ledger),
+        dir,
+    }
 }
 
 /// The URL of an agent request. Oracle: the host the guard decides on is the host the HTTP
@@ -119,7 +135,7 @@ pub fn url_host(data: &[u8]) {
     assert!(!t.host.is_empty());
     assert!(!t.host.contains(['@', '/', '?', '#']));
     assert!(t.https == text.starts_with("https://"));
-    let name = HOST_GUARD.with(|g| match g.host_allowed(&t.host) {
+    let name = HOST_GUARD.with(|g| match g.guard.host_allowed(&t.host) {
         Err(zenvoy_guard::Denial::DomainNotAllowed(h)) => Some(h),
         Err(zenvoy_guard::Denial::InvalidHost) => None,
         other => panic!("unexpected answer for an empty allowlist: {other:?}"),

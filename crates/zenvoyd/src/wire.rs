@@ -148,3 +148,93 @@ pub fn parse_url(url: &str) -> Result<UrlTarget, String> {
         resource,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Every refusal of a request line: the message the agent gets and the id echoed with it.
+    /// The messages are part of the agent API (docs/API.md); a change here is a change there.
+    #[test]
+    fn refusals_carry_the_documented_message_and_the_requests_id() {
+        let table: &[(&str, Value, &str)] = &[
+            ("not json", Value::Null, "request is not valid JSON"),
+            ("", Value::Null, "request is not valid JSON"),
+            (r#"{"id":7,"method":"nope"}"#, json!(7), "unknown method"),
+            (r#"{"id":"a"}"#, json!("a"), "unknown method"),
+            (r#"[1,2]"#, Value::Null, "unknown method"),
+            (
+                r#"{"id":1,"method":"pay_and_fetch"}"#,
+                json!(1),
+                "missing url",
+            ),
+            (
+                r#"{"id":1,"method":"pay_and_fetch","params":{"url":5}}"#,
+                json!(1),
+                "missing url",
+            ),
+            (
+                r#"{"id":2,"method":"pay_and_fetch","params":{"url":"https://a.example","headers":{"x":1}}}"#,
+                json!(2),
+                "header values must be strings",
+            ),
+            (
+                r#"{"id":{"k":1},"method":"pay_and_fetch","params":{"url":"https://a.example","body_base64":"***"}}"#,
+                json!({"k": 1}),
+                "body_base64 is not base64",
+            ),
+            (
+                r#"{"id":3,"method":"check","params":{"pay_to":"u","amount_zats":1}}"#,
+                json!(3),
+                "missing url",
+            ),
+            (
+                r#"{"id":3,"method":"check","params":{"url":"https://a.example","amount_zats":1}}"#,
+                json!(3),
+                "missing pay_to",
+            ),
+            (
+                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u"}}"#,
+                json!(3),
+                "missing amount_zats",
+            ),
+            (
+                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u","amount_zats":-1}}"#,
+                json!(3),
+                "missing amount_zats",
+            ),
+            (
+                r#"{"id":3,"method":"check","params":[]}"#,
+                json!(3),
+                "missing url",
+            ),
+        ];
+        for (line, id, message) in table {
+            let rej = parse_request(line).expect_err(line);
+            assert_eq!((&rej.id, rej.message), (id, *message), "{line}");
+        }
+    }
+
+    #[test]
+    fn accepted_lines_keep_their_id_and_defaults() {
+        let r = parse_request(
+            r#"{"id":9,"method":"pay_and_fetch","params":{"url":"https://a.example"}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.id, json!(9));
+        assert_eq!(
+            r.call,
+            Call::PayAndFetch(PayAndFetch {
+                url: "https://a.example".into(),
+                method: "GET".into(),
+                headers: vec![],
+                body: None
+            })
+        );
+        assert_eq!(
+            parse_request(r#"{"method":"status"}"#).unwrap().id,
+            Value::Null
+        );
+    }
+}

@@ -145,7 +145,10 @@ impl Policy {
         for (host, rule) in &self.domains {
             if normalize_host(host).as_deref() != Some(host.as_str()) {
                 return invalid(format!(
-                    "domain key {host:?} must be a lowercase ASCII host name"
+                    "domain key {host:?} must be a lowercase ASCII host name that the HTTP \
+                     client's URL parser reads unchanged: a label starting with `xn--` must be \
+                     valid punycode, and a last label that is all digits or a `0x` number makes \
+                     the name an address, which is refused (ADR-0025)"
                 ));
             }
             if rule.pay_to.trim().is_empty() || rule.pay_to.trim() != rule.pay_to {

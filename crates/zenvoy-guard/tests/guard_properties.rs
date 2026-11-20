@@ -35,6 +35,8 @@ const DOMAIN_BUDGET: u64 = 2_500;
 const PAY_TO_A: &str = "utest1payeea";
 const PAY_TO_B: &str = "utest1payeeb";
 const PAY_TO_C: &str = "utest1payeec";
+/// `max_price_zats` of the three listed domains (see `policy`).
+const PRICE_CAPS: [u64; 3] = [1000, 700, 1000];
 const HOSTS: [&str; 3] = ["a.example.com", "b.example.com", "c.example.com"];
 const PAYEES: [&str; 3] = [PAY_TO_A, PAY_TO_B, PAY_TO_C];
 /// Listed domains of the flood policy: more than the global denial cap.
@@ -96,6 +98,9 @@ enum Op {
     Commit(usize),
     Release(usize),
     Internal(u64, u64),
+    /// Fill the global budget with one payment to within `k` zats of it, then ask for an
+    /// internal operation whose fee ceiling is `k + extra` (`extra >= 1`): it must be refused.
+    Squeeze(u64, u64),
     ReleaseInternal(usize),
     Pause,
     Resume,
@@ -127,6 +132,7 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (0usize..8).prop_map(Op::Commit),
         3 => (0usize..8).prop_map(Op::Release),
         2 => (0u64..3, 0u64..(FEE + 100)).prop_map(|(t, f)| Op::Internal(t, f)),
+        3 => (0u64..100, 1u64..=100).prop_map(|(k, e)| Op::Squeeze(k, e)),
         1 => (0usize..8).prop_map(Op::ReleaseInternal),
         1 => Just(Op::Pause),
         2 => Just(Op::Resume),
@@ -235,6 +241,7 @@ impl Run {
                     Ok(r) => {
                         // Only a listed host with its own payee and a price within its cap.
                         assert!(*h < 3 && !*wrong && *amount >= 1, "approved {op:?}");
+                        assert!(*amount <= PRICE_CAPS[*h], "price above the cap: {op:?}");
                         assert!(!self.paused, "approved while paused");
                         assert_eq!(r.amount_zats(), *amount);
                         assert_eq!(r.fee_ceiling_zats(), FEE);
@@ -309,6 +316,25 @@ impl Run {
                         self.internal_open.push(id);
                     }
                     Err(_) => assert_eq!(self.g.usage(self.now).total, before),
+                }
+            }
+            Op::Squeeze(k, extra) => {
+                let room = BUDGET.saturating_sub(self.model_usage().0);
+                // Host c has no domain budget and a 1000 price cap.
+                let amount = room.saturating_sub(FEE + k).min(1000);
+                if amount >= 1 && room >= FEE + k + amount {
+                    self.apply(&Op::Eval(0, 2, false, amount), rate);
+                    // Whatever the payment did, an internal fee that does not fit is refused.
+                    let total = self.model_usage().0;
+                    let fee = (k + extra).min(FEE);
+                    if total + fee > BUDGET {
+                        let before = self.g.usage(self.now).total;
+                        assert!(
+                            self.g.authorize_internal("split", fee, self.now).is_err(),
+                            "internal fee {fee} approved with {total} of {BUDGET} used"
+                        );
+                        assert_eq!(self.g.usage(self.now).total, before);
+                    }
                 }
             }
             Op::ReleaseInternal(n) => {

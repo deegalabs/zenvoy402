@@ -96,6 +96,11 @@ jobs:
         run: rustup toolchain install "$NIGHTLY" --profile minimal
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.2
+      # cargo-fuzz has no --locked flag: fail here if fuzz/Cargo.lock is out of date, so the
+      # build below cannot resolve anything new.
+      - name: Check the fuzz lockfile is current
+        working-directory: fuzz
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Build every target
         working-directory: fuzz
         run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .

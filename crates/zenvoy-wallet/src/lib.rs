@@ -1468,7 +1468,8 @@ mod tests {
                 id: 1,
                 mined: Some((4_600_010, 1_800_090_000)),
                 created: Some(1_700_000_000),
-                expiry: 5_000_000,
+                // Below the highest block the wallet has: only an UNMINED transaction counts as expired.
+                expiry: 4_600_009,
                 fee: Some(10_000),
                 paid: vec![(4, 0, "utest1payee1", 1_000)],
                 own: vec![(1, 90_000, true)],
@@ -1548,7 +1549,8 @@ mod tests {
                 id: 8,
                 mined: None,
                 created: Some(1_800_098_000),
-                expiry: 5_000_000,
+                // Expiry 0 means none: it must not read as already expired.
+                expiry: 0,
                 fee: None,
                 paid: vec![(3, 0, "utest1payee8", 8_000)],
                 own: vec![],
@@ -1569,11 +1571,12 @@ mod tests {
     }
 
     /// The query behind the guard's wallet cross-check, read from a database that holds real
-    /// sends in the shapes zcash_client_sqlite 0.23 writes them: what it reports (value, fee,
+    /// hand-written rows in the shapes zcash_client_sqlite 0.23 writes them: what it reports (value, fee,
     /// time, txid), and what it must leave out (change, note splits, received funds, sends
     /// before the window, and, for budget accounting only, expired unmined transactions).
     #[test]
-    fn outgoing_query_reports_real_sends_and_leaves_out_change_splits_and_receipts() {
+    fn outgoing_query_over_hand_written_send_rows_reports_sends_and_leaves_out_change_splits_and_receipts(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let w = sends_fixture(dir.path(), &sends());
         let since = SENDS_NOW - 86_400;
