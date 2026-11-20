@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Tests for classify.sh and changed-files.sh (issue #42). Run from the repository root:
+# Tests for classify.sh and changed-files.sh (issue #42). Run from anywhere:
 #   bash .github/ci/test-classify.sh
+# Every check runs in this shell (no `... | check` pipelines, whose last element would run in a
+# subshell and lose `fail=1`), so any failing case makes the script exit 1.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
+count=0
 
-expect() { # <name> <expected rust> <expected sdk> ; paths on stdin
+expect() { # <name> <want rust> <want sdk> <input, given verbatim on stdin>
   local name=$1 want="rust=$2 sdk=$3" got
-  got=$(bash "$here/classify.sh" | tr '\n' ' ' | sed 's/ $//')
+  count=$((count + 1))
+  got=$(printf '%s' "$4" | bash "$here/classify.sh" | tr '\n' ' ' | sed 's/ $//') || got="(classify.sh failed)"
   if [ "$got" = "$want" ]; then
     echo "ok   $name"
   else
@@ -16,24 +20,24 @@ expect() { # <name> <expected rust> <expected sdk> ; paths on stdin
   fi
 }
 
-printf 'README.md\ndocs/adr/0007-platform-strategy.md\nresults/x.json\nLICENSE-MIT\n' | expect "docs only" false false
-printf 'spikes/ironwood-spend/src/main.rs\n.claude/settings.json\n' | expect "spikes and .claude only" false false
-printf 'sdk/python/zenvoy402/client.py\nsdk/mcp/README.md\n' | expect "sdk only" false true
-printf 'docs/API.md\nsdk/typescript/src/index.ts\n' | expect "docs and sdk" false true
-printf 'crates/zenvoyd/src/main.rs\n' | expect "rust source" true true
-printf 'Cargo.lock\n' | expect "lockfile" true true
-printf 'rust-toolchain.toml\n' | expect "toolchain" true true
-printf '.github/workflows/ci.yml\n' | expect "workflow" true true
-printf '.github/pull_request_template.md\n' | expect "nested markdown outside docs/" true true
-printf 'crates/zenvoy-x402/tests/fixtures/cipherpay/README.md\n' | expect "markdown inside crates/" true true
-printf 'fuzz/seeds/parse/README.md\n' | expect "markdown inside fuzz/" true true
-printf 'deploy/docker/Dockerfile\n' | expect "deploy" true true
-printf 'bench/tor_latency.py\n' | expect "unclassified" true true
-printf '(unknown)\n' | expect "unknown marker" true true
-printf '' | expect "empty input" true true
-printf '::set-output name=rust::false\n' | expect "workflow-command file name" true true
-printf 'docs/a.md' | expect "last line without newline" false false
-printf 'docs/a.md\ncrates/x/src/lib.rs' | expect "code on a last line without newline" true true
+expect "docs only" false false $'README.md\ndocs/adr/0007-platform-strategy.md\nresults/x.json\nLICENSE-MIT\n'
+expect "spikes and .claude only" false false $'spikes/ironwood-spend/src/main.rs\n.claude/settings.json\n'
+expect "sdk only" false true $'sdk/python/zenvoy402/client.py\nsdk/mcp/README.md\n'
+expect "docs and sdk" false true $'docs/API.md\nsdk/typescript/src/index.ts\n'
+expect "rust source" true true $'crates/zenvoyd/src/main.rs\n'
+expect "lockfile" true true $'Cargo.lock\n'
+expect "toolchain" true true $'rust-toolchain.toml\n'
+expect "workflow" true true $'.github/workflows/ci.yml\n'
+expect "nested markdown outside docs/" true true $'.github/pull_request_template.md\n'
+expect "markdown inside crates/" true true $'crates/zenvoy-x402/tests/fixtures/cipherpay/README.md\n'
+expect "markdown inside fuzz/" true true $'fuzz/seeds/parse/README.md\n'
+expect "deploy" true true $'deploy/docker/Dockerfile\n'
+expect "unclassified" true true $'bench/tor_latency.py\n'
+expect "unknown marker" true true $'(unknown)\n'
+expect "empty input" true true ''
+expect "workflow-command file name" true true $'::set-output name=rust::false\n'
+expect "last line without newline" false false 'docs/a.md'
+expect "code on a last line without newline" true true $'docs/a.md\ncrates/x/src/lib.rs'
 
 # Renames: the source path must be listed (changed-files.sh uses --no-renames).
 repo=$(mktemp -d)
@@ -57,16 +61,17 @@ trap 'rm -rf "$repo"' EXIT
   g merge -q --no-ff pr -m merge
 )
 files=$(cd "$repo" && bash "$here/changed-files.sh" HEAD^1 HEAD)
+count=$((count + 1))
 if printf '%s\n' "$files" | grep -qx 'crates/x/src/old.rs'; then
   echo "ok   rename lists the source path"
 else
   echo "FAIL rename lists the source path: got: $(printf '%s' "$files" | tr '\n' ' ')"
   fail=1
 fi
-printf '%s\n' "$files" | expect "rename out of crates/ into docs-class paths" true true
+expect "rename out of crates/ into docs-class paths" true true "$files"
 
 if [ "$fail" -ne 0 ]; then
   echo "classifier tests failed"
   exit 1
 fi
-echo "classifier tests passed"
+echo "classifier tests passed ($count cases)"
