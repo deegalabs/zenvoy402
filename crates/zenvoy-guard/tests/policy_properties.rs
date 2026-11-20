@@ -54,6 +54,11 @@ fn canonical_host() -> impl Strategy<Value = String> {
         1..=4,
     )
     .prop_map(|labels| labels.join("."))
+    // The guard refuses a name the HTTP client's URL parser reads as another host (an address
+    // such as `0` or `a.1`, or a bad `xn--` label); those are not canonical host names.
+    .prop_filter("read as the same host by the url crate", |h| {
+        url::Url::parse(&format!("https://{h}/")).is_ok_and(|u| u.host_str() == Some(h.as_str()))
+    })
 }
 
 /// A string that must NOT be accepted as a policy key (valid look-alikes included).
@@ -361,7 +366,12 @@ proptest! {
     #[test]
     fn dotted_candidates_follow_the_documented_rule(h in dotted_candidate()) {
         let n = normalize_host(&h);
-        prop_assert_eq!(n.is_some(), is_ldh_host(&h), "{:?}", h);
+        // The documented rule: letters-digits-hyphens labels within the length limits, and
+        // read as the same host by the HTTP client's URL parser.
+        let lower = h.strip_suffix('.').unwrap_or(&h).to_ascii_lowercase();
+        let client_agrees = url::Url::parse(&format!("https://{lower}/"))
+            .is_ok_and(|u| u.host_str() == Some(lower.as_str()));
+        prop_assert_eq!(n.is_some(), is_ldh_host(&h) && client_agrees, "{:?}", h);
         if let Some(n) = n {
             prop_assert_eq!(n, h.strip_suffix('.').unwrap_or(&h).to_ascii_lowercase());
         }

@@ -36,8 +36,13 @@ FAILS=0
 say()   { printf '\n=== %s\n' "$*"; }
 pass()  { printf '  PASS  %s\n' "$*"; }
 fail()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
-# The agent probe runs from /, in a new session, with an empty environment and stdin from /dev/null.
-as_agent() { ( cd / && exec setsid --wait runuser -u agent -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent "$@" < /dev/null ); }
+# The agent probe runs from /, in a new session, with an empty environment, stdin from /dev/null and
+# no file descriptor other than 0-2. Its output (stdout and stderr, merged) is filtered before it
+# reaches the operator's terminal; the probe's exit code is kept.
+as_agent() {
+  ( cd / && without_extra_fds setsid --wait runuser -u agent -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent "$@" < /dev/null ) 2>&1 | agent_output_filter
+  return "${PIPESTATUS[0]}"
+}
 as_zenvoy_with_pass() { runuser -u zenvoy -- "$@" < "$PASSFILE"; }
 agent_api() { as_agent "$ZV" agent --socket "$SOCK" "$@" 2>&1; }
 

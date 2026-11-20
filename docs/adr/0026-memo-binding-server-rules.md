@@ -34,3 +34,7 @@ ADR-0002 (decision 2) adopted the optional memo-binding extension. Its text ([do
 
 - The demo merchant has offline tests for the rules (I-140). Checking a decrypted transaction still needs a live lightwalletd and is not covered offline.
 - A server that derives nonces from a key must persist its used set (V6); a future hosted seller should revisit this ADR.
+
+## Amendment 2026-11-20
+
+The second point of "Security and privacy trade-offs" covers a request that carries a proof. `zenvoyd` starts each call with the request alone and sends a pending proof again only after that request receives a 402 (spec section 4), so while the demo's table is full a later call of a client that already paid gets the 503 and its payment stays pending; the requests of a call after it paid get the nonce's challenge. Point 5 of the decision: C5 now names method, URL, payee and body, which is what the client enforces since ADR-0011's 2026-11-20 amendment (I-053, I-141).

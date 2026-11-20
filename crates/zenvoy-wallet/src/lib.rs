@@ -1163,4 +1163,464 @@ mod tests {
         let s = format!("{tx:?}");
         assert!(s.contains("bytes: 4") && !s.contains("222"));
     }
+
+    // ---- Wallet::status: spendable-note selection (#49) ----
+
+    const TIP: u32 = 4_600_200;
+    const MIN_NOTE: u64 = 1_000_000;
+
+    /// A synced-looking wallet database built offline: one account, a scan queue up to `TIP`, a
+    /// checkpoint 3 blocks behind the tip (the anchor of the default confirmations policy), and
+    /// Ironwood notes written straight into the tables `Wallet::status` reads. The rows follow
+    /// the schema of zcash_client_sqlite 0.23 (a bump of that crate may require updating them).
+    /// `notes` is `(mined_height, value, witness_stabilized, rho)` for each note.
+    fn status_fixture(dir: &Path, notes: &[(u32, u64, bool, [u8; 32])]) -> Wallet {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let seed = test_seed(dir);
+        let mut w = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        w.db.create_account("fixture", seed.as_secret(), &birthday, None)
+            .unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(usk(&seed).orchard());
+        let diversifier = fvk
+            .address_at(0u32, orchard::keys::Scope::External)
+            .diversifier()
+            .as_array()
+            .to_vec();
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO scan_queue (block_range_start, block_range_end, priority)
+             VALUES (4600001, ?1, 10)",
+            [TIP + 1],
+        )
+        .unwrap();
+        // Anchor: the newest checkpoint at or below target (TIP + 1) minus the confirmations of the
+        // policy. Checkpoints at TIP - 2, TIP - 1 and TIP put the anchor at TIP - 2 under the
+        // default policy (3 confirmations) and at TIP under a 1-confirmation policy, so a test can
+        // tell the two policies apart.
+        for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
+            for height in [TIP - 2, TIP - 1, TIP] {
+                conn.execute(
+                    &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
+                    [height],
+                )
+                .unwrap();
+            }
+        }
+        let mut heights: Vec<u32> = notes.iter().map(|n| n.0).collect();
+        heights.sort_unstable();
+        heights.dedup();
+        for h in &heights {
+            conn.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                    orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                    sapling_output_count, orchard_action_count,
+                                    ironwood_action_count)
+                 VALUES (?1, ?2, 0, x'00', 0, 0, 0, 0, 0, 0)",
+                rusqlite::params![h, [*h as u8; 32].to_vec()],
+            )
+            .unwrap();
+        }
+        for (i, (height, value, stabilized, rho)) in notes.iter().enumerate() {
+            let id = i as i64 + 1;
+            conn.execute(
+                "INSERT INTO transactions (id_tx, txid, block, mined_height, min_observed_height)
+                 VALUES (?1, ?2, ?3, ?3, 1)",
+                rusqlite::params![id, [id as u8; 32].to_vec(), height],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ironwood_received_notes
+                    (id, transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+                     nf, is_change, commitment_tree_position, recipient_key_scope,
+                     witness_stabilized, note_version)
+                 VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, ?8, 3)",
+                rusqlite::params![
+                    id,
+                    account_id,
+                    diversifier,
+                    *value as i64,
+                    rho.to_vec(),
+                    [7u8; 32].to_vec(),
+                    [id as u8; 32].to_vec(),
+                    stabilized
+                ],
+            )
+            .unwrap();
+        }
+        w
+    }
+
+    /// A valid Orchard `rho` (a small field element), distinct per note.
+    fn rho(n: u8) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0] = n;
+        r
+    }
+
+    #[test]
+    fn status_counts_only_confirmed_notes_above_the_minimum_as_spendable() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = status_fixture(
+            dir.path(),
+            &[
+                (4_600_100, 2_000_000, true, rho(1)), // confirmed, above the minimum
+                (4_600_101, 3_000_000, true, rho(2)), // confirmed, above the minimum
+                (4_600_102, 500_000, true, rho(3)),   // confirmed, below the minimum
+                (TIP, 2_000_000, false, rho(4)),      // mined in the tip block: unconfirmed
+                (TIP - 1, 2_000_000, true, rho(5)), // one block below the tip: inside the 3-block window
+            ],
+        );
+        let st = w.status(Zatoshis::const_from_u64(MIN_NOTE)).unwrap();
+        assert_eq!(st.chain_tip, TIP);
+        // The two recent notes are in the wallet's view of notes above the minimum...
+        assert_eq!(st.ironwood_notes_above_min, 4);
+        // ...but the agent status counts only what a payment could spend now under the default
+        // confirmations policy (anchor at TIP - 2). Under a 1-confirmation policy the note at
+        // TIP - 1 would count, so this also pins the policy.
+        assert_eq!(st.ironwood_spendable_notes, 2);
+    }
+
+    #[test]
+    fn status_reports_zero_and_logs_when_the_selection_fails() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // One good note and one row the selection cannot decode (an invalid rho): the selection
+        // fails as a whole, the way a corrupt wallet row would make it fail.
+        let w = status_fixture(
+            dir.path(),
+            &[
+                (4_600_100, 2_000_000, true, rho(1)),
+                (4_600_101, 2_000_000, true, [0xff; 32]),
+            ],
+        );
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let st = tracing::subscriber::with_default(sub, || {
+            w.status(Zatoshis::const_from_u64(MIN_NOTE)).unwrap()
+        });
+        assert_eq!(st.ironwood_spendable_notes, 0);
+        // The rest of the status is still reported.
+        assert_eq!(st.chain_tip, TIP);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "no warning logged: {log}");
+        assert!(
+            log.contains("spendable note selection failed"),
+            "wrong warning: {log}"
+        );
+    }
+
+    // ---- contract of the wallet-spend query against a database with real sends (#41) ----
+
+    /// One transaction as zcash_client_sqlite 0.23 stores it after the wallet built or saw it.
+    struct Tx {
+        id: i64,
+        /// Mined at this height; its block row carries the block time.
+        mined: Option<(u32, u64)>,
+        /// The wallet's local creation time (unix seconds), `None` when it recorded none.
+        created: Option<u64>,
+        expiry: u32,
+        fee: Option<u64>,
+        /// External outputs: `(pool code, output index, payee, value)`.
+        paid: Vec<(i64, i64, &'static str, u64)>,
+        /// Outputs back to the wallet's own account, `(output index, value, is_change)`: each is a
+        /// `sent_notes` row to the own account plus the matching Ironwood received note, which is
+        /// how a send's change and a note split are recorded.
+        own: Vec<(i64, u64, bool)>,
+        /// A received note without any `sent_notes` row (funds that arrived).
+        received_only: Option<u64>,
+    }
+
+    /// Writes `txs` into a fresh wallet database, with the columns the stored rows really have
+    /// (pool 4 is Ironwood, 3 is Orchard). Returns the wallet.
+    fn sends_fixture(dir: &Path, txs: &[Tx]) -> Wallet {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let seed = test_seed(dir);
+        let w = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        let mut w = w;
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        w.db.create_account("fixture", seed.as_secret(), &birthday, None)
+            .unwrap();
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        let mut seen_blocks = std::collections::BTreeSet::new();
+        for t in txs {
+            let txid = vec![t.id as u8; 32];
+            if let Some((height, time)) = t.mined {
+                if seen_blocks.insert(height) {
+                    conn.execute(
+                        "INSERT INTO blocks (height, hash, time, sapling_tree,
+                             sapling_commitment_tree_size, orchard_commitment_tree_size,
+                             ironwood_commitment_tree_size, sapling_output_count,
+                             orchard_action_count, ironwood_action_count)
+                         VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+                        rusqlite::params![height, [height as u8; 32].to_vec(), time as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            conn.execute(
+                "INSERT INTO transactions (id_tx, txid, created, block, mined_height, fee,
+                                           expiry_height, min_observed_height)
+                 VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE datetime(?3, 'unixepoch') END,
+                         ?4, ?4, ?5, ?6, 1)",
+                rusqlite::params![
+                    t.id,
+                    txid,
+                    t.created.map(|c| c as i64),
+                    t.mined.map(|m| m.0),
+                    t.fee.map(|f| f as i64),
+                    t.expiry
+                ],
+            )
+            .unwrap();
+            for (pool, index, to, value) in &t.paid {
+                conn.execute(
+                    "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                             from_account_id, to_address, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![t.id, pool, index, account_id, to, *value as i64],
+                )
+                .unwrap();
+            }
+            let received = |idx: i64, value: u64, change: bool, nf: u8| {
+                conn.execute(
+                    "INSERT INTO ironwood_received_notes
+                        (transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+                         nf, is_change, note_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 3)",
+                    rusqlite::params![
+                        t.id,
+                        idx,
+                        account_id,
+                        [1u8; 11].to_vec(),
+                        value as i64,
+                        rho(nf).to_vec(),
+                        [7u8; 32].to_vec(),
+                        [t.id as u8, idx as u8].to_vec(),
+                        change
+                    ],
+                )
+                .unwrap();
+            };
+            for (index, value, change) in &t.own {
+                conn.execute(
+                    "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                             from_account_id, to_address, to_account_id, value)
+                     VALUES (?1, 4, ?2, ?3, 'utest1ownaddress', ?3, ?4)",
+                    rusqlite::params![t.id, index, account_id, *value as i64],
+                )
+                .unwrap();
+                received(*index, *value, *change, t.id as u8);
+            }
+            if let Some(value) = t.received_only {
+                received(0, value, false, 100 + t.id as u8);
+            }
+        }
+        drop(conn);
+        w
+    }
+
+    const SENDS_NOW: u64 = 1_800_100_000;
+
+    fn sends() -> Vec<Tx> {
+        vec![
+            // 1: mined send with change. Created long before its block time: the block time
+            // is the one that counts.
+            Tx {
+                id: 1,
+                mined: Some((4_600_010, 1_800_090_000)),
+                created: Some(1_700_000_000),
+                // Below the highest block the wallet has: only an UNMINED transaction counts as expired.
+                expiry: 4_600_009,
+                fee: Some(10_000),
+                paid: vec![(4, 0, "utest1payee1", 1_000)],
+                own: vec![(1, 90_000, true)],
+                received_only: None,
+            },
+            // 2: unmined send, still valid: dated by its creation time.
+            Tx {
+                id: 2,
+                mined: None,
+                created: Some(1_800_095_000),
+                expiry: 5_000_000,
+                fee: Some(12_000),
+                paid: vec![(4, 0, "utest1payee2", 2_000)],
+                own: vec![(1, 80_000, true)],
+                received_only: None,
+            },
+            // 3: unmined and expired (the wallet has seen a block above its expiry height).
+            Tx {
+                id: 3,
+                mined: None,
+                created: Some(1_800_096_000),
+                expiry: 4_600_005,
+                fee: Some(10_000),
+                paid: vec![(4, 0, "utest1payee3", 3_000)],
+                own: vec![],
+                received_only: None,
+            },
+            // 4: a note split: every output goes back to the wallet.
+            Tx {
+                id: 4,
+                mined: None,
+                created: Some(1_800_097_000),
+                expiry: 5_000_000,
+                fee: Some(10_000),
+                paid: vec![],
+                own: vec![(0, 1_000_000, false), (1, 1_000_000, true)],
+                received_only: None,
+            },
+            // 5: funds that arrived: no sent row at all.
+            Tx {
+                id: 5,
+                mined: Some((4_600_010, 1_800_090_000)),
+                created: None,
+                expiry: 0,
+                fee: None,
+                paid: vec![],
+                own: vec![],
+                received_only: Some(5_000_000),
+            },
+            // 6: a send from before the window.
+            Tx {
+                id: 6,
+                mined: None,
+                created: Some(1_799_000_000),
+                expiry: 5_000_000,
+                fee: Some(10_000),
+                paid: vec![(4, 0, "utest1payee6", 6_000)],
+                own: vec![],
+                received_only: None,
+            },
+            // 7: one mined transaction paying two recipients: the fee repeats on each row.
+            Tx {
+                id: 7,
+                mined: Some((4_600_011, 1_800_091_000)),
+                created: Some(1_800_090_500),
+                expiry: 5_000_000,
+                fee: Some(15_000),
+                paid: vec![
+                    (4, 0, "utest1payee7a", 7_000),
+                    (4, 1, "utest1payee7b", 7_100),
+                ],
+                own: vec![],
+                received_only: None,
+            },
+            // 8: an Orchard-pool send with no recorded fee.
+            Tx {
+                id: 8,
+                mined: None,
+                created: Some(1_800_098_000),
+                // Expiry 0 means none: it must not read as already expired.
+                expiry: 0,
+                fee: None,
+                paid: vec![(3, 0, "utest1payee8", 8_000)],
+                own: vec![],
+                received_only: None,
+            },
+            // 9: no timestamp of any kind: counted at the caller's time (fail closed).
+            Tx {
+                id: 9,
+                mined: None,
+                created: None,
+                expiry: 5_000_000,
+                fee: Some(10_000),
+                paid: vec![(4, 0, "utest1payee9", 9_000)],
+                own: vec![],
+                received_only: None,
+            },
+        ]
+    }
+
+    /// The query behind the guard's wallet cross-check, read from a database that holds real
+    /// hand-written rows in the shapes zcash_client_sqlite 0.23 writes them: what it reports (value, fee,
+    /// time, txid), and what it must leave out (change, note splits, received funds, sends
+    /// before the window, and, for budget accounting only, expired unmined transactions).
+    #[test]
+    fn outgoing_query_over_hand_written_send_rows_reports_sends_and_leaves_out_change_splits_and_receipts(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let w = sends_fixture(dir.path(), &sends());
+        let since = SENDS_NOW - 86_400;
+        let row = |to: &str, zats: u64, fee: Option<u64>, ts: u64, tx: u8| OutgoingPayment {
+            ts,
+            to: to.into(),
+            zats,
+            fee_zats: fee,
+            txid: Some(TxId::from_bytes([tx; 32]).to_string()),
+        };
+        let mut expected = vec![
+            row("utest1payee1", 1_000, Some(10_000), 1_800_090_000, 1),
+            row("utest1payee2", 2_000, Some(12_000), 1_800_095_000, 2),
+            row("utest1payee7a", 7_000, Some(15_000), 1_800_091_000, 7),
+            row("utest1payee7b", 7_100, Some(15_000), 1_800_091_000, 7),
+            row("utest1payee8", 8_000, None, 1_800_098_000, 8),
+            row("utest1payee9", 9_000, Some(10_000), SENDS_NOW, 9),
+        ];
+        let mut got = w
+            .outgoing_since(since, SENDS_NOW, Expired::Exclude)
+            .unwrap();
+        got.sort_by_key(|p| p.zats);
+        expected.sort_by_key(|p| p.zats);
+        assert_eq!(got, expected, "budget accounting");
+
+        // Reconciliation also sees the expired transaction: "no row" must mean "never built".
+        expected.push(row("utest1payee3", 3_000, Some(10_000), 1_800_096_000, 3));
+        expected.sort_by_key(|p| p.zats);
+        let mut got = w
+            .outgoing_since(since, SENDS_NOW, Expired::Include)
+            .unwrap();
+        got.sort_by_key(|p| p.zats);
+        assert_eq!(got, expected, "reconciliation");
+
+        // The window is a filter on the stored time, with the older send showing up when the
+        // window reaches back to it.
+        let all = w.outgoing_since(0, SENDS_NOW, Expired::Include).unwrap();
+        assert_eq!(all.len(), expected.len() + 1);
+        assert!(all.iter().any(|p| p.zats == 6_000 && p.ts == 1_799_000_000));
+        // A window that starts after every dated row keeps only the row dated "now".
+        let late = w
+            .outgoing_since(SENDS_NOW, SENDS_NOW, Expired::Include)
+            .unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].zats, 9_000);
+    }
 }

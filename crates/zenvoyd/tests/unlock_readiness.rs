@@ -1,0 +1,188 @@
+//! Issue #89 / ADR-0027 against the real binary, without systemd or root:
+//! - the daemon sends READY=1 only once it is serving locally (wallet opened, guard reconciled),
+//!   never before a local failure that stops it;
+//! - a passphrase piped on stdin leaves no copy in the process memory once it was used.
+#![cfg(target_os = "linux")]
+// Test-only helpers: panicking on setup failure is the desired behavior.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::{
+    io::Write,
+    net::TcpListener,
+    os::unix::{fs::FileExt, net::UnixDatagram},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Long enough for a debug build under load; a hung child fails the test, it is never a pass.
+const WAIT: Duration = Duration::from_secs(300);
+
+fn init(dir: &Path, pass: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .args(["--dir", dir.to_str().unwrap(), "init"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{pass}\n{pass}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `zenvoyd run` with the passphrase piped on stdin and `NOTIFY_SOCKET` pointing at `notify`.
+fn run(dir: &Path, server: &str, notify: &Path, pass: &str) -> Child {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .args(["--dir", dir.to_str().unwrap(), "--server", server, "run"])
+        .env("NOTIFY_SOCKET", notify)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{pass}\n").as_bytes())
+        .unwrap();
+    child
+}
+
+fn wait_exit(mut child: Child) -> std::process::Output {
+    let deadline = Instant::now() + WAIT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("TIMEOUT: zenvoyd run did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Occurrences of `needle` in the writable mappings (heap, stacks, .data) of a child process.
+/// A parent may read its child's memory under Yama ptrace_scope 0 and 1.
+fn count_in_memory(pid: u32, needle: &[u8]) -> usize {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+    let mut count = 0;
+    const CHUNK: u64 = 1 << 20;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !perms.starts_with("rw") {
+            continue;
+        }
+        let (start, end) = range.split_once('-').unwrap();
+        let start = u64::from_str_radix(start, 16).unwrap();
+        let end = u64::from_str_radix(end, 16).unwrap();
+        let mut at = start;
+        while at < end {
+            // Overlap chunks so a match across a boundary is seen once.
+            let len = (end - at).min(CHUNK + needle.len() as u64 - 1) as usize;
+            let mut buf = vec![0u8; len];
+            match mem.read_at(&mut buf, at) {
+                Ok(n) => {
+                    let buf = &buf[..n];
+                    count += buf
+                        .windows(needle.len())
+                        .enumerate()
+                        .filter(|(i, w)| *w == needle && (*i as u64) < CHUNK)
+                        .count();
+                }
+                Err(_) => break, // unreadable region (guard page): skip the rest of it
+            }
+            at += CHUNK;
+        }
+    }
+    count
+}
+
+#[test]
+fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let pass = "readiness test passphrase";
+    init(d.path(), pass);
+    // A wallet database that cannot be opened: the daemon must stop before it says READY.
+    std::fs::write(d.path().join("wallet.sqlite"), b"not a sqlite database").unwrap();
+    let sock = d.path().join("notify");
+    let rx = UnixDatagram::bind(&sock).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let out = wait_exit(run(d.path(), "https://127.0.0.1:9", &sock, pass));
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut buf = [0u8; 64];
+    match rx.recv(&mut buf) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!(
+            "READY sent by a daemon that stopped during start: {other:?} {:?}",
+            String::from_utf8_lossy(&buf)
+        ),
+    }
+}
+
+#[test]
+fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
+    let d = tempfile::tempdir().unwrap();
+    // Unique, so a match can only be this run's passphrase.
+    let pass = format!(
+        "memscan-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    init(d.path(), &pass);
+    let sock = d.path().join("notify");
+    let rx = UnixDatagram::bind(&sock).unwrap();
+    rx.set_read_timeout(Some(WAIT)).unwrap();
+    // A "lightwalletd" that accepts TCP and never answers: the daemon stays in the TLS
+    // handshake, after the unlock, for as long as the test needs.
+    let lwd = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("https://{}", lwd.local_addr().unwrap());
+    let mut child = run(d.path(), &server, &sock, &pass);
+
+    let mut buf = [0u8; 64];
+    let n = rx.recv(&mut buf).expect("no READY from the daemon");
+    assert_eq!(&buf[..n], b"READY=1\nSTATUS=unlocked\n");
+    lwd.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let _held = loop {
+        match lwd.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("daemon exited before connecting: {status}");
+                }
+                assert!(Instant::now() < deadline, "daemon never connected");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+
+    let copies = count_in_memory(child.id(), pass.as_bytes());
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        copies, 0,
+        "the piped passphrase is still in the daemon's memory"
+    );
+}

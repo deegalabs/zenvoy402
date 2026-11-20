@@ -22,10 +22,13 @@ for s in $(j '.services|keys[]'); do
   j ".services.\"$s\".security_opt[]?" | grep -qx 'no-new-privileges:true' || fail "$s: no-new-privileges missing"
   [ "$(j ".services.\"$s\".mem_limit // \"\"")" != "" ] || fail "$s: no mem_limit"
   [ "$(j ".services.\"$s\".pids_limit // \"\"")" != "" ] || fail "$s: no pids_limit"
+  # No swap beyond the memory limit: a swapped page could carry the seed to disk (ADR-0024).
+  [ "$(j ".services.\"$s\".memswap_limit // \"\"")" = "$(j ".services.\"$s\".mem_limit // \"x\"")" ] || fail "$s: memswap_limit differs from mem_limit"
   drv=$(j ".services.\"$s\".logging.driver // \"\"")
   case "$drv" in
     none) ;;
-    local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size" ;;
+    local) [ "$(j ".services.\"$s\".logging.options.\"max-size\" // \"\"")" != "" ] || fail "$s: log driver without max-size"
+           [ "$(j ".services.\"$s\".logging.options.\"max-file\" // \"\"")" != "" ] || fail "$s: log driver without max-file" ;;
     *) fail "$s: log driver '$drv' (use local with max-size, or none)" ;;
   esac
   # Keys that give a service more than the hardening anchor allows (ZV-B6-2).
@@ -39,6 +42,40 @@ for s in $(j '.services|keys[]'); do
 done
 # A named volume must not be a bind in disguise (ZV-B6-2, RT2-M9).
 [ "$(j '[.volumes[]? | select(.driver_opts != null)] | length')" = 0 ] || fail "a named volume sets driver_opts (bind in disguise)"
+# Memory limits (ADR-0008, ADR-0024). Unlocking the keystore allocates scrypt's 2^(N+10) bytes for work
+# factor N, and unlock accepts N up to MAX_UNLOCK_WORK_FACTOR, so a limit
+# below 2^(N+10) + 512 MiB (2.5 GiB at N = 21) would OOM-kill the daemon at unlock. The ceiling keeps
+# the limit meaningful.
+N=$(grep -oE 'MAX_UNLOCK_WORK_FACTOR: u8 = [0-9]+' crates/zenvoy-keystore/src/lib.rs | grep -oE '[0-9]+$' || true)
+if [ -n "$N" ]; then NEED=$(( (1 << (N + 10)) + 536870912 ))
+else fail "cannot read MAX_UNLOCK_WORK_FACTOR from crates/zenvoy-keystore/src/lib.rs"; NEED=4294967297; fi
+CEIL=4294967296
+in_range() { [ "$1" -ge "$NEED" ] && [ "$1" -le "$CEIL" ]; } 2>/dev/null
+for s in zenvoyd operator; do
+  m=$(j ".services.$s.mem_limit")
+  in_range "$m" && pass "$s memory limit $m is within $NEED..$CEIL bytes (unlock at work factor $N)" \
+    || fail "$s mem_limit '$m' is outside $NEED..$CEIL (scrypt at work factor $N plus 512 MiB, up to 4 GiB)"
+done
+# The image writes JSON logs: the entrypoint passes --log-json (ADR-0020).
+grep -E '^ENTRYPOINT ' deploy/docker/Dockerfile | grep -q -- '"--log-json"' \
+  && pass "image entrypoint passes --log-json" || fail "Dockerfile: ENTRYPOINT lacks --log-json"
+# The systemd unit bounds memory, swap and tasks; its MemoryMax is in the same range and equals the
+# Compose daemon limit (ADR-0024).
+UNIT=deploy/systemd/zenvoyd.service
+[ "$(grep -c '^MemoryMax=' "$UNIT")" = 1 ] || fail "$UNIT: MemoryMax= must appear exactly once"
+UMAX=""
+[ "$(grep -c '^MemoryMax=' "$UNIT")" = 1 ] && UMAX=$(sed -nE 's/^MemoryMax=([0-9]+)([KMG])$/\1 \2/p' "$UNIT")
+UBYTES=""
+case "$UMAX" in
+  *" K") UBYTES=$(( ${UMAX% *} * 1024 ));;
+  *" M") UBYTES=$(( ${UMAX% *} * 1048576 ));;
+  *" G") UBYTES=$(( ${UMAX% *} * 1073741824 ));;
+esac
+[ -n "$UBYTES" ] && in_range "$UBYTES" && [ "$UBYTES" = "$(j '.services.zenvoyd.mem_limit')" ] \
+  && pass "systemd MemoryMax ($UBYTES bytes) is in range and equals the Compose daemon limit" \
+  || fail "$UNIT: MemoryMax '$UMAX' missing, outside $NEED..$CEIL, or different from the Compose daemon mem_limit"
+grep -qx 'MemorySwapMax=0' "$UNIT" && grep -qE '^TasksMax=[0-9]+$' "$UNIT" \
+  && pass "systemd unit sets MemorySwapMax=0 and TasksMax" || fail "$UNIT: MemorySwapMax=0 or TasksMax missing"
 # The operator service prints mnemonics: it must never be logged (ZV-A14-3, RT2-H4).
 [ "$(j '.services.operator.logging.driver')" = none ] && pass "operator service has log driver none" || fail "operator service is logged"
 # The example agent has no network and no data volume (ZV-A14-7, ZV-A14-1).

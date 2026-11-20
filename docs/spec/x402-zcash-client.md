@@ -59,7 +59,7 @@ The server MAY include in `extra`:
 - C2. An invalid `memoBinding` (unknown version, characters outside the set, empty, longer than 64) MUST make the client refuse the option rather than pay without binding.
 - C3. The memo MUST NOT contain the URL or any other request data: only the nonce.
 - C4. The client MUST echo the selected option in `accepted` exactly as received.
-- C5. The client MUST send a payment proof only with the request that received the challenge it paid: the same method, the same URL and the same payee. It MUST NOT send it to another URL and MUST NOT follow a redirect with it.
+- C5. The client MUST send a payment proof only with the request that received the challenge it paid: the same method, the same URL, the same payee and the same body. It MUST NOT send it to another URL and MUST NOT follow a redirect with it.
 
 ### 3.2 Server rules: issuing
 
@@ -68,7 +68,7 @@ A server that offers the extension:
 - S1. MUST generate each nonce with a cryptographically secure random generator, with at least 128 bits of entropy, and MUST NOT issue the same nonce twice.
 - S2. MUST be able to recover, from a nonce alone, the challenge it issued it with (the challenge record): the request the challenge answered (method and URL, and a digest of any other part of the request that the price or the response depends on, such as the body), the `amount`, the `payTo`, the `network` and the time the nonce expires. It either stores the record or encodes or authenticates the record in the nonce with a key only the server holds. Where verification is delegated to another party, the issuer gives that party the record; the verifier never takes it from the payment proof.
 - S3. MUST keep a nonce valid for at least `maxTimeoutSeconds` after it was issued, plus the time its own confirmation rule needs.
-- S4. MUST keep earlier nonces valid when it issues a new challenge for the same request: a nonce ends only by being used or by expiring. (A client that already paid answers a new challenge with the proof of the payment it made.)
+- S4. MUST keep earlier nonces valid when it issues a new challenge for the same request: a nonce ends only by being used or by expiring. (A client that already paid answers a new challenge for the same request with the proof of the payment it made.)
 - S5. MUST require the binding for every payment to a `payTo` on which it offers the extension: it MUST NOT accept a proof without a nonce for that `payTo`, or for any address that shares a receiver with it.
 
 Informative: a client remembers a pending payment for `maxTimeoutSeconds` plus its own retry window (section 4; 120 s by default in `zenvoyd`), so a server that keeps a nonce for exactly the S3 minimum may refuse the client's last presentation of a proof. A server SHOULD keep a nonce valid for at least `maxTimeoutSeconds` plus the client's retry window plus its own confirmation time. The demo merchant issues `maxTimeoutSeconds: 120`, keeps a nonce for 600 s and accepts at most 18 required confirmations, which meets S3 (120 s + 18 × 25 s = 570 s < 600 s); the SHOULD above (120 s + 120 s + n × 25 s < 600 s) holds up to 14 confirmations.
@@ -96,7 +96,7 @@ Then:
 Informative:
 
 - A server SHOULD NOT let its answer to a proof depend on whether it has seen the transaction before, unless the proof carries a nonce it issued for that request.
-- When the nonce check (V0–V2) passes and a later check fails (the transaction is not found yet, too few confirmations, too little paid), the nonce is still valid. A server SHOULD answer with the challenge of that nonce (same nonce, `amount` and `payTo`) rather than issue a new one, so that a limit on outstanding challenges does not refuse a request that carries a proof whose nonce still holds.
+- When the nonce check (V0–V2) passes and a later check fails (the transaction is not found yet, too few confirmations, too little paid), the nonce is still valid. A server SHOULD answer with the challenge of that nonce (same nonce, `amount` and `payTo`) rather than issue a new one, so that a limit on outstanding challenges does not refuse a request that carries a proof whose nonce still holds. This covers the requests of a call after it paid; a client that starts each call with the request alone (section 4) presents a pending proof again only after that request receives a 402, so a server that refuses it while its table is full also delays that presentation.
 
 A client that does not implement the extension writes no memo, so a server applying S5 refuses its payment; the base scheme cannot mark an extension as required. A server that does not implement the extension ignores the memo.
 
@@ -124,7 +124,8 @@ Each vector is a case a server that follows 3.2 and 3.3 must answer as stated; v
 ## 4. Retry and idempotency
 
 - After broadcast the client sends the same request again with `PAYMENT-SIGNATURE`. Only a 2xx answer completes the call. While the answer is 402 a GET or HEAD is repeated until `maxTimeoutSeconds` (or the client's own shorter limit) elapses; servers requiring confirmations answer 402 until mined (NU7 blocks ≈ 25 s). Any other request is sent with the payment at most twice. Any other status ends the call and keeps the payment pending.
-- While a payment is pending the client does not pay the same request again. It finds the pending payment by the request (method and URL) and the payee, not by the challenge: a new challenge for the same request, with another nonce or another amount, is answered with the proof of the payment already made, unchanged.
+- While a payment is pending the client does not pay the same request again. It finds the pending payment by the request (method, URL and body) and the payee, not by the challenge: a new challenge for the same request, with another nonce or another amount, is answered with the proof of the payment already made, unchanged. A request with another body is another request: it gets its own payment decision and never the pending proof. The client keeps a SHA-256 digest of the body, not the body; no body and an empty body are the same request (both send zero body bytes), whatever the method. Bodies are compared byte for byte. Request headers are not part of what identifies a request: a retry with the same method, URL, payee and body and other headers reuses the pending payment.
+- Each call starts with the request alone, without a proof. A pending proof is sent again only after that request receives a 402; any other answer is returned to the agent and the payment stays pending.
 - When a broadcast fails after the transaction exists and its id is known, the outcome is uncertain: the client keeps that transaction as the pending payment for the request and does not pay it again (a later presentation of its proof is never accepted if the network did not receive it). When the id is not known, nothing is kept.
 - The client remembers a pending payment in memory for `maxTimeoutSeconds` plus its retry window. After that, or after a restart, the same request is a new purchase, decided by the guard like any other.
 - Redirects are not followed; only `https` URLs are fetched.

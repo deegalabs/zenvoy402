@@ -50,3 +50,7 @@ Throwaway unfunded wallet; `run --once` rounds (clearnet, Tor cold with the Arti
 | 2026-11-11 | i7-8750H-wsl2 | 7,394 / 287 ms | 764 / 5,045 ms | 122 / 3,048 ms | 29 / 2,571 ms | [1794425676-tor-latency-i7-8750H-wsl2.json](1794425676-tor-latency-i7-8750H-wsl2.json) |
 
 What it does not show: a paid x402 payment over Tor (that needs a public merchant); other networks or relays (Tor latency varies a lot run to run: cold bootstrap ranged 6.8–18.6 s); mainnet.
+
+## Agent API flood and daemon memory (Compose, live)
+
+[20261119T2030Z-agent-api-flood.md](20261119T2030Z-agent-api-flood.md): the ADR-0017 limits exercised against a running daemon in the Compose deployment, with the daemon's memory by phase (the unlock is the peak: 521 MiB at scrypt work factor 19, 1,033 MiB at 20; 67 MiB at rest) and an OOM kill at unlock under a deliberately low limit. It names what it does not show (no payment, no merchant body, one machine). The throwaway client is [20261119T2030Z-agent-api-flood-client.rs](20261119T2030Z-agent-api-flood-client.rs).
