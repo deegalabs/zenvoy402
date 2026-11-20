@@ -1028,7 +1028,8 @@ const BUSYBOX_IMAGE: &str =
     "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 
 /// What `ledger reset` prints about the old ledger (I-163, ADR-0021 amendment of 2026-11-20).
-/// zenvoyd never deletes and never reads a file it moved aside; the operator removes it. The
+/// No payment, budget or kill-switch decision reads a file zenvoyd moved aside and zenvoyd never
+/// deletes one (today no code path opens a reset backup); the operator removes it. The
 /// removal commands name the two reference deployments: the systemd unit (service user
 /// `zenvoy`, ADR-0014) and Docker Compose (project `zenvoy402`, data in `/data/testnet` as uid
 /// 10499, ADR-0016); the Compose image has no shell, so removal is a one-off busybox container.
@@ -1472,14 +1473,18 @@ mod reset_notice_tests {
 
     #[test]
     fn the_compose_command_names_the_real_path_inside_the_data_volume() {
+        // The Compose line alone: the systemd line names the same path when it is under /data.
+        fn compose_line(notice: &str) -> &str {
+            notice.lines().find(|l| l.contains("Compose:")).unwrap()
+        }
         let mainnet = reset_backup_notice(Some(Path::new("/data/mainnet/ledger.jsonl.1.bak")));
         assert!(
-            mainnet.contains(" rm -- /data/mainnet/ledger.jsonl.1.bak\n"),
+            compose_line(&mainnet).ends_with(" rm -- /data/mainnet/ledger.jsonl.1.bak"),
             "{mainnet}"
         );
         let host = reset_backup_notice(Some(Path::new("/var/lib/zenvoy/x/ledger.jsonl.1.bak")));
         assert!(
-            host.contains(" rm -- /data/testnet/ledger.jsonl.1.bak\n"),
+            compose_line(&host).ends_with(" rm -- /data/testnet/ledger.jsonl.1.bak"),
             "{host}"
         );
     }
