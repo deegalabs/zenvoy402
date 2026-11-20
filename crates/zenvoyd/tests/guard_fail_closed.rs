@@ -434,7 +434,7 @@ fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
     // Its own 30 s limit, not CHILD_TIMEOUT: with `--timeout 1` a client that ignored the flag
     // (and waited its 1200 s default) fails here within 30 s (ZV-118-8).
     let agent = |sock: &Path, cmd: &[&str]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        let child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
             .args([
                 "--socket",
                 sock.to_str().unwrap(),
