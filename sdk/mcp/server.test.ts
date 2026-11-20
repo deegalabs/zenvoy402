@@ -41,6 +41,56 @@ test("policy denials become tool errors with the code, and txid when money moved
   assert.match((((pending.result as Json).content as Json[])[0].text as string), /cdcd.*reuses it/);
 });
 
+// #113 / #36: the adapter tells the model whether to retry, from the daemon's retryable and
+// owner_action, or, from an older daemon, from the not_accepted message category.
+const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
+const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it";
+const errWith = (error: Json) => makeClient("x", async (req) => ({ id: req.id, ok: false, error }));
+const payCall = async (z: ReturnType<typeof makeClient>) =>
+  ((await handle(z, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } })) as Json).result as Json;
+
+test("a not_accepted refused for good tells the model not to retry and to involve the operator", async () => {
+  const txid = "cd".repeat(32);
+  for (const fields of [{ retryable: false, owner_action: true }, {}]) {
+    const r = await payCall(errWith({ code: "not_accepted", message: REPLAYED, txid, ...fields }));
+    assert.equal(r.isError, true);
+    const t = (r.content as Json[])[0].text as string;
+    assert.match(t, /not_accepted/);
+    assert.match(t, new RegExp(txid));
+    assert.match(t, /do not retry/i);
+    assert.match(t, /operator/);
+    assert.doesNotMatch(t, /reuses it/);
+    assert.deepEqual(r.structuredContent, { error: { code: "not_accepted", retryable: false, ownerAction: true, txid } });
+  }
+});
+
+test("a not_accepted not yet accepted tells the model to retry the same request later", async () => {
+  const txid = "cd".repeat(32);
+  for (const fields of [{ retryable: true, owner_action: false }, {}]) {
+    const r = await payCall(errWith({ code: "not_accepted", message: NOT_YET, txid, ...fields }));
+    const t = (r.content as Json[])[0].text as string;
+    assert.match(t, /retry the same request/i);
+    assert.match(t, /reuses it/);
+    assert.doesNotMatch(t, /do not retry/i);
+    assert.deepEqual(r.structuredContent, { error: { code: "not_accepted", retryable: true, ownerAction: false, txid } });
+  }
+});
+
+test("every error result carries retryable and ownerAction, and guidance that follows them", async () => {
+  const cases: [string, boolean, boolean, RegExp][] = [
+    ["payee_mismatch", false, true, /operator/],
+    ["rate_limited", true, false, /retry later/i],
+    ["invalid_request", false, false, /change the request/i],
+    ["unavailable", true, true, /retry later.*operator/i],
+  ];
+  for (const [code, retryable, ownerAction, guidance] of cases) {
+    const r = await payCall(errWith({ code, message: "m", retryable, owner_action: ownerAction }));
+    assert.equal(r.isError, true);
+    assert.match((r.content as Json[])[0].text as string, guidance, code);
+    assert.deepEqual(r.structuredContent, { error: { code, retryable, ownerAction, txid: null } });
+  }
+});
+
 test("unknown methods error, notifications get no reply", async () => {
   const r = (await handle(stub({}), { jsonrpc: "2.0", id: 6, method: "wallet/unlock" })) as Json;
   assert.equal((r.error as Json).code, -32601);
