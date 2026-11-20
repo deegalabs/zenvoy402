@@ -158,6 +158,11 @@ fn log_status_unavailable(detail: &str) {
 /// meaning; adding a field or method does not bump it. Defined here and nowhere else.
 pub const API_VERSION: &str = "1";
 
+/// Optional behaviours of the agent API this daemon offers. A client asks for one only when it is
+/// listed here: a daemon that predates a feature ignores its request field (an older daemon
+/// handles a `dry_run` call as a real payment, #79). Adding a feature adds a name.
+pub const FEATURES: &[&str] = &["dry_run"];
+
 /// Network spelling used across the agent API, policy.toml and the CLI (not CAIP-2).
 fn network_name(n: ZcashNetwork) -> &'static str {
     match n {
@@ -176,6 +181,7 @@ fn status_json(paused: bool, network: ZcashNetwork, s: &zenvoy_wallet::WalletSta
         "synced": s.fully_scanned >= s.chain_tip,
         "chain_tip": s.chain_tip,
         "spendable_notes": s.ironwood_spendable_notes,
+        "features": FEATURES,
     })
 }
 
@@ -674,6 +680,9 @@ mod tests {
             ironwood_spendable_notes: 1,
         };
         let v = status_json(false, ZcashNetwork::Testnet, &s);
+        // #79: clients ask for a dry run only when the daemon lists it; an older daemon would
+        // ignore the flag and pay.
+        assert_eq!(v["features"], json!(["dry_run"]));
         assert_eq!(v["spendable_notes"], 1);
         assert_eq!(v["synced"], true);
         assert_eq!(v["paused"], false);
@@ -704,6 +713,7 @@ mod tests {
             [
                 "api_version",
                 "chain_tip",
+                "features",
                 "network",
                 "paused",
                 "spendable_notes",
