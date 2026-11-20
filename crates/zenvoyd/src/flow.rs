@@ -77,9 +77,36 @@ impl HttpResponse {
     }
 }
 
+/// Why a fetcher returned no response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    /// Not sent, not reached, timed out or broken off; the detail is for the operator's log.
+    Failed(String),
+    /// The response body is over the fetcher's limit (10 MiB): the same request meets the same
+    /// limit, so this is not "could not be reached" (#116).
+    TooLarge,
+}
+
+impl From<String> for FetchError {
+    fn from(detail: String) -> Self {
+        FetchError::Failed(detail)
+    }
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FetchError::Failed(detail) => f.write_str(detail),
+            FetchError::TooLarge => f.write_str("response body exceeds 10 MiB"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
 #[async_trait]
 pub trait Fetcher: Send + Sync {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError>;
 }
 
 /// Why a payment returned no txid, split by whether money may have moved.
@@ -487,7 +514,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 && !k.eq_ignore_ascii_case("X-PAYMENT")
         });
 
-        let first = self.fetch(&req).await?;
+        let first = self.fetch(&req, None).await?;
         if first.status != 402 {
             return Ok(outcome(first, None));
         }
@@ -584,10 +611,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let mut sends = 0usize;
         loop {
             sends += 1;
-            let resp = self.fetch(&paid_req).await.map_err(|mut e| {
-                e.txid = Some(txid.clone());
-                e
-            })?;
+            let resp = self.fetch(&paid_req, Some(&txid)).await?;
             if (200..300).contains(&resp.status) {
                 self.pending.remove(&key);
                 let settlement = resp
@@ -697,13 +721,50 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         }
     }
 
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, AgentError> {
-        self.fetcher.fetch(req).await.map_err(|detail| {
-            warn!(detail = %Meta(clip(&detail.to_string())), url = %Meta(clip(&req.url)), "fetch failed");
-            AgentError::new("fetch_failed", "the merchant could not be reached")
+    /// Fetches `req`; `txid` is the payment the request carries, if any, and is attached to
+    /// the error. An over-limit answer is `response_too_large` (#116): not retryable, for the
+    /// operator, and with a txid the payment stays pending, so a retry is not paid again while
+    /// the daemon remembers it (it meets the same limit).
+    async fn fetch(
+        &self,
+        req: &HttpRequest,
+        txid: Option<&str>,
+    ) -> Result<HttpResponse, AgentError> {
+        let err = match self.fetcher.fetch(req).await {
+            Ok(resp) => return Ok(resp),
+            Err(FetchError::TooLarge) => {
+                match txid {
+                    Some(t) => {
+                        warn!(txid = %TxidTag(t), url = %Meta(clip(&req.url)), "merchant response over the size limit")
+                    }
+                    None => {
+                        warn!(url = %Meta(clip(&req.url)), "merchant response over the size limit")
+                    }
+                }
+                AgentError::new(
+                    "response_too_large",
+                    match txid {
+                        Some(_) => TOO_LARGE_PAID,
+                        None => TOO_LARGE_UNPAID,
+                    },
+                )
+            }
+            Err(FetchError::Failed(detail)) => {
+                warn!(detail = %Meta(clip(&detail)), url = %Meta(clip(&req.url)), "fetch failed");
+                AgentError::new("fetch_failed", "the merchant could not be reached")
+            }
+        };
+        Err(match txid {
+            Some(t) => err.with_txid(t.to_string()),
+            None => err,
         })
     }
 }
+
+/// `response_too_large` after paying: the payment stays pending and the txid is attached.
+const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
+/// `response_too_large` before any payment.
+const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's 10 MiB limit and was not delivered; nothing was paid; a retry meets the same limit";
 
 /// Why a merchant refused a payment proof for good (spec section 4). The agent is told only
 /// the category, never the merchant's text, which is untrusted.
@@ -898,7 +959,7 @@ mod tests {
 
     #[async_trait]
     impl Fetcher for Arc<FakeMerchant> {
-        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
             match req
                 .headers
@@ -1599,7 +1660,7 @@ mod tests {
         struct Plain;
         #[async_trait]
         impl Fetcher for Plain {
-            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, String> {
+            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, FetchError> {
                 Ok(HttpResponse {
                     status: 200,
                     headers: vec![],
@@ -2521,6 +2582,57 @@ mod tests {
         );
     }
 
+    /// The fake merchant, except that every paid request gets an answer over the fetcher's
+    /// size limit (#116).
+    struct PaidTooLarge(Arc<FakeMerchant>);
+
+    #[async_trait]
+    impl Fetcher for PaidTooLarge {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE)
+            {
+                self.0.paid_requests.fetch_add(1, Ordering::SeqCst);
+                return Err(FetchError::TooLarge);
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // #116: a paid answer over the size limit is `response_too_large` with the txid, not
+    // retryable and for the operator, never the retryable "could not be reached"; the payment
+    // stays pending, so the same request is not paid again and meets the same limit.
+    #[tokio::test]
+    async fn an_oversized_paid_answer_is_not_retryable_and_is_not_paid_again() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = Flow {
+            fetcher: PaidTooLarge(merchant.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        for _ in 0..2 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "response_too_large");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+            assert_eq!(err.contract, NEEDS_OPERATOR);
+            assert_eq!(err.message, TOO_LARGE_PAID);
+            assert!(!err.message.contains("could not be reached"));
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        assert_eq!(
+            merchant.paid_requests.load(Ordering::SeqCst),
+            2,
+            "one paid send per call: an over-limit answer ends the call"
+        );
+    }
+
     /// A wallet that takes a while to pay, so two calls overlap.
     struct YieldingPayer(AtomicUsize);
 
@@ -2759,8 +2871,8 @@ mod tests {
             struct Down;
             #[async_trait]
             impl Fetcher for Down {
-                async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, String> {
-                    Err(format!("connect to {} refused", r.url))
+                async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                    Err(format!("connect to {} refused", r.url).into())
                 }
             }
             let (_d, _m, _p, paid) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
@@ -2774,6 +2886,19 @@ mod tests {
                 now: paid.now,
             };
             let _ = down.pay_and_fetch(get(secret_url)).await;
+            // A paid answer over the size limit (#116).
+            let (_d, merchant, _p, big) =
+                setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+            let big = Flow {
+                fetcher: PaidTooLarge(merchant),
+                payer: FixedPayer::new(Ok(TXID.into())),
+                guard: big.guard,
+                pending: PendingPayments::default(),
+                gate: PaymentGate::default(),
+                config: big.config,
+                now: big.now,
+            };
+            let _ = big.pay_and_fetch(get(secret_url)).await;
             // A payment whose outcome is unknown, the wallet text naming the host and amount.
             let (_d, merchant, _p, unsure) =
                 setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
@@ -2796,6 +2921,7 @@ mod tests {
             "unparseable challenge",
             "no compatible option",
             "fetch failed",
+            "merchant response over the size limit",
             "payment outcome unknown",
             "refused the payment proof for good",
         ] {

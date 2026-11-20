@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-20 (ADR-0029, Proposed):** every error also carries `retryable` and `owner_action`, booleans fixed by the code, its fixed message and whether a txid is attached; the codes are listed once in `crates/zenvoyd/agent-error-codes.json`. See [ADR-0029](0029-agent-api-error-contract.md).
 
+**Amendment 2026-11-20 (ADR-0029 amendment, issue #116):** a response over the 10 MiB limit is `response_too_large` (not retryable, for the operator; with the txid after payment, which stays pending), no longer `fetch_failed`.
+
 ## Context
 
 ADR-0006 chose a local API as the primary interface (no MITM proxy) with the daemon itself performing the HTTPS request. ADR-0003 forbids any agent-reachable path to secrets or policy. Issue #5 required a single owner for the wallet before agents can issue concurrent requests. The sibling-project review (Phase 2.5) asked for two-tier errors and a read-only budget check.

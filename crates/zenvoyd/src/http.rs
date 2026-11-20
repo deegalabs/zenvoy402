@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::flow::{is_bodyless, Fetcher, HttpRequest, HttpResponse};
+use crate::flow::{is_bodyless, FetchError, Fetcher, HttpRequest, HttpResponse};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
@@ -122,14 +122,14 @@ impl HttpsFetcher {
 
 #[async_trait]
 impl Fetcher for HttpsFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         let method = match req.method.to_ascii_uppercase().as_str() {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
             "PUT" => reqwest::Method::PUT,
             "DELETE" => reqwest::Method::DELETE,
             "HEAD" => reqwest::Method::HEAD,
-            other => return Err(format!("method {other} not supported")),
+            other => return Err(format!("method {other} not supported").into()),
         };
         let body = request_body(req)?;
         let mut builder = self.client.request(method, &req.url);
@@ -153,7 +153,7 @@ impl Fetcher for HttpsFetcher {
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             if body.len() + chunk.len() > MAX_BODY_BYTES {
-                return Err("response body exceeds 10 MiB".into());
+                return Err(FetchError::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }
@@ -187,7 +187,7 @@ pub enum MerchantFetcher {
 
 #[async_trait]
 impl Fetcher for MerchantFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         match self {
             MerchantFetcher::Direct(f) => f.fetch(req).await,
             MerchantFetcher::Tor(f) => f.fetch(req).await,
@@ -247,22 +247,30 @@ fn plan_tor_request(req: &HttpRequest) -> Result<(hyper::Uri, String, TorMethod)
     Ok((uri, host, method))
 }
 
-/// Reads a response body, refusing anything over `MAX_BODY_BYTES`.
+/// A response body read over Tor: whole, or over `MAX_BODY_BYTES` (reading stopped there).
+/// A value rather than an error, so the flow can tell it from a failure (#116).
+#[derive(Debug, PartialEq, Eq)]
+enum Capped {
+    Body(Vec<u8>),
+    TooLarge,
+}
+
+/// Reads a response body, stopping at `MAX_BODY_BYTES`.
 async fn read_capped(
     mut body: hyper::body::Incoming,
-) -> Result<Vec<u8>, zcash_client_backend::tor::Error> {
+) -> Result<Capped, zcash_client_backend::tor::Error> {
     use http_body_util::BodyExt;
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(std::io::Error::other)?;
         if let Some(data) = frame.data_ref() {
             if out.len() + data.len() > MAX_BODY_BYTES {
-                return Err(std::io::Error::other("response body exceeds 10 MiB").into());
+                return Ok(Capped::TooLarge);
             }
             out.extend_from_slice(data);
         }
     }
-    Ok(out)
+    Ok(Capped::Body(out))
 }
 
 /// Fetches merchant URLs over Tor: https only, GET/POST only, no redirects, no retries, 10 MiB
@@ -283,7 +291,7 @@ impl TorFetcher {
 
 #[async_trait]
 impl Fetcher for TorFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         let (uri, host, method) = plan_tor_request(req)?;
         let headers = outgoing_headers(&req.headers)?;
         let set_headers = move |b: hyper::http::request::Builder| apply_headers(b, &headers);
@@ -303,7 +311,7 @@ impl Fetcher for TorFetcher {
                     .await
             }
         }
-        .map_err(|e| format!("tor: {e}"))?;
+        .map_err(|e| FetchError::Failed(format!("tor: {e}")))?;
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
@@ -314,11 +322,14 @@ impl Fetcher for TorFetcher {
                     .map(|v| (k.as_str().to_string(), v.to_string()))
             })
             .collect();
-        Ok(HttpResponse {
-            status,
-            headers,
-            body: resp.into_body(),
-        })
+        match resp.into_body() {
+            Capped::Body(body) => Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            }),
+            Capped::TooLarge => Err(FetchError::TooLarge),
+        }
     }
 }
 
@@ -489,23 +500,68 @@ mod tests {
     #[tokio::test]
     async fn oversized_bodies_are_refused() {
         // Declares and sends just over 10 MiB.
+        let (dir, port, task) = tls_server(oversized_ok()).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let err = fetcher
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, FetchError::TooLarge, "{err}");
+        task.abort();
+    }
+
+    /// A 200 that declares and sends one byte over the fetchers' limit.
+    fn oversized_ok() -> &'static [u8] {
         static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let body = BIG.get_or_init(|| {
+        BIG.get_or_init(|| {
             let n = MAX_BODY_BYTES + 1;
             let mut v =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
                     .into_bytes();
             v.extend(std::iter::repeat_n(b'a', n));
             v
+        })
+    }
+
+    // #116: a paid response over the 10 MiB limit, through the real clearnet fetcher, is
+    // `response_too_large` with the txid, not retryable and for the operator, never a
+    // retryable `fetch_failed` saying the merchant could not be reached. Paid once.
+    #[tokio::test]
+    async fn an_oversized_paid_response_is_a_clear_non_retryable_error_with_the_txid() {
+        let ch = challenge_header();
+        let responder: Responder = Arc::new(move |req: &[u8]| {
+            let text = String::from_utf8_lossy(req).to_ascii_lowercase();
+            if text.contains("\r\npayment-signature:") {
+                oversized_ok().to_vec()
+            } else {
+                format!("HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {ch}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+            }
         });
-        let (dir, port, task) = tls_server(body.as_slice()).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
-        let err = fetcher
-            .fetch(&get(format!("https://localhost:{port}/")))
-            .await
-            .unwrap_err();
-        assert!(err.contains("10 MiB"), "{err}");
-        task.abort();
+        let (out, calls, _cap) = paid_flow_with_responder(vec![], responder).await;
+        let err = out.unwrap_err();
+        assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert!(!err.contract.retryable, "a retry meets the same limit");
+        assert!(err.contract.owner_action);
+        assert!(err.message.contains("10 MiB"), "{}", err.message);
+        assert!(
+            !err.message.contains("could not be reached"),
+            "{}",
+            err.message
+        );
+        assert_eq!(calls, 1);
+    }
+
+    // #116: the same limit on the first, unpaid answer: the same code, no txid, nothing paid.
+    #[tokio::test]
+    async fn an_oversized_unpaid_response_is_response_too_large_and_pays_nothing() {
+        let responder: Responder = Arc::new(|_: &[u8]| oversized_ok().to_vec());
+        let (out, calls, _cap) = paid_flow_with_responder(vec![], responder).await;
+        let err = out.unwrap_err();
+        assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.txid, None);
+        assert!(!err.contract.retryable && err.contract.owner_action);
+        assert_eq!(calls, 0);
     }
 
     #[test]
@@ -799,7 +855,7 @@ mod tests {
 
     #[async_trait]
     impl Fetcher for ToLocal {
-        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
             let mut r = req.clone();
             r.url = r
                 .url
@@ -865,8 +921,19 @@ mod tests {
         usize,
         Captured,
     ) {
+        paid_flow_with_responder(agent_headers, merchant_responder(challenge)).await
+    }
+
+    async fn paid_flow_with_responder(
+        agent_headers: Vec<(String, String)>,
+        responder: Responder,
+    ) -> (
+        Result<crate::flow::FetchOutcome, crate::flow::AgentError>,
+        usize,
+        Captured,
+    ) {
         use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, LEDGER_FILE};
-        let (dir, port, task, cap) = tls_server_dyn(merchant_responder(challenge)).await;
+        let (dir, port, task, cap) = tls_server_dyn(responder).await;
         let policy = Policy::from_toml(
             &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
             "testnet",
