@@ -886,8 +886,9 @@ fn acct04(ctx: &Context) -> Check {
 pub const SUDO: &str = "/usr/bin/sudo";
 /// Where else a sudo binary may live, under the plain name or the names a second
 /// implementation installed next to the first uses. Only `/usr/bin/sudo` is run; any other file
-/// found here (not the same file as `/usr/bin/sudo`) leaves ACCT-05 NOT CHECKED, because its
-/// answer was not asked for and it may read other rule files.
+/// found here (not the same file as `/usr/bin/sudo`) turns its "not allowed" answer into NOT
+/// CHECKED, because the other file was not asked and may read other rule files; listed rules
+/// stay FAIL.
 const SUDO_ELSEWHERE: &[&str] = &[
     "/bin/sudo",
     "/usr/sbin/sudo",
@@ -901,8 +902,8 @@ const SUDO_ELSEWHERE: &[&str] = &[
     "/usr/bin/sudo-rs",
     "/usr/lib/cargo/bin/sudo",
     "/usr/local/bin/sudo-rs",
-    // Classic sudo next to sudo-rs: Ubuntu 25.10 and later ship it as `sudo.ws` (Ubuntu 26.04
-    // file list of the sudo package, read 2026-11-20).
+    // Classic sudo next to sudo-rs: Ubuntu 26.04 ships it as `sudo.ws` (file list of the sudo
+    // package, read 2026-11-20; 25.10 not checked).
     "/usr/bin/sudo.ws",
 ];
 /// Rule files and directories any sudo implementation may read. `/etc/sudoers-rs`: sudo-rs
@@ -1077,19 +1078,20 @@ fn acct05_without_sudo(ctx: &Context, missing: &str) -> Check {
 }
 
 /// With `/usr/bin/sudo` present: every other sudo binary on the list must be absent or the same
-/// file (device and inode, links followed). Another implementation was not asked and may read
-/// other rule files, so its presence is NOT CHECKED, as is a path that cannot be observed.
-fn no_other_sudo(ctx: &Context) -> Result<(), Check> {
-    let nc = |code: &'static str, why: String| Err(Check::new(&ACCT_05).not_checked(code, why));
-    let main = match ctx.sys.stat(Path::new(SUDO)) {
-        Ok(m) => m,
-        Err(e) => return nc("unreadable", format!("{SUDO}: {}", e.describe())),
-    };
+/// file (device and inode, links followed). Another file there may be another implementation
+/// that reads other rule files and was not asked, so a "not allowed" answer from `/usr/bin/sudo`
+/// does not count as PASS; a path that cannot be observed is treated the same way. Rules that
+/// `/usr/bin/sudo` lists stay FAIL.
+fn other_sudo(ctx: &Context) -> Result<(), (&'static str, String)> {
+    let main = ctx
+        .sys
+        .stat(Path::new(SUDO))
+        .map_err(|e| ("unreadable", format!("{SUDO}: {}", e.describe())))?;
     let mut others = Vec::new();
     for p in SUDO_ELSEWHERE {
         match ctx.sys.lstat(Path::new(p)) {
             Err(SysError::NotFound) => continue,
-            Err(e) => return nc("unreadable", format!("{p}: {}", e.describe())),
+            Err(e) => return Err(("unreadable", format!("{p}: {}", e.describe()))),
             Ok(_) => {}
         }
         match ctx.sys.stat(Path::new(p)) {
@@ -1097,19 +1099,19 @@ fn no_other_sudo(ctx: &Context) -> Result<(), Check> {
             Err(SysError::NotFound) => {}
             Ok(m) if m.dev == main.dev && m.ino == main.ino => {}
             Ok(_) => others.push(*p),
-            Err(e) => return nc("unreadable", format!("{p}: {}", e.describe())),
+            Err(e) => return Err(("unreadable", format!("{p}: {}", e.describe()))),
         }
     }
     if others.is_empty() {
         return Ok(());
     }
-    nc(
+    Err((
         "several_sudo",
         format!(
-            "more than one sudo implementation is installed ({SUDO} and {}); only {SUDO} was asked, and another one may read other rule files",
+            "another sudo binary exists next to {SUDO} ({}); the doctor asks only {SUDO}, and another implementation may read other rule files",
             others.join(", ")
         ),
-    )
+    ))
 }
 
 fn acct05(ctx: &Context) -> Check {
@@ -1144,9 +1146,7 @@ fn acct05(ctx: &Context) -> Check {
             return check.not_checked("untrusted_tool", format!("sudo was not run: {e}"))
         }
     };
-    if let Err(c) = no_other_sudo(ctx) {
-        return c;
-    }
+    let other = other_sudo(ctx);
     for p in agents {
         let out = match ctx
             .sys
@@ -1169,10 +1169,19 @@ fn acct05(ctx: &Context) -> Check {
             continue;
         }
         findings.push(match sudo_verdict(&p.name, &out) {
-            SudoVerdict::NotAllowed => Finding::pass(
-                "not_allowed",
-                format!("sudo answers that {} is not allowed to run sudo", p.name),
-            ),
+            SudoVerdict::NotAllowed => match &other {
+                Ok(()) => Finding::pass(
+                    "not_allowed",
+                    format!("sudo answers that {} is not allowed to run sudo", p.name),
+                ),
+                Err((code, why)) => Finding::not_checked(
+                    code,
+                    format!(
+                        "{SUDO} answers that {} is not allowed to run sudo, but {why}",
+                        p.name
+                    ),
+                ),
+            },
             SudoVerdict::KnownWarning(w) => Finding::not_checked(
                 "sudo_known_warning",
                 format!(

@@ -1250,7 +1250,7 @@ fn acct05_pass_fail_and_not_checked() {
 #[test]
 fn acct05_a_second_sudo_implementation_is_not_checked() {
     // A trusted /usr/bin/sudo answers "not allowed", but another sudo binary is installed
-    // (sudo-rs next to classic sudo): only one of them was asked.
+    // (sudo-rs next to classic sudo): the doctor asks only /usr/bin/sudo.
     for other in [
         "/usr/bin/sudo-rs",
         "/usr/bin/sudo.ws",
@@ -1365,4 +1365,68 @@ fn acct07_covers_sudo_rs_and_vendor_sudoers_locations() {
         assert_eq!(c.status, Status::NotChecked, "{file}: {}", c.reason);
         assert_eq!(c.reason_code, "include_not_understood", "{file}");
     }
+}
+
+#[test]
+fn an_account_a_doas_rule_names_not_found_through_a_remote_passwd_source_is_unknown() {
+    // passwd has a non-local source: "not found" for the rule's account is not absence.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files systemd\n",
+    )
+    .file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass ghostuser as root\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-06"), "NC:doas_identity_unknown");
+    // With local sources only, the same account is absent and the rule names nobody known.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass ghostuser as root\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Pass);
+}
+
+#[test]
+fn acct05_runs_sudo_even_with_a_second_sudo_binary() {
+    // A listing is an observed FAIL whatever else is installed.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    s.run_full(SUDO_AGENT, sudo_out(&sudo_file("listing-en.out"), b""));
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-05"), "FAIL:rules_listed");
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    s.run_full(SUDO_AGENT, sudo_out(&sudo_file("listing-pt.out"), b""));
+    assert_eq!(
+        code_of(&go(&s, &o), "ACCT-05"),
+        "FAIL:answer_not_understood"
+    );
+    // Only "not allowed" becomes NOT CHECKED.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    assert_eq!(code_of(&go(&s, &o), "ACCT-05"), "NC:several_sudo");
+    assert!(s.calls.borrow().iter().any(|c| c == SUDO_AGENT));
+}
+
+fn code_of(r: &Report, id: &str) -> String {
+    let c = by_id(r, id);
+    let tag = match c.status {
+        Status::Pass => "PASS",
+        Status::Fail => "FAIL",
+        Status::NotChecked => "NC",
+    };
+    format!("{tag}:{}", c.reason_code)
 }
