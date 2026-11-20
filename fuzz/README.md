@@ -34,8 +34,8 @@ Seed corpus: `seeds/<target>/` (committed, small). Crash inputs land in `artifac
 CI does not upload crash inputs (ADR-0025, amendment 2026-11-20): no artifact, and once
 libFuzzer has started the fuzz output stays on the runner. A failing job logs the libFuzzer
 seed (`INFO: Seed: <n>`), the final stats (run count included, also on a crash), the
-`SUMMARY:` line and the sha256 and size of each saved input; a job that fails before libFuzzer
-starts prints its whole output. Reproduce locally from the seeds with `-seed=<n>` (or a longer
+`SUMMARY:` line and the sha256 and size of each saved input; the whole output is printed only
+when nothing was saved and it has no libFuzzer text and no `INFO:` line (a build error). Reproduce locally from the seeds with `-seed=<n>` (or a longer
 run) on the same nightly, and compare the hash of the input you find with the logged one.
 This removes the stored copy, not the knowledge: on a public repository the red job is the
 signal, and anyone can run the same pinned command on the same public seeds and find the same
