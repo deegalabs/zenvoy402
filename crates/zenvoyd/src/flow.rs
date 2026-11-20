@@ -1737,7 +1737,7 @@ mod tests {
         flow.guard
             .lock()
             .unwrap()
-            .record_wallet_database("wallet-db", 1_700_000_000)
+            .record_wallet_database(Some("wallet-db"), 1_700_000_000)
             .unwrap();
         let task = tokio::spawn({
             let flow = flow.clone();

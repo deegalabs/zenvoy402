@@ -392,10 +392,12 @@ async fn run(cli: Cli) -> Result<()> {
                 transport: transport.isolated(),
             };
             let mut client = lwd.connect().await?;
-            wallet.create_account(&mut client, &seed).await?;
-            // Before the agent API exists, so every reservation of this process follows the
-            // record of the database it is built in (ADR-0032). A no-op if startup recorded it.
-            service::record_wallet_database(&wallet, &guard, unix_now())?;
+            // Creates the account if needed and records the database before the agent API
+            // exists (ADR-0032).
+            service::create_account_and_record(&mut wallet, &guard, unix_now(), async |w| {
+                Ok(w.create_account(&mut client, &seed).await?)
+            })
+            .await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
             match warm.await {
                 Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
@@ -597,16 +599,10 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let guard = open_guard(&dir, cli.network, &seed)?;
             let wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(
-                &wallet,
-                unix_now(),
-                guard.policy().max_fee_zats,
-            )?);
-            let guard = Mutex::new(guard);
-            // The reservation below follows the record of the database it is built in (ADR-0032).
-            service::record_wallet_database(&wallet, &guard, unix_now())?;
+            // Cross-check loaded and database recorded before the guard can reserve (ADR-0032).
+            let guard = service::send_guard(guard, &wallet, unix_now())?;
             let target = flow::parse_url(&url).map_err(|e| anyhow!(e))?;
             // The guard decides (and reserves) before any network access; the payer connects
             // (Tor bootstrap included) only inside `pay`.

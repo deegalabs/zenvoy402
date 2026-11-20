@@ -331,22 +331,50 @@ fn database_id(wallet: &Wallet) -> Option<String> {
 }
 
 /// Records in the ledger that the daemon uses this wallet database from now on (ADR-0032),
-/// so a reservation made after this point can later be released against it. Call it once
-/// the database holds its account and before any reservation can be made against it: at
-/// startup, right after the account is created, and in the operator's `send`. A database
-/// whose identity cannot be shown records nothing; a ledger write failure is an error.
+/// so a reservation made after this point can later be released against it. Call it before
+/// any reservation can be made against the database: at startup, inside
+/// [`create_account_and_record`], and inside [`send_guard`]. A database whose identity cannot
+/// be shown is recorded as "no database shown" when the last record names one, so no later
+/// reservation is taken for that database's. A ledger write failure is an error.
 pub fn record_wallet_database(wallet: &Wallet, guard: &Mutex<Guard>, now: u64) -> Result<bool> {
-    let Some(id) = database_id(wallet) else {
-        return Ok(false);
-    };
+    let id = database_id(wallet);
     let recorded = guard
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_wallet_database(&id, now)?;
-    if recorded {
-        info!("wallet database recorded in the ledger; reservations made before it are not released automatically");
+        .record_wallet_database(id.as_deref(), now)?;
+    match (recorded, id) {
+        (true, Some(_)) => info!("wallet database recorded in the ledger; reservations made before it are not released automatically"),
+        (true, None) => warn!("wallet database identity not shown; reservations made from now on are not released automatically"),
+        (false, _) => {}
     }
     Ok(recorded)
+}
+
+/// `run`'s account step: creates the account if the database has none (`create` reaches
+/// lightwalletd in the daemon; tests pass an offline fixture), then records the database
+/// before the agent API exists, so every reservation of this process follows its record.
+pub async fn create_account_and_record<F>(
+    wallet: &mut Wallet,
+    guard: &Mutex<Guard>,
+    now: u64,
+    create: F,
+) -> Result<()>
+where
+    F: AsyncFnOnce(&mut Wallet) -> Result<()>,
+{
+    create(wallet).await?;
+    record_wallet_database(wallet, guard, now)?;
+    Ok(())
+}
+
+/// `send`'s guard: loads the wallet cross-check (fail closed on error) and records the
+/// database the payment will be built in, before the guard can reserve.
+pub fn send_guard(mut guard: Guard, wallet: &Wallet, now: u64) -> Result<Mutex<Guard>> {
+    let fallback = guard.policy().max_fee_zats;
+    guard.set_observed_spends(observed_spends(wallet, now, fallback)?);
+    let guard = Mutex::new(guard);
+    record_wallet_database(wallet, &guard, now)?;
+    Ok(guard)
 }
 
 /// Settles reservations a previous process left open (issue #22). Call at startup, before
@@ -1010,7 +1038,7 @@ mod tests {
         let earlier_db = tempfile::tempdir().unwrap();
         let earlier = database_with_the_earlier_payment(earlier_db.path(), &seed, now);
         let id = earlier_and_interrupted(ledger_dir.path(), now, |g| {
-            g.record_wallet_database(&earlier.database_id().unwrap().unwrap(), now - 3_200)
+            g.record_wallet_database(earlier.database_id().unwrap().as_deref(), now - 3_200)
                 .unwrap();
         });
         drop(earlier);
@@ -1037,7 +1065,7 @@ mod tests {
         let ledger_dir = tempfile::tempdir().unwrap();
         let now = crate::unix_now();
         let id = earlier_and_interrupted(ledger_dir.path(), now, |g| {
-            g.record_wallet_database("earlier-database", now - 3_200)
+            g.record_wallet_database(Some("earlier-database"), now - 3_200)
                 .unwrap();
         });
         let db = tempfile::tempdir().unwrap();
@@ -1127,7 +1155,7 @@ mod tests {
         let now = crate::unix_now();
         let wallet = database_with_the_earlier_payment(db.path(), &seed, now);
         let id = earlier_and_interrupted(ledger_dir.path(), now, |g| {
-            g.record_wallet_database("\u{0}not an identity\n", now - 3_200)
+            g.record_wallet_database(Some("\u{0}not an identity\n"), now - 3_200)
                 .unwrap();
         });
         let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
@@ -1141,10 +1169,10 @@ mod tests {
         assert!(g.check(&intent(1), now).is_ok(), "the daemon serves");
     }
 
-    // The account-creation path of `run`: the start finds no account and records nothing; the
-    // record follows the account's creation, before any reservation.
-    #[test]
-    fn the_database_is_recorded_when_run_creates_the_account() {
+    // The account-creation path of `run`: the start finds no account and records nothing;
+    // `run`'s account step creates it and records the database, before any reservation.
+    #[tokio::test]
+    async fn the_database_is_recorded_when_run_creates_the_account() {
         let keys = tempfile::tempdir().unwrap();
         let seed = test_seed(keys.path());
         let ledger_dir = tempfile::tempdir().unwrap();
@@ -1154,21 +1182,126 @@ mod tests {
             let _ = guard_at(ledger_dir.path(), true);
         }
         let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
-        let empty = Wallet::open(db.path(), NetworkKind::Testnet).unwrap();
-        prepare_guard(&empty, &guard, now).unwrap();
+        let mut wallet = Wallet::open(db.path(), NetworkKind::Testnet).unwrap();
+        prepare_guard(&wallet, &guard, now).unwrap();
         assert_eq!(guard.lock().unwrap().recorded_wallet_database(), None);
-        drop(empty);
         // `create_account` needs lightwalletd; the fixture creates the account offline.
-        let wallet = database_with_the_earlier_payment(db.path(), &seed, now);
-        assert!(record_wallet_database(&wallet, &guard, now).unwrap());
-        assert!(
-            !record_wallet_database(&wallet, &guard, now).unwrap(),
-            "once"
-        );
+        create_account_and_record(&mut wallet, &guard, now, async |w| {
+            w.fixture_account_with_payment(
+                &seed,
+                &zenvoy_wallet::FixturePayment {
+                    to: PAY_TO.into(),
+                    zats: 50_000,
+                    fee_zats: Some(10_000),
+                    txid: EARLIER_TXID,
+                    created_unix: now - 3_000,
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let g = guard.lock().unwrap();
         assert_eq!(
-            guard.lock().unwrap().recorded_wallet_database(),
+            g.recorded_wallet_database(),
             wallet.database_id().unwrap().as_deref()
         );
+        assert!(g.recorded_wallet_database().is_some());
+    }
+
+    // A failed account creation records nothing and is an error.
+    #[tokio::test]
+    async fn a_failed_account_creation_records_nothing() {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let guard = Mutex::new(guard_at(ledger_dir.path(), true));
+        let mut wallet = Wallet::open(db.path(), NetworkKind::Testnet).unwrap();
+        let r = create_account_and_record(&mut wallet, &guard, crate::unix_now(), async |_| {
+            bail!("lightwalletd unreachable")
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(guard.lock().unwrap().recorded_wallet_database(), None);
+    }
+
+    // `send`'s guard loads the cross-check and records the database before it can reserve, so
+    // the operator's payment follows the record of the database it is built in.
+    #[test]
+    fn the_send_guard_records_the_database_before_the_reservation() {
+        let keys = tempfile::tempdir().unwrap();
+        let seed = test_seed(keys.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let wallet = database_with_the_earlier_payment(db.path(), &seed, now);
+        {
+            let _ = guard_at(ledger_dir.path(), true);
+        }
+        let mut g = guard_at(ledger_dir.path(), false);
+        g.clear_observed_spends();
+        let guard = send_guard(g, &wallet, now).unwrap();
+        let id = guard
+            .lock()
+            .unwrap()
+            .evaluate(&intent(20_000), now)
+            .expect("cross-check loaded")
+            .id();
+        drop(guard);
+        // The payment died in flight; the next start reads the same database and releases.
+        let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
+        let report = reconcile_stale(&wallet, &guard, now + 600).unwrap();
+        assert_eq!(report.released, vec![id]);
+    }
+
+    // ADR-0032: a database with an account whose identity cannot be shown ends the record
+    // in effect, so reservations made while it is in use are never taken for the earlier
+    // database's.
+    #[test]
+    fn a_database_whose_identity_is_not_shown_ends_the_earlier_record() {
+        let keys = tempfile::tempdir().unwrap();
+        let seed = test_seed(keys.path());
+        let keys2 = tempfile::tempdir().unwrap();
+        let seed2 = test_seed(keys2.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        // Database X is used first and recorded.
+        let x_dir = tempfile::tempdir().unwrap();
+        let x = database_with_the_earlier_payment(x_dir.path(), &seed, now);
+        {
+            let _ = guard_at(ledger_dir.path(), true);
+        }
+        let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
+        prepare_guard(&x, &guard, now - 3_200).unwrap();
+        drop(guard);
+        // Database Y is another file whose identity cannot be shown (two accounts).
+        let y_dir = tempfile::tempdir().unwrap();
+        let mut y = database_with_the_earlier_payment(y_dir.path(), &seed, now);
+        // The second call creates the second account, then fails on the fixed transaction id.
+        let _ = y.fixture_account_with_payment(
+            &seed2,
+            &zenvoy_wallet::FixturePayment {
+                to: PAY_TO.into(),
+                zats: 1,
+                fee_zats: None,
+                txid: [0xcc; 32],
+                created_unix: now - 3_000,
+            },
+        );
+        assert!(y.has_account().unwrap());
+        assert_eq!(y.database_id().unwrap(), None, "identity not shown");
+        let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
+        prepare_guard(&y, &guard, now - 300).unwrap();
+        let id = guard
+            .lock()
+            .unwrap()
+            .evaluate(&intent(20_000), now - 120)
+            .unwrap()
+            .id();
+        drop(guard);
+        // The process died; its payment would have been built in Y. X is read again.
+        let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
+        prepare_guard(&x, &guard, now).unwrap();
+        assert_eq!(guard.lock().unwrap().open_reservations(), vec![id]);
     }
 
     // The record's log line names no database and no wallet value.

@@ -422,10 +422,19 @@ impl Guard {
     }
 
     /// Records that the daemon uses the wallet database `id` from now on (ADR-0032), if the
-    /// last recorded database is another one or none is recorded. Call it before any
-    /// reservation can be made against that database. Returns true if recorded.
-    pub fn record_wallet_database(&mut self, id: &str, now: u64) -> Result<bool, Denial> {
-        if id.is_empty() || self.recorded_wallet_database() == Some(id) {
+    /// last record names another database or none is recorded. `None` (or an empty id) means
+    /// the daemon cannot show which database it uses: a record that names no database is
+    /// written when the last record names one, so that record stops applying. Call it before
+    /// any reservation can be made against the database. Returns true if recorded.
+    pub fn record_wallet_database(&mut self, id: Option<&str>, now: u64) -> Result<bool, Denial> {
+        let id = id.unwrap_or_default();
+        let last = self.last_wallet_record();
+        let unchanged = if id.is_empty() {
+            last.is_none_or(str::is_empty)
+        } else {
+            last == Some(id)
+        };
+        if unchanged {
             return Ok(false);
         }
         let ts = now.max(self.ledger.last_ts());
@@ -436,8 +445,13 @@ impl Guard {
         Ok(true)
     }
 
-    /// The wallet database the ledger recorded last, if any.
+    /// The wallet database the ledger recorded last, if that record names one.
     pub fn recorded_wallet_database(&self) -> Option<&str> {
+        self.last_wallet_record().filter(|id| !id.is_empty())
+    }
+
+    /// The id of the last `wallet_database` entry, empty when it names no database.
+    fn last_wallet_record(&self) -> Option<&str> {
         self.ledger.events().iter().rev().find_map(|e| match e {
             Event::WalletDatabase { id, .. } => Some(id.as_str()),
             _ => None,
@@ -918,7 +932,10 @@ impl Guard {
         let mut known_db: Vec<(u64, bool)> = Vec::new();
         for e in events {
             match e {
-                Event::WalletDatabase { id, .. } => db_in_effect = Some(id.as_str()),
+                // A record that names no database shows nothing for what follows it.
+                Event::WalletDatabase { id, .. } => {
+                    db_in_effect = (!id.is_empty()).then_some(id.as_str());
+                }
                 Event::Reserve { id, .. } => known_db.push((
                     *id,
                     db_in_effect.is_some() && db_in_effect == wallet.database.as_deref(),
@@ -1784,7 +1801,7 @@ max_price_zats = 100000
     /// A guard whose ledger records the wallet database [`DB`] before anything else.
     fn guard_db() -> (tempfile::TempDir, Guard) {
         let (d, mut g) = guard();
-        assert!(g.record_wallet_database(DB, T0 - 1).unwrap());
+        assert!(g.record_wallet_database(Some(DB), T0 - 1).unwrap());
         (d, g)
     }
 
@@ -2192,7 +2209,7 @@ max_price_zats = 100000
     fn release_needs_the_current_database_recorded_before_the_reservation() {
         let (r, rep) = reconcile_with(
             |g| {
-                g.record_wallet_database(DB, T0 - 1).unwrap();
+                g.record_wallet_database(Some(DB), T0 - 1).unwrap();
             },
             Some(DB),
         );
@@ -2207,7 +2224,7 @@ max_price_zats = 100000
             let (r, rep) = reconcile_with(
                 |g| {
                     if let Some(id) = prepare {
-                        g.record_wallet_database(id, T0 - 1).unwrap();
+                        g.record_wallet_database(Some(id), T0 - 1).unwrap();
                     }
                 },
                 current,
@@ -2222,12 +2239,13 @@ max_price_zats = 100000
     #[test]
     fn a_database_recorded_after_the_reservation_releases_nothing() {
         let (d, mut g) = guard();
-        g.record_wallet_database("old-database", T0 - 1).unwrap();
+        g.record_wallet_database(Some("old-database"), T0 - 1)
+            .unwrap();
         let r = g
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
             .unwrap();
         let mut g = restarted(&d, g);
-        assert!(g.record_wallet_database(DB, LATER).unwrap());
+        assert!(g.record_wallet_database(Some(DB), LATER).unwrap());
         let rep = g
             .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
             .unwrap();
@@ -2240,7 +2258,7 @@ max_price_zats = 100000
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
             .unwrap();
         let mut g = restarted(&d, g);
-        assert!(g.record_wallet_database(DB, LATER).unwrap());
+        assert!(g.record_wallet_database(Some(DB), LATER).unwrap());
         let rep = g
             .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
             .unwrap();
@@ -2274,7 +2292,7 @@ max_price_zats = 100000
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
             .unwrap();
         let mut g = restarted(&d, g);
-        g.record_wallet_database("another-database", T0 + 10)
+        g.record_wallet_database(Some("another-database"), T0 + 10)
             .unwrap();
         let other = WalletWindow {
             database: Some("another-database".into()),
@@ -2287,11 +2305,92 @@ max_price_zats = 100000
             vec![r.id]
         );
         let mut g = restarted(&d, g);
-        g.record_wallet_database(DB, LATER).unwrap();
+        g.record_wallet_database(Some(DB), LATER).unwrap();
         let rep = g
             .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
             .unwrap();
         assert_eq!(rep.released, vec![r.id]);
+    }
+
+    // ADR-0032 decision 3: ledger order decides, not time. A record written after the
+    // reservation whose time is clamped to (or below) the reservation's is still after it.
+    #[test]
+    fn ledger_order_not_time_decides_which_record_is_in_effect() {
+        let (d, mut g) = guard();
+        g.record_wallet_database(Some("old-database"), T0 - 1)
+            .unwrap();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        // The clock stepped back (or the restart fell in the same second): the record's
+        // time is clamped to the reservation's, but it was written after it.
+        assert!(g.record_wallet_database(Some(DB), T0 - 500).unwrap());
+        let rep = g
+            .reconcile_stale(&window(LATER, vec![]), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.unverifiable, vec![r.id]);
+        assert!(rep.released.is_empty());
+    }
+
+    // ADR-0032 decision 3: the last record before the reservation is the one in effect.
+    #[test]
+    fn the_last_record_before_the_reservation_decides() {
+        for (current, released) in [("first-database", false), (DB, true)] {
+            let (d, mut g) = guard();
+            g.record_wallet_database(Some("first-database"), T0 - 2)
+                .unwrap();
+            g.record_wallet_database(Some(DB), T0 - 1).unwrap();
+            let r = g
+                .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                .unwrap();
+            let mut g = restarted(&d, g);
+            let w = WalletWindow {
+                database: Some(current.to_string()),
+                ..window(LATER, vec![])
+            };
+            let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+            if released {
+                assert_eq!(rep.released, vec![r.id], "{current}");
+            } else {
+                assert_eq!(rep.unverifiable, vec![r.id], "{current}");
+                assert!(rep.released.is_empty(), "{current}");
+            }
+        }
+    }
+
+    // A record that names no database ends the one before it, is written once, and matches
+    // no database (ADR-0032 decision 4).
+    #[test]
+    fn a_record_that_names_no_database_ends_the_one_before_it() {
+        let (d, mut g) = guard();
+        assert!(
+            !g.record_wallet_database(None, T0 - 3).unwrap(),
+            "nothing to end"
+        );
+        g.record_wallet_database(Some(DB), T0 - 2).unwrap();
+        assert!(g.record_wallet_database(None, T0 - 1).unwrap());
+        assert!(!g.record_wallet_database(None, T0 - 1).unwrap(), "once");
+        assert!(
+            !g.record_wallet_database(Some(""), T0 - 1).unwrap(),
+            "empty is none"
+        );
+        assert_eq!(g.recorded_wallet_database(), None);
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        for current in [Some(DB.to_string()), Some(String::new()), None] {
+            let w = WalletWindow {
+                database: current.clone(),
+                ..window(LATER, vec![])
+            };
+            let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+            assert_eq!(rep.unverifiable, vec![r.id], "{current:?}");
+        }
+        // The database recorded again later applies to reservations made after it.
+        assert!(g.record_wallet_database(Some(DB), LATER).unwrap());
+        assert_eq!(g.recorded_wallet_database(), Some(DB));
     }
 
     #[test]
@@ -2299,21 +2398,21 @@ max_price_zats = 100000
         let (_d, mut g) = guard();
         assert_eq!(g.recorded_wallet_database(), None);
         assert!(
-            !g.record_wallet_database("", T0).unwrap(),
+            !g.record_wallet_database(Some(""), T0).unwrap(),
             "empty is never recorded"
         );
-        assert!(g.record_wallet_database(DB, T0).unwrap());
-        assert!(!g.record_wallet_database(DB, T0 + 1).unwrap());
+        assert!(g.record_wallet_database(Some(DB), T0).unwrap());
+        assert!(!g.record_wallet_database(Some(DB), T0 + 1).unwrap());
         assert!(g
-            .record_wallet_database("another-database", T0 + 2)
+            .record_wallet_database(Some("another-database"), T0 + 2)
             .unwrap());
-        assert!(g.record_wallet_database(DB, T0 + 3).unwrap());
+        assert!(g.record_wallet_database(Some(DB), T0 + 3).unwrap());
         assert_eq!(g.recorded_wallet_database(), Some(DB));
         let kinds: Vec<&str> = g.ledger.events().iter().map(Event::kind).collect();
         assert_eq!(kinds.iter().filter(|k| **k == "wallet_database").count(), 3);
         // Ledger time never moves back for it.
         g.pause("x", T0 + 100).unwrap();
-        g.record_wallet_database("third", T0 + 50).unwrap();
+        g.record_wallet_database(Some("third"), T0 + 50).unwrap();
         assert!(matches!(
             g.ledger.events().last(),
             Some(Event::WalletDatabase { ts, .. }) if *ts == T0 + 100

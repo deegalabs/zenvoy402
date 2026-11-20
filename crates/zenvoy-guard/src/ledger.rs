@@ -155,8 +155,9 @@ pub enum Event {
     /// The daemon started using the wallet database with this identity (ADR-0032): written
     /// when an account is first seen in a database other than the last one recorded. Startup
     /// reconciliation releases a reservation only when the record in effect at its `reserve`
-    /// names the database it reconciles against. A binary from before ADR-0032 refuses a
-    /// ledger that carries it (unknown kind, fail closed).
+    /// names the database it reconciles against. An empty `id` names no database (the
+    /// daemon could not show which one it uses) and matches nothing. A binary from before
+    /// ADR-0032 refuses a ledger that carries it (unknown kind, fail closed).
     WalletDatabase {
         ts: u64,
         id: String,
