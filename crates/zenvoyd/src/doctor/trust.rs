@@ -54,7 +54,24 @@ impl Walk {
     }
 }
 
-fn root_controlled(sys: &dyn Sys, path: &Path) -> Result<Kind, Walk> {
+fn owner_text(owners: &[u32]) -> String {
+    match owners {
+        [0] => "root".into(),
+        _ => owners
+            .iter()
+            .map(|u| {
+                if *u == 0 {
+                    "root".to_string()
+                } else {
+                    format!("uid {u}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" or "),
+    }
+}
+
+fn controlled(sys: &dyn Sys, path: &Path, owners: &[u32]) -> Result<Kind, Walk> {
     let meta = match sys.lstat(path) {
         Ok(m) => m,
         Err(SysError::NotFound) => {
@@ -71,11 +88,12 @@ fn root_controlled(sys: &dyn Sys, path: &Path) -> Result<Kind, Walk> {
     if meta.kind == Kind::Symlink {
         return Ok(Kind::Symlink);
     }
-    if meta.uid != 0 {
+    if !owners.contains(&meta.uid) {
         return Err(Walk::Untrusted(format!(
-            "{} is owned by uid {}, not root",
+            "{} is owned by uid {}, not {}",
             path.display(),
-            meta.uid
+            meta.uid,
+            owner_text(owners)
         )));
     }
     if meta.mode & 0o022 != 0 {
@@ -88,64 +106,95 @@ fn root_controlled(sys: &dyn Sys, path: &Path) -> Result<Kind, Walk> {
     Ok(meta.kind)
 }
 
-/// Walks `path` as consumed. `path` must be absolute.
+/// Walks `path` as consumed, every step owned by root. `path` must be absolute.
 pub fn walk_consumed(sys: &dyn Sys, path: &Path) -> Walk {
+    walk_owned(sys, path, &[0]).walk
+}
+
+/// The result of [`walk_owned`].
+pub struct WalkOut {
+    pub walk: Walk,
+    /// Every directory the walk passed through, in order (the root directory first; the final
+    /// object only when it is a directory).
+    pub dirs: Vec<PathBuf>,
+    /// Where the walk ended, with links followed as the kernel would (meaningful only when
+    /// `walk` is `Trusted`).
+    pub end: PathBuf,
+}
+
+/// The same walk with a set of allowed owners.
+pub fn walk_owned(sys: &dyn Sys, path: &Path, owners: &[u32]) -> WalkOut {
+    let mut out = WalkOut {
+        walk: Walk::Trusted,
+        dirs: Vec::new(),
+        end: PathBuf::from("/"),
+    };
+    let stop = |mut out: WalkOut, w: Walk| {
+        out.walk = w;
+        out
+    };
     if !path.is_absolute() {
-        return Walk::NotChecked(format!("{} is not an absolute path", path.display()));
+        let w = Walk::NotChecked(format!("{} is not an absolute path", path.display()));
+        return stop(out, w);
     }
-    let mut current = PathBuf::from("/");
-    if let Err(w) = root_controlled(sys, &current) {
-        return w;
+    if let Err(w) = controlled(sys, &out.end, owners) {
+        return stop(out, w);
     }
+    out.dirs.push(out.end.clone());
     let mut pending: VecDeque<OsString> = components(path);
     let mut links = 0usize;
     while let Some(name) = pending.pop_front() {
         if name == ".." {
-            current.pop();
+            out.end.pop();
             continue;
         }
-        let candidate = current.join(&name);
-        let kind = match root_controlled(sys, &candidate) {
+        let candidate = out.end.join(&name);
+        let kind = match controlled(sys, &candidate, owners) {
             Ok(k) => k,
-            Err(w) => return w,
+            Err(w) => return stop(out, w),
         };
         match kind {
             Kind::Symlink => {
-                // The directory holding the link (`current`) was already checked.
+                // The directory holding the link (`out.end`) was already checked.
                 links += 1;
                 if links > MAX_LINKS {
-                    return Walk::NotChecked(format!(
+                    let w = Walk::NotChecked(format!(
                         "more than {MAX_LINKS} symlinks while walking {}",
                         path.display()
                     ));
+                    return stop(out, w);
                 }
                 let target = match sys.read_link(&candidate) {
                     Ok(t) => t,
                     Err(e) => {
-                        return Walk::NotChecked(format!(
-                            "{}: {}",
-                            candidate.display(),
-                            e.describe()
-                        ))
+                        let w =
+                            Walk::NotChecked(format!("{}: {}", candidate.display(), e.describe()));
+                        return stop(out, w);
                     }
                 };
                 if target.is_absolute() {
-                    current = PathBuf::from("/");
+                    out.end = PathBuf::from("/");
                 }
                 for c in components(&target).into_iter().rev() {
                     pending.push_front(c);
                 }
             }
-            Kind::Dir => current = candidate,
-            Kind::File | Kind::Other => {
-                if !pending.is_empty() {
-                    return Walk::NotChecked(format!("{} is not a directory", candidate.display()));
+            Kind::Dir => {
+                out.end = candidate;
+                if !out.dirs.contains(&out.end) {
+                    out.dirs.push(out.end.clone());
                 }
-                current = candidate;
+            }
+            Kind::File | Kind::Socket | Kind::Other => {
+                if !pending.is_empty() {
+                    let w = Walk::NotChecked(format!("{} is not a directory", candidate.display()));
+                    return stop(out, w);
+                }
+                out.end = candidate;
             }
         }
     }
-    Walk::Trusted
+    out
 }
 
 /// Normal components and `..`; `.` and the root are dropped.

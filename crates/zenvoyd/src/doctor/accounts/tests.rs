@@ -151,8 +151,10 @@ fn acct01_pass_fail_and_not_checked() {
     // no service account identified
     let mut o5 = o.clone();
     o5.service_user = None;
-    // The reference --dir would name the service account by its owner.
+    // The reference --dir would name the service account by its owner, and the unit by its
+    // User=.
     o5.dir = None;
+    o5.unit = None;
     assert_eq!(st(&go(&s, &o5), "ACCT-01"), Status::NotChecked);
     // no agent at all
     let o6 = Options {
@@ -187,8 +189,10 @@ fn acct02_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s, &o2), "ACCT-02"), Status::Fail);
     let mut o3 = o.clone();
     o3.service_user = None;
-    // The reference --dir would name the service account by its owner.
+    // The reference --dir would name the service account by its owner, and the unit by its
+    // User=.
     o3.dir = None;
+    o3.unit = None;
     assert_eq!(st(&go(&s, &o3), "ACCT-02"), Status::NotChecked);
     let mut o4 = o.clone();
     o4.service_user = Some("ghost".into());
@@ -274,8 +278,10 @@ fn acct04_pass_fail_and_not_checked() {
     );
     let mut o4 = o.clone();
     o4.service_user = None;
-    // The reference --dir would name the service account by its owner.
+    // The reference --dir would name the service account by its owner, and the unit by its
+    // User=.
     o4.dir = None;
+    o4.unit = None;
     assert_eq!(st(&go(&s, &o4), "ACCT-04"), Status::NotChecked);
 }
 
@@ -762,8 +768,10 @@ fn acct12_pass_fail_and_not_checked() {
     // the daemon (agents gid) with the service account unknown
     let mut o7 = o.clone();
     o7.service_user = None;
-    // The reference --dir would name the service account by its owner.
+    // The reference --dir would name the service account by its owner, and the unit by its
+    // User=.
     o7.dir = None;
+    o7.unit = None;
     assert_eq!(st(&go(&s, &o7), "ACCT-12"), Status::NotChecked);
     // a process that vanished during the scan is skipped
     let (mut s8, _) = reference();

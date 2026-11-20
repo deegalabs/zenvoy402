@@ -167,6 +167,7 @@ Remove it later with `claude mcp remove zenvoy402`.
 - **Change the policy:** stop the daemon and edit `~/.zenvoy-playground/wallet/policy.toml`. For example, lower `max_price_zats` to `40000` and watch `/premium/report` get refused. Then start the daemon again. Every policy change is recorded in the ledger.
 - **Audit trail:** with the daemon stopped, run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet ledger verify`. It checks the HMAC chain and prints the 24 h usage.
 - **Paths and wallet status:** `bash demo/local-playground.sh info`.
+- **Deployment self-test:** `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet doctor --no-unit --agent-user "$USER"`. In the playground it prints `NO ISOLATION: same account`, which is the point: there is no boundary here. It writes nothing. Exit 0 needs a native Linux host (not WSL, not a container), root, `fs.suid_dumpable` 0 or 2, the reference systemd unit loaded with the daemon running under it, an agents group, an identified operator and `--allowed-not-checked` for the checks not built yet (OPER-04, MEM-01 to MEM-03, LOG-01); any other exit, or death by a signal, means not proven ([ADR-0028](adr/0028-deployment-self-test-doctor.md)).
 
 ## 8. See the isolation guarantee
 

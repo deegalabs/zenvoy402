@@ -173,7 +173,7 @@ enum Cmd {
         #[arg(long, default_value = "zenvoyd.service")]
         unit: String,
         /// Socket the unit names in `StandardInput=file:`; its directory must be root-only.
-        #[arg(long, default_value = "/run/zenvoy-unlock/socket")]
+        #[arg(long, default_value = doctor::UNLOCK_SOCKET)]
         unlock_socket: PathBuf,
         /// Seconds to wait for systemd to connect (1 to 3600).
         #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
@@ -186,8 +186,8 @@ enum Cmd {
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
     /// from the operator's login, never through the agent. Exit 0 only with no FAIL and every
-    /// NOT CHECKED allowed; any other exit, or death by a signal, means "not proven". Partial in
-    /// this version (#34): see the Not covered block.
+    /// NOT CHECKED allowed; any other exit, or death by a signal, means "not proven". The memory
+    /// and logs checks are registered and not built (#34): see the Not covered block.
     Doctor(doctor::DoctorCli),
 }
 

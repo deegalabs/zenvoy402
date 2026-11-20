@@ -183,7 +183,7 @@ fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, String> {
 
 /// The doctor's own tools: a tool is used only if its path, as consumed, is
 /// root-controlled at every step.
-fn trusted_tool(sys: &dyn Sys, path: &str) -> Tool {
+pub fn trusted_tool(sys: &dyn Sys, path: &str) -> Tool {
     match walk_consumed(sys, Path::new(path)) {
         Walk::Trusted => Tool::Trusted(PathBuf::from(path)),
         Walk::Missing(e) => Tool::Missing(e),
@@ -542,7 +542,10 @@ impl<'a> Context<'a> {
         let service = if let Some(s) = &opts.service_user {
             Some(Service {
                 lookup: db.user(s),
-                source: "--service-user".into(),
+                source: opts
+                    .service_source
+                    .clone()
+                    .unwrap_or_else(|| "--service-user".into()),
             })
         } else if let Some(dir) = &opts.dir {
             match sys.lstat(dir) {
@@ -1778,7 +1781,7 @@ fn acct07(ctx: &Context) -> Check {
                     }
                 }
                 Kind::File => {}
-                Kind::Other => findings.push(Finding::fail(
+                Kind::Socket | Kind::Other => findings.push(Finding::fail(
                     "unexpected_type",
                     format!("{} is not a regular file or directory", p.display()),
                 )),
