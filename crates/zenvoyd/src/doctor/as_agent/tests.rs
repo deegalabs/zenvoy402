@@ -282,7 +282,11 @@ fn acct09_pass_fail_not_checked_and_the_agents_own_journal() {
 #[test]
 fn acct10_pass_fail_and_not_checked() {
     let (s, o) = reference();
-    assert_eq!(st(&go(&s, &o), "ACCT-10"), Status::Pass);
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-10"), Status::Pass);
+    assert!(by_id(&r, "ACCT-10")
+        .reason
+        .contains("1 other entry in /dev/input not probed"));
 
     let (mut s, o) = reference();
     s.probe("/dev/input/event0", Access::Read, Ok(()));
@@ -574,7 +578,7 @@ fn acct09_records_journal_entries_it_does_not_read() {
     assert_eq!(st(&r, "ACCT-09"), Status::Pass);
     assert!(by_id(&r, "ACCT-09")
         .reason
-        .contains("1 other entries in journal directories"));
+        .contains("1 other entry in journal directories"));
 }
 
 // ---- OPER-03: the operator's home directory; OPER-04 not built ----

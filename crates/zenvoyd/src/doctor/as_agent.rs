@@ -499,7 +499,8 @@ fn plan_agent(
     }
     if other > 0 {
         p.notes.push(format!(
-            "{other} other entries in journal directories (not named *.journal or *.journal~) not probed"
+            "{other} other {} in journal directories (not named *.journal or *.journal~) not probed",
+            entries_word(other)
         ));
     }
     parts.insert(ACCT_09.id, p);
@@ -521,9 +522,10 @@ fn plan_agent(
                 .filter(|e| e.to_string_lossy().starts_with("event"))
                 .collect();
             if total > events.len() {
+                let n = total - events.len();
                 p.notes.push(format!(
-                    "{} other entries in {INPUT_DIR} not probed",
-                    total - events.len()
+                    "{n} other {} in {INPUT_DIR} not probed",
+                    entries_word(n)
                 ));
             }
             events.sort();
@@ -557,6 +559,14 @@ fn plan_agent(
         group_control,
         parts,
         probes: pl.probes,
+    }
+}
+
+fn entries_word(n: usize) -> &'static str {
+    if n == 1 {
+        "entry"
+    } else {
+        "entries"
     }
 }
 
