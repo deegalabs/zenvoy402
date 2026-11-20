@@ -200,7 +200,7 @@ enum AgentCmd {
         url: String,
         #[arg(long, default_value = "GET")]
         method: String,
-        /// Extra request header, "Name: value" (repeatable).
+        /// Extra request header, "Name: value" (repeatable; each name once, without regard to case).
         #[arg(long = "header")]
         headers: Vec<String>,
         /// Request body (sent as-is).
@@ -1322,8 +1322,14 @@ fn agent_request(cmd: AgentCmd) -> Result<serde_json::Value> {
                 let (k, v) = h
                     .split_once(':')
                     .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                let name = k.trim();
+                if map.keys().any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(anyhow!(
+                        "header {name:?} is given more than once; join its values with \", \" in one --header"
+                    ));
+                }
                 map.insert(
-                    k.trim().to_string(),
+                    name.to_string(),
                     serde_json::Value::String(v.trim().to_string()),
                 );
             }
@@ -1351,6 +1357,41 @@ mod agent_cli_tests {
             Cmd::Agent { cmd } => agent_request(cmd).unwrap(),
             _ => panic!("not an agent command"),
         }
+    }
+
+    // A header name is given once (names compared without case), as the daemon reads a request
+    // line: two `--header` with one name are refused instead of keeping one of them.
+    #[test]
+    fn fetch_refuses_a_header_name_given_twice() {
+        for second in ["Accept: b", "accept: b"] {
+            let cli = Cli::try_parse_from([
+                "zenvoyd",
+                "agent",
+                "fetch",
+                "https://x.example/r",
+                "--header",
+                "Accept: a",
+                "--header",
+                second,
+            ])
+            .unwrap();
+            let Cmd::Agent { cmd } = cli.cmd else {
+                panic!("not an agent command")
+            };
+            let err = agent_request(cmd).unwrap_err().to_string();
+            assert!(err.contains("given more than once"), "{err}");
+        }
+        let one = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--header",
+            "Accept: a",
+            "--header",
+            "Accept-Language: en",
+        ]);
+        assert_eq!(one["params"]["headers"]["Accept"], "a");
     }
 
     // ZV-79-1: the CLI sends the flag it was given, and only then.
