@@ -1,0 +1,1328 @@
+//! Accounts: AGNT-01, ACCT-01..04, ACCT-06, ACCT-07, ACCT-12 (ADR-0023, ADR-0028).
+//!
+//! Account data comes from two sources: NSS through `getent` and `id` (run by absolute path
+//! only after the consumed-path trust walk passes for the tool), and the local `/etc/passwd`
+//! and `/etc/group` files. When NSS cannot be used, the files are enough only if
+//! `nsswitch.conf` lists local sources alone.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use super::{
+    combine,
+    operator::{self, Operator},
+    platform::INIT_USER_NS,
+    sys::{Kind, Sys, SysError},
+    trust::{walk_consumed, Walk},
+    Check, Finding, Options, ACCT_01, ACCT_02, ACCT_03, ACCT_04, ACCT_06, ACCT_07, ACCT_12,
+    AGNT_01,
+};
+
+/// Groups the agent must not be in (shared with the demo scripts).
+const LISTED_GROUPS: &str = include_str!("../../tests/fixtures/isolation/groups.txt");
+
+pub const GETENT: &str = "/usr/bin/getent";
+pub const ID: &str = "/usr/bin/id";
+
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+const TOOL_MAX: usize = 1024 * 1024;
+const FILE_MAX: usize = 4 * 1024 * 1024;
+const DIR_MAX: usize = 4096;
+const PROC_MAX: usize = 1 << 20;
+
+/// `nsswitch.conf` sources that read only local data.
+const LOCAL_SOURCES: &[&str] = &["files", "systemd"];
+
+pub fn listed_groups() -> impl Iterator<Item = &'static str> {
+    LISTED_GROUPS
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pw {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gr {
+    pub name: String,
+    pub gid: u32,
+    pub members: Vec<String>,
+}
+
+pub fn parse_passwd(text: &str) -> Vec<Pw> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() < 4 || f[0].is_empty() || f[0].starts_with(['+', '-']) {
+                return None;
+            }
+            Some(Pw {
+                name: f[0].to_string(),
+                uid: f[2].parse().ok()?,
+                gid: f[3].parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_group(text: &str) -> Vec<Gr> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() < 3 || f[0].is_empty() || f[0].starts_with(['+', '-']) {
+                return None;
+            }
+            Some(Gr {
+                name: f[0].to_string(),
+                gid: f[2].parse().ok()?,
+                members: f
+                    .get(3)
+                    .map(|m| {
+                        m.split(',')
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Sources of one `nsswitch.conf` database (`[...]` actions dropped), or None when absent.
+pub fn nss_sources(conf: &str, db: &str) -> Option<Vec<String>> {
+    conf.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let (name, rest) = line.split_once(':')?;
+        if name.trim() != db {
+            return None;
+        }
+        Some(
+            rest.split_whitespace()
+                .filter(|t| !t.starts_with('[') && !t.ends_with(']'))
+                .map(String::from)
+                .collect(),
+        )
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup<T> {
+    Found(T),
+    Absent,
+    /// Could not be determined; the reason says why.
+    Unknown(String),
+}
+
+impl<T> Lookup<T> {
+    pub fn found(&self) -> Option<&T> {
+        match self {
+            Lookup::Found(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// Lazily answered account queries over NSS and the local files.
+pub struct AccountDb<'a> {
+    sys: &'a dyn Sys,
+    passwd: Result<Vec<Pw>, String>,
+    group: Result<Vec<Gr>, String>,
+    pub nss_passwd: Option<Vec<String>>,
+    pub nss_group: Option<Vec<String>>,
+    nsswitch: Result<(), String>,
+    getent: Result<PathBuf, String>,
+    id: Result<PathBuf, String>,
+}
+
+fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, String> {
+    sys.read_file(Path::new(path), max)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| format!("{path}: {}", e.describe()))
+}
+
+/// TRUST-03 for the doctor's own tools: a tool is used only if its path, as consumed, is
+/// root-controlled at every step.
+fn trusted_tool(sys: &dyn Sys, path: &str) -> Result<PathBuf, String> {
+    match walk_consumed(sys, Path::new(path)) {
+        Walk::Trusted => Ok(PathBuf::from(path)),
+        w => Err(format!("{path} not used: {}", w.describe())),
+    }
+}
+
+fn all_local(sources: &Option<Vec<String>>) -> bool {
+    matches!(sources, Some(s) if !s.is_empty() && s.iter().all(|x| LOCAL_SOURCES.contains(&x.as_str())))
+}
+
+impl<'a> AccountDb<'a> {
+    pub fn load(sys: &'a dyn Sys) -> AccountDb<'a> {
+        let conf = read_text(sys, "/etc/nsswitch.conf", 64 * 1024);
+        let (nss_passwd, nss_group) = match &conf {
+            Ok(c) => (nss_sources(c, "passwd"), nss_sources(c, "group")),
+            Err(_) => (None, None),
+        };
+        AccountDb {
+            sys,
+            passwd: read_text(sys, "/etc/passwd", FILE_MAX).map(|t| parse_passwd(&t)),
+            group: read_text(sys, "/etc/group", FILE_MAX).map(|t| parse_group(&t)),
+            nss_passwd,
+            nss_group,
+            nsswitch: conf.map(|_| ()),
+            getent: trusted_tool(sys, GETENT),
+            id: trusted_tool(sys, ID),
+        }
+    }
+
+    pub fn passwd_local_only(&self) -> bool {
+        all_local(&self.nss_passwd)
+    }
+
+    pub fn group_local_only(&self) -> bool {
+        all_local(&self.nss_group)
+    }
+
+    /// AGNT-01's observation: Ok(sources) when both databases are local only.
+    pub fn sources_summary(&self) -> Result<String, String> {
+        if let Err(e) = &self.nsswitch {
+            return Err(e.clone());
+        }
+        let show = |s: &Option<Vec<String>>| {
+            s.as_ref()
+                .map_or_else(|| "(no line)".to_string(), |v| v.join(" "))
+        };
+        let text = format!(
+            "passwd: {}; group: {}",
+            show(&self.nss_passwd),
+            show(&self.nss_group)
+        );
+        if self.passwd_local_only() && self.group_local_only() {
+            Ok(text)
+        } else {
+            Err(format!(
+                "nsswitch.conf names sources other than files/systemd or no source ({text})"
+            ))
+        }
+    }
+
+    fn getent(&self, db: &str, key: Option<&str>) -> Result<Option<String>, String> {
+        let tool = self.getent.as_ref().map_err(Clone::clone)?;
+        let mut args = vec![db];
+        if let Some(k) = key {
+            args.push("--");
+            args.push(k);
+        }
+        let out = self
+            .sys
+            .run(tool, &args, TOOL_MAX, TOOL_TIMEOUT)
+            .map_err(|e| format!("getent {db}: {}", e.describe()))?;
+        match out.code {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+            Some(2) if key.is_some() => Ok(None),
+            other => Err(format!("getent {db}: unexpected exit {other:?}")),
+        }
+    }
+
+    fn combine<T: Clone + PartialEq>(
+        nss: Result<Option<T>, String>,
+        file: Result<Option<T>, String>,
+        local_only: bool,
+        what: &str,
+    ) -> Lookup<T> {
+        match (nss, file) {
+            (Ok(Some(n)), Ok(Some(f))) if n != f => {
+                Lookup::Unknown(format!("{what}: NSS and the local file disagree"))
+            }
+            (Ok(Some(n)), _) => Lookup::Found(n),
+            (Ok(None), Ok(Some(_))) => {
+                Lookup::Unknown(format!("{what}: in the local file but not returned by NSS"))
+            }
+            (Ok(None), _) => Lookup::Absent,
+            (Err(_), Ok(f)) if local_only => f.map_or(Lookup::Absent, Lookup::Found),
+            (Err(e), _) => Lookup::Unknown(format!(
+                "{what}: {e}, and the local files are not known to be the only source"
+            )),
+        }
+    }
+
+    /// A user by name or numeric uid.
+    pub fn user(&self, key: &str) -> Lookup<Pw> {
+        let nss = self
+            .getent("passwd", Some(key))
+            .map(|o| o.and_then(|t| parse_passwd(&t).into_iter().next()));
+        let file = self.passwd.clone().map(|all| {
+            all.into_iter()
+                .find(|p| p.name == key || p.uid.to_string() == key)
+        });
+        Self::combine(
+            nss,
+            file,
+            self.passwd_local_only(),
+            &format!("account {key}"),
+        )
+    }
+
+    /// A group by name or numeric gid. Members are the union of both sources' lists.
+    pub fn group(&self, key: &str) -> Lookup<Gr> {
+        let nss = self
+            .getent("group", Some(key))
+            .map(|o| o.and_then(|t| parse_group(&t).into_iter().next()));
+        let file = self.group.clone().map(|all| {
+            all.into_iter()
+                .find(|g| g.name == key || g.gid.to_string() == key)
+        });
+        let strip = |g: &Option<Gr>| g.as_ref().map(|g| (g.name.clone(), g.gid));
+        let (n_id, f_id) = (
+            nss.as_ref().map(strip).map_err(Clone::clone),
+            file.as_ref().map(strip).map_err(Clone::clone),
+        );
+        match Self::combine(n_id, f_id, self.group_local_only(), &format!("group {key}")) {
+            Lookup::Found((name, gid)) => {
+                let mut members = BTreeSet::new();
+                for g in [nss.ok().flatten(), file.ok().flatten()]
+                    .into_iter()
+                    .flatten()
+                {
+                    members.extend(g.members);
+                }
+                Lookup::Found(Gr {
+                    name,
+                    gid,
+                    members: members.into_iter().collect(),
+                })
+            }
+            Lookup::Absent => Lookup::Absent,
+            Lookup::Unknown(e) => Lookup::Unknown(e),
+        }
+    }
+
+    /// Every gid of an account: primary, NSS (`id -G`) and the local group file.
+    pub fn gids_of(&self, pw: &Pw) -> Result<BTreeSet<u32>, String> {
+        let mut gids = BTreeSet::from([pw.gid]);
+        let nss = self.id.as_ref().map_err(Clone::clone).and_then(|tool| {
+            let out = self
+                .sys
+                .run(tool, &["-G", "--", &pw.name], TOOL_MAX, TOOL_TIMEOUT)
+                .map_err(|e| format!("id -G {}: {}", pw.name, e.describe()))?;
+            if out.code != Some(0) {
+                return Err(format!("id -G {}: exit {:?}", pw.name, out.code));
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(|g| {
+                    g.parse::<u32>()
+                        .map_err(|_| format!("id -G {}: unparseable output", pw.name))
+                })
+                .collect::<Result<Vec<u32>, String>>()
+        });
+        let file: Result<Vec<u32>, String> = self.group.clone().map(|all| {
+            all.into_iter()
+                .filter(|g| g.members.contains(&pw.name))
+                .map(|g| g.gid)
+                .collect()
+        });
+        match (nss, file) {
+            (Ok(n), f) => {
+                gids.extend(n);
+                if let Ok(f) = f {
+                    gids.extend(f);
+                }
+            }
+            (Err(_), Ok(f)) if self.group_local_only() => gids.extend(f),
+            (Err(e), _) => {
+                return Err(format!(
+                    "{e}, and the local files are not known to be the only group source"
+                ))
+            }
+        }
+        Ok(gids)
+    }
+
+    /// Accounts whose primary group is `gid` (NSS enumeration and the local file).
+    pub fn primary_members(&self, gid: u32) -> Result<Vec<String>, String> {
+        let mut names = BTreeSet::new();
+        let file = self.passwd.as_ref().map(|all| {
+            all.iter()
+                .filter(|p| p.gid == gid)
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        });
+        match self.getent("passwd", None) {
+            Ok(Some(t)) => {
+                names.extend(
+                    parse_passwd(&t)
+                        .into_iter()
+                        .filter(|p| p.gid == gid)
+                        .map(|p| p.name),
+                );
+                if let Ok(f) = file {
+                    names.extend(f);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => match file {
+                Ok(f) if self.passwd_local_only() => names.extend(f),
+                _ => {
+                    return Err(format!(
+                        "{e}, and the local files are not known to be the only account source"
+                    ))
+                }
+            },
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// Group name for a gid, or the number when it has none.
+    pub fn group_name(&self, gid: u32) -> String {
+        match self.group(&gid.to_string()) {
+            Lookup::Found(g) => g.name,
+            _ => gid.to_string(),
+        }
+    }
+}
+
+pub struct Agent {
+    pub name: String,
+    pub lookup: Lookup<Pw>,
+}
+
+pub struct Service {
+    pub lookup: Lookup<Pw>,
+    pub source: String,
+}
+
+/// Everything the account and operator checks need, looked up once.
+pub struct Context<'a> {
+    pub sys: &'a dyn Sys,
+    pub db: AccountDb<'a>,
+    pub agents: Vec<Agent>,
+    /// Why the agent set may be incomplete (group members could not be listed).
+    pub agents_incomplete: Option<String>,
+    pub agents_group: Option<(String, Lookup<Gr>)>,
+    pub service: Option<Service>,
+    pub operator: Operator,
+}
+
+impl<'a> Context<'a> {
+    pub fn load(sys: &'a dyn Sys, opts: &Options) -> Context<'a> {
+        let db = AccountDb::load(sys);
+        let mut names: BTreeSet<String> = opts.agent_users.iter().cloned().collect();
+        let mut incomplete = None;
+        let agents_group = opts.agents_group.as_ref().map(|g| {
+            let lookup = db.group(g);
+            match &lookup {
+                Lookup::Found(gr) => {
+                    names.extend(gr.members.iter().cloned());
+                    match db.primary_members(gr.gid) {
+                        Ok(m) => names.extend(m),
+                        Err(e) => incomplete = Some(e),
+                    }
+                }
+                Lookup::Absent => incomplete = Some(format!("agents group {g} does not exist")),
+                Lookup::Unknown(e) => incomplete = Some(e.clone()),
+            }
+            (g.clone(), lookup)
+        });
+        let agents = names
+            .into_iter()
+            .map(|name| Agent {
+                lookup: db.user(&name),
+                name,
+            })
+            .collect();
+        let service = if let Some(s) = &opts.service_user {
+            Some(Service {
+                lookup: db.user(s),
+                source: "--service-user".into(),
+            })
+        } else if let Some(dir) = &opts.dir {
+            match sys.lstat(dir) {
+                Ok(m) if m.kind == Kind::Dir => Some(Service {
+                    lookup: db.user(&m.uid.to_string()),
+                    source: format!("owner of {}", dir.display()),
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let operator = operator::identify(sys, &db, opts.operator_user.as_deref());
+        Context {
+            sys,
+            db,
+            agents,
+            agents_incomplete: incomplete,
+            agents_group,
+            service,
+            operator,
+        }
+    }
+
+    pub fn service_pw(&self) -> Option<&Pw> {
+        self.service.as_ref().and_then(|s| s.lookup.found())
+    }
+
+    pub fn agents_gid(&self) -> Option<u32> {
+        self.agents_group
+            .as_ref()
+            .and_then(|(_, l)| l.found())
+            .map(|g| g.gid)
+    }
+
+    pub fn same_account(&self) -> bool {
+        match self.service_pw() {
+            Some(s) => self
+                .agents
+                .iter()
+                .any(|a| a.lookup.found().is_some_and(|p| p.uid == s.uid)),
+            None => false,
+        }
+    }
+
+    pub fn facts(&self) -> Vec<(String, String)> {
+        let mut f = Vec::new();
+        f.push((
+            "agents".into(),
+            if self.agents.is_empty() {
+                "none known".into()
+            } else {
+                self.agents
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        ));
+        f.push((
+            "agents group".into(),
+            self.agents_group
+                .as_ref()
+                .map_or_else(|| "not given".to_string(), |(g, _)| g.clone()),
+        ));
+        f.push((
+            "service account".into(),
+            match &self.service {
+                Some(s) => match &s.lookup {
+                    Lookup::Found(p) => format!("{} (uid {}, from {})", p.name, p.uid, s.source),
+                    Lookup::Absent => format!("unknown account (from {})", s.source),
+                    Lookup::Unknown(e) => format!("not determined: {e}"),
+                },
+                None => "not identified (pass --service-user or --dir)".into(),
+            },
+        ));
+        f.push(("operator source".into(), self.operator.source_name()));
+        f
+    }
+
+    /// Resolved agent accounts; findings for agents that could not be resolved.
+    fn resolved(&self) -> (Vec<&Pw>, Vec<Finding>) {
+        let mut ok = Vec::new();
+        let mut bad = Vec::new();
+        for a in &self.agents {
+            match &a.lookup {
+                Lookup::Found(p) => ok.push(p),
+                Lookup::Absent => bad.push(Finding::not_checked(
+                    "unknown_agent",
+                    format!("account {} does not exist", a.name),
+                )),
+                Lookup::Unknown(e) => bad.push(Finding::not_checked("lookup_failed", e.clone())),
+            }
+        }
+        (ok, bad)
+    }
+}
+
+const NO_AGENT: (&str, &str) = (
+    "no_agent",
+    "no agent account known; pass --agent-user or --agents-group",
+);
+
+pub fn checks(ctx: &Context) -> Vec<Check> {
+    vec![
+        agnt01(ctx),
+        acct01(ctx),
+        acct02(ctx),
+        acct03(ctx),
+        acct04(ctx),
+        acct06(ctx),
+        acct07(ctx),
+        acct12(ctx),
+    ]
+}
+
+fn agnt01(ctx: &Context) -> Check {
+    let check = Check::new(&AGNT_01);
+    match ctx.db.sources_summary() {
+        Err(e) => check.not_checked("non_local_sources", e),
+        Ok(s) => match (&ctx.agents_group, &ctx.agents_incomplete) {
+            (None, _) => check.not_checked(
+                "no_agents_group",
+                format!(
+                    "no --agents-group given, so the agent set is only the accounts named ({s})"
+                ),
+            ),
+            (Some(_), Some(e)) => check.not_checked("members_unlisted", e.clone()),
+            (Some((g, _)), None) => check.pass(
+                "local_sources",
+                format!(
+                    "account data comes from local sources only ({s}); members of {g} were listed"
+                ),
+            ),
+        },
+    }
+}
+
+fn acct01(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    for p in agents {
+        if p.uid == 0 {
+            findings.push(Finding::fail("uid_0", format!("{} is uid 0", p.name)));
+            continue;
+        }
+        let mut missing = Vec::new();
+        match ctx.service_pw() {
+            Some(s) if s.uid == p.uid => {
+                findings.push(Finding::fail(
+                    "service_uid",
+                    format!("{} has the service uid {}", p.name, p.uid),
+                ));
+                continue;
+            }
+            Some(_) => {}
+            None => missing.push("the service account is not identified"),
+        }
+        match ctx.operator.uid {
+            Some(op) if op == p.uid => {
+                findings.push(Finding::fail(
+                    "operator_uid",
+                    format!("{} has the operator's uid {op}", p.name),
+                ));
+                continue;
+            }
+            Some(_) => {}
+            None => missing.push("the operator is not identified"),
+        }
+        if missing.is_empty() {
+            findings.push(Finding::pass(
+                "distinct_uid",
+                format!(
+                    "{} is uid {}, not 0, the service uid or the operator uid",
+                    p.name, p.uid
+                ),
+            ));
+        } else {
+            findings.push(Finding::not_checked(
+                "comparison_missing",
+                format!("{} is uid {}, but {}", p.name, p.uid, missing.join(" and ")),
+            ));
+        }
+    }
+    combine(&ACCT_01, &findings, NO_AGENT)
+}
+
+fn acct02(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    for p in agents {
+        findings.push(match ctx.service_pw() {
+            Some(s) if s.uid == p.uid => Finding::fail(
+                "same_account",
+                format!("{} is the service account (uid {})", p.name, p.uid),
+            ),
+            Some(s) => Finding::pass(
+                "different_account",
+                format!(
+                    "{} (uid {}) is not the service account {} (uid {})",
+                    p.name, p.uid, s.name, s.uid
+                ),
+            ),
+            None => Finding::not_checked(
+                "no_service_account",
+                "the service account is not identified; pass --service-user or --dir",
+            ),
+        });
+    }
+    combine(&ACCT_02, &findings, NO_AGENT)
+}
+
+fn acct03(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    if agents.is_empty() {
+        return combine(&ACCT_03, &findings, NO_AGENT);
+    }
+    // gid -> listed name; gid 0 is always listed.
+    let mut listed: BTreeMap<u32, String> = BTreeMap::from([(0, "gid 0".to_string())]);
+    let mut unknown = Vec::new();
+    for name in listed_groups() {
+        match ctx.db.group(name) {
+            Lookup::Found(g) => {
+                listed.insert(g.gid, g.name);
+            }
+            Lookup::Absent => {}
+            Lookup::Unknown(e) => unknown.push(e),
+        }
+    }
+    for p in agents {
+        let gids = match ctx.db.gids_of(p) {
+            Ok(g) => g,
+            Err(e) => {
+                findings.push(Finding::not_checked("groups_unknown", e));
+                continue;
+            }
+        };
+        let hits: Vec<&str> = gids
+            .iter()
+            .filter_map(|g| listed.get(g).map(String::as_str))
+            .collect();
+        if !hits.is_empty() {
+            findings.push(Finding::fail(
+                "listed_group",
+                format!("{} is in listed group(s) {}", p.name, hits.join(", ")),
+            ));
+        } else if !unknown.is_empty() {
+            findings.push(Finding::not_checked(
+                "listed_group_unknown",
+                unknown.join("; "),
+            ));
+        } else {
+            findings.push(Finding::pass(
+                "no_listed_group",
+                format!(
+                    "{} is in none of the {} listed groups that exist",
+                    p.name,
+                    listed.len()
+                ),
+            ));
+        }
+    }
+    combine(&ACCT_03, &findings, NO_AGENT)
+}
+
+fn acct04(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    let service = match ctx.service_pw() {
+        Some(s) => s,
+        None => {
+            findings.push(Finding::not_checked(
+                "no_service_account",
+                "the service account is not identified; pass --service-user or --dir",
+            ));
+            return combine(&ACCT_04, &findings, NO_AGENT);
+        }
+    };
+    let service_gids = ctx.db.gids_of(service);
+    for p in agents {
+        if p.gid == service.gid {
+            findings.push(Finding::fail(
+                "same_primary_gid",
+                format!("{} has the service account's primary gid {}", p.name, p.gid),
+            ));
+            continue;
+        }
+        let (sg, ag) = match (&service_gids, ctx.db.gids_of(p)) {
+            (Ok(s), Ok(a)) => (s, a),
+            (Err(e), _) => {
+                findings.push(Finding::not_checked("groups_unknown", e.clone()));
+                continue;
+            }
+            (_, Err(e)) => {
+                findings.push(Finding::not_checked("groups_unknown", e));
+                continue;
+            }
+        };
+        let shared: Vec<String> = sg
+            .intersection(&ag)
+            .map(|g| ctx.db.group_name(*g))
+            .collect();
+        if shared.is_empty() {
+            findings.push(Finding::pass(
+                "no_shared_group",
+                format!("{} shares no group with {}", p.name, service.name),
+            ));
+        } else {
+            findings.push(Finding::fail(
+                "shared_group",
+                format!(
+                    "{} shares group(s) {} with {}",
+                    p.name,
+                    shared.join(", "),
+                    service.name
+                ),
+            ));
+        }
+    }
+    combine(&ACCT_04, &findings, NO_AGENT)
+}
+
+// ---- doas (ACCT-06) ----
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DoasVerdict {
+    None,
+    Mention(String),
+    Unparsed(String),
+}
+
+/// Splits a doas.conf into rules of tokens: `#` comments, `\` escapes and line continuations,
+/// `"..."` quoting, `{` and `}` as their own tokens (doas.conf(5)).
+fn doas_rules(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rules = Vec::new();
+    let mut rule: Vec<String> = Vec::new();
+    let mut tok = String::new();
+    let mut in_tok = false;
+    let mut chars = text.chars().peekable();
+    let mut line = 1usize;
+    let end_tok = |rule: &mut Vec<String>, tok: &mut String, in_tok: &mut bool| {
+        if *in_tok {
+            rule.push(std::mem::take(tok));
+            *in_tok = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('\n') => {
+                    line += 1;
+                    end_tok(&mut rule, &mut tok, &mut in_tok);
+                }
+                Some(n) => {
+                    tok.push(n);
+                    in_tok = true;
+                }
+                None => return Err(format!("line {line}: trailing backslash")),
+            },
+            '"' => {
+                in_tok = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(n) => tok.push(n),
+                            None => return Err(format!("line {line}: unterminated quote")),
+                        },
+                        Some('\n') | None => {
+                            return Err(format!("line {line}: unterminated quote"))
+                        }
+                        Some(n) => tok.push(n),
+                    }
+                }
+            }
+            '#' => {
+                while let Some(&n) = chars.peek() {
+                    if n == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '\n' => {
+                line += 1;
+                end_tok(&mut rule, &mut tok, &mut in_tok);
+                if !rule.is_empty() {
+                    rules.push(std::mem::take(&mut rule));
+                }
+            }
+            '{' | '}' => {
+                end_tok(&mut rule, &mut tok, &mut in_tok);
+                rule.push(c.to_string());
+            }
+            c if c.is_whitespace() => end_tok(&mut rule, &mut tok, &mut in_tok),
+            c => {
+                tok.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    end_tok(&mut rule, &mut tok, &mut in_tok);
+    if !rule.is_empty() {
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+/// Whether any rule's identity names the account (by name or uid) or one of its groups (by
+/// name or gid). Anything not understood is `Unparsed`, never `None`.
+pub fn doas_verdict(text: &str, user: &str, uid: u32, groups: &[(String, u32)]) -> DoasVerdict {
+    let rules = match doas_rules(text) {
+        Ok(r) => r,
+        Err(e) => return DoasVerdict::Unparsed(e),
+    };
+    for rule in rules {
+        let mut it = rule.iter().peekable();
+        match it.next().map(String::as_str) {
+            Some("permit") | Some("deny") => {}
+            Some(other) => return DoasVerdict::Unparsed(format!("unknown keyword '{other}'")),
+            None => continue,
+        }
+        let identity = loop {
+            match it.next().map(String::as_str) {
+                Some("nopass" | "nolog" | "persist" | "keepenv") => {}
+                Some("setenv") => {
+                    if it.next().map(String::as_str) != Some("{") {
+                        return DoasVerdict::Unparsed("setenv without '{'".into());
+                    }
+                    if !it.any(|t| t == "}") {
+                        return DoasVerdict::Unparsed("setenv without '}'".into());
+                    }
+                }
+                Some("{" | "}") => return DoasVerdict::Unparsed("unexpected brace".into()),
+                Some(id) => break id.to_string(),
+                None => return DoasVerdict::Unparsed("rule without an identity".into()),
+            }
+        };
+        let names = match identity.strip_prefix(':') {
+            Some(g) => groups
+                .iter()
+                .any(|(name, gid)| name == g || gid.to_string() == g),
+            None => identity == user || identity == uid.to_string(),
+        };
+        if names {
+            return DoasVerdict::Mention(identity);
+        }
+    }
+    DoasVerdict::None
+}
+
+const DOAS_CONFS: &[&str] = &["/etc/doas.conf", "/usr/local/etc/doas.conf"];
+
+/// Names of an account's groups, with gids.
+fn group_pairs(ctx: &Context, gids: &BTreeSet<u32>) -> Vec<(String, u32)> {
+    gids.iter().map(|g| (ctx.db.group_name(*g), *g)).collect()
+}
+
+fn acct06(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    let mut confs: Vec<(&str, Result<String, String>)> = Vec::new();
+    for path in DOAS_CONFS {
+        match ctx.sys.lstat(Path::new(path)) {
+            Err(SysError::NotFound) => {}
+            Err(e) => confs.push((path, Err(format!("{path}: {}", e.describe())))),
+            Ok(_) => confs.push((path, read_text(ctx.sys, path, FILE_MAX))),
+        }
+    }
+    for p in agents {
+        let gids = match ctx.db.gids_of(p) {
+            Ok(g) => g,
+            Err(e) => {
+                findings.push(Finding::not_checked("groups_unknown", e));
+                continue;
+            }
+        };
+        let groups = group_pairs(ctx, &gids);
+        let mut f = Vec::new();
+        for (path, text) in &confs {
+            f.push(match text {
+                Err(e) => Finding::not_checked("unreadable", e.clone()),
+                Ok(t) => match doas_verdict(t, &p.name, p.uid, &groups) {
+                    DoasVerdict::None => Finding::pass(
+                        "no_rule",
+                        format!("{path} names neither {} nor its groups", p.name),
+                    ),
+                    DoasVerdict::Mention(id) => Finding::fail(
+                        "doas_rule",
+                        format!("{path} has a rule for '{id}' (account {})", p.name),
+                    ),
+                    DoasVerdict::Unparsed(e) => {
+                        Finding::not_checked("doas_unparsed", format!("{path}: {e}"))
+                    }
+                },
+            });
+        }
+        if confs.is_empty() {
+            f.push(Finding::pass(
+                "no_doas_conf",
+                format!("{} do not exist", DOAS_CONFS.join(" and ")),
+            ));
+        }
+        findings.extend(f);
+    }
+    combine(&ACCT_06, &findings, NO_AGENT)
+}
+
+// ---- privilege-rule files (ACCT-07) ----
+
+struct RuleTree {
+    path: &'static str,
+    polkit: bool,
+}
+
+const RULE_TREES: &[RuleTree] = &[
+    RuleTree {
+        path: "/etc/sudoers",
+        polkit: false,
+    },
+    RuleTree {
+        path: "/etc/sudoers.d",
+        polkit: false,
+    },
+    RuleTree {
+        path: "/etc/doas.conf",
+        polkit: false,
+    },
+    RuleTree {
+        path: "/usr/local/etc/doas.conf",
+        polkit: false,
+    },
+    RuleTree {
+        path: "/etc/polkit-1/rules.d",
+        polkit: true,
+    },
+    RuleTree {
+        path: "/usr/share/polkit-1/rules.d",
+        polkit: true,
+    },
+    RuleTree {
+        path: "/etc/polkit-1/localauthority",
+        polkit: true,
+    },
+    RuleTree {
+        path: "/var/lib/polkit-1/localauthority",
+        polkit: true,
+    },
+];
+
+/// Whether polkit rule text names one of `names` (quoted, or as unix-user:/unix-group:).
+pub fn polkit_mentions(text: &str, names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .find(|n| {
+            text.contains(&format!("\"{n}\""))
+                || text.contains(&format!("'{n}'"))
+                || text
+                    .split(|c: char| c == ';' || c.is_whitespace() || c == '=')
+                    .any(|t| t == format!("unix-user:{n}") || t == format!("unix-group:{n}"))
+        })
+        .cloned()
+}
+
+fn acct07(ctx: &Context) -> Check {
+    let mut findings = Vec::new();
+    let polkit_uids: BTreeSet<u32> = ["polkitd", "polkit"]
+        .iter()
+        .filter_map(|n| ctx.db.user(n).found().map(|p| p.uid))
+        .collect();
+    // Names the mention scan looks for: agents and their groups.
+    let mut names: Vec<String> = Vec::new();
+    let mut scan_note: Option<String> = None;
+    let (agents, _) = ctx.resolved();
+    if agents.is_empty() {
+        scan_note = Some("mention scan not run: no agent account known".into());
+    }
+    for p in &agents {
+        names.push(p.name.clone());
+        match ctx.db.gids_of(p) {
+            Ok(g) => names.extend(group_pairs(ctx, &g).into_iter().map(|(n, _)| n)),
+            Err(e) => scan_note = Some(format!("mention scan incomplete: {e}")),
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut absent = Vec::new();
+    let mut scanned = 0usize;
+    let mut budget = DIR_MAX;
+    for tree in RULE_TREES {
+        let path = Path::new(tree.path);
+        let meta = match ctx.sys.lstat(path) {
+            Err(SysError::NotFound) => {
+                absent.push(tree.path);
+                continue;
+            }
+            Err(e) => {
+                findings.push(Finding::not_checked(
+                    "unreadable",
+                    format!("{}: {}", tree.path, e.describe()),
+                ));
+                continue;
+            }
+            Ok(m) => m,
+        };
+        if let Some(parent) = path.parent() {
+            match walk_consumed(ctx.sys, parent) {
+                Walk::Trusted => {}
+                Walk::NotChecked(e) => findings.push(Finding::not_checked("walk_incomplete", e)),
+                w => findings.push(Finding::fail("untrusted_parent", w.describe())),
+            }
+        }
+        // Breadth-first over the tree, two levels deep (localauthority has subdirectories).
+        let mut queue = vec![(path.to_path_buf(), meta, 0usize)];
+        while let Some((p, m, depth)) = queue.pop() {
+            let owner_ok = m.uid == 0 || (tree.polkit && polkit_uids.contains(&m.uid));
+            if m.kind == Kind::Symlink {
+                match walk_consumed(ctx.sys, &p) {
+                    Walk::Trusted => {}
+                    Walk::NotChecked(e) => {
+                        findings.push(Finding::not_checked("walk_incomplete", e))
+                    }
+                    w => findings.push(Finding::fail("untrusted_link", w.describe())),
+                }
+                continue;
+            }
+            if !owner_ok {
+                findings.push(Finding::fail(
+                    "bad_owner",
+                    format!("{} is owned by uid {}", p.display(), m.uid),
+                ));
+            }
+            if m.mode & 0o022 != 0 {
+                findings.push(Finding::fail(
+                    "bad_mode",
+                    format!(
+                        "{} is writable by group or other (mode {:04o})",
+                        p.display(),
+                        m.mode
+                    ),
+                ));
+            }
+            match m.kind {
+                Kind::Dir if depth < 2 => match ctx.sys.read_dir(&p, budget) {
+                    Ok(entries) => {
+                        budget = budget.saturating_sub(entries.len());
+                        for e in entries {
+                            let child = p.join(&e);
+                            match ctx.sys.lstat(&child) {
+                                Ok(cm) => queue.push((child, cm, depth + 1)),
+                                Err(SysError::NotFound) => {}
+                                Err(err) => findings.push(Finding::not_checked(
+                                    "unreadable",
+                                    format!("{}: {}", child.display(), err.describe()),
+                                )),
+                            }
+                        }
+                    }
+                    Err(e) => findings.push(Finding::not_checked(
+                        "unreadable",
+                        format!("{}: {}", p.display(), e.describe()),
+                    )),
+                },
+                Kind::Dir => findings.push(Finding::not_checked(
+                    "too_deep",
+                    format!("{} is nested deeper than the doctor walks", p.display()),
+                )),
+                Kind::File if tree.polkit && !names.is_empty() => {
+                    match ctx.sys.read_file(&p, FILE_MAX) {
+                        Ok(b) => {
+                            scanned += 1;
+                            if let Some(n) = polkit_mentions(&String::from_utf8_lossy(&b), &names) {
+                                findings.push(Finding::fail(
+                                    "polkit_mention",
+                                    format!("{} mentions '{n}'", p.display()),
+                                ));
+                            }
+                        }
+                        Err(e) => findings.push(Finding::not_checked(
+                            "unreadable",
+                            format!("{}: {}", p.display(), e.describe()),
+                        )),
+                    }
+                }
+                Kind::File => {}
+                Kind::Other => findings.push(Finding::fail(
+                    "unexpected_type",
+                    format!("{} is not a regular file or directory", p.display()),
+                )),
+                Kind::Symlink => {}
+            }
+        }
+    }
+    let mut check = if findings.is_empty() {
+        Check::new(&ACCT_07).pass(
+            "root_controlled",
+            format!(
+                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths); absent: {}",
+                if absent.is_empty() { "none".to_string() } else { absent.join(", ") }
+            ),
+        )
+    } else {
+        combine(&ACCT_07, &findings, ("not_run", "not run"))
+    };
+    // The mention scan is a fact when it finds nothing, never part of a PASS.
+    check = check.with(
+        "polkit_mention_scan",
+        scan_note.unwrap_or_else(|| {
+            format!("{scanned} polkit rule files scanned; no mention found unless a FAIL says so")
+        }),
+    );
+    check
+}
+
+// ---- running processes (ACCT-12) ----
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProcStatus {
+    pub uids: Vec<u32>,
+    pub gids: Vec<u32>,
+    pub groups: Vec<u32>,
+    pub caps_nonzero: bool,
+}
+
+pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
+    let mut st = ProcStatus::default();
+    let mut caps_seen = 0;
+    for line in text.lines() {
+        let (k, v) = match line.split_once(':') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let nums = || {
+            v.split_whitespace()
+                .map(|n| n.parse::<u32>().ok())
+                .collect::<Option<Vec<u32>>>()
+        };
+        match k {
+            "Uid" => st.uids = nums()?,
+            "Gid" => st.gids = nums()?,
+            "Groups" => st.groups = nums()?,
+            "CapPrm" | "CapEff" | "CapAmb" => {
+                caps_seen += 1;
+                if u64::from_str_radix(v.trim(), 16).ok()? != 0 {
+                    st.caps_nonzero = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (st.uids.len() == 4 && st.gids.len() == 4 && caps_seen == 3).then_some(st)
+}
+
+fn acct12(ctx: &Context) -> Check {
+    let check = Check::new(&ACCT_12);
+    if ctx.sys.euid() != 0 {
+        return check.not_checked("needs_root", "reading every process's status needs root");
+    }
+    let (agents, unresolved) = ctx.resolved();
+    if !unresolved.is_empty() || agents.is_empty() {
+        let mut f = unresolved;
+        if agents.is_empty() && f.is_empty() {
+            return check.not_checked(NO_AGENT.0, NO_AGENT.1);
+        }
+        f.push(Finding::not_checked(
+            "agents_unresolved",
+            "not every agent account resolved",
+        ));
+        return combine(&ACCT_12, &f, NO_AGENT);
+    }
+    let mut accounts: BTreeMap<u32, (&str, BTreeSet<u32>)> = BTreeMap::new();
+    for p in &agents {
+        match ctx.db.gids_of(p) {
+            Ok(g) => {
+                accounts.insert(p.uid, (p.name.as_str(), g));
+            }
+            Err(e) => return check.not_checked("groups_unknown", e),
+        }
+    }
+    let agents_gid = ctx.agents_gid();
+    let service_uid = ctx.service_pw().map(|s| s.uid);
+    let pids = match ctx.sys.read_dir(Path::new("/proc"), PROC_MAX) {
+        Ok(e) => e,
+        Err(e) => return check.not_checked("proc_unreadable", format!("/proc: {}", e.describe())),
+    };
+    let mut fails = Vec::new();
+    let mut incomplete = Vec::new();
+    let (mut examined, mut namespaced) = (0usize, 0usize);
+    for entry in pids {
+        let pid = match entry.to_str() {
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.to_string(),
+            _ => continue,
+        };
+        let text = match ctx
+            .sys
+            .read_file(Path::new(&format!("/proc/{pid}/status")), 64 * 1024)
+        {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(SysError::NotFound) => continue, // exited during the scan
+            Err(e) => {
+                incomplete.push(format!("/proc/{pid}/status: {}", e.describe()));
+                continue;
+            }
+        };
+        let st = match parse_proc_status(&text) {
+            Some(s) => s,
+            None => {
+                incomplete.push(format!("/proc/{pid}/status: not understood"));
+                continue;
+            }
+        };
+        let euid = st.uids[1];
+        if let Some((name, gids)) = accounts.get(&euid) {
+            examined += 1;
+            let extra: Vec<u32> = st
+                .groups
+                .iter()
+                .filter(|g| !gids.contains(g))
+                .copied()
+                .collect();
+            if !extra.is_empty() {
+                fails.push(format!(
+                    "pid {pid} ({name}) holds group(s) {} its account does not have",
+                    extra
+                        .iter()
+                        .map(|g| ctx.db.group_name(*g))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if st.caps_nonzero {
+                match ctx
+                    .sys
+                    .read_link(Path::new(&format!("/proc/{pid}/ns/user")))
+                {
+                    Ok(ns) if ns.to_string_lossy() == INIT_USER_NS => fails.push(format!(
+                        "pid {pid} ({name}) has capabilities in the initial user namespace"
+                    )),
+                    Ok(_) => namespaced += 1,
+                    Err(SysError::NotFound) => {}
+                    Err(e) => incomplete.push(format!("/proc/{pid}/ns/user: {}", e.describe())),
+                }
+            }
+            continue;
+        }
+        let in_agents_group =
+            agents_gid.is_some_and(|g| st.gids.contains(&g) || st.groups.contains(&g));
+        if in_agents_group && Some(euid) != service_uid {
+            if service_uid.is_none() {
+                incomplete.push(format!(
+                    "pid {pid} runs with the agents group under uid {euid}, and the service account is not identified"
+                ));
+            } else {
+                fails.push(format!(
+                    "pid {pid} runs with the agents group under uid {euid}, which is neither an agent nor the service account"
+                ));
+            }
+        }
+    }
+    let check = check
+        .with("agent_processes_examined", examined.to_string())
+        .with(
+            "capabilities_in_other_user_namespaces",
+            namespaced.to_string(),
+        );
+    if !fails.is_empty() {
+        return check.fail("process_diverges", fails.join("; "));
+    }
+    if agents_gid.is_none() {
+        incomplete
+            .push("no agents group known, so processes holding it were not looked for".into());
+    }
+    if !incomplete.is_empty() {
+        return check.not_checked("scan_incomplete", incomplete.join("; "));
+    }
+    let what = if examined == 0 {
+        "no process of an agent account was running, so there was nothing to compare".to_string()
+    } else {
+        format!("{examined} process(es) of agent accounts hold no group outside their account and no capability in the initial user namespace")
+    };
+    check.pass(
+        "processes_match",
+        format!("{what}; no other account runs with the agents group except the service account"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

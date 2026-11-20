@@ -1,0 +1,582 @@
+//! One PASS, one FAIL and one NOT CHECKED fixture per account and operator check.
+
+use super::*;
+use crate::doctor::{
+    run,
+    sys::FakeSys,
+    tests::{by_id, reference, GROUP, PASSWD},
+    Options, Report, Status,
+};
+
+fn go(s: &FakeSys, o: &Options) -> Report {
+    run(s, o, "linux")
+}
+
+fn st(r: &Report, id: &str) -> Status {
+    by_id(r, id).status
+}
+
+/// Replaces both the files and the NSS view of passwd/group.
+fn accounts(s: &mut FakeSys, passwd: &str, group: &str) {
+    s.file("/etc/passwd", 0, 0, 0o644, passwd);
+    s.file("/etc/group", 0, 0, 0o644, group);
+    s.nss = Some((passwd.to_string(), group.to_string()));
+}
+
+// ---- AGNT-01 ----
+
+#[test]
+fn agnt01_pass_fail_free_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "AGNT-01"), Status::Pass);
+    let mut s2 = reference().0;
+    s2.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files sss\ngroup: files sss\n",
+    );
+    let r = go(&s2, &o);
+    assert_eq!(st(&r, "AGNT-01"), Status::NotChecked);
+    assert!(by_id(&r, "AGNT-01").reason.contains("sss"));
+    let mut o2 = o.clone();
+    o2.agents_group = None;
+    o2.agent_users = vec!["agent".into()];
+    assert_eq!(st(&go(&s, &o2), "AGNT-01"), Status::NotChecked);
+    let mut s3 = reference().0;
+    s3.remove("/etc/nsswitch.conf");
+    assert_eq!(st(&go(&s3, &o), "AGNT-01"), Status::NotChecked);
+    let mut s4 = reference().0;
+    s4.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: compat\ngroup: compat\n",
+    );
+    assert_eq!(st(&go(&s4, &o), "AGNT-01"), Status::NotChecked);
+}
+
+#[test]
+fn nsswitch_sources_drop_actions_and_comments() {
+    let conf = "# c\npasswd:  files [NOTFOUND=return] systemd # x\ngroup: files ldap\n";
+    assert_eq!(
+        nss_sources(conf, "passwd").unwrap(),
+        vec!["files", "systemd"]
+    );
+    assert_eq!(nss_sources(conf, "group").unwrap(), vec!["files", "ldap"]);
+    assert_eq!(nss_sources(conf, "shadow"), None);
+}
+
+// ---- agent set ----
+
+#[test]
+fn primary_members_of_the_agents_group_are_agents() {
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}bot:x:1002:1500::/home/bot:/bin/sh\n");
+    accounts(&mut s, &passwd, GROUP);
+    let r = go(&s, &o);
+    assert!(
+        r.facts
+            .iter()
+            .any(|(k, v)| k == "agents" && v.contains("bot")),
+        "{:?}",
+        r.facts
+    );
+}
+
+#[test]
+fn an_nss_only_group_member_is_found() {
+    let (mut s, o) = reference();
+    // The NSS view has an extra member in the docker group; the files do not.
+    let nss_group = GROUP.replace("docker:x:999:", "docker:x:999:agent");
+    s.nss = Some((PASSWD.to_string(), nss_group));
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-03"), Status::Fail);
+}
+
+#[test]
+fn remote_sources_without_nss_are_not_checked() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.file("/usr/bin/id", 1000, 1000, 0o755, ""); // untrusted: not run
+    s.file("/usr/bin/getent", 1000, 1000, 0o755, "");
+    let r = go(&s, &o);
+    for id in ["ACCT-01", "ACCT-03", "ACCT-04"] {
+        assert_eq!(
+            st(&r, id),
+            Status::NotChecked,
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+}
+
+// ---- ACCT-01 ----
+
+#[test]
+fn acct01_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "ACCT-01"), Status::Pass);
+    // uid 0 agent
+    let mut o2 = o.clone();
+    o2.agent_users = vec!["root".into()];
+    assert_eq!(st(&go(&s, &o2), "ACCT-01"), Status::Fail);
+    // the operator as agent
+    let mut o3 = o.clone();
+    o3.agent_users = vec!["daniel".into()];
+    let r = go(&s, &o3);
+    assert_eq!(st(&r, "ACCT-01"), Status::Fail);
+    assert_eq!(by_id(&r, "ACCT-01").reason_code, "operator_uid");
+    // unknown agent
+    let mut o4 = o.clone();
+    o4.agent_users = vec!["ghost".into()];
+    let r = go(&s, &o4);
+    assert_eq!(st(&r, "ACCT-01"), Status::NotChecked);
+    assert_eq!(by_id(&r, "ACCT-01").reason_code, "unknown_agent");
+    // no service account identified
+    let mut o5 = o.clone();
+    o5.service_user = None;
+    assert_eq!(st(&go(&s, &o5), "ACCT-01"), Status::NotChecked);
+    // no agent at all
+    let o6 = Options {
+        sections: o.sections.clone(),
+        ..Options::default()
+    };
+    assert_eq!(by_id(&go(&s, &o6), "ACCT-01").reason_code, "no_agent");
+}
+
+#[test]
+fn nss_and_files_that_disagree_are_not_checked() {
+    let (mut s, o) = reference();
+    let nss_passwd = PASSWD.replace("agent:x:1001:1001", "agent:x:0:1001");
+    s.nss = Some((nss_passwd, GROUP.to_string()));
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-01"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "ACCT-01").reason
+    );
+}
+
+// ---- ACCT-02 ----
+
+#[test]
+fn acct02_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "ACCT-02"), Status::Pass);
+    let mut o2 = o.clone();
+    o2.service_user = Some("agent".into());
+    assert_eq!(st(&go(&s, &o2), "ACCT-02"), Status::Fail);
+    let mut o3 = o.clone();
+    o3.service_user = None;
+    assert_eq!(st(&go(&s, &o3), "ACCT-02"), Status::NotChecked);
+    let mut o4 = o.clone();
+    o4.service_user = Some("ghost".into());
+    assert_eq!(st(&go(&s, &o4), "ACCT-02"), Status::NotChecked);
+}
+
+// ---- ACCT-03 ----
+
+#[test]
+fn acct03_pass_fail_for_each_listed_group_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "ACCT-03"), Status::Pass);
+    for (i, g) in listed_groups().enumerate() {
+        let (mut s, o) = reference();
+        let gid = 3000 + i;
+        let base: String = GROUP
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{g}:")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let group = format!("{base}{g}:x:{gid}:agent\n");
+        accounts(&mut s, PASSWD, &group);
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "ACCT-03"),
+            Status::Fail,
+            "{g}: {}",
+            by_id(&r, "ACCT-03").reason
+        );
+    }
+    // primary gid 0
+    let (mut s, o) = reference();
+    accounts(
+        &mut s,
+        &PASSWD.replace("agent:x:1001:1001", "agent:x:1001:0"),
+        GROUP,
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-03"), Status::Fail);
+    // groups unknown
+    let (mut s, o) = reference();
+    s.run_err("/usr/bin/id -G -- agent", SysError::Timeout);
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files ldap\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-03"), Status::NotChecked);
+}
+
+#[test]
+fn the_listed_groups_are_the_shared_vector() {
+    let v: Vec<&str> = listed_groups().collect();
+    assert_eq!(v.len(), 16);
+    for g in ["sudo", "docker", "adm", "systemd-journal", "root", "staff"] {
+        assert!(v.contains(&g));
+    }
+}
+
+// ---- ACCT-04 ----
+
+#[test]
+fn acct04_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "ACCT-04"), Status::Pass);
+    let (mut s2, _) = reference();
+    accounts(
+        &mut s2,
+        PASSWD,
+        &GROUP.replace("zenvoy:x:998:", "zenvoy:x:998:agent"),
+    );
+    assert_eq!(st(&go(&s2, &o), "ACCT-04"), Status::Fail);
+    let (mut s3, _) = reference();
+    accounts(
+        &mut s3,
+        &PASSWD.replace("agent:x:1001:1001", "agent:x:1001:998"),
+        GROUP,
+    );
+    assert_eq!(
+        by_id(&go(&s3, &o), "ACCT-04").reason_code,
+        "same_primary_gid"
+    );
+    let mut o4 = o.clone();
+    o4.service_user = None;
+    assert_eq!(st(&go(&s, &o4), "ACCT-04"), Status::NotChecked);
+}
+
+// ---- ACCT-06 ----
+
+fn doas_vectors() -> Vec<(String, String, String)> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/isolation/doas");
+    std::fs::read_to_string(format!("{dir}/manifest.tsv"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| {
+            let (f, want) = l.split_once('\t').unwrap();
+            let text = std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+            (f.to_string(), text, want.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn the_shared_doas_vectors_give_their_verdicts() {
+    let groups = vec![
+        ("agent".to_string(), 1001),
+        ("zenvoy-agents".to_string(), 1500),
+    ];
+    let v = doas_vectors();
+    assert!(v.len() >= 12);
+    for (file, text, want) in v {
+        let got = match doas_verdict(&text, "agent", 1001, &groups) {
+            DoasVerdict::None => "none",
+            DoasVerdict::Mention(_) => "mention",
+            DoasVerdict::Unparsed(_) => "unparsed",
+        };
+        assert_eq!(got, want, "{file}");
+    }
+}
+
+#[test]
+fn acct06_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Pass);
+    let (mut s2, _) = reference();
+    s2.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass \\\n  :zenvoy-agents as root\n",
+    );
+    assert_eq!(st(&go(&s2, &o), "ACCT-06"), Status::Fail);
+    let (mut s3, _) = reference();
+    s3.file("/etc/doas.conf", 0, 0, 0o400, "permit :wheel\n");
+    assert_eq!(st(&go(&s3, &o), "ACCT-06"), Status::Pass);
+    s3.error("/etc/doas.conf", SysError::Denied);
+    assert_eq!(st(&go(&s3, &o), "ACCT-06"), Status::NotChecked);
+    let (mut s4, _) = reference();
+    s4.file("/usr/local/etc/doas.conf", 0, 0, 0o400, "allow agent\n");
+    assert_eq!(st(&go(&s4, &o), "ACCT-06"), Status::NotChecked);
+    let (mut s5, _) = reference();
+    s5.error("/etc/doas.conf", SysError::Failed("EIO".into()));
+    assert_eq!(st(&go(&s5, &o), "ACCT-06"), Status::NotChecked);
+}
+
+// ---- ACCT-07 ----
+
+#[test]
+fn acct07_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-07"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-07").reason
+    );
+    // a group-writable sudoers drop-in
+    let (mut s2, _) = reference();
+    s2.file("/etc/sudoers.d/90-x", 0, 0, 0o664, "");
+    assert_eq!(st(&go(&s2, &o), "ACCT-07"), Status::Fail);
+    // a polkit rule naming the agents group
+    let (mut s3, _) = reference();
+    s3.file(
+        "/etc/polkit-1/rules.d/60-agents.rules",
+        0,
+        0,
+        0o644,
+        "polkit.addRule(function(a, s) { if (s.isInGroup(\"zenvoy-agents\")) return polkit.Result.YES; });\n",
+    );
+    let r = go(&s3, &o);
+    assert_eq!(by_id(&r, "ACCT-07").reason_code, "polkit_mention");
+    // a polkit directory owned by an ordinary account
+    let (mut s4, _) = reference();
+    s4.dir("/etc/polkit-1/rules.d", 1000, 1000, 0o700);
+    assert_eq!(st(&go(&s4, &o), "ACCT-07"), Status::Fail);
+    // non-root: the drop-in directory cannot be listed
+    let (mut s5, _) = reference();
+    s5.error("/etc/sudoers.d", SysError::Denied);
+    s5.euid = 1000;
+    let r = go(&s5, &o);
+    assert_eq!(st(&r, "ACCT-07"), Status::NotChecked);
+    // a parent directory not root-controlled
+    let (mut s6, _) = reference();
+    s6.dir("/etc/polkit-1", 1000, 1000, 0o755);
+    assert_eq!(
+        by_id(&go(&s6, &o), "ACCT-07").reason_code,
+        "untrusted_parent"
+    );
+}
+
+#[test]
+fn acct07_without_a_mention_records_a_fact_not_a_pass_reason() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-07");
+    assert!(!c.reason.contains("mention"), "{}", c.reason);
+    assert!(c.evidence.iter().any(|(k, _)| k == "polkit_mention_scan"));
+}
+
+#[test]
+fn polkit_mentions_match_quoted_names_and_unix_identities_only() {
+    let names = vec!["agent".to_string()];
+    assert!(polkit_mentions("subject.user == \"agent\"", &names).is_some());
+    assert!(polkit_mentions("Identity=unix-user:agent;unix-group:x", &names).is_some());
+    assert!(polkit_mentions("subject.user == \"agent2\" // agents", &names).is_none());
+}
+
+// ---- ACCT-12 ----
+
+fn proc_status(uid: u32, gid: u32, groups: &str, cap: &str) -> String {
+    format!(
+        "Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups}\nCapPrm:\t{cap}\nCapEff:\t{cap}\nCapAmb:\t0000000000000000\n"
+    )
+}
+
+#[test]
+fn acct12_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-12").reason
+    );
+    // an agent process holding a group outside its account (docker)
+    let (mut s2, _) = reference();
+    s2.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        &proc_status(1001, 1001, "1001 1500 999", "0"),
+    );
+    assert_eq!(st(&go(&s2, &o), "ACCT-12"), Status::Fail);
+    // capabilities in the initial user namespace
+    let (mut s3, _) = reference();
+    s3.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        &proc_status(1001, 1001, "1001", "0000000000003000"),
+    );
+    assert_eq!(st(&go(&s3, &o), "ACCT-12"), Status::Fail);
+    // capabilities inside a sandbox's own user namespace are not host capabilities
+    s3.link("/proc/4242/ns/user", 1001, "user:[4026532444]");
+    let r = go(&s3, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-12").reason
+    );
+    // an unknown uid holding the agents group
+    let (mut s4, _) = reference();
+    s4.dir("/proc/5000", 1000, 1000, 0o555).file(
+        "/proc/5000/status",
+        1000,
+        1000,
+        0o444,
+        &proc_status(1000, 1000, "1000 1500", "0"),
+    );
+    assert_eq!(st(&go(&s4, &o), "ACCT-12"), Status::Fail);
+    // fewer groups than the account is not a divergence
+    let (mut s5, _) = reference();
+    s5.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        &proc_status(1001, 1001, "", "0"),
+    );
+    assert_eq!(st(&go(&s5, &o), "ACCT-12"), Status::Pass);
+    // not root
+    let (mut s6, _) = reference();
+    s6.euid = 1000;
+    assert_eq!(by_id(&go(&s6, &o), "ACCT-12").reason_code, "needs_root");
+    // the daemon (agents gid) with the service account unknown
+    let mut o7 = o.clone();
+    o7.service_user = None;
+    assert_eq!(st(&go(&s, &o7), "ACCT-12"), Status::NotChecked);
+    // a process that vanished during the scan is skipped
+    let (mut s8, _) = reference();
+    s8.dir("/proc/6000", 0, 0, 0o555);
+    assert_eq!(st(&go(&s8, &o), "ACCT-12"), Status::Pass);
+    // an unreadable status is not checked
+    let (mut s9, _) = reference();
+    s9.error("/proc/4242/status", SysError::Denied);
+    assert_eq!(st(&go(&s9, &o), "ACCT-12"), Status::NotChecked);
+    // /proc unreadable
+    let (mut s10, _) = reference();
+    s10.error("/proc", SysError::Denied);
+    assert_eq!(
+        by_id(&go(&s10, &o), "ACCT-12").reason_code,
+        "proc_unreadable"
+    );
+}
+
+#[test]
+fn acct12_with_no_agent_process_says_so() {
+    let (mut s, o) = reference();
+    s.remove("/proc/4242")
+        .remove("/proc/4242/status")
+        .remove("/proc/4242/ns/user");
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-12");
+    assert_eq!(c.status, Status::Pass);
+    assert!(
+        c.reason
+            .contains("no process of an agent account was running"),
+        "{}",
+        c.reason
+    );
+}
+
+#[test]
+fn proc_status_needs_all_four_ids_and_three_capability_sets() {
+    assert!(parse_proc_status(&proc_status(1, 1, "", "0")).is_some());
+    assert!(parse_proc_status(
+        "Uid:\t1\t1\t1\nGid:\t1\t1\t1\t1\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\n"
+    )
+    .is_none());
+    assert!(
+        parse_proc_status("Uid:\t1\t1\t1\t1\nGid:\t1\t1\t1\t1\nCapPrm:\t0\nCapEff:\t0\n").is_none()
+    );
+    assert!(parse_proc_status(&proc_status(1, 1, "x", "0")).is_none());
+}
+
+// ---- OPER-01 / OPER-02 ----
+
+#[test]
+fn oper01_pass_and_not_checked_from_each_source() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-01"), Status::Pass);
+    let mut s2 = reference().0;
+    s2.file("/proc/self/loginuid", 0, 0, 0o644, "4294967295");
+    let r = go(&s2, &o);
+    assert_eq!(by_id(&r, "OPER-01").reason_code, "unknown_operator");
+    s2.env.insert("SUDO_UID", "1000".into());
+    assert_eq!(st(&go(&s2, &o), "OPER-01"), Status::Pass);
+    let mut s3 = reference().0;
+    s3.remove("/proc/self/loginuid");
+    s3.env.insert("DOAS_USER", "daniel".into());
+    assert_eq!(st(&go(&s3, &o), "OPER-01"), Status::Pass);
+    let mut o4 = o.clone();
+    o4.operator_user = Some("ghost".into());
+    assert_eq!(st(&go(&s, &o4), "OPER-01"), Status::NotChecked);
+}
+
+#[test]
+fn oper02_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "OPER-02"), Status::Pass);
+    // the operator in the agents group
+    let (mut s2, _) = reference();
+    accounts(
+        &mut s2,
+        PASSWD,
+        &GROUP.replace(
+            "zenvoy-agents:x:1500:agent",
+            "zenvoy-agents:x:1500:agent,daniel",
+        ),
+    );
+    // Membership makes the operator an agent too, so both failures are reported.
+    let r = go(&s2, &o);
+    assert_eq!(st(&r, "OPER-02"), Status::Fail);
+    assert!(by_id(&r, "OPER-02")
+        .reason
+        .contains("is a member of zenvoy-agents"));
+    assert!(by_id(&r, "OPER-02")
+        .reason
+        .contains("is the operator's account"));
+    // the agent is the operator
+    let mut o3 = o.clone();
+    o3.operator_user = Some("agent".into());
+    assert_eq!(
+        by_id(&go(&s, &o3), "OPER-02").reason_code,
+        "agent_is_operator"
+    );
+    // operator uid without an account name
+    let (mut s4, _) = reference();
+    s4.file("/proc/self/loginuid", 0, 0, 0o644, "4242424");
+    let r = go(&s4, &o);
+    assert_eq!(st(&r, "OPER-02"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-02").reason_code, "operator_unnamed");
+    // operator unknown
+    let (mut s5, _) = reference();
+    s5.remove("/proc/self/loginuid");
+    assert_eq!(st(&go(&s5, &o), "OPER-02"), Status::NotChecked);
+}
