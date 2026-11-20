@@ -310,6 +310,11 @@ mod tests {
                 "repeated key in request",
             ),
             (
+                r#"{"id":[{"a":1,"a":2}],"method":"status"}"#,
+                json!([{"a": 2}]),
+                "repeated key in request",
+            ),
+            (
                 r#"{"id":5,"id":6,"method":"status"}"#,
                 json!(6),
                 "repeated key in request",
