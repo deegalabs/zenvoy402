@@ -226,12 +226,51 @@ jobs:
       - name: Isolation smoke test
         run: bash deploy/docker/smoke-test.sh
 
+  # `zenvoyd doctor` on real hosts (issue #34, ADR-0028), phase 1: daemon stopped. The script
+  # creates accounts, writes /etc/sudoers.d and changes fs.suid_dumpable through sudo, so it runs
+  # only on the throwaway GitHub-hosted runner and refuses anywhere else (see its header). The
+  # 24.04 leg asserts the sudo vectors; the 26.04 leg records the answer of that image's sudo.
+  doctor-live:
+    name: doctor-live (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: doctor-live-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build -p zenvoyd --locked
+      # One of the script's preconditions: a marker naming this run, attempt and job.
+      - name: Mark this job for doctor-live.sh
+        run: printf '%s\n' "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT.$GITHUB_JOB" > "$RUNNER_TEMP/doctor-live.marker"
+      - name: Doctor on this host (root engine test, baseline, sudo-rule mutation, refused precondition)
+        run: bash .github/ci/doctor-live.sh doctor-live-out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: doctor-live-${{ matrix.os }}
+          path: doctor-live-out
+          if-no-files-found: warn
+
   # The one check to require in branch protection. .github/ci/ci-ok.sh reads every job's gate from
   # this file: a job must succeed when all the `changes` outputs its gate names are 'true' and be
   # skipped otherwise; `changes` must succeed. Anything else fails this job.
   ci-ok:
     if: always()
-    needs: [changes, test, lint, sdk, deny, fuzz, docker]
+    needs: [changes, test, lint, sdk, deny, fuzz, docker, doctor-live]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
