@@ -20,9 +20,61 @@ bad_groups() {
   return 0
 }
 
-# _rule_lines FILE : prints the logical lines of a rule file (backslash continuations joined).
-_rule_lines() {
-  awk '{ if (sub(/\\$/, "")) { buf = buf $0 " "; next } print buf $0; buf = "" } END { if (buf != "") print buf }' "$1"
+# _sudoers_lines FILE : prints the logical lines of a sudoers file in the order sudo reads them
+# (sudoers(5)): on each physical line, a '#' outside double quotes, not escaped and not followed by
+# a digit (#uid) starts a comment that runs to the end of that line, trailing backslash included;
+# then a backslash that is the last character of a line joins it to the next. Include directives
+# at the start of a logical line are printed as they are. Escaped characters are kept, without the
+# backslash. Exit code non-zero if the file cannot be read.
+_sudoers_lines() {
+  awk '
+    {
+      line = $0
+      if (buf == "" && !cont && line ~ /^[ \t]*[#@]include(dir)?[ \t]/) { print line; next }
+      if (!cont) q = 0
+      out = ""; esc = 0; cut = 0; n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (esc) { out = out c; esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (c == "\"") { q = !q; out = out c; continue }
+        if (!q && c == "#" && substr(line, i + 1, 1) !~ /[0-9]/) { cut = 1; break }
+        out = out c
+      }
+      if (esc && !cut) { buf = buf out " "; cont = 1; next }
+      print buf out; buf = ""; cont = 0
+    }
+    END { if (cont) print buf }' "$1"
+}
+
+# _doas_lines FILE : prints one line per doas rule, its words separated by single spaces, read
+# the way doas reads doas.conf(5): a backslash escapes the next character, and a backslash before
+# the end of a line joins the lines; double quotes group a word; outside quotes, space and tab end
+# a word, '{' and '}' are words of their own, and an unescaped '#' starts a comment that runs to the
+# end of the physical line (a trailing backslash does not continue it). An unterminated quote
+# prints a line "!unparsed". Exit code non-zero if the file cannot be read.
+_doas_lines() {
+  awk '
+    function eow() { if (inword) { out = out (out == "" ? "" : " ") word; word = ""; inword = 0 } }
+    {
+      line = $0; n = length(line); com = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (esc) { word = word c; inword = 1; esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (q) { if (c == "\"") q = 0; else word = word c; continue }
+        if (c == "\"") { q = 1; inword = 1; continue }
+        if (c == " " || c == "\t") { eow(); continue }
+        if (c == "{" || c == "}") { eow(); out = out (out == "" ? "" : " ") c; continue }
+        if (c == "#") { eow(); com = 1; break }
+        word = word c; inword = 1
+      }
+      if (esc && !com) { esc = 0; next }
+      esc = 0
+      if (q) { print "!unparsed"; q = 0; word = ""; inword = 0; out = ""; next }
+      eow(); if (out != "") print out; out = ""
+    }
+    END { eow(); if (out != "") print out }' "$1"
 }
 
 # _ident_match TOKEN NAMES NUMS : true if TOKEN (prefixes stripped by the caller) is one of the
@@ -51,9 +103,10 @@ _ident_alias() {
 # users, or a netgroup, or if
 # a source cannot be read or an include cannot be resolved.
 _sudoers_scan() {
-  local file="$1" depth="$2" names="$3" nums="$4" line kw arg path f first t tok toks kind
+  local file="$1" depth="$2" names="$3" nums="$4" line kw arg path f first t tok toks kind lines
   if [ "$depth" -gt 8 ]; then echo "refusing: sudoers includes nest deeper than 8 at $file" >&2; return 1; fi
   if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read sudoers source $file" >&2; return 1; fi
+  lines="$(_sudoers_lines "$file")" || { echo "refusing: could not read sudoers source $file" >&2; return 1; }
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in
@@ -76,8 +129,6 @@ _sudoers_scan() {
         esac
         continue ;;
     esac
-    # '#' starts a comment unless it is followed by a digit (#uid, %#gid).
-    line="$(sed -E 's/#([^0-9].*|$)//' <<<"$line")"
     [ -n "${line//[[:space:]]/}" ] || continue
     first="$(sed -E 's/[[:space:]]*,[[:space:]]*/,/g' <<<"$line")"; first="${first%%[[:space:]]*}"
     case ",$first," in *,ALL,*) echo "refusing: a sudoers rule in $file applies to ALL users" >&2; return 1;; esac
@@ -89,12 +140,14 @@ _sudoers_scan() {
         +?*) echo "refusing: $file uses a netgroup ($tok), which this check cannot resolve" >&2; return 1 ;;
         \#*) _ident_match "${t#\#}" "" "$nums" && { echo "refusing: $file has a rule for '$tok' (an id of the account)" >&2; return 1; } ;;
         *[!0-9]*) kind=user; case "$tok" in %*) kind=group ;; esac
-           if _ident_match "$t" "$names" "" || _ident_alias "$t" "$kind"; then
+           # sudo matches user and group names without case by default (case_insensitive_user,
+           # case_insensitive_group); so does this check.
+           if _ident_match "${t,,}" "${names,,}" "" || _ident_alias "$t" "$kind" || _ident_alias "${t,,}" "$kind"; then
              echo "refusing: $file mentions '$tok' (the account or one of its groups)" >&2; return 1
            fi ;;
       esac
     done
-  done < <(_rule_lines "$file")
+  done <<<"$lines"
   return 0
 }
 
@@ -102,21 +155,21 @@ _sudoers_scan() {
 # permit/deny rule, or has a rule that names the account, one of its groups, one of its ids, or
 # another name for one of its ids.
 _doas_scan() {
-  local file="$1" names="$2" nums="$3" line tok t first toks kind
+  local file="$1" names="$2" nums="$3" line tok t first toks kind lines
   if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read doas rules $file" >&2; return 1; fi
+  lines="$(_doas_lines "$file")" || { echo "refusing: could not read doas rules $file" >&2; return 1; }
   while IFS= read -r line; do
-    line="${line%%#*}"
-    [ -n "${line//[[:space:]]/}" ] || continue
-    first="${line#"${line%%[![:space:]]*}"}"; first="${first%%[[:space:]]*}"
+    [ -n "$line" ] || continue
+    first="${line%% *}"
     case "$first" in permit|deny) ;; *) echo "refusing: cannot parse a doas line in $file" >&2; return 1;; esac
-    read -ra toks <<<"$(tr -s '[:space:]{}"'"'" ' ' <<<"$line")"
+    read -ra toks <<<"$line"
     for tok in "${toks[@]}"; do
       t="${tok#:}"; kind=user; case "$tok" in :*) kind=group ;; esac
       if _ident_match "$t" "$names" "$nums" || _ident_alias "$t" "$kind"; then
         echo "refusing: $file mentions '$tok' (the account, one of its groups or ids)" >&2; return 1
       fi
     done
-  done < <(_rule_lines "$file")
+  done <<<"$lines"
   return 0
 }
 

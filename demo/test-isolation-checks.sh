@@ -18,7 +18,7 @@ done
 expect_ok "plain groups pass" bad_groups "agent zenvoy-agents"
 
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-export SUDOERS_FILES="$T/no-sudoers" DOAS_DIR="$T/no-doas.d"  # rule files under test, never the host's
+export SUDOERS_FILES="$T/no-sudoers" DOAS_CONF="$T/no-doas.conf" DOAS_DIR="$T/no-doas.d"  # rule files under test, never the host's
 echo x > "$T/zenvoyd"; chmod 0755 "$T/zenvoyd"
 expect_fail "binary owned by a non-root account is refused" check_trusted_path "$T/zenvoyd"
 chmod 0777 "$T"
@@ -108,6 +108,43 @@ expect_fail "a doas rule for another name of the same uid is refused" rules "$N"
 rm "$D/40.conf"; printf '%%aliasgrp ALL=(ALL) ALL\n' > "$T/r87/alias"
 expect_fail "a sudoers rule for another name of the same gid is refused" rules "$T/r87/alias" "$N" "$N"
 rm "$T/b87/getent"
+# comments and continued lines are read in the order doas and sudo read them: a comment ends at
+# the end of its physical line (a trailing backslash does not continue it), and '#' inside quotes
+# or after a backslash does not start a comment
+cat > "$D/50.conf" <<'C87'
+permit nopass \
+    nobody as root
+C87
+expect_fail "doas: a rule continued onto a second line is refused" rules "$N" "$T/r87/doas.conf" "$D"
+cat > "$D/50.conf" <<'C87'
+# old rule removed \
+permit nopass nobody as root
+C87
+expect_fail "doas: a rule after a comment that ends in a backslash is refused" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit setenv { NOTE="a#b" } nobody\n' > "$D/50.conf"
+expect_fail "doas: a quoted '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
+printf 'permit setenv { NOTE=a\\#b } nobody\n' > "$D/50.conf"
+expect_fail "doas: an escaped '#' does not hide the rest of the rule" rules "$N" "$T/r87/doas.conf" "$D"
+printf '# nobody had a rule here \\\npermit :wheel # nobody\n' > "$D/50.conf"
+expect_ok "doas: the account named only in comments passes" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/50.conf"
+cat > "$T/r87/c1" <<'C87'
+# old rule removed \
+nobody ALL=(ALL) NOPASSWD: ALL
+C87
+expect_fail "sudoers: a rule after a comment that ends in a backslash is refused" rules "$T/r87/c1" "$N" "$N"
+cat > "$T/r87/c2" <<'C87'
+root ALL=(ALL:ALL) ALL # admins \
+nobody ALL=(ALL) NOPASSWD: ALL
+C87
+expect_fail "sudoers: a rule after a trailing comment that ends in a backslash is refused" rules "$T/r87/c2" "$N" "$N"
+printf 'root ALL=(ALL:ALL) ALL # nobody \\\n%%sudo ALL=(ALL:ALL) ALL\n' > "$T/r87/c3"
+expect_ok "sudoers: the account named only in comments passes" rules "$T/r87/c3" "$N" "$N"
+printf 'NoBody ALL=(ALL) ALL\n' > "$T/r87/case"
+expect_fail "sudoers: user names are compared without case" rules "$T/r87/case" "$N" "$N"
+printf '#!/bin/sh\nexit 2\n' > "$T/b87/awk"; chmod +x "$T/b87/awk"
+expect_fail "a failing rule reader is refused, not read as no rules" rules "$S" "$T/r87/doas.conf" "$D"
+rm "$T/b87/awk"
 
 # #87: commands run as the agent get only fds 0-2, and what they print is filtered
 exec 7</dev/null
