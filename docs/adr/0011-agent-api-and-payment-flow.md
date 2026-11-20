@@ -75,7 +75,7 @@ Trade-offs. The ledger does not show which denied hosts were attempted beyond th
 
 Nothing in the flow changes; two sentences above no longer match the code.
 
-1. The "Idempotency" item under **Flow** says a pending payment is cached by "method + URL + payee + price". Since the 2026-11-18 amendment (point 2) the price is not part of the key: a pending payment is found by method, URL and payee.
-2. Point 2 of the 2026-11-18 amendment ends "the daemon sends GET and POST only". Over clearnet the daemon sends GET, POST, PUT, DELETE and HEAD (`crates/zenvoyd/src/http.rs`); only the Tor fetcher limits a request to GET or POST (I-092).
+1. The "Idempotency" item under **Flow** says a pending payment is cached by "method + URL + payee + price". Since point 2 of the first 2026-11-18 amendment ("host check before any request, pending payments by request, uncertain outcomes") the price is not part of the key: a pending payment is found by method, URL and payee.
+2. Point 2 of that same amendment ends "the daemon sends GET and POST only". Over clearnet the daemon sends GET, POST, PUT, DELETE and HEAD (`crates/zenvoyd/src/http.rs`); only the Tor fetcher limits a request to GET or POST (I-092).
 
 The memo-binding rules a merchant must follow for the proof the flow sends (a nonce kept valid when a newer challenge is issued, values checked from what was issued with the nonce) are now numbered in [docs/spec/x402-zcash-client.md](../spec/x402-zcash-client.md) §3.2 and §3.3; section 4 there describes the retry behaviour of this ADR.
