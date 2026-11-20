@@ -32,6 +32,13 @@ pub struct DomainRule {
     /// Optional rolling-24h budget for this domain (in addition to the global one).
     #[serde(default)]
     pub daily_budget_zats: Option<u64>,
+    /// Lets the daemon connect to this domain when its name resolves to an address that is not
+    /// publicly routable (loopback, private, link-local and the other special-purpose ranges).
+    /// Off by default: on the clearnet path such an answer is refused before any connection
+    /// (ADR-0034, #73). For local and private test merchants only; refused when the policy
+    /// loads on mainnet. A binary that predates the key refuses the file (unknown field).
+    #[serde(default)]
+    pub allow_private_addresses: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -161,6 +168,13 @@ impl Policy {
                     "domain {host:?}: max_price_zats must be in 1..=max_per_call_zats"
                 ));
             }
+            if rule.allow_private_addresses && self.network == "mainnet" {
+                return invalid(format!(
+                    "domain {host:?}: allow_private_addresses is refused on mainnet; it lets the \
+                     daemon connect to non-public addresses and exists for local test merchants \
+                     only (ADR-0034)"
+                ));
+            }
             if let Some(b) = rule.daily_budget_zats {
                 if b == 0 || b > self.daily_budget_zats {
                     return invalid(format!(
@@ -170,6 +184,15 @@ impl Policy {
             }
         }
         Ok(())
+    }
+
+    /// The domains whose `allow_private_addresses` is set, in key order.
+    pub fn private_address_domains(&self) -> Vec<&str> {
+        self.domains
+            .iter()
+            .filter(|(_, r)| r.allow_private_addresses)
+            .map(|(h, _)| h.as_str())
+            .collect()
     }
 
     /// A conservative starting policy: testnet-sized caps and no allowed domains (deny-all).
@@ -190,7 +213,8 @@ impl Policy {
              # [domains.\"api.example.com\"]\n\
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
              # max_price_zats = 50000\n\
-             # daily_budget_zats = 200000     # optional per-domain cap\n"
+             # daily_budget_zats = 200000     # optional per-domain cap\n\
+             # allow_private_addresses = true # testnet only: a local or private test merchant\n"
         )
     }
 }
@@ -262,6 +286,73 @@ daily_budget_zats = 200000
             Policy::from_toml(&text, "testnet"),
             Err(PolicyError::Parse(_))
         ));
+    }
+
+    // #73: the per-domain opt-out of the merchant address policy is read on testnet, is off
+    // when absent, and is refused when the policy loads on mainnet.
+    #[test]
+    fn allow_private_addresses_is_per_domain_and_off_by_default() {
+        let p = Policy::from_toml(GOOD, "testnet").unwrap();
+        assert!(!p.domains["api.example.com"].allow_private_addresses);
+        assert!(p.private_address_domains().is_empty());
+        let text = format!(
+            "{GOOD}allow_private_addresses = true\n\n[domains.\"other.example.com\"]\npay_to = \"utest1def\"\nmax_price_zats = 1000\n"
+        );
+        let p = Policy::from_toml(&text, "testnet").unwrap();
+        assert!(p.domains["api.example.com"].allow_private_addresses);
+        assert!(!p.domains["other.example.com"].allow_private_addresses);
+        assert_eq!(p.private_address_domains(), ["api.example.com"]);
+    }
+
+    #[test]
+    fn allow_private_addresses_is_refused_on_mainnet() {
+        let main = GOOD.replace("\"testnet\"", "\"mainnet\"");
+        assert!(Policy::from_toml(&main, "mainnet").is_ok());
+        for value in ["true", "false"] {
+            let text = format!("{main}allow_private_addresses = {value}\n");
+            let r = Policy::from_toml(&text, "mainnet");
+            if value == "true" {
+                let err = r.unwrap_err();
+                assert!(matches!(err, PolicyError::Invalid(_)), "{err}");
+                assert!(err.to_string().contains("allow_private_addresses"), "{err}");
+                assert!(err.to_string().contains("mainnet"), "{err}");
+            } else {
+                assert!(r.is_ok(), "false is the default and harmless");
+            }
+        }
+    }
+
+    // A parser that does not know a domain key refuses the file (fail closed), as older
+    // binaries do with `allow_private_addresses`; a misspelling is refused the same way.
+    #[test]
+    fn a_misspelled_domain_key_is_refused() {
+        let text = format!("{GOOD}allow_private_address = true\n");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Parse(_))
+        ));
+        let text = format!("{GOOD}allow_private_addresses = \"yes\"\n");
+        assert!(matches!(
+            Policy::from_toml(&text, "testnet"),
+            Err(PolicyError::Parse(_))
+        ));
+    }
+
+    // The key is part of the file, so the hash the ledger records changes with it.
+    #[cfg(unix)]
+    #[test]
+    fn the_recorded_policy_hash_changes_with_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        let hash = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            Policy::load_with_hash(&path, "testnet").unwrap().1
+        };
+        let without = hash(GOOD);
+        let with = hash(&format!("{GOOD}allow_private_addresses = true\n"));
+        assert_ne!(without, with);
     }
 
     #[test]
