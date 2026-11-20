@@ -83,6 +83,7 @@ pub const REFERENCE: &[(&str, &[&str])] = &[
 /// `[Service]` settings of the reference unit that UNIT-03 does not compare, because their
 /// `systemctl show` format is not known well enough to compare without false results. A test
 /// keeps this list and `REFERENCE` together covering every `[Service]` key of the shipped unit.
+/// `TimeoutStartSec` is left out because the two accepted units differ in it.
 pub const NOT_COMPARED: &[&str] = &[
     "ReadWritePaths",
     "SystemCallFilter",
@@ -90,6 +91,11 @@ pub const NOT_COMPARED: &[&str] = &[
     "RestrictNamespaces",
     "TimeoutStartSec",
 ];
+
+/// Properties systemd omits when empty, even with `--all`, so absent reads as empty (seen with
+/// systemd 255, 2026-11-20 UTC). The unit files are searched for the setting as well, so the
+/// absence is never the only observation.
+pub const ABSENT_IS_EMPTY: &[&str] = &["EnvironmentFiles"];
 
 /// Command properties other than `ExecStart`: the reference unit sets none.
 pub const COMMANDS: &[&str] = &[
@@ -202,34 +208,54 @@ pub struct Exec {
     pub flags: Option<String>,
 }
 
-/// Parses `{ path=P ; argv[]=A ; ignore_errors=… | flags=… ; … }`. An argument that contains a
-/// quote, a backslash, `$`, `;` or a control character, or an empty word, cannot be compared
-/// word by word and is refused.
-pub fn parse_exec(v: &str) -> Result<Exec, String> {
+/// The fields that follow `argv[]=` in a command value, in order. The first is
+/// `ignore_errors=` in the plain form and `flags=` in the `...Ex` form.
+const FOOTER: [&str; 5] = ["start_time=", "stop_time=", "pid=", "code=", "status="];
+const SEP: &str = " ; ";
+
+/// Parses `{ path=P ; argv[]=A ; ignore_errors=... | flags=... ; start_time=... ; stop_time=... ;
+/// pid=... ; code=... ; status=... }`. The fixed footer is matched from the end with its exact
+/// number of fields, and neither the path nor the argument text may contain the field
+/// separator: a separator inside an argument cannot shorten the list. `ex` says which form is
+/// expected; a field of the other form is refused. `systemctl show` joins the arguments with
+/// single spaces and no quotes, so these words are only as good as their boundaries; the caller
+/// confirms them against the unit file (`exec_words`).
+pub fn parse_exec(v: &str, ex: bool) -> Result<Exec, String> {
     let bad = || "ExecStart is not in the form the doctor reads".to_string();
     let inner = v
         .strip_prefix("{ path=")
         .and_then(|r| r.strip_suffix(" }"))
         .ok_or_else(bad)?;
-    let (path, rest) = inner.split_once(" ; argv[]=").ok_or_else(bad)?;
-    let (argv_text, rest) = rest.split_once(" ; ").ok_or_else(bad)?;
-    let flags = if let Some(r) = rest.strip_prefix("flags=") {
-        Some(r.split(" ; ").next().unwrap_or("").to_string())
-    } else if rest.starts_with("ignore_errors=") {
-        None
-    } else {
+    let mut fields: Vec<&str> = inner.rsplitn(FOOTER.len() + 2, SEP).collect();
+    fields.reverse();
+    // [path ; argv[]=A, first, start_time, stop_time, pid, code, status]
+    let (head, tail) = fields.split_first().ok_or_else(bad)?;
+    if tail.len() != FOOTER.len() + 1 {
         return Err(bad());
+    }
+    for (field, key) in tail.iter().skip(1).zip(FOOTER) {
+        if !field.starts_with(key) {
+            return Err(bad());
+        }
+    }
+    let first = tail.first().copied().unwrap_or_default();
+    let flags = match (
+        ex,
+        first.strip_prefix("flags="),
+        first.starts_with("ignore_errors="),
+    ) {
+        (true, Some(f), _) => Some(f.to_string()),
+        (false, None, true) => None,
+        _ => return Err(bad()),
     };
+    let (path, argv_text) = head.split_once(" ; argv[]=").ok_or_else(bad)?;
+    if path.contains(SEP) || argv_text.contains(SEP) {
+        return Err(bad());
+    }
     let argv: Vec<String> = argv_text.split(' ').map(str::to_string).collect();
-    let unclear = |w: &String| {
-        w.is_empty()
-            || w.chars().any(|c| {
-                c == '"' || c == '\'' || c == '\\' || c == '$' || c == ';' || c.is_control()
-            })
-    };
-    if argv.iter().any(unclear) || path.is_empty() || path.chars().any(char::is_control) {
+    if argv.iter().any(|w| unclear(w)) || path.is_empty() || path.chars().any(char::is_control) {
         return Err(
-            "an ExecStart argument has a space, quote, backslash, '$' or ';', so it cannot be compared word by word"
+            "an ExecStart word is empty or has a quote, a backslash, '$', ';' or a control character, so the arguments cannot be compared word by word"
                 .into(),
         );
     }
@@ -238,6 +264,45 @@ pub fn parse_exec(v: &str) -> Result<Exec, String> {
         argv,
         flags,
     })
+}
+
+fn unclear(w: &str) -> bool {
+    w.is_empty()
+        || w.chars()
+            .any(|c| c == '"' || c == '\'' || c == '\\' || c == '$' || c == ';' || c.is_control())
+}
+
+/// The argument boundaries from a source that keeps them: the single effective `ExecStart=`
+/// line of the loaded unit files. A line with a quote, a backslash, `$`, `%`, `;`, a
+/// continuation or a command prefix, or not exactly one effective assignment, cannot be read.
+pub fn exec_words(files: &[(PathBuf, String)]) -> Result<Vec<String>, String> {
+    let mut lines: Vec<String> = Vec::new();
+    for (_, text) in files {
+        for v in assignments(text, "ExecStart") {
+            if v.is_empty() {
+                lines.clear();
+            } else {
+                lines.push(v);
+            }
+        }
+    }
+    let [line] = lines.as_slice() else {
+        return Err(format!(
+            "the unit files have {} effective ExecStart= lines, not one",
+            lines.len()
+        ));
+    };
+    if line.ends_with('\\')
+        || line
+            .chars()
+            .any(|c| matches!(c, '"' | '\'' | '\\' | '$' | '%' | ';') || c.is_control())
+        || line.starts_with(['-', '@', '+', '!', ':', '|'])
+    {
+        return Err(
+            "the unit file's ExecStart= line has a quote, a backslash, '$', '%', ';', a continuation or a command prefix, so its words cannot be read".into(),
+        );
+    }
+    Ok(line.split_whitespace().map(str::to_string).collect())
 }
 
 /// How an `ExecStart` argument is judged.
@@ -460,7 +525,12 @@ fn run_show(sys: &dyn Sys, args: &[String], always: &str) -> Result<Props, Why> 
             format!(
                 "systemctl show exited with {:?}: {}",
                 out.code,
-                String::from_utf8_lossy(&out.stderr).trim()
+                // Cut, as the probe child's refusal reason is.
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             ),
         ));
     }
@@ -503,12 +573,15 @@ fn read_unit_files(sys: &dyn Sys, props: &Props) -> Result<Vec<(PathBuf, String)
                 format!("unit file path {p} is not absolute (a path with a space cannot be read from systemctl show)"),
             ));
         }
+        // A file whose walk did not end trusted is not read at all (UNIT-01 reports why).
         let w = walk_owned(sys, Path::new(&p), &[0]);
-        let at = if w.walk == Walk::Trusted {
-            w.end
-        } else {
-            PathBuf::from(&p)
-        };
+        if w.walk != Walk::Trusted {
+            return Err((
+                "untrusted_unit_file",
+                format!("{p} is not read: {}", w.walk.describe()),
+            ));
+        }
+        let at = w.end;
         let text = sys
             .read_file(&at, FILE_MAX)
             .map_err(|e| ("unreadable", format!("{}: {}", at.display(), e.describe())))?;
@@ -560,20 +633,26 @@ impl UnitView {
                 return view;
             }
         };
-        view.exec = match props.all("ExecStart") {
-            [] => Err(("property_missing", "the unit has no ExecStart".into())),
-            [one] => parse_exec(one)
-                .map(|e| {
+        view.files = read_unit_files(sys, &props);
+        view.exec = match (props.all("ExecStart"), &view.files) {
+            ([], _) => Err(("property_missing", "the unit has no ExecStart".into())),
+            ([one], Ok(files)) => match (parse_exec(one, false), exec_words(files)) {
+                (Err(e), _) | (_, Err(e)) => Err(("unparseable", e)),
+                (Ok(e), Ok(words)) if words != e.argv => Err((
+                    "unparseable",
+                    "the words of ExecStart in systemctl show differ from the unit file's ExecStart= line, so the argument boundaries are not known".into(),
+                )),
+                (Ok(e), Ok(_)) => {
                     let args = parse_args(e.argv.get(1..).unwrap_or(&[]));
-                    (e, args)
-                })
-                .map_err(|e| ("unparseable", e)),
-            many => Err((
+                    Ok((e, args))
+                }
+            },
+            ([_], Err(w)) => Err(w.clone()),
+            (many, _) => Err((
                 "several_execstart",
                 format!("the unit has {} ExecStart commands", many.len()),
             )),
         };
-        view.files = read_unit_files(sys, &props);
         view
     }
 
@@ -904,8 +983,8 @@ pub fn unit01_root(sys: &dyn Sys, view: &UnitView) -> (Vec<Finding>, super::as_a
             ));
             continue;
         }
-        // The nearest existing ancestor of a directory that does not exist yet: whoever can
-        // write there can create it.
+        // For a directory that does not exist, its nearest existing ancestor is judged instead.
+        let listed = at.clone();
         loop {
             match sys.lstat(&at) {
                 Err(SysError::NotFound) if at.pop() => {}
@@ -919,12 +998,61 @@ pub fn unit01_root(sys: &dyn Sys, view: &UnitView) -> (Vec<Finding>, super::as_a
             format!("nearest existing ancestor of unit search-path directory {dir},")
         };
         let f = walk_finding(sys, &what, &at.display().to_string());
+        let present = at == listed;
         if !targets.contains(&at) {
             targets.push(at);
         }
         findings.push(f);
+        // The drop-in directories systemd reads for this unit, loaded files or not.
+        if present {
+            for name in view.name.as_deref().map(dropin_dirs).unwrap_or_default() {
+                let d = listed.join(&name);
+                match sys.lstat(&d) {
+                    Err(SysError::NotFound) => {}
+                    Err(e) => findings.push(Finding::not_checked(
+                        "unobservable",
+                        format!("{}: {}", d.display(), e.describe()),
+                    )),
+                    Ok(_) => {
+                        findings.push(walk_finding(
+                            sys,
+                            "drop-in directory",
+                            &d.display().to_string(),
+                        ));
+                        if !targets.contains(&d) {
+                            targets.push(d);
+                        }
+                    }
+                }
+            }
+        }
     }
     (findings, Ok(targets))
+}
+
+/// The drop-in directory names systemd reads for `unit` (systemd.unit(5)): `<unit>.d`, the
+/// template's `<prefix>@.<type>.d`, each prefix of the name cut after a dash (`foo-.service.d`),
+/// and the per-type `service.d`.
+pub fn dropin_dirs(unit: &str) -> Vec<String> {
+    let Some((stem, kind)) = unit.rsplit_once('.') else {
+        return Vec::new();
+    };
+    let mut out = vec![format!("{unit}.d")];
+    let base = match stem.split_once('@') {
+        Some((prefix, _)) => {
+            out.push(format!("{prefix}@.{kind}.d"));
+            prefix
+        }
+        None => stem,
+    };
+    for (i, c) in base.char_indices() {
+        if c == '-' {
+            out.push(format!("{}.{kind}.d", &base[..=i]));
+        }
+    }
+    out.push(format!("{kind}.d"));
+    out.dedup();
+    out
 }
 
 /// UNIT-02: systemd has no pending reload for the unit.
@@ -961,7 +1089,11 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
     let mut findings = Vec::new();
     let mut compared = 0usize;
     for (key, allowed) in REFERENCE {
-        match props.one(key) {
+        let value = match props.one(key) {
+            Err(_) if ABSENT_IS_EMPTY.contains(key) && props.all(key).is_empty() => Ok(""),
+            v => v,
+        };
+        match value {
             Ok("[unprintable]") => findings.push(Finding::not_checked(
                 "unprintable",
                 format!("{key} is printed as [unprintable] by systemctl show"),
@@ -1023,7 +1155,7 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
         if n > 0 {
             findings.push(Finding::fail(
                 "extra_command",
-                format!("{key} is set ({n} command(s)); the reference sets no command other than ExecStart"),
+                format!("{key} is set, commands: {n}; the reference sets no command other than ExecStart"),
             ));
         }
     }
@@ -1034,7 +1166,7 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
             format!("property ExecStartEx is missing from systemctl show (systemd {version}), so privilege prefixes are not seen"),
         )),
         (Ok((exec, args)), [ex]) => {
-            match parse_exec(ex) {
+            match parse_exec(ex, true) {
                 Ok(e) if e.path != exec.path || e.argv != exec.argv => findings.push(
                     Finding::not_checked("unparseable", "ExecStart and ExecStartEx disagree"),
                 ),
@@ -1066,6 +1198,17 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
     }
     match &view.files {
         Ok(files) => {
+            for (path, text) in files {
+                if !assignments(text, "EnvironmentFile").is_empty() {
+                    findings.push(Finding::fail(
+                        "environment_file",
+                        format!(
+                            "{} sets EnvironmentFile= (the reference reads no environment file)",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
             for key in CREDENTIAL_KEYS {
                 for (path, text) in files {
                     if !assignments(text, key).is_empty() {

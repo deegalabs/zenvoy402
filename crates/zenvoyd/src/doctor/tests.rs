@@ -47,8 +47,9 @@ pub fn reference_argv() -> Vec<String> {
     line.split(' ').map(str::to_string).collect()
 }
 
-/// `systemctl show` for the reference unit, as systemd 255 prints it, with `over` applied: a
-/// `Some` value replaces or adds the key, `None` removes it.
+/// `systemctl show` for the reference unit in the form the doctor expects (part observed on
+/// systemd 255, part as recalled), with `over` applied: a `Some` value replaces or adds the key,
+/// `None` removes it. Properties systemd omits when empty are left out.
 pub fn unit_show(over: &[(&str, Option<&str>)]) -> String {
     let argv = reference_argv().join(" ");
     let exec = |tail: &str| {
@@ -68,7 +69,9 @@ pub fn unit_show(over: &[(&str, Option<&str>)]) -> String {
         ("ExecStartEx".into(), exec("flags=")),
     ];
     for (k, allowed) in unit::REFERENCE {
-        lines.push(((*k).into(), allowed[0].into()));
+        if !unit::ABSENT_IS_EMPTY.contains(k) {
+            lines.push(((*k).into(), allowed[0].into()));
+        }
     }
     for (k, v) in over {
         lines.retain(|(key, _)| key != k);
@@ -724,7 +727,7 @@ fn macos_and_windows_get_the_stub() {
 }
 
 #[test]
-fn options_reject_unknown_and_unbuilt_sections_ids_and_bad_names() {
+fn options_reject_unknown_sections_ids_and_bad_names() {
     let cli = |f: &dyn Fn(&mut DoctorCli)| {
         let mut c = DoctorCli::default();
         f(&mut c);

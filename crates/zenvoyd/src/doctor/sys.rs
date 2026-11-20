@@ -108,7 +108,9 @@ pub trait Sys {
     /// opened without following a final link, without blocking and without taking a terminal,
     /// and the opened handle must be a regular file with the same device and inode.
     fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError>;
-    /// Entry names of a directory, at most `max` of them.
+    /// Entry names of a directory, at most `max` of them. The directory must be a directory per
+    /// `lstat`; it is listed through a handle opened without following links, whose device and
+    /// inode must match.
     fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError>;
     /// Runs `program` (absolute path) with `args`, a cleared environment (`LC_ALL=C` and a fixed
     /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes each of stdout and
@@ -261,13 +263,41 @@ mod linux {
         }
 
         fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
+            use rustix::fs::{Mode, OFlags};
+            use std::os::unix::ffi::OsStrExt;
+            let before = self.lstat(path)?;
+            if before.kind != Kind::Dir {
+                return Err(SysError::Failed("not a directory".into()));
+            }
+            // Listed through a handle opened without following a link and only as a
+            // directory, which must be the directory `lstat` saw (ADR-0028).
+            let fd = rustix::fs::open(
+                path,
+                OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| map_err(&std::io::Error::from(e)))?;
+            let st = rustix::fs::fstat(&fd).map_err(|e| map_err(&std::io::Error::from(e)))?;
+            if st.st_dev != before.dev || st.st_ino != before.ino {
+                return Err(SysError::Changed);
+            }
+            let mut dir =
+                rustix::fs::Dir::read_from(&fd).map_err(|e| map_err(&std::io::Error::from(e)))?;
             let mut out = Vec::new();
-            for entry in std::fs::read_dir(path).map_err(|e| map_err(&e))? {
-                let entry = entry.map_err(|e| map_err(&e))?;
+            while let Some(entry) = dir.read() {
+                let entry = entry.map_err(|e| map_err(&std::io::Error::from(e)))?;
+                let name = entry.file_name().to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
                 if out.len() == max {
                     return Err(SysError::TooLarge);
                 }
-                out.push(entry.file_name());
+                out.push(std::ffi::OsStr::from_bytes(name).to_os_string());
             }
             Ok(out)
         }
@@ -481,6 +511,18 @@ mod linux {
             let (lm, tm) = (LinuxSys.stat(&l).unwrap(), LinuxSys.lstat(&f).unwrap());
             assert_eq!((lm.dev, lm.ino, lm.kind), (tm.dev, tm.ino, Kind::File));
             assert_eq!(LinuxSys.lstat(&l).unwrap().kind, Kind::Symlink);
+            // A directory is listed only as itself: a link to one is refused.
+            let d = dir.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("x"), b"").unwrap();
+            assert_eq!(
+                LinuxSys.read_dir(&d, 8).unwrap(),
+                vec![std::ffi::OsString::from("x")]
+            );
+            let dl = dir.path().join("dl");
+            std::os::unix::fs::symlink(&d, &dl).unwrap();
+            assert!(LinuxSys.read_dir(&dl, 8).is_err());
+            assert_eq!(LinuxSys.read_dir(&d, 0), Err(SysError::TooLarge));
         }
 
         #[test]

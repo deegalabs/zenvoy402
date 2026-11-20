@@ -293,7 +293,7 @@ pub static FILE_03: CheckDef = CheckDef {
 pub static FILE_04: CheckDef = CheckDef {
     id: "FILE-04",
     section: Section::Files,
-    title: "Every entry under the data dir: owned by the service account or root, no group or other bits, no symlink pointing out",
+    title: "Every entry under the data dir: owned by the service account or root, no group or other bits (a symlink is judged by where it points: not out)",
     refs: &["ADR-0028"],
 };
 pub static FILE_05: CheckDef = CheckDef {
@@ -577,7 +577,8 @@ pub struct DoctorCli {
     /// dir and socket when --dir and --socket are not given.
     #[arg(long, conflicts_with = "no_unit")]
     pub unit: Option<String>,
-    /// Check no systemd unit (demo hosts): the unit checks are NOT CHECKED.
+    /// Check no systemd unit (demo hosts): the unit checks, TRUST-01, AGNT-02 and SOCK-04 are
+    /// NOT CHECKED.
     #[arg(long)]
     pub no_unit: bool,
     /// The operator's login account (default: login uid, then SUDO_UID, PKEXEC_UID, DOAS_USER).
@@ -908,15 +909,26 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     // service account, when the flags do not.
     let view = unit::UnitView::load(sys, opts);
     let mut eff = opts.clone();
-    let mut dir_source = "--dir";
-    if eff.dir.is_none() {
-        if let Some(d) = view.dir() {
-            eff.dir = Some(d);
-            dir_source = "the unit's ExecStart";
-        }
+    // The unit's paths are the ones the daemon uses: when they are known they are checked, and
+    // a flag that names another path is a FAIL (FILE-01, SOCK-01), never a PASS elsewhere.
+    let unit_dir = view.dir();
+    let unit_socket = view.socket();
+    let differs = |flag: &Option<PathBuf>, unit: &Option<PathBuf>| match (flag, unit) {
+        (Some(f), Some(u)) if f != u => Some((f.clone(), u.clone())),
+        _ => None,
+    };
+    let dir_differs = differs(&opts.dir, &unit_dir);
+    let socket_differs = differs(&opts.socket, &unit_socket);
+    let dir_source = if unit_dir.is_some() {
+        "the unit's ExecStart"
+    } else {
+        "--dir"
+    };
+    if unit_dir.is_some() {
+        eff.dir = unit_dir.clone();
     }
-    if eff.socket.is_none() {
-        eff.socket = view.socket();
+    if unit_socket.is_some() {
+        eff.socket = unit_socket.clone();
     }
     if eff.service_user.is_none() {
         if let Some(u) = view.user() {
@@ -924,6 +936,17 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
             eff.service_source = Some("the unit's User=".into());
         }
     }
+    let unit_path_fact = |p: &Option<PathBuf>| match (p, &view.exec) {
+        (Some(p), _) => p.display().to_string(),
+        (None, Err((_, why))) => format!("unknown ({why})"),
+        (None, Ok(_)) => "unknown (not named by ExecStart)".into(),
+    };
+    report
+        .facts
+        .push(("unit --dir".into(), unit_path_fact(&unit_dir)));
+    report
+        .facts
+        .push(("unit --socket".into(), unit_path_fact(&unit_socket)));
     report.facts.push((
         "data dir checked".into(),
         eff.dir.as_ref().map_or_else(
@@ -939,10 +962,10 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
                 format!(
                     "{} (from {})",
                     p.display(),
-                    if opts.socket.is_some() {
-                        "--socket"
-                    } else {
+                    if unit_socket.is_some() {
                         "the unit's ExecStart"
+                    } else {
+                        "--socket"
                     }
                 )
             },
@@ -953,8 +976,9 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     let ctx = accounts::Context::load(sys, &eff);
     report.facts.extend(ctx.facts());
     report.operator = ctx.operator.uid.map(|u| (u, ctx.operator.source_name()));
-    // Only selected sections run their tools (`sudo -l` leaves a line in the auth log); the
-    // other sections only read, and are filtered out below.
+    // `sudo -l` (it leaves a line in the auth log) runs only when the accounts section is
+    // selected. `getent`, `id`, `systemctl show` and the probe child run whatever the
+    // selection; the checks of unselected sections are filtered out below.
     if opts.sections.contains(&Section::Accounts) {
         report.checks.extend(accounts::checks(&ctx));
         report.checks.push(unit::agnt02(&ctx, &eff, &view));
@@ -1000,6 +1024,20 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     report
         .checks
         .push(combine(&UNIT_01, &u01, ("not_run", "nothing observed")));
+    flag_against_unit(
+        &mut report.checks,
+        "--dir",
+        &dir_differs,
+        &FILE_01,
+        &[&FILE_02, &FILE_03, &FILE_04, &FILE_05],
+    );
+    flag_against_unit(
+        &mut report.checks,
+        "--socket",
+        &socket_differs,
+        &SOCK_01,
+        &[&SOCK_02, &SOCK_03, &AGNT_02],
+    );
     report
         .checks
         .retain(|c| opts.sections.contains(&c.def.section));
@@ -1041,6 +1079,35 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
         }
     }
     report
+}
+
+/// A flag that names another path than the unit's: `fail` gets a FAIL with both paths, and a
+/// PASS in `rest` (observed on the unit's path, not the flag's) becomes NOT CHECKED.
+fn flag_against_unit(
+    checks: &mut [Check],
+    flag: &str,
+    differs: &Option<(PathBuf, PathBuf)>,
+    fail: &'static CheckDef,
+    rest: &[&'static CheckDef],
+) {
+    let Some((given, unit)) = differs else {
+        return;
+    };
+    let why = format!(
+        "{flag} {} differs from the unit's ExecStart {flag} {}, which the daemon uses",
+        given.display(),
+        unit.display()
+    );
+    for c in checks.iter_mut() {
+        if c.def.id == fail.id {
+            *c = Check::new(fail).fail("flag_differs_from_unit", why.clone());
+        } else if rest.iter().any(|d| d.id == c.def.id) && c.status == Status::Pass {
+            *c = Check::new(c.def).not_checked(
+                "flag_differs_from_unit",
+                format!("{why}; observed on the unit's path: {}", c.reason),
+            );
+        }
+    }
 }
 
 /// macOS, Windows and other non-Linux systems: no isolation checks exist there.

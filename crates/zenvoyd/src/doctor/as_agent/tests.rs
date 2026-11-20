@@ -150,7 +150,7 @@ fn probe02_pass_not_checked_without_a_path_and_a_denial_withdraws_the_agents_pas
     assert!(by_id(&r, "PROBE-02").reason.contains("gid 1500"));
 
     // No control path (daemon stopped: the socket directory is gone): PROBE-02 alone is NOT
-    // CHECKED and the other checks stand (N4).
+    // CHECKED and the other checks stand.
     let (mut s, o) = reference();
     s.remove(SOCKET).remove("/run/zenvoy");
     let r = go(&s, &o);
@@ -368,6 +368,8 @@ fn file05_pass_fail_and_not_checked() {
 
     let (s, mut o) = reference();
     o.dir = Some("/var/lib/zenvoy/missing".into());
+    // Without a unit: the unit's own data dir would be checked otherwise.
+    o.unit = None;
     let r = go(&s, &o);
     assert_eq!(by_id(&r, "FILE-05").reason_code, "dir_missing");
     assert!(!s

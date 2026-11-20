@@ -596,7 +596,9 @@ fn sock04(sys: &dyn Sys, view: &UnitView) -> Check {
     match sys.lstat(dir) {
         Err(SysError::NotFound) => check.pass(
             "absent",
-            format!("{d} does not exist (root lstat); it exists only while unlock-service runs"),
+            format!(
+                "{d} does not exist (root lstat); unlock-service creates it at the first unlock"
+            ),
         ),
         Err(e) => check.not_checked("unobservable", format!("{d}: {}", e.describe())),
         Ok(m) if m.kind != Kind::Dir => {

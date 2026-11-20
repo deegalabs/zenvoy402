@@ -76,6 +76,8 @@ fn file01_pass_fail_and_not_checked() {
 
     let (s, mut o) = reference();
     o.dir = Some("/var/lib/zenvoy/missing".into());
+    // Without a unit: the unit's own data dir would be checked otherwise.
+    o.unit = None;
     let r = go(&s, &o);
     assert_eq!(code(&r, "FILE-01"), "NC:missing");
     assert!(!s.nodes.contains_key(Path::new("/var/lib/zenvoy/missing")));
@@ -333,4 +335,55 @@ fn sock04_pass_fail_and_not_checked() {
     let (s, mut o) = reference();
     o.unit = None;
     assert_eq!(code(&go(&s, &o), "SOCK-04"), "NC:no_unit");
+}
+
+// ---- flags against the unit ----
+
+#[test]
+fn a_dir_or_socket_flag_other_than_the_units_is_fail_and_never_a_pass_elsewhere() {
+    // A second complete, clean tree passed as --dir.
+    let (mut s, mut o) = reference();
+    let other = "/srv/zenvoy";
+    s.dir("/srv", 0, 0, 0o755).dir(other, 998, 998, 0o700);
+    for f in data_files() {
+        s.file(&format!("{other}/{f}"), 998, 998, 0o600, "");
+    }
+    o.dir = Some(other.into());
+    let r = go(&s, &o);
+    assert_eq!(code(&r, "FILE-01"), "FAIL:flag_differs_from_unit");
+    assert!(
+        by_id(&r, "FILE-01").reason.contains(other)
+            && by_id(&r, "FILE-01").reason.contains(DATA_DIR)
+    );
+    for id in ["FILE-01", "FILE-02", "FILE-03", "FILE-04", "FILE-05"] {
+        assert_ne!(st(&r, id), Status::Pass, "{id}");
+    }
+    let fact = |k: &str| {
+        r.facts
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(fact("unit --dir").as_deref(), Some(DATA_DIR));
+
+    let (s, mut o) = reference();
+    o.socket = Some("/run/other/zenvoyd.sock".into());
+    let r = go(&s, &o);
+    assert_eq!(code(&r, "SOCK-01"), "FAIL:flag_differs_from_unit");
+    for id in ["SOCK-02", "SOCK-03", "AGNT-02"] {
+        assert_ne!(st(&r, id), Status::Pass, "{id}");
+    }
+
+    // Without a readable ExecStart the unit's paths are unknown, and the facts say so.
+    let (mut s, o) = reference();
+    s.run_ok(
+        &show_key(&show_args(UNIT)),
+        0,
+        &unit_show(&[("ExecStart", None)]),
+    );
+    let r = go(&s, &o);
+    assert!(r
+        .facts
+        .iter()
+        .any(|(k, v)| k == "unit --dir" && v.starts_with("unknown")));
 }

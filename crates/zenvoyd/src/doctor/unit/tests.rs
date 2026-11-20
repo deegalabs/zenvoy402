@@ -42,12 +42,32 @@ fn exec_line(argv: &str, tail: &str) -> String {
     format!("{{ path={BINARY} ; argv[]={argv} ; {tail} ; start_time=[n/a] ; stop_time=[n/a] ; pid={MAIN_PID} ; code=(null) ; status=0/0 }}")
 }
 
-/// The reference host with different `ExecStart` words (the running process keeps its own).
-fn with_argv(argv: &str) -> (FakeSys, Options) {
+/// The reference host with different `ExecStart` words in `systemctl show` only (the unit file
+/// and the running process keep their own).
+fn with_show_argv(argv: &str) -> (FakeSys, Options) {
     with_show(&[
         ("ExecStart", Some(&exec_line(argv, "ignore_errors=no"))),
         ("ExecStartEx", Some(&exec_line(argv, "flags="))),
     ])
+}
+
+/// The reference host with different `ExecStart` words in `systemctl show` and in the unit file
+/// (the running process keeps its own).
+fn with_argv(argv: &str) -> (FakeSys, Options) {
+    let (mut s, o) = with_show_argv(argv);
+    let file = UNIT_FILE
+        .lines()
+        .map(|l| {
+            if l.starts_with("ExecStart=") {
+                format!("ExecStart={argv}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.file(UNIT_PATH, 0, 0, 0o644, &file);
+    (s, o)
 }
 
 const UNIT_IDS: &[&str] = &[
@@ -151,13 +171,13 @@ fn the_show_parser_refuses_what_it_does_not_understand() {
 #[test]
 fn exec_values_parse_word_by_word_or_not_at_all() {
     let argv = reference_argv().join(" ");
-    let e = parse_exec(&exec_line(&argv, "flags=")).unwrap();
+    let e = parse_exec(&exec_line(&argv, "flags="), true).unwrap();
     assert_eq!(e.path, BINARY);
     assert_eq!(e.argv, reference_argv());
     assert_eq!(e.flags.as_deref(), Some(""));
-    let e = parse_exec(&exec_line(&argv, "ignore_errors=no")).unwrap();
+    let e = parse_exec(&exec_line(&argv, "ignore_errors=no"), false).unwrap();
     assert_eq!(e.flags, None);
-    let e = parse_exec(&exec_line(&argv, "flags=privileged ignore-failure")).unwrap();
+    let e = parse_exec(&exec_line(&argv, "flags=privileged ignore-failure"), true).unwrap();
     assert_eq!(e.flags.as_deref(), Some("privileged ignore-failure"));
     for bad in [
         format!("{BINARY} --dir \"/var/lib/a b\" run"),
@@ -166,9 +186,18 @@ fn exec_values_parse_word_by_word_or_not_at_all() {
         format!("{BINARY}  --dir /x run"),
         format!("{BINARY} --dir /x ; run"),
     ] {
-        assert!(parse_exec(&exec_line(&bad, "flags=")).is_err(), "{bad}");
+        assert!(
+            parse_exec(&exec_line(&bad, "flags="), true).is_err(),
+            "{bad}"
+        );
     }
-    assert!(parse_exec("garbage").is_err());
+    assert!(parse_exec("garbage", false).is_err());
+    // A field of the other form is refused.
+    assert!(parse_exec(&exec_line(&argv, "flags="), false).is_err());
+    assert!(parse_exec(&exec_line(&argv, "ignore_errors=no"), true).is_err());
+    // A footer with a field missing or out of order is refused.
+    let short = format!("{{ path={BINARY} ; argv[]={argv} ; flags= ; start_time=[n/a] ; pid=1 ; code=(null) ; status=0/0 }}");
+    assert!(parse_exec(&short, true).is_err());
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -492,7 +521,7 @@ fn unit03_accepts_the_readiness_unit_and_never_passes_unread_items() {
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "NC:property_missing");
     let (s, o) = with_show(&[("ImportCredential", Some("[unprintable]"))]);
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "NC:unprintable");
-    let (s, o) = with_argv(&format!("{BINARY} --dir \"/var/lib/a b\" run"));
+    let (s, o) = with_show_argv(&format!("{BINARY} --dir /var/lib/a b run"));
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "NC:unparseable");
     let (mut s, o) = reference();
     s.error(UNIT_PATH, SysError::Denied);
@@ -653,4 +682,172 @@ fn agnt02_pass_fail_and_not_checked() {
     let (s, mut o) = reference();
     o.unit = None;
     assert_eq!(code(&go(&s, &o), "AGNT-02"), "NC:no_unit");
+}
+
+// ---- how the ExecStart words are established ----
+
+#[test]
+fn a_field_separator_inside_an_argument_is_never_read_as_a_shorter_list() {
+    let footer = "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0";
+    for tail in ["ignore_errors=no", "flags="] {
+        let v = format!(
+            "{{ path={BINARY} ; argv[]={BINARY} --dir /var/lib/zenvoy/testnet ; {tail} ; {footer} --extra-root-ca /home/x/ca.pem ; {tail} ; {footer} }}"
+        );
+        assert!(parse_exec(&v, tail == "flags=").is_err(), "{v}");
+    }
+}
+
+/// The reference host whose loaded unit file has a different `ExecStart=` line than the one
+/// `systemctl show` reports.
+fn with_file_execstart(line: &str) -> (FakeSys, Options) {
+    let (mut s, o) = reference();
+    let file = UNIT_FILE
+        .lines()
+        .map(|l| {
+            if l.starts_with("ExecStart=") {
+                format!("ExecStart={line}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.file(UNIT_PATH, 0, 0, 0o644, &file);
+    (s, o)
+}
+
+#[test]
+fn a_quoted_execstart_line_in_the_unit_file_is_not_checked() {
+    let argv = reference_argv().join(" ");
+    let quoted = argv.replace("/var/lib/zenvoy/testnet", "\"/var/lib/zenvoy/testnet\"");
+    let (s, o) = with_file_execstart(&quoted);
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+}
+
+#[test]
+fn unit_file_words_that_differ_from_systemctl_show_are_not_checked() {
+    let argv = reference_argv().join(" ");
+    let (s, o) = with_file_execstart(&format!("{argv} --extra-root-ca /home/x/ca.pem"));
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+    assert!(r
+        .facts
+        .iter()
+        .any(|(k, v)| k == "unit ExecStart" && v.starts_with("not read")));
+    // An argument with a space reads as several words in systemctl show: those words do not
+    // match the unit file's line.
+    let (s, o) = with_show_argv(&format!("{BINARY} --dir /var/lib/a b run"));
+    assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::NotChecked);
+}
+
+// ---- environment files ----
+
+#[test]
+fn environment_files_absent_read_as_empty_and_any_setting_fails() {
+    // The fixture leaves EnvironmentFiles out, as systemd 255 does when none is set.
+    assert!(!unit_show(&[]).contains("EnvironmentFiles="));
+    let (s, o) = reference();
+    assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::Pass);
+    let (s, o) = with_show(&[(
+        "EnvironmentFiles",
+        Some("/etc/default/zenvoyd (ignore_errors=yes)"),
+    )]);
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:property_differs");
+    let dropin = "/etc/systemd/system/zenvoyd.service.d/env.conf";
+    let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
+    s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
+        .file(
+            dropin,
+            0,
+            0,
+            0o644,
+            "[Service]\nEnvironmentFile=-/etc/default/zenvoyd\n",
+        );
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:environment_file");
+}
+
+// ---- drop-in directories ----
+
+#[test]
+fn drop_in_directory_names_follow_the_unit_name() {
+    assert_eq!(
+        dropin_dirs("zenvoyd.service"),
+        vec!["zenvoyd.service.d", "service.d"]
+    );
+    assert_eq!(
+        dropin_dirs("a-b-c.service"),
+        vec![
+            "a-b-c.service.d",
+            "a-.service.d",
+            "a-b-.service.d",
+            "service.d"
+        ]
+    );
+    assert_eq!(
+        dropin_dirs("z-d@x.service"),
+        vec![
+            "z-d@x.service.d",
+            "z-d@.service.d",
+            "z-.service.d",
+            "service.d"
+        ]
+    );
+}
+
+#[test]
+fn unit01_judges_drop_in_directories_without_a_loaded_file() {
+    // A per-type drop-in directory not owned by root, empty.
+    let (mut s, o) = reference();
+    s.dir("/etc/systemd/system/service.d", 1000, 1000, 0o755);
+    assert_eq!(code(&go(&s, &o), "UNIT-01"), "FAIL:untrusted_path");
+    // The unit's own drop-in directory with group write, empty.
+    let (mut s, o) = reference();
+    s.dir("/run/systemd/system/zenvoyd.service.d", 0, 0, 0o775);
+    assert_eq!(st(&go(&s, &o), "UNIT-01"), Status::Fail);
+    // Another unit name: its drop-in directory, writable by the agent per the probe.
+    let (mut s, mut o) = reference();
+    o.unit = Some("zenvoyd-main.service".into());
+    s.run_ok(
+        &show_key(&show_args("zenvoyd-main.service")),
+        0,
+        &unit_show(&[("Id", Some("zenvoyd-main.service"))]),
+    )
+    .dir("/etc/systemd/system/zenvoyd-.service.d", 0, 0, 0o755)
+    .probe(
+        "/etc/systemd/system/zenvoyd-.service.d",
+        Access::Write,
+        Ok(()),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-01"),
+        Status::Fail,
+        "{}",
+        by_id(&r, "UNIT-01").reason
+    );
+    assert!(by_id(&r, "UNIT-01").reason.contains("zenvoyd-.service.d"));
+}
+
+#[test]
+fn an_unit_file_whose_walk_is_not_trusted_is_not_read() {
+    let (mut s, o) = reference();
+    s.file(UNIT_PATH, 1000, 1000, 0o644, UNIT_FILE);
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "UNIT-01"), Status::Fail);
+    assert_eq!(st(&r, "UNIT-03"), Status::NotChecked);
+    assert_eq!(code(&r, "SOCK-04"), "NC:untrusted_unit_file");
+    assert!(!s.seen.borrow().is_empty());
 }
