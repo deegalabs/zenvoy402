@@ -442,6 +442,9 @@ fn acct12_pass_fail_and_not_checked() {
         "{}",
         by_id(&r, "ACCT-12").reason
     );
+    // an empty namespace link (unprivileged-style answer) is not "another namespace"
+    s3.link("/proc/4242/ns/user", 1001, "");
+    assert_eq!(st(&go(&s3, &o), "ACCT-12"), Status::NotChecked);
     // an unknown uid holding the agents group
     let (mut s4, _) = reference();
     s4.dir("/proc/5000", 1000, 1000, 0o555).file(

@@ -52,9 +52,21 @@ fn read_text(sys: &dyn Sys, path: &str, max: usize) -> Result<String, SysError> 
     })
 }
 
+/// A namespace link target of the form `type:[digits]`; anything else is not an answer.
+pub fn ns_id(target: &Path) -> Option<String> {
+    let s = target.to_str()?;
+    let (kind, rest) = s.split_once(":[")?;
+    let digits = rest.strip_suffix(']')?;
+    let ok = !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| s.to_string())
+}
+
 fn ns(sys: &dyn Sys, path: &str) -> Result<String, SysError> {
-    sys.read_link(Path::new(path))
-        .map(|p| p.to_string_lossy().into_owned())
+    let target = sys.read_link(Path::new(path))?;
+    ns_id(&target).ok_or_else(|| SysError::Failed(format!("{path}: not a namespace identifier")))
 }
 
 pub fn observe(sys: &dyn Sys) -> PlatformObs {
@@ -416,6 +428,27 @@ pub(crate) mod tests {
             let obs = observe(&s);
             assert_eq!(status_of(&obs, "PLAT-02"), Status::NotChecked, "{name}");
             assert!(!obs.host_view, "{name}");
+        }
+    }
+
+    #[test]
+    fn empty_or_malformed_namespace_links_are_never_compared() {
+        // Seen on the development machine: an unprivileged readlink of /proc/1/ns/mnt
+        // succeeds with an empty target. Two empty values must not count as "the same".
+        let mut s = native_host();
+        s.link("/proc/self/ns/mnt", 0, "")
+            .link("/proc/1/ns/mnt", 0, "");
+        let obs = observe(&s);
+        assert_eq!(status_of(&obs, "PLAT-02"), Status::NotChecked);
+        let mut s = native_host();
+        s.link("/proc/1/ns/mnt", 0, "mnt:[x]");
+        assert_eq!(status_of(&observe(&s), "PLAT-02"), Status::NotChecked);
+        assert_eq!(
+            ns_id(Path::new("mnt:[4026531841]")),
+            Some("mnt:[4026531841]".into())
+        );
+        for bad in ["", "mnt:[]", "mnt:4026531841", "mnt:[1]x", ":[1]"] {
+            assert_eq!(ns_id(Path::new(bad)), None, "{bad:?}");
         }
     }
 

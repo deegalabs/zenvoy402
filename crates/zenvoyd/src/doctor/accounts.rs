@@ -14,7 +14,7 @@ use std::{
 use super::{
     combine,
     operator::{self, Operator},
-    platform::INIT_USER_NS,
+    platform::{ns_id, INIT_USER_NS},
     sys::{Kind, Sys, SysError},
     trust::{walk_consumed, Walk},
     Check, Finding, Options, ACCT_01, ACCT_02, ACCT_03, ACCT_04, ACCT_06, ACCT_07, ACCT_12,
@@ -1273,10 +1273,14 @@ fn acct12(ctx: &Context) -> Check {
                     .sys
                     .read_link(Path::new(&format!("/proc/{pid}/ns/user")))
                 {
-                    Ok(ns) if ns.to_string_lossy() == INIT_USER_NS => fails.push(format!(
-                        "pid {pid} ({name}) has capabilities in the initial user namespace"
-                    )),
-                    Ok(_) => namespaced += 1,
+                    Ok(ns) => match ns_id(&ns) {
+                        Some(id) if id == INIT_USER_NS => fails.push(format!(
+                            "pid {pid} ({name}) has capabilities in the initial user namespace"
+                        )),
+                        Some(_) => namespaced += 1,
+                        None => incomplete
+                            .push(format!("/proc/{pid}/ns/user: not a namespace identifier")),
+                    },
                     Err(SysError::NotFound) => {}
                     Err(e) => incomplete.push(format!("/proc/{pid}/ns/user: {}", e.describe())),
                 }
