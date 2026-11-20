@@ -1,0 +1,351 @@
+//! The unlock socket of `unlock-service` (ADR-0014, issue #111).
+//!
+//! Before the passphrase is read, the socket's directory is judged by the rule the doctor's
+//! SOCK-04 applies ([`unlock_dir`]: the directory root's with no group or other bits, every
+//! directory above it root-controlled, walked as consumed) and then pinned: opened as a
+//! directory without following a link, and the handle must be the directory `lstat` judged.
+//! The socket is bound, checked and removed through that handle (`/proc/self/fd/<n>/<name>`),
+//! so a path swapped after the check cannot move the socket elsewhere. The socket is created
+//! with mode 0600 (umask), never widened, and must then be a root-owned socket.
+
+use std::{
+    ffi::OsString,
+    os::{fd::AsRawFd, unix::net::UnixListener},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use rustix::fs::{FileType, Mode, OFlags};
+
+use crate::doctor::{
+    sys::{Meta, Sys},
+    trust::{unlock_dir, unlock_socket, UnlockDir},
+};
+
+/// What an operator has to fix, after the reason.
+const FIX: &str = "the unlock socket's directory must be owned by root with no group or other \
+                   bits, and every directory above it owned by root with no group or other write; \
+                   run unlock-service as root and fix the owner and mode, or pass an \
+                   --unlock-socket under /run (ADR-0014)";
+
+fn refuse(why: &str) -> anyhow::Error {
+    anyhow!("refusing to hand over the passphrase: {why}; {FIX}")
+}
+
+/// The unlock socket's directory, judged and held open.
+#[derive(Debug)]
+pub struct PinnedDir {
+    fd: rustix::fd::OwnedFd,
+    seen: Meta,
+    name: OsString,
+    shown: PathBuf,
+}
+
+/// Judges `socket`'s directory with the shared rule, creates it (0700) when it is absent under
+/// a trusted chain, judges it again and pins it. Refuses anything else, before any socket
+/// exists.
+pub fn prepare(sys: &dyn Sys, socket: &Path) -> Result<PinnedDir> {
+    let (dir, name) = match (socket.parent(), socket.file_name()) {
+        (Some(d), Some(n)) if !d.as_os_str().is_empty() => (d, n),
+        _ => bail!("--unlock-socket needs a parent directory and a file name"),
+    };
+    let mut verdict = unlock_dir(sys, dir);
+    if verdict == UnlockDir::Absent {
+        use std::os::unix::fs::DirBuilderExt;
+        // Not recursive: the chain above was just judged root-controlled and exists.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("creating {} (unlock-service runs as root)", dir.display()))?;
+        verdict = unlock_dir(sys, dir);
+    }
+    let UnlockDir::Trusted(seen) = verdict else {
+        return Err(refuse(&verdict.describe(dir)));
+    };
+    let fd = pin(dir, &seen).map_err(|e| refuse(&format!("{}: {e}", dir.display())))?;
+    Ok(PinnedDir {
+        fd,
+        seen,
+        name: name.to_os_string(),
+        shown: socket.to_path_buf(),
+    })
+}
+
+/// Opens `dir` as a directory without following a link; the handle must show the device,
+/// inode, owner and mode `seen` (its `lstat`).
+fn pin(dir: &Path, seen: &Meta) -> std::io::Result<rustix::fd::OwnedFd> {
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    same_as_seen(&fd, seen)?;
+    Ok(fd)
+}
+
+fn same_as_seen(fd: &rustix::fd::OwnedFd, seen: &Meta) -> std::io::Result<()> {
+    let st = rustix::fs::fstat(fd)?;
+    let same = FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && st.st_dev == seen.dev
+        && st.st_ino == seen.ino
+        && st.st_uid == seen.uid
+        && st.st_mode & 0o7777 == seen.mode;
+    if same {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "changed between the check and the open",
+        ))
+    }
+}
+
+impl PinnedDir {
+    /// The socket's path through the pinned handle.
+    fn inner(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(&self.name)
+    }
+
+    /// Binds the socket inside the pinned directory with mode 0600. A stale socket left there
+    /// is replaced; anything else at the name is refused. The directory must still show what
+    /// was judged.
+    pub fn bind(self) -> Result<Bound> {
+        same_as_seen(&self.fd, &self.seen)
+            .map_err(|e| refuse(&format!("{}: {e}", self.shown.display())))?;
+        let inner = self.inner();
+        match std::fs::symlink_metadata(&inner) {
+            Ok(m) if std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()) => {
+                std::fs::remove_file(&inner)
+                    .with_context(|| format!("removing stale {}", self.shown.display()))?
+            }
+            Ok(_) => bail!("{} exists and is not a socket", self.shown.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("checking {}", self.shown.display())),
+        }
+        // The socket is born 0600: no window with wider bits and no chmod by path afterwards.
+        // The mask is process-wide but only narrows: a file another thread creates meanwhile
+        // gets fewer bits, never more. The previous mask is restored at once.
+        let old = rustix::process::umask(Mode::from_raw_mode(0o177));
+        let bound = UnixListener::bind(&inner);
+        rustix::process::umask(old);
+        let listener = bound.with_context(|| format!("binding {}", self.shown.display()))?;
+        Ok(Bound {
+            listener,
+            inner,
+            shown: self.shown,
+            _dir: self.fd,
+        })
+    }
+}
+
+/// The bound socket; removed (through the pinned handle) on every exit path.
+#[derive(Debug)]
+pub struct Bound {
+    pub listener: UnixListener,
+    inner: PathBuf,
+    shown: PathBuf,
+    // Dropped after `Drop::drop` ran, so the removal still resolves through it.
+    _dir: rustix::fd::OwnedFd,
+}
+
+impl Bound {
+    /// The socket's path as the operator named it.
+    pub fn shown(&self) -> &Path {
+        &self.shown
+    }
+
+    /// The bound path must be a root-owned socket with no group or other bits (the shared
+    /// rule's socket half).
+    pub fn check(&self, sys: &dyn Sys) -> Result<()> {
+        unlock_socket(sys, &self.inner).map_err(|why| {
+            let why = why.replace(
+                &self.inner.display().to_string(),
+                &self.shown.display().to_string(),
+            );
+            refuse(&why)
+        })
+    }
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::sys::{FakeSys, Kind};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn seen(path: &Path) -> Meta {
+        let m = std::fs::symlink_metadata(path).unwrap();
+        Meta {
+            kind: if m.is_dir() { Kind::Dir } else { Kind::Other },
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode() & 0o7777,
+            dev: m.dev(),
+            ino: m.ino(),
+            nlink: m.nlink(),
+        }
+    }
+
+    fn pinned(dir: &Path, name: &str) -> PinnedDir {
+        let seen = seen(dir);
+        PinnedDir {
+            fd: pin(dir, &seen).unwrap(),
+            seen,
+            name: name.into(),
+            shown: dir.join(name),
+        }
+    }
+
+    #[test]
+    fn a_path_swapped_after_the_check_does_not_move_the_socket() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let p = pinned(&a, "socket");
+        // After the check: the judged directory moves away and a link takes its name.
+        let moved = t.path().join("moved");
+        std::fs::rename(&a, &moved).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &a).unwrap();
+        let bound = p.bind().unwrap();
+        assert!(
+            !elsewhere.join("socket").exists(),
+            "followed the swapped link"
+        );
+        let m = std::fs::symlink_metadata(moved.join("socket")).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()));
+        assert_eq!(m.mode() & 0o777, 0o600, "the socket is born 0600");
+        drop(bound);
+        assert!(!moved.join("socket").exists(), "removed on drop");
+    }
+
+    #[test]
+    fn the_pin_refuses_a_link_and_a_directory_replaced_after_lstat() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        assert!(pin(&link, &seen(&a)).is_err(), "a link is never opened");
+
+        let before = seen(&a);
+        std::fs::rename(&a, t.path().join("old")).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        assert!(pin(&a, &before).is_err(), "another directory at the path");
+
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let before = seen(&a);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(pin(&a, &before).is_err(), "a mode change after lstat");
+    }
+
+    #[test]
+    fn bind_replaces_a_stale_socket_and_refuses_anything_else() {
+        let t = tempfile::tempdir().unwrap();
+        let stale = UnixListener::bind(t.path().join("socket")).unwrap();
+        drop(stale);
+        let bound = pinned(t.path(), "socket").bind().unwrap();
+        drop(bound);
+
+        std::fs::write(t.path().join("socket"), b"").unwrap();
+        let err = pinned(t.path(), "socket").bind().unwrap_err();
+        assert!(format!("{err:#}").contains("is not a socket"), "{err:#}");
+    }
+
+    #[test]
+    fn bind_refuses_a_directory_whose_mode_changed_after_the_pin() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = pinned(&a, "socket");
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = p.bind().unwrap_err();
+        assert!(format!("{err:#}").contains("refusing"), "{err:#}");
+        assert!(!a.join("socket").exists());
+    }
+
+    #[test]
+    fn prepare_refuses_before_creating_anything_under_an_untrusted_chain() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("unlock");
+        let mut sys = FakeSys::default();
+        sys.dir("/", 0, 0, 0o755);
+        let mut cur = PathBuf::from("/");
+        for c in t.path().components().skip(1) {
+            cur.push(c);
+            sys.dir(cur.to_str().unwrap(), 0, 0, 0o777);
+        }
+        let err = prepare(&sys, &dir.join("socket")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("refusing to hand over the passphrase"),
+            "{msg}"
+        );
+        assert!(msg.contains("writable by group or other"), "{msg}");
+        assert!(msg.contains("ADR-0014"), "{msg}");
+        assert!(!dir.exists(), "nothing is created under an untrusted chain");
+    }
+
+    #[test]
+    fn prepare_refuses_every_verdict_but_trusted() {
+        use crate::doctor::{sys::SysError, trust::tests::fake_tree};
+        let base = "run:d:0:755;var:d:0:755";
+        // (extra tree entries, words the refusal must carry)
+        let cases = [
+            ("run/u:d:1000:700", "owner uid 1000"),
+            ("run/u:d:0:750", "mode 0750"),
+            ("var/u:d:0:700;run/u:l:0:777:@var/u", "is not a directory"),
+            ("run:d:1000:755;run/u:d:0:700", "owned by uid 1000"),
+        ];
+        for (extra, words) in cases {
+            let s = fake_tree(&format!("{base};{extra}"));
+            let msg = format!("{:#}", prepare(&s, Path::new("/run/u/socket")).unwrap_err());
+            assert!(
+                msg.contains("refusing to hand over the passphrase"),
+                "{msg}"
+            );
+            assert!(msg.contains(words), "{words:?} in {msg}");
+        }
+        let mut s = fake_tree(base);
+        s.error("/run/u", SysError::Denied);
+        let msg = format!("{:#}", prepare(&s, Path::new("/run/u/socket")).unwrap_err());
+        assert!(
+            msg.contains("refusing") && msg.contains("permission denied"),
+            "{msg}"
+        );
+        let s = FakeSys::default();
+        assert!(prepare(&s, Path::new("socket")).is_err());
+        assert!(prepare(&s, Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn the_bound_socket_must_be_roots() {
+        let t = tempfile::tempdir().unwrap();
+        let bound = pinned(t.path(), "socket").bind().unwrap();
+        let mut s = FakeSys::default();
+        let inner = bound.inner.to_str().unwrap().to_string();
+        s.socket(&inner, 0, 0, 0o600);
+        bound.check(&s).unwrap();
+        for (uid, mode) in [(1000, 0o600), (0, 0o660), (0, 0o606)] {
+            s.socket(&inner, uid, 0, mode);
+            let msg = format!("{:#}", bound.check(&s).unwrap_err());
+            assert!(msg.contains("refusing"), "{msg}");
+            assert!(
+                msg.contains(t.path().to_str().unwrap()),
+                "names the real path: {msg}"
+            );
+            assert!(!msg.contains("/proc/self/fd"), "{msg}");
+        }
+        s.file(&inner, 0, 0, 0o600, "");
+        assert!(format!("{:#}", bound.check(&s).unwrap_err()).contains("is not a socket"));
+        s.remove(&inner);
+        assert!(bound.check(&s).is_err(), "a missing socket is refused");
+    }
+}

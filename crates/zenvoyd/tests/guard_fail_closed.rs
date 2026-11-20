@@ -529,30 +529,41 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     assert!(!err.contains("daemon started"), "{err}");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     init(d.path());
-    let open = d.path().join("open");
-    std::fs::create_dir(&open).unwrap();
-    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sock = open.join("socket");
-    let out = zenvoyd(
-        d.path(),
-        &[
-            "unlock-service",
-            "--unit",
-            "zenvoyd-does-not-exist.service",
-            "--unlock-socket",
-            sock.to_str().unwrap(),
-        ],
-        &format!("{PASS}\n"),
-    );
-    assert_refused(&out, "must be a 0700 directory");
-    assert!(
-        !sock.exists(),
-        "no socket may be created in a shared directory"
-    );
+    // A shared directory, a private one this test owns, and an absent one: none is root's under
+    // a root-controlled chain here (the test does not run as root under a root-only path), so
+    // each is refused before any socket exists (#111).
+    for (name, mode) in [
+        ("open", Some(0o755)),
+        ("private", Some(0o700)),
+        ("absent", None),
+    ] {
+        let dir = d.path().join(name);
+        if let Some(mode) = mode {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let sock = dir.join("socket");
+        let out = zenvoyd(
+            d.path(),
+            &[
+                "unlock-service",
+                "--unit",
+                "zenvoyd-does-not-exist.service",
+                "--unlock-socket",
+                sock.to_str().unwrap(),
+            ],
+            &format!("{PASS}\n"),
+        );
+        assert_refused(&out, "refusing to hand over the passphrase");
+        assert_refused(&out, "owned by root");
+        assert!(!stderr(&out).contains("systemctl"), "{}", stderr(&out));
+        assert!(!sock.exists(), "{name}: no socket may be created");
+        assert_eq!(dir.exists(), mode.is_some(), "{name}: nothing is created");
+    }
 }
