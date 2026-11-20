@@ -13,7 +13,8 @@
 #   deadline evidence report cleanup
 # `cleanup` removes only gate2-* containers, networks, volumes and images, then the state dir
 # (passphrase, API key, merchant keys): copy $GATE2_STATE/report.txt out first, or set
-# GATE2_KEEP_STATE=1 to keep the directory.
+# GATE2_KEEP_STATE=1 to keep the directory. GATE2_STATE must be a new empty directory (the script
+# marks it); cleanup keeps it and fails if docker did not answer or any gate2-* object is left.
 # Nothing here deletes a funded wallet on failure: there is no cleanup trap.
 #
 # Outward traffic: GitHub (two pinned git fetches) and package registries during `build`,
@@ -54,7 +55,16 @@ HARD=("${HARD_BASE[@]}" --log-driver local --log-opt max-size=10m --log-opt max-
 case "$GATE2_STATE" in /mnt/*) echo "GATE2_STATE must be on the Linux filesystem" >&2; exit 1 ;; esac
 mkdir -p "$GATE2_STATE"
 chmod 700 "$GATE2_STATE"
-S=$GATE2_STATE
+# Resolve symlinks, so cleanup removes the real directory and not just a link to it.
+S=$(cd -- "$GATE2_STATE" && pwd -P)
+# The script owns a state dir only if it marked it while it was empty; cleanup's rm -rf needs
+# the mark, so a GATE2_STATE pointing at a directory with other content is refused here.
+OWN=$S/.gate2-state
+if [ ! -e "$OWN" ]; then
+  entries=$(ls -A -- "$S") || { echo "cannot list GATE2_STATE $S" >&2; exit 1; }
+  [ -z "$entries" ] || { echo "GATE2_STATE $S is not empty and was not created by this script; use a new empty directory" >&2; exit 1; }
+  : > "$OWN"
+fi
 PASSFILE=$S/passphrase
 M=$S/merchant
 T=$S/transcript.log
@@ -544,17 +554,29 @@ stage_report() {
 
 stage_cleanup() {
   say "cleanup: only gate2-* objects"
-  local c
-  for c in $(d ps -a --format '{{.Names}}' | grep -E '^gate2-' || true); do d rm -f "$c" >/dev/null && note "removed container $c"; done
-  for c in $(d network ls --format '{{.Name}}' | grep -E '^gate2-' || true); do d network rm "$c" >/dev/null && note "removed network $c"; done
-  for c in $(d volume ls --format '{{.Name}}' | grep -E '^gate2-' || true); do d volume rm "$c" >/dev/null && note "removed volume $c"; done
-  for c in $(d images --format '{{.Repository}}:{{.Tag}}' | grep -E '^gate2-' || true); do d rmi "$c" >/dev/null && note "removed image $c"; done
+  # The state dir holds the only copy of the throwaway wallet's passphrase, so it is removed only
+  # after docker answered every listing and no gate2-* object is left.
+  local c names failed=0 left
+  local kept="state dir $S kept (it holds the passphrase for the wallet still in the gate2 volumes)"
+  names=$(d ps -a --format '{{.Names}}') || die "docker ps failed; $kept"
+  for c in $(grep -E '^gate2-' <<<"$names" || true); do d rm -f "$c" >/dev/null && note "removed container $c" || failed=1; done
+  names=$(d network ls --format '{{.Name}}') || die "docker network ls failed; $kept"
+  for c in $(grep -E '^gate2-' <<<"$names" || true); do d network rm "$c" >/dev/null && note "removed network $c" || failed=1; done
+  names=$(d volume ls --format '{{.Name}}') || die "docker volume ls failed; $kept"
+  for c in $(grep -E '^gate2-' <<<"$names" || true); do d volume rm "$c" >/dev/null && note "removed volume $c" || failed=1; done
+  names=$(d images --format '{{.Repository}}:{{.Tag}}') || die "docker images failed; $kept"
+  for c in $(grep -E '^gate2-' <<<"$names" || true); do d rmi "$c" >/dev/null && note "removed image $c" || failed=1; done
+  [ "$failed" = 0 ] || die "a docker removal failed; $kept"
+  left=$( { d ps -a --format '{{.Names}}' && d network ls --format '{{.Name}}' \
+            && d volume ls --format '{{.Name}}' && d images --format '{{.Repository}}'; } ) \
+    || die "docker failed on the final listing; $kept"
+  ! grep -qE '^gate2-' <<<"$left" || die "gate2-* objects remain; $kept"
   if [ "${GATE2_KEEP_STATE:-0}" = 1 ]; then
     note "state dir $S kept (GATE2_KEEP_STATE=1); it holds the passphrase and keys: rm -rf it when done"
-  elif [ -e "$S/stage.preflight" ] && [ -e "$S/passphrase" ]; then
+  elif [ -e "$OWN" ]; then
     rm -rf "$S" && note "removed state dir $S (passphrase, API key, merchant keys, transcript copy)"
   else
-    note "state dir $S does not look like a gate 2 state dir; not removed"
+    die "state dir $S has no $(basename "$OWN") mark; not removed"
   fi
 }
 
@@ -577,7 +599,7 @@ run_stage() { # each stage runs in its own bash process, so `set -e` holds insid
 }
 
 main() {
-  [ $# -ge 1 ] || { sed -n '2,20p' "$0"; exit 2; }
+  [ $# -ge 1 ] || { sed -n '2,21p' "$0"; exit 2; }
   if [ "$1" = __stage ]; then "stage_$2"; exit; fi
   for s in "$@"; do
     if [ "$s" = all ]; then
