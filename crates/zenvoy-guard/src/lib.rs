@@ -361,6 +361,21 @@ impl Guard {
         &self.policy
     }
 
+    /// The ledger's chain id (its genesis MAC, [`Ledger::chain_id`]). Read-only.
+    pub fn ledger_chain_id(&self) -> [u8; 32] {
+        self.ledger.chain_id()
+    }
+
+    /// The latest time recorded in the ledger: the floor the guard applies to `now`.
+    pub fn ledger_last_ts(&self) -> u64 {
+        self.ledger.last_ts()
+    }
+
+    /// True when ledger entry `id` is a payment `Reserve` ([`Ledger::is_reserve`]).
+    pub fn is_reserve(&self, id: u64) -> bool {
+        self.ledger.is_reserve(id)
+    }
+
     /// True while the operator kill switch is engaged (last pause/resume event is a pause).
     pub fn is_paused(&self) -> bool {
         self.ledger
@@ -1055,6 +1070,27 @@ max_price_zats = 100000
             dir,
             Guard::new(policy(), ledger).with_observed_spends(vec![]),
         )
+    }
+
+    #[test]
+    fn the_guard_reports_the_ledger_facts_the_pending_store_checks() {
+        let (_d, mut g) = guard();
+        let chain = g.ledger_chain_id();
+        assert_ne!(chain, [0u8; 32]);
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let id = r.id();
+        assert!(g.is_reserve(id));
+        g.commit(r, "tx", T0 + 9).unwrap();
+        assert!(
+            g.is_reserve(id),
+            "a committed reservation is still a Reserve entry"
+        );
+        assert!(!g.is_reserve(id + 1), "the commit entry is not a Reserve");
+        assert!(!g.is_reserve(0), "genesis is not a Reserve");
+        assert_eq!(g.ledger_last_ts(), T0 + 9);
+        assert_eq!(g.ledger_chain_id(), chain);
     }
 
     fn intent(host: &str, pay_to: &'static str, amount: u64) -> SpendIntent<'static> {
