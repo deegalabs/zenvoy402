@@ -25,6 +25,7 @@ mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod merchant_addr;
 mod redact;
 mod sd_notify;
 mod service;
@@ -443,8 +444,14 @@ async fn run(cli: Cli) -> Result<()> {
                         Transport::Tor(tor) => {
                             http::MerchantFetcher::Tor(http::TorFetcher::new(tor.clone()))
                         }
+                        // Which listed domains may resolve to non-public addresses, from
+                        // the policy the guard loaded and the ledger recorded (ADR-0034).
                         Transport::Direct => http::MerchantFetcher::Direct(
-                            http::HttpsFetcher::new(extra_root_ca.as_deref())?,
+                            http::HttpsFetcher::new(extra_root_ca.as_deref(), {
+                                let g =
+                                    guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                                merchant_addr::AddressPolicy::from_policy(g.policy())
+                            })?,
                         ),
                     },
                     payer: handle.clone(),

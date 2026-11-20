@@ -85,6 +85,10 @@ pub enum FetchError {
     /// The response body is over the fetcher's limit (10 MiB): the same request meets the same
     /// limit, so this is not "could not be reached" (#116).
     TooLarge,
+    /// The merchant's name resolved to an address the merchant address policy refuses (not
+    /// publicly routable, and the domain does not allow private addresses), so no connection
+    /// was made (ADR-0034, #73). The agent sees `fetch_failed`.
+    AddressRefused,
 }
 
 impl From<String> for FetchError {
@@ -98,6 +102,9 @@ impl fmt::Display for FetchError {
         match self {
             FetchError::Failed(detail) => f.write_str(detail),
             FetchError::TooLarge => f.write_str("response body exceeds 10 MiB"),
+            FetchError::AddressRefused => f.write_str(
+                "the merchant's address is outside the merchant address policy; no connection made",
+            ),
         }
     }
 }
@@ -843,6 +850,19 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             }
             Err(FetchError::Failed(detail)) => {
                 warn!(detail = %Meta(clip(&detail)), url = %Meta(clip(&req.url)), "fetch failed");
+                AgentError::new("fetch_failed", "the merchant could not be reached")
+            }
+            // A fixed sentence the operator can act on (the domain's `allow_private_addresses`
+            // key, testnet only); host and address are never in it (I-120, ADR-0034).
+            Err(FetchError::AddressRefused) => {
+                match txid {
+                    Some(t) => {
+                        warn!(txid = %TxidTag(t), url = %Meta(clip(&req.url)), "fetch refused: the merchant's address is not publicly routable and its domain does not allow private addresses; no connection made")
+                    }
+                    None => {
+                        warn!(url = %Meta(clip(&req.url)), "fetch refused: the merchant's address is not publicly routable and its domain does not allow private addresses; no connection made")
+                    }
+                }
                 AgentError::new("fetch_failed", "the merchant could not be reached")
             }
         };
