@@ -14,7 +14,6 @@ Each item must be closed, with its evidence linked, before this document can say
 | Privacy | Tor is available with `--tor` (ADR-0013) and stays opt-in after the latency benchmark of 2026-11-11 ([results/1794425676-tor-latency-i7-8750H-wsl2.json](../results/1794425676-tor-latency-i7-8750H-wsl2.json), n=5, i7-8750H under WSL2). That benchmark did not include a paid x402 payment over Tor; a default-on decision still needs one. The wallet birthday is bucketed to ~2.9-day windows (ADR-0015); the scan cost on mainnet is unmeasured. | ADR-0013, ADR-0015, #19 |
 | Deployment | Linux has a hardened systemd unit with a human unlock (ADR-0014) and a Docker Compose deployment checked in CI (ADR-0016). There are no macOS/Windows isolation equivalents. | #16 |
 | Supply chain | Six advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66 |
-| Clock | A forward clock jump of 24 hours reopens the daily budget; only a backward jump is clamped. A chain-time sanity floor and an alert are needed. | #78 |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
 
 ## What is already in place
@@ -27,6 +26,7 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 - The policy is deny-all by default. The guard runs before network access, and every spend path goes through it.
 - The HMAC-chained ledger fails closed when it is missing or corrupt. Truncating it cannot reopen budgets, because the wallet's own outgoing payments of the last 24 h still count (I-034).
 - An interrupted reservation is released automatically only against the wallet database the ledger recorded before the reservation was made; a database recreated from the seed after it leaves the reservation counting (I-162, ADR-0032).
+- A clock moved forward cannot reopen budgets: the guard's clock never runs more than 2 h ahead of the wallet's chain view, payments are refused while the system clock is further ahead, and the operator log says so once (I-161, ADR-0031). The chain view rests on block times from lightwalletd.
 
 ## Before you pass `--allow-mainnet`
 
