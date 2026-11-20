@@ -112,6 +112,20 @@ out87="$(printf 'a\033[2Jb\007c\000d\n' | agent_output_filter 2>/dev/null)"
 grep -q 'without_extra_fds' "$HERE/run-demo.sh" && grep -q 'agent_output_filter' "$HERE/run-demo.sh" \
   && ok "run-demo.sh runs agent commands through both" || bad "run-demo.sh does not use the fd and output wrappers"
 
+# #87: journal probe. A listable journal directory with no readable file passes, and so does the
+# account's own user journal (journald grants each user read access to it); any other readable
+# journal file is a refusal.
+U87="$(id -u)"; J="$T/j87"
+mkdir -p "$J/mid" "$J/empty"; chmod 755 "$J" "$J/mid" "$J/empty"; echo x > "$J/mid/notes.txt"
+expect_ok "listable journal directories with no journal file pass" sh -c "$(journal_probe_script)" sh "$J"
+echo x > "$J/mid/system.journal"; chmod 000 "$J/mid/system.journal"
+echo x > "$J/mid/user-$U87.journal"; echo x > "$J/mid/user-$U87@0001-0002.journal"; chmod 640 "$J/mid/user-$U87"*
+expect_ok "the account's own readable user journal passes" sh -c "$(journal_probe_script)" sh "$J"
+echo x > "$J/mid/user-4242424.journal"; chmod 644 "$J/mid/user-4242424.journal"
+expect_fail "another account's readable user journal is refused" sh -c "$(journal_probe_script)" sh "$J"
+rm "$J/mid/user-4242424.journal"; chmod 644 "$J/mid/system.journal"
+expect_fail "a readable system journal next to the own user journal is refused" sh -c "$(journal_probe_script)" sh "$J"
+
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
 [ "$(LOGINUID_FILE="$T/loginuid" operator_uid)" = 1000 ] && ok "operator uid from login uid" || bad "operator uid from login uid"

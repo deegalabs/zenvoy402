@@ -223,9 +223,17 @@ agent_output_filter() {
 }
 
 # journal_probe_script : sh code, run as the agent with directories as arguments. Exits 1 if the
-# agent can read any journal file there (listing a directory is allowed by default and is not a leak).
+# agent can read any journal file there, other than its own user journal (user-<own uid>.journal and
+# its archives, which journald makes readable to that user and which hold only that user's logs).
+# Listing a directory is allowed by default and is not a refusal. If the uid is unknown, no file is
+# exempt.
 journal_probe_script() {
-  printf '%s' 'for d; do for f in "$d"/*/*.journal "$d"/*/*.journal~; do [ -r "$f" ] && exit 1; done; done; exit 0'
+  printf '%s' 'u="$(id -u 2>/dev/null)"; case "$u" in ""|*[!0-9]*) u=;; esac
+for d; do for f in "$d"/*.journal "$d"/*.journal~ "$d"/*/*.journal "$d"/*/*.journal~; do
+  [ -r "$f" ] || continue
+  if [ -n "$u" ]; then case "${f##*/}" in "user-$u.journal"|"user-$u@"*) continue;; esac; fi
+  exit 1
+done; done; exit 0'
 }
 
 # is_wsl: true on WSL, where the claim is not made (#32).
