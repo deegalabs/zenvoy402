@@ -192,6 +192,7 @@ class ClientTests(unittest.TestCase):
             ("paused", PolicyDenied),
             ("payment_failed", PaymentFailed),
             ("fetch_failed", MerchantError),
+            ("response_too_large", MerchantError),
             ("unsupported_challenge", MerchantError),
             ("unavailable", Unavailable),
             ("busy", Unavailable),

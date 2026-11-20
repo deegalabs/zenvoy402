@@ -51,6 +51,7 @@ ERROR_CODES: Dict[str, Tuple[str, bool, bool]] = {
     "payment_failed": ("PaymentFailed", False, True),
     "not_accepted": ("NotAccepted", True, False),
     "fetch_failed": ("MerchantError", True, False),
+    "response_too_large": ("MerchantError", False, True),
     "unavailable": ("Unavailable", True, True),
     "busy": ("Unavailable", True, False),
     "too_many_requests": ("Unavailable", True, False),

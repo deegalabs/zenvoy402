@@ -77,9 +77,36 @@ impl HttpResponse {
     }
 }
 
+/// Why a fetcher returned no response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    /// Not sent, not reached, timed out or broken off; the detail is for the operator's log.
+    Failed(String),
+    /// The response body is over the fetcher's limit (10 MiB): the same request meets the same
+    /// limit, so this is not "could not be reached" (#116).
+    TooLarge,
+}
+
+impl From<String> for FetchError {
+    fn from(detail: String) -> Self {
+        FetchError::Failed(detail)
+    }
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FetchError::Failed(detail) => f.write_str(detail),
+            FetchError::TooLarge => f.write_str("response body exceeds 10 MiB"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
 #[async_trait]
 pub trait Fetcher: Send + Sync {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String>;
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError>;
 }
 
 /// Why a payment returned no txid, split by whether money may have moved.
@@ -395,19 +422,36 @@ impl PendingPayments {
     }
 }
 
-/// What identifies a payment across calls: the method, the URL, the request body and the
-/// payee, so a proof is sent again only with the request that received the paid challenge.
-/// The body enters as its SHA-256 digest, so an entry's size does not depend on it; no body
-/// and an empty body are the same request (both send zero body bytes), whatever the method.
-/// Not the price, which a merchant may quote differently with every challenge; the proof of
-/// the original payment (with its own amount) is what is sent again.
-fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> String {
+/// First line of every pending key: names the key's format, so a change of format can never
+/// be read as the old one. v2 (#109) put the normalised URL where v1 had the URL as given. The
+/// map is in memory only, so no v1 entry outlives the daemon that wrote it.
+const PENDING_KEY_LABEL: &str = "zenvoy-pending-v2";
+
+/// The URL as the pending key holds it (spec section 4, #109): `https://`, the host as the
+/// guard normalises it (lower case, one trailing dot removed: `normalize_host`), then the path
+/// and query byte for byte, with an empty path read as `/` and the fragment left out (neither
+/// fetcher sends it). No port: the guard refuses any port, `:443` included, before this runs.
+/// `None` for a host the guard would refuse, which `pay_and_fetch` has already ruled out.
+fn key_url(target: &UrlTarget) -> Option<String> {
+    let host = zenvoy_guard::normalize_host(&target.host)?;
+    let resource = target.resource.split('#').next().unwrap_or_default();
+    let slash = if resource.starts_with('/') { "" } else { "/" };
+    Some(format!("https://{host}{slash}{resource}"))
+}
+
+/// What identifies a payment across calls: the method, the URL (normalised by [`key_url`]),
+/// the request body and the payee, so a proof is sent again only with the request that
+/// received the paid challenge. The body enters as its SHA-256 digest, so an entry's size does
+/// not depend on it; no body and an empty body are the same request (both send zero body
+/// bytes), whatever the method. Not the price, which a merchant may quote differently with
+/// every challenge; the proof of the original payment (with its own amount) is what is sent
+/// again.
+fn pending_key(req: &HttpRequest, url: &str, option: &zenvoy_x402::SelectedOption) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
     let mut key = format!(
-        "{}\n{}\n{}\n",
+        "{PENDING_KEY_LABEL}\n{}\n{url}\n{}\n",
         req.method.to_ascii_uppercase(),
-        req.url,
         option.pay_to,
     );
     for b in Sha256::digest(req.body.as_deref().unwrap_or_default()) {
@@ -415,6 +459,12 @@ fn pending_key(req: &HttpRequest, option: &zenvoy_x402::SelectedOption) -> Strin
         let _ = write!(key, "{b:02x}");
     }
     key
+}
+
+/// GET and HEAD, in any case: the methods that never carry a request body (#108), and the
+/// ones polled until the deadline after paying.
+pub fn is_bodyless(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
 }
 
 pub struct Flow<F: Fetcher, P: Payer> {
@@ -438,6 +488,15 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "only https URLs are supported",
             ));
         }
+        // A body on GET or HEAD is refused here, before anything is sent (#108): the fetchers
+        // would not send it alike (the Tor path cannot), and the pending key holds the body's
+        // digest, so the key and the bytes on the wire must agree. An empty body is no body.
+        if is_bodyless(&req.method) && req.body.as_deref().is_some_and(|b| !b.is_empty()) {
+            return Err(AgentError::new(
+                "invalid_request",
+                "a GET or HEAD request cannot carry a body",
+            ));
+        }
         // The daemon contacts only hosts the operator listed, and only while payments are not
         // paused: the guard says so before any request leaves (ADR-0011). Nothing is
         // recorded, so this cannot be used to grow the ledger.
@@ -455,7 +514,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 && !k.eq_ignore_ascii_case("X-PAYMENT")
         });
 
-        let first = self.fetch(&req).await?;
+        let first = self.fetch(&req, None).await?;
         if first.status != 402 {
             return Ok(outcome(first, None));
         }
@@ -492,7 +551,13 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 (self.now)(),
             );
 
-        let key = pending_key(&req, &option);
+        let url = key_url(&target).ok_or_else(|| {
+            AgentError::new(
+                "invalid_request",
+                "the request was refused by the operator's policy",
+            )
+        })?;
+        let key = pending_key(&req, &url, &option);
         // Held from the lookup until the payment is on record: a second identical call waits
         // here and then finds it.
         let key_lock = self.pending.lock(&key).await;
@@ -538,8 +603,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let deadline = Instant::now() + wait;
         // A request that may change something at the merchant is not resent every interval:
         // with the payment it goes out at most twice. A GET or HEAD is polled until the deadline.
-        let max_sends: usize = if matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
-        {
+        let max_sends: usize = if is_bodyless(&req.method) {
             usize::MAX
         } else {
             2
@@ -547,10 +611,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         let mut sends = 0usize;
         loop {
             sends += 1;
-            let resp = self.fetch(&paid_req).await.map_err(|mut e| {
-                e.txid = Some(txid.clone());
-                e
-            })?;
+            let resp = self.fetch(&paid_req, Some(&txid)).await?;
             if (200..300).contains(&resp.status) {
                 self.pending.remove(&key);
                 let settlement = resp
@@ -660,13 +721,52 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         }
     }
 
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, AgentError> {
-        self.fetcher.fetch(req).await.map_err(|detail| {
-            warn!(detail = %Meta(clip(&detail.to_string())), url = %Meta(clip(&req.url)), "fetch failed");
-            AgentError::new("fetch_failed", "the merchant could not be reached")
+    /// Fetches `req`; `txid` is the payment the request carries, if any, and is attached to
+    /// the error. An over-limit answer is `response_too_large` (#116): not retryable, for the
+    /// operator, and with a txid the payment stays pending, so a retry is not paid again while
+    /// the daemon remembers it (it meets the same limit).
+    async fn fetch(
+        &self,
+        req: &HttpRequest,
+        txid: Option<&str>,
+    ) -> Result<HttpResponse, AgentError> {
+        let err = match self.fetcher.fetch(req).await {
+            Ok(resp) => return Ok(resp),
+            Err(FetchError::TooLarge) => {
+                match txid {
+                    Some(t) => {
+                        warn!(txid = %TxidTag(t), url = %Meta(clip(&req.url)), "merchant response over the size limit")
+                    }
+                    None => {
+                        warn!(url = %Meta(clip(&req.url)), "merchant response over the size limit")
+                    }
+                }
+                AgentError::new(
+                    "response_too_large",
+                    match txid {
+                        Some(_) => TOO_LARGE_PAID,
+                        None => TOO_LARGE_UNPAID,
+                    },
+                )
+            }
+            Err(FetchError::Failed(detail)) => {
+                warn!(detail = %Meta(clip(&detail)), url = %Meta(clip(&req.url)), "fetch failed");
+                AgentError::new("fetch_failed", "the merchant could not be reached")
+            }
+        };
+        Err(match txid {
+            Some(t) => err.with_txid(t.to_string()),
+            None => err,
         })
     }
 }
+
+/// `response_too_large` after paying: the payment stays pending and the txid is attached.
+const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
+/// `response_too_large` on the first answer, before this call presented or made a payment. It
+/// speaks only of this call: a payment an earlier call made for the same request may exist and
+/// stays pending (the pending entry is looked up only after a 402 is read).
+const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's 10 MiB limit and was not delivered; this call paid nothing (a payment an earlier call made for the same request, if any, stays pending); a retry meets the same limit";
 
 /// Why a merchant refused a payment proof for good (spec section 4). The agent is told only
 /// the category, never the merchant's text, which is untrusted.
@@ -861,7 +961,7 @@ mod tests {
 
     #[async_trait]
     impl Fetcher for Arc<FakeMerchant> {
-        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
             self.fetches.fetch_add(1, Ordering::SeqCst);
             match req
                 .headers
@@ -1562,7 +1662,7 @@ mod tests {
         struct Plain;
         #[async_trait]
         impl Fetcher for Plain {
-            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, String> {
+            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, FetchError> {
                 Ok(HttpResponse {
                     status: 200,
                     headers: vec![],
@@ -2249,8 +2349,8 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    // No body and an empty body both send zero body bytes, so they are the same request; any
-    // non-empty body is another request, whatever the method.
+    // No body and an empty body both send zero body bytes, so they are the same request,
+    // whatever the method; a non-empty body is another request (and is refused on GET/HEAD).
     #[tokio::test]
     async fn no_body_and_an_empty_body_are_the_same_request() {
         let (_d, _merchant, payer, flow) =
@@ -2258,8 +2358,37 @@ mod tests {
         let _ = flow.pay_and_fetch(with_body(get(URL), None)).await;
         let _ = flow.pay_and_fetch(with_body(get(URL), Some(b""))).await;
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
-        let _ = flow.pay_and_fetch(with_body(get(URL), Some(b"x"))).await;
+        let _ = flow.pay_and_fetch(with_body(post(URL), None)).await;
+        let _ = flow.pay_and_fetch(with_body(post(URL), Some(b""))).await;
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+        let _ = flow.pay_and_fetch(with_body(post(URL), Some(b"x"))).await;
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 3);
+    }
+
+    // #108: a GET or HEAD with a non-empty body is refused at the agent API before any
+    // request, whatever the case of the method, so the pending key (which holds the body's
+    // digest) never describes bytes a fetcher would not send. An empty body is no body.
+    #[tokio::test]
+    async fn a_get_or_head_with_a_body_is_refused_before_any_request() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for method in ["GET", "get", "HEAD", "Head"] {
+            let req = HttpRequest {
+                method: method.into(),
+                ..with_body(get(URL), Some(b"x"))
+            };
+            let err = flow.pay_and_fetch(req).await.unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{method}");
+            assert_eq!(err.message, "a GET or HEAD request cannot carry a body");
+            assert_eq!(err.txid, None);
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0, "nothing sent");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        let out = flow
+            .pay_and_fetch(with_body(get(URL), Some(b"")))
+            .await
+            .unwrap();
+        assert_eq!(out.status, 200, "an empty body is no body");
     }
 
     // With the same body, another method is another request.
@@ -2290,6 +2419,80 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
     }
 
+    // #109: the URL in the pending key uses the guard's host normalisation (case, one trailing
+    // dot), an empty path reads as `/`, and the fragment, which no fetcher sends, is left out:
+    // spellings that send the same request to the same merchant share one payment.
+    #[tokio::test]
+    async fn equivalent_url_spellings_reuse_the_pending_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        for url in [
+            "https://api.example.com/report?a=1",
+            "https://API.Example.COM/report?a=1",
+            "https://api.example.com./report?a=1",
+            "https://Api.Example.Com./report?a=1#section",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted", "{url}");
+            assert_eq!(err.txid.as_deref(), Some(TXID), "{url}");
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        let sigs = merchant.seen_signatures.lock().unwrap().clone();
+        assert!(sigs.windows(2).all(|w| w[0] == w[1]), "same proof reused");
+        for url in [
+            "https://api.example.com?a=1",
+            "https://API.EXAMPLE.COM./?a=1",
+        ] {
+            let _ = flow.pay_and_fetch(get(url)).await;
+        }
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            2,
+            "an empty path is `/`: one more payment for the two spellings of `/?a=1`"
+        );
+    }
+
+    // #109: path and query are compared byte for byte; the daemon does not decode, reorder or
+    // fold them, so each of these is its own request and its own payment decision.
+    #[tokio::test]
+    async fn different_paths_or_queries_are_different_payments() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let urls = [
+            "https://api.example.com/report",
+            "https://api.example.com/Report",
+            "https://api.example.com/report/",
+            "https://api.example.com/%72eport",
+            "https://api.example.com/report?",
+            "https://api.example.com/report?a=1&b=2",
+            "https://api.example.com/report?b=2&a=1",
+            "https://api.example.com/report?A=1&b=2",
+        ];
+        for url in urls {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted", "{url}");
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), urls.len());
+    }
+
+    // #109: an explicit port, even the default 443, is refused by the guard's host check
+    // before any request, so a port never reaches the pending key.
+    #[tokio::test]
+    async fn a_url_with_a_port_is_refused_before_any_request() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for url in [
+            "https://api.example.com:443/report",
+            "https://api.example.com:/report",
+            "https://api.example.com:8443/report",
+        ] {
+            let err = flow.pay_and_fetch(get(url)).await.unwrap_err();
+            assert_eq!(err.code, "invalid_request", "{url}");
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
     // Bodies are compared byte for byte: whitespace or letter case that a reader might call
     // the same JSON still makes another request.
     #[tokio::test]
@@ -2307,22 +2510,59 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 4);
     }
 
-    // The key's exact shape: upper-case method, URL, payee and the full SHA-256 of the body,
-    // one per line.
+    // The key's exact shape: the format label, upper-case method, normalised URL, payee and
+    // the full SHA-256 of the body, one per line.
     #[test]
     fn the_pending_key_has_a_fixed_shape() {
         let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
         let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
         let req = HttpRequest {
             method: "post".into(),
-            ..with_body(post(URL), Some(b"abc"))
+            ..with_body(
+                post("https://API.Example.com./report?q=A#frag"),
+                Some(b"abc"),
+            )
         };
+        let url = key_url(&parse_url(&req.url).unwrap()).unwrap();
+        assert_eq!(url, "https://api.example.com/report?q=A");
         assert_eq!(
-            pending_key(&req, &option),
+            pending_key(&req, &url, &option),
             format!(
-                "POST\n{URL}\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                "zenvoy-pending-v2\nPOST\nhttps://api.example.com/report?q=A\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
             )
         );
+    }
+
+    // #109: the URL rule on its own, spelling by spelling.
+    #[test]
+    fn the_key_url_normalises_only_the_host_the_empty_path_and_the_fragment() {
+        let k = |u: &str| key_url(&parse_url(u).unwrap());
+        let same = [
+            "https://api.example.com/",
+            "https://api.example.com",
+            "https://API.EXAMPLE.COM.",
+            "https://api.example.com#x",
+            "https://api.example.com/#x?y",
+        ];
+        for u in same {
+            assert_eq!(k(u).as_deref(), Some("https://api.example.com/"), "{u}");
+        }
+        assert_eq!(
+            k("https://api.example.com?a=B").as_deref(),
+            Some("https://api.example.com/?a=B")
+        );
+        assert_eq!(
+            k("https://api.example.com/A%2Fb/?x=%41").as_deref(),
+            Some("https://api.example.com/A%2Fb/?x=%41"),
+            "path and query byte for byte"
+        );
+        for refused in [
+            "https://api.example.com:443/",
+            "https://api.example.com../",
+            "https://-api.example.com/",
+        ] {
+            assert_eq!(k(refused), None, "{refused}");
+        }
     }
 
     // The key holds a fixed-size digest of the body, never the body: a pending entry costs
@@ -2331,17 +2571,172 @@ mod tests {
     fn the_pending_key_does_not_grow_with_the_body() {
         let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
         let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
-        let empty = pending_key(&with_body(post(URL), None), &option);
+        let empty = pending_key(&with_body(post(URL), None), URL, &option);
         let big = vec![b'a'; 1024 * 1024];
-        let large = pending_key(&with_body(post(URL), Some(&big)), &option);
+        let large = pending_key(&with_body(post(URL), Some(&big)), URL, &option);
         assert_eq!(empty.len(), large.len());
         assert_ne!(empty, large);
         let mut other = big.clone();
         other[1024 * 1024 - 1] = b'b';
         assert_ne!(
             large,
-            pending_key(&with_body(post(URL), Some(&other)), &option)
+            pending_key(&with_body(post(URL), Some(&other)), URL, &option)
         );
+    }
+
+    /// The fake merchant, except that every paid request gets an answer over the fetcher's
+    /// size limit (#116).
+    struct PaidTooLarge(Arc<FakeMerchant>);
+
+    #[async_trait]
+    impl Fetcher for PaidTooLarge {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE)
+            {
+                self.0.paid_requests.fetch_add(1, Ordering::SeqCst);
+                return Err(FetchError::TooLarge);
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // #116: a paid answer over the size limit is `response_too_large` with the txid, not
+    // retryable and for the operator, never the retryable "could not be reached"; the payment
+    // stays pending, so the same request is not paid again and meets the same limit.
+    #[tokio::test]
+    async fn an_oversized_paid_answer_is_not_retryable_and_is_not_paid_again() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = Flow {
+            fetcher: PaidTooLarge(merchant.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        for _ in 0..2 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "response_too_large");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+            assert_eq!(err.contract, NEEDS_OPERATOR);
+            assert_eq!(err.message, TOO_LARGE_PAID);
+            assert!(!err.message.contains("could not be reached"));
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        assert_eq!(
+            merchant.paid_requests.load(Ordering::SeqCst),
+            2,
+            "one paid send per call: an over-limit answer ends the call"
+        );
+    }
+
+    /// The fake merchant, except that every request with a proof fails to connect.
+    struct PaidDown(Arc<FakeMerchant>);
+
+    #[async_trait]
+    impl Fetcher for PaidDown {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE)
+            {
+                self.0.paid_requests.fetch_add(1, Ordering::SeqCst);
+                return Err("connection reset".to_string().into());
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // A paid request that cannot be delivered is `fetch_failed` with the txid, retryable, and
+    // the payment stays pending: the retry reuses it and is not paid again.
+    #[tokio::test]
+    async fn a_failed_paid_fetch_carries_the_txid_and_is_not_paid_again() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = Flow {
+            fetcher: PaidDown(merchant.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        for _ in 0..2 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "fetch_failed");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+            assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 2);
+    }
+
+    /// The fake merchant, except that once `big` is set every request without a proof gets an
+    /// answer over the size limit.
+    struct UnpaidTooLarge(Arc<FakeMerchant>, Arc<AtomicBool>);
+
+    #[async_trait]
+    impl Fetcher for UnpaidTooLarge {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            let paid = req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE);
+            if !paid && self.1.load(Ordering::SeqCst) {
+                return Err(FetchError::TooLarge);
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // #116 (security review of #125): an over-limit first answer, before any proof is sent,
+    // speaks only of this call; it never denies a payment an earlier call made for the same
+    // request, which stays pending and is reused.
+    #[tokio::test]
+    async fn an_over_limit_first_answer_does_not_deny_a_pending_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let big = Arc::new(AtomicBool::new(false));
+        let flow = Flow {
+            fetcher: UnpaidTooLarge(merchant.clone(), big.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        let first = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(first.txid.as_deref(), Some(TXID));
+        big.store(true, Ordering::SeqCst);
+        let second = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(second.code, "response_too_large");
+        assert_eq!(second.txid, None);
+        assert!(
+            !second.message.contains("nothing was paid"),
+            "{}",
+            second.message
+        );
+        assert!(
+            second.message.contains("this call paid nothing"),
+            "{}",
+            second.message
+        );
+        big.store(false, Ordering::SeqCst);
+        let third = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(
+            third.txid.as_deref(),
+            Some(TXID),
+            "the payment is still pending"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
     /// A wallet that takes a while to pay, so two calls overlap.
@@ -2582,8 +2977,8 @@ mod tests {
             struct Down;
             #[async_trait]
             impl Fetcher for Down {
-                async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, String> {
-                    Err(format!("connect to {} refused", r.url))
+                async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                    Err(format!("connect to {} refused", r.url).into())
                 }
             }
             let (_d, _m, _p, paid) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
@@ -2597,6 +2992,19 @@ mod tests {
                 now: paid.now,
             };
             let _ = down.pay_and_fetch(get(secret_url)).await;
+            // A paid answer over the size limit (#116).
+            let (_d, merchant, _p, big) =
+                setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+            let big = Flow {
+                fetcher: PaidTooLarge(merchant),
+                payer: FixedPayer::new(Ok(TXID.into())),
+                guard: big.guard,
+                pending: PendingPayments::default(),
+                gate: PaymentGate::default(),
+                config: big.config,
+                now: big.now,
+            };
+            let _ = big.pay_and_fetch(get(secret_url)).await;
             // A payment whose outcome is unknown, the wallet text naming the host and amount.
             let (_d, merchant, _p, unsure) =
                 setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
@@ -2619,6 +3027,7 @@ mod tests {
             "unparseable challenge",
             "no compatible option",
             "fetch failed",
+            "merchant response over the size limit",
             "payment outcome unknown",
             "refused the payment proof for good",
         ] {

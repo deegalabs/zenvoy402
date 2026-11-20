@@ -98,6 +98,7 @@ test("error codes map to typed errors", async () => {
     ["paused", PolicyDenied],
     ["payment_failed", PaymentFailed],
     ["fetch_failed", MerchantError],
+    ["response_too_large", MerchantError],
     ["unavailable", Unavailable],
     ["busy", Unavailable],
     ["too_many_requests", Unavailable],

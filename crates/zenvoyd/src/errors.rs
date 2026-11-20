@@ -44,6 +44,7 @@ const CODES: &[(&str, Contract)] = &[
     ("payment_failed", c(true, true)),
     ("not_accepted", c(true, false)),
     ("fetch_failed", c(true, false)),
+    ("response_too_large", c(false, true)),
     ("unavailable", c(true, true)),
     ("busy", c(true, false)),
     ("too_many_requests", c(true, false)),
@@ -165,7 +166,7 @@ mod tests {
 
     /// ZV-36-3: where money may have moved and the daemon has a case that must not be retried,
     /// the fallback for an older daemon is that case (`not_accepted` excepted: the SDKs read its
-    /// message). Pins `payment_failed` at (false, true).
+    /// message). Pins `payment_failed` and `response_too_large` (#116) at (false, true).
     #[test]
     fn a_fallback_where_money_may_have_moved_is_the_cautious_case() {
         let mut checked = Vec::new();
@@ -187,7 +188,7 @@ mod tests {
             assert_eq!(e["fallback"]["owner_action"], true, "{code}");
             checked.push(code.to_string());
         }
-        assert_eq!(checked, ["payment_failed"]);
+        assert_eq!(checked, ["payment_failed", "response_too_large"]);
     }
 
     /// The fallback an SDK uses for a daemon that omits the fields is one of the code's cases.

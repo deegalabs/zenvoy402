@@ -742,6 +742,7 @@ mod tests {
             ("invalid_request", false, false),
             ("busy", true, false),
             ("unavailable", true, true),
+            ("response_too_large", false, true),
         ];
         for (code, retryable, owner_action) in cases {
             let v = error_response(json!(1), &AgentError::coarse(code, "m"));
