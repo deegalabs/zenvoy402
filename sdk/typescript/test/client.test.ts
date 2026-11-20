@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 
+import * as SDK from "../src/index.ts";
 import { ERROR_CODES, LOST_ANSWER_MESSAGE, MerchantError, NotAccepted, PaymentFailed, PolicyDenied, Unavailable, Zenvoy, ZenvoyError, socketTransport } from "../src/index.ts";
 
 type Json = Record<string, unknown>;
@@ -44,6 +45,12 @@ test("the SDK's lost-answer case is listed in the shared file", () => {
   const cases = SHARED.codes.find((c) => c.code === "unavailable")!.cases.filter((c) => c.sdk_only);
   assert.deepEqual(cases.map((c) => [c.retryable, c.owner_action]), [[false, true]]);
   assert.ok(cases[0].when.includes(LOST_ANSWER_MESSAGE.split(";")[0]));
+});
+
+test("the SDK's dry-run refusal is listed in the shared file", () => {
+  const cases = SHARED.codes.find((c) => c.code === "invalid_request")!.cases.filter((c) => c.sdk_only);
+  assert.deepEqual(cases.map((c) => [c.retryable, c.owner_action]), [[false, true]]);
+  assert.ok(cases[0].when.includes(String(SDK.DRY_RUN_UNSUPPORTED_MESSAGE).split(";")[0]));
 });
 
 test("the daemon's retryable and owner_action win over the fallback; wrong types fall back", async () => {
@@ -111,23 +118,62 @@ test("not_accepted carries the txid", async () => {
   await assert.rejects(new Zenvoy("x", err("not_accepted", "cd".repeat(32))).payAndFetch("https://x/"), (e: unknown) => e instanceof NotAccepted && e.txid === "cd".repeat(32));
 });
 
+// A fake daemon: `status` answers the status call (default: lists dry_run), every other call
+// gets `result`. Returns the client and the requests it received.
+function daemon(result: Json, status: Json | Error = { api_version: "1", features: ["dry_run"] }): [Zenvoy, Json[]] {
+  const sent: Json[] = [];
+  const z = new Zenvoy("x", async (req: Json) => {
+    sent.push(req);
+    if (req.method === "status") {
+      if (status instanceof Error) throw status;
+      return { id: req.id, ok: true, result: status };
+    }
+    return { id: req.id, ok: true, result };
+  });
+  return [z, sent];
+}
+
 test("a dry run sends the flag and returns the verdict; check() is gone (#79)", async () => {
   assert.equal("check" in Zenvoy.prototype, false);
-  const sent: Json[] = [];
-  const answer = (result: Json) => async (req: Json) => {
-    sent.push(req);
-    return { id: req.id, ok: true, result };
-  };
   const challenge = { status: 402, content_type: null, body_base64: "", payment: null };
-  let r = await new Zenvoy("x", answer({ ...challenge, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } })).payAndFetch("https://x/", { dryRun: true });
+  let [z, sent] = daemon({ ...challenge, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } });
+  let r = await z.payAndFetch("https://x/", { dryRun: true });
   assert.equal((sent.at(-1)!.params as Json).dry_run, true);
   assert.deepEqual([r.status, r.payment], [402, null]);
   assert.deepEqual(r.verdict, { allowed: false, code: "payee_mismatch", amountZats: 50000 });
-  r = await new Zenvoy("x", answer({ ...challenge, verdict: { allowed: true, amount_zats: 7 } })).payAndFetch("https://x/", { dryRun: true });
+  [z] = daemon({ ...challenge, verdict: { allowed: true, amount_zats: 7 } });
+  r = await z.payAndFetch("https://x/", { dryRun: true });
   assert.deepEqual(r.verdict, { allowed: true, code: null, amountZats: 7 });
-  r = await new Zenvoy("x", answer({ ...challenge, status: 200 })).payAndFetch("https://x/");
+  [z, sent] = daemon({ ...challenge, status: 200 });
+  r = await z.payAndFetch("https://x/");
+  assert.deepEqual(sent.map((q) => q.method), ["pay_and_fetch"], "a real call asks no status");
   assert.equal("dry_run" in (sent.at(-1)!.params as Json), false, "a real call sends no flag");
   assert.equal(r.verdict, undefined);
+});
+
+test("an old daemon without the feature never receives a dry_run call", async () => {
+  // An older daemon ignores dry_run and pays, so the SDK refuses locally (#79).
+  const paid = { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } };
+  for (const status of [{ api_version: "1" }, { features: "dry_run" }, { features: ["other"] }, { features: [null] }] as Json[]) {
+    const [z, sent] = daemon(paid, status);
+    await assert.rejects(z.payAndFetch("https://x/", { dryRun: true }), (e: unknown) =>
+      e instanceof ZenvoyError && e.code === "invalid_request" && e.retryable === false && e.ownerAction === true && e.txid === undefined && e.message === `invalid_request: ${SDK.DRY_RUN_UNSUPPORTED_MESSAGE}`);
+    assert.deepEqual(sent.map((q) => q.method), ["status"], `nothing but status was sent: ${JSON.stringify(status)}`);
+  }
+});
+
+test("a status failure refuses the dry run and is not cached", async () => {
+  const [z, sent] = daemon({}, new Unavailable("unavailable", "down"));
+  await assert.rejects(z.payAndFetch("https://x/", { dryRun: true }), Unavailable);
+  await assert.rejects(z.payAndFetch("https://x/", { dryRun: true }), Unavailable);
+  assert.deepEqual(sent.map((q) => q.method), ["status", "status"]);
+});
+
+test("the feature list is fetched once per client", async () => {
+  const [z, sent] = daemon({ status: 402, content_type: null, body_base64: "", payment: null, verdict: { allowed: true, amount_zats: 1 } });
+  await z.payAndFetch("https://x/", { dryRun: true });
+  await z.payAndFetch("https://x/", { dryRun: true });
+  assert.deepEqual(sent.map((q) => q.method), ["status", "pay_and_fetch", "pay_and_fetch"]);
 });
 
 test("end to end over a real socket / named pipe", async () => {

@@ -33,16 +33,34 @@ test("a dry run sends dry_run, reports the verdict and the price, and says nothi
   const sent: Json[] = [];
   const z = makeClient("x", async (req) => {
     sent.push(req);
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", features: ["dry_run"] } };
     return { id: req.id, ok: true, result: { status: 402, content_type: null, body_base64: "", payment: null, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } } };
   });
   const schema = (TOOLS[0].inputSchema as Json).properties as Json;
   assert.equal((schema.dry_run as Json).type, "boolean");
   const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run: true } } })) as Json;
-  assert.equal((sent[0].params as Json).dry_run, true);
+  assert.deepEqual(sent.map((q) => q.method), ["status", "pay_and_fetch"]);
+  assert.equal((sent[1].params as Json).dry_run, true);
   const res = r.result as Json;
   assert.match((res.content as Json[])[0].text as string, /dry run, nothing paid.*50000 zats: not allowed: payee_mismatch/);
   const structured = res.structuredContent as Json;
   assert.deepEqual([structured.paid, structured.verdict], [false, { allowed: false, code: "payee_mismatch", amountZats: 50000 }]);
+});
+
+test("an old daemon without the feature never receives a dry_run call", async () => {
+  // An older daemon ignores dry_run and pays; the client refuses locally (#79).
+  const sent: Json[] = [];
+  const z = makeClient("x", async (req) => {
+    sent.push(req);
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", paused: false } };
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } } };
+  });
+  const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run: true } } })) as Json;
+  const res = r.result as Json;
+  assert.equal(res.isError, true);
+  assert.match((res.content as Json[])[0].text as string, /does not offer dry runs; nothing was sent/);
+  assert.deepEqual((res.structuredContent as Json).error, { code: "invalid_request", retryable: false, ownerAction: true, txid: null });
+  assert.deepEqual(sent.map((q) => q.method), ["status"], "the daemon never received pay_and_fetch");
 });
 
 test("a dry_run that is not a boolean is refused before the daemon is called", async () => {

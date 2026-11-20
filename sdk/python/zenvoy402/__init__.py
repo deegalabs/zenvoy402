@@ -29,6 +29,7 @@ __all__ = [
     "Unavailable",
     "ERROR_CODES",
     "LOST_ANSWER_MESSAGE",
+    "DRY_RUN_UNSUPPORTED_MESSAGE",
     "default_endpoint",
 ]
 
@@ -220,6 +221,13 @@ def _read_line(recv: Callable[[int], bytes]) -> bytes:
 # A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
 # unreadable answer). The daemon may have paid, and after a restart it no longer remembers the
 # payment, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+# Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status
+# does not list the dry_run feature: an older daemon ignores the flag and pays (#79).
+DRY_RUN_UNSUPPORTED_MESSAGE = (
+    "the daemon does not offer dry runs; nothing was sent; "
+    "ask the operator to upgrade zenvoyd (its status lists no dry_run feature)"
+)
+
 LOST_ANSWER_MESSAGE = (
     "the request reached zenvoyd but its answer was lost; a payment may have been made; "
     "do not retry, ask the operator to check the daemon's log and ledger"
@@ -286,6 +294,8 @@ class Zenvoy:
         self.endpoint = endpoint or default_endpoint()
         self._send = transport or _socket_transport(self.endpoint, timeout)
         self._ids = itertools.count(1)
+        # The daemon's status `features`, read once on the first dry run; None until then.
+        self._features: Optional[frozenset] = None
 
     def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         req_id = next(self._ids)
@@ -327,6 +337,9 @@ class Zenvoy:
         if body is not None:
             params["body_base64"] = base64.b64encode(body).decode()
         if dry_run:
+            # Only a daemon that lists the feature is sent the flag; an older one would pay.
+            if "dry_run" not in self._daemon_features():
+                raise ZenvoyError("invalid_request", DRY_RUN_UNSUPPORTED_MESSAGE, None, False, True)
             params["dry_run"] = True
         r = self._call("pay_and_fetch", params)
         p = r.get("payment")
@@ -338,6 +351,14 @@ class Zenvoy:
             payment=Payment(p["txid"], int(p["amount_zats"]), p.get("settlement_success")) if p else None,
             verdict=Verdict(v.get("allowed") is True, v["code"] if isinstance(v.get("code"), str) else None, int(v["amount_zats"])) if isinstance(v, dict) else None,
         )
+
+    def _daemon_features(self) -> frozenset:
+        """The daemon's `features`, asked once per client. A failed status call raises and is not
+        cached; anything but a list of strings counts as no features."""
+        if self._features is None:
+            f = self._call("status").get("features")
+            self._features = frozenset(x for x in f if isinstance(x, str)) if isinstance(f, list) else frozenset()
+        return self._features
 
     def status(self) -> Dict[str, Any]:
         """Coarse daemon status: paused, synced, chain_tip, spendable_notes, api_version, network.

@@ -73,6 +73,11 @@ class ErrorContractTests(unittest.TestCase):
         self.assertEqual([(c["retryable"], c["owner_action"]) for c in sdk_cases], [(False, True)])
         self.assertIn(zenvoy402.LOST_ANSWER_MESSAGE.split(";")[0], sdk_cases[0]["when"])
 
+    def test_the_sdks_dry_run_refusal_is_listed(self):
+        sdk_cases = [c for c in self.shared["invalid_request"]["cases"] if c.get("sdk_only")]
+        self.assertEqual([(c["retryable"], c["owner_action"]) for c in sdk_cases], [(False, True)])
+        self.assertIn(zenvoy402.DRY_RUN_UNSUPPORTED_MESSAGE.split(";")[0], sdk_cases[0]["when"])
+
     def test_the_daemons_fields_win_over_the_fallback(self):
         for retryable, owner_action in [(True, False), (False, True), (True, True), (False, False)]:
             e = raised(err("payment_failed", retryable=retryable, owner_action=owner_action))
@@ -208,27 +213,66 @@ class ClientTests(unittest.TestCase):
             Zenvoy("x", transport=err("not_accepted", txid="cd" * 32)).pay_and_fetch("https://x/")
         self.assertEqual(cm.exception.txid, "cd" * 32)
 
+    @staticmethod
+    def daemon(result, status=None):
+        """A fake daemon: `status` answers the status call (default: lists dry_run), every
+        other call gets `result`. Returns (client, the list of requests it received)."""
+        sent = []
+        st = status if status is not None else {"api_version": "1", "features": ["dry_run"]}
+
+        def f(req):
+            sent.append(req)
+            if req["method"] == "status":
+                if isinstance(st, Exception):
+                    raise st
+                return {"id": req["id"], "ok": True, "result": st}
+            return {"id": req["id"], "ok": True, "result": result}
+
+        return Zenvoy("x", transport=f), sent
+
     def test_dry_run_sends_the_flag_and_returns_the_verdict(self):
         # #79: check() is gone; a dry run is pay_and_fetch(..., dry_run=True).
         self.assertFalse(hasattr(Zenvoy, "check"))
-        sent = []
-
-        def transport(result):
-            def f(req):
-                sent.append(req)
-                return {"id": req["id"], "ok": True, "result": result}
-            return f
-
         challenge = {"status": 402, "content_type": None, "body_base64": "", "payment": None}
-        r = Zenvoy("x", transport=transport({**challenge, "verdict": {"allowed": False, "code": "payee_mismatch", "amount_zats": 50000}})).pay_and_fetch("https://x/", dry_run=True)
+        z, sent = self.daemon({**challenge, "verdict": {"allowed": False, "code": "payee_mismatch", "amount_zats": 50000}})
+        r = z.pay_and_fetch("https://x/", dry_run=True)
         self.assertIs(sent[-1]["params"]["dry_run"], True)
         self.assertEqual((r.status, r.payment), (402, None))
         self.assertEqual(r.verdict, zenvoy402.Verdict(False, "payee_mismatch", 50000))
-        r = Zenvoy("x", transport=transport({**challenge, "verdict": {"allowed": True, "amount_zats": 7}})).pay_and_fetch("https://x/", dry_run=True)
-        self.assertEqual(r.verdict, zenvoy402.Verdict(True, None, 7))
-        r = Zenvoy("x", transport=transport({**challenge, "status": 200})).pay_and_fetch("https://x/")
+        z, _ = self.daemon({**challenge, "verdict": {"allowed": True, "amount_zats": 7}})
+        self.assertEqual(z.pay_and_fetch("https://x/", dry_run=True).verdict, zenvoy402.Verdict(True, None, 7))
+        z, sent = self.daemon({**challenge, "status": 200})
+        r = z.pay_and_fetch("https://x/")
+        self.assertEqual([q["method"] for q in sent], ["pay_and_fetch"], "a real call asks no status")
         self.assertNotIn("dry_run", sent[-1]["params"], "a real call sends no flag")
         self.assertIsNone(r.verdict)
+
+    def test_an_old_daemon_without_the_feature_never_receives_a_dry_run_call(self):
+        # An older daemon ignores dry_run and pays, so the SDK refuses locally (#79).
+        paid = {"status": 200, "content_type": None, "body_base64": "", "payment": {"txid": "ab" * 32, "amount_zats": 1}}
+        for status in [{"api_version": "1"}, {"features": "dry_run"}, {"features": ["other"]}, {"features": [None]}]:
+            with self.subTest(status=status):
+                z, sent = self.daemon(paid, status)
+                with self.assertRaises(ZenvoyError) as cm:
+                    z.pay_and_fetch("https://x/", dry_run=True)
+                e = cm.exception
+                self.assertEqual((e.code, e.retryable, e.owner_action, e.txid), ("invalid_request", False, True, None))
+                self.assertEqual(e.message, zenvoy402.DRY_RUN_UNSUPPORTED_MESSAGE)
+                self.assertEqual([q["method"] for q in sent], ["status"], "nothing but status was sent")
+
+    def test_a_status_failure_refuses_the_dry_run_and_is_not_cached(self):
+        z, sent = self.daemon({}, Unavailable("unavailable", "down"))
+        for _ in range(2):
+            with self.assertRaises(Unavailable):
+                z.pay_and_fetch("https://x/", dry_run=True)
+        self.assertEqual([q["method"] for q in sent], ["status", "status"])
+
+    def test_the_feature_list_is_fetched_once_per_client(self):
+        challenge = {"status": 402, "content_type": None, "body_base64": "", "payment": None, "verdict": {"allowed": True, "amount_zats": 1}}
+        z, sent = self.daemon(challenge)
+        z.pay_and_fetch("https://x/", dry_run=True)
+        z.pay_and_fetch("https://x/", dry_run=True)
+        self.assertEqual([q["method"] for q in sent], ["status", "pay_and_fetch", "pay_and_fetch"])
 
     def test_status_exposes_api_version_and_network(self):
         r = {"api_version": "1", "network": "mainnet", "paused": False, "synced": True, "chain_tip": 1, "spendable_notes": 4}

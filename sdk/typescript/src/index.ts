@@ -163,6 +163,10 @@ export function defaultEndpoint(network = "testnet"): string {
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
 
+/** Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status does not list the `dry_run` feature: an older daemon ignores the flag and pays (#79). */
+export const DRY_RUN_UNSUPPORTED_MESSAGE =
+  "the daemon does not offer dry runs; nothing was sent; ask the operator to upgrade zenvoyd (its status lists no dry_run feature)";
+
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
 export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {
   return (request) =>
@@ -213,6 +217,8 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
 export class Zenvoy {
   private readonly send: Transport;
   private nextId = 1;
+  /** The daemon's status `features`, read once on the first dry run. */
+  private features?: Set<string>;
 
   constructor(endpoint: string = defaultEndpoint(), transport?: Transport) {
     this.send = transport ?? socketTransport(endpoint);
@@ -235,7 +241,13 @@ export class Zenvoy {
   async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer; dryRun?: boolean } = {}): Promise<FetchResult> {
     const params: Json = { url, method: opts.method ?? "GET", headers: opts.headers ?? {} };
     if (opts.body) params.body_base64 = opts.body.toString("base64");
-    if (opts.dryRun) params.dry_run = true;
+    if (opts.dryRun) {
+      // Only a daemon that lists the feature is sent the flag; an older one would pay.
+      if (!(await this.daemonFeatures()).has("dry_run")) {
+        throw new ZenvoyError("invalid_request", DRY_RUN_UNSUPPORTED_MESSAGE, undefined, { retryable: false, owner_action: true });
+      }
+      params.dry_run = true;
+    }
     const r = await this.call("pay_and_fetch", params);
     const p = r.payment as Json | null;
     const v = r.verdict as Json | undefined;
@@ -247,6 +259,15 @@ export class Zenvoy {
     };
     if (v && typeof v === "object") out.verdict = { allowed: v.allowed === true, code: typeof v.code === "string" ? v.code : null, amountZats: Number(v.amount_zats) };
     return out;
+  }
+
+  /** The daemon's `features`, asked once per client. A failed status call throws and is not cached; anything but a list of strings counts as no features. */
+  private async daemonFeatures(): Promise<Set<string>> {
+    if (!this.features) {
+      const f = (await this.call("status")).features;
+      this.features = new Set(Array.isArray(f) ? f.filter((x): x is string => typeof x === "string") : []);
+    }
+    return this.features;
   }
 
   /** Coarse daemon status. */
