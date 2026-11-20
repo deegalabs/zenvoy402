@@ -70,6 +70,40 @@ fn ipc_line_corpus() {
     replay("ipc_line", 12, oracles::ipc);
 }
 
+/// The `url_host` oracle reaches the Tor request planning: the Tor fetcher plans the seed URLs
+/// the guard accepts, and reads the guard's host from them (#91). Without this the comparison
+/// in the oracle could sit behind an early return and the replay would still pass.
+#[test]
+fn the_tor_planning_reads_the_guards_host_on_the_seeds() {
+    let mut compared = 0;
+    for (name, data) in inputs("seeds", "url_host") {
+        let Ok(text) = std::str::from_utf8(&data) else {
+            continue;
+        };
+        let Ok(t) = wire::parse_url(text) else {
+            continue;
+        };
+        let Some(guard_host) = zenvoy_guard::normalize_host(&t.host) else {
+            continue;
+        };
+        if !t.https || t.host.contains(':') {
+            continue;
+        }
+        let (uri, tor_host) = wire::tor_target(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            zenvoy_guard::normalize_host(&tor_host).as_deref(),
+            Some(guard_host.as_str()),
+            "{name}"
+        );
+        assert_eq!(uri.port_u16(), None, "{name}");
+        compared += 1;
+    }
+    assert!(
+        compared >= 3,
+        "only {compared} seeds reached the Tor planning"
+    );
+}
+
 /// The oracle's ledger directory has a name nobody can guess: a file planted at the name the
 /// first version used (`zenvoy-oracle-<pid>` in the temp dir) neither stops the oracle nor is
 /// removed by it.

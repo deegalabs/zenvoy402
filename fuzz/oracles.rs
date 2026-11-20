@@ -3,7 +3,8 @@
 //! code: the libFuzzer targets (nightly, `fuzz/`) and the stable-toolchain corpus replay test
 //! (`crates/zenvoyd/tests/fuzz_corpus.rs`), which runs the seed corpus and every saved crash
 //! input in the normal test job. This file includes nothing but the product crates, `serde_json`,
-//! `base64` and `url`, and expects `crate::wire` to be the daemon's `wire.rs` (included by path).
+//! `base64` and `url`, and expects `crate::wire` to be the daemon's `wire.rs` (included by path,
+//! which also needs `hyper`).
 //! An oracle failure is a panic.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -144,7 +145,9 @@ fn host_guard() -> HostGuard {
 /// The URL of an agent request. Oracle: the host the guard decides on is the host the HTTP
 /// client connects to. When `parse_url` accepts a URL and the guard accepts its host as a
 /// merchant name, the `url` crate (what reqwest uses) must read the same host from the same
-/// string; and a parsed target carries no userinfo and no delimiter in its host.
+/// string, and the Tor fetcher's planning (`tor_target`, `hyper::Uri`) either refuses it or
+/// reads the same host with no port and no userinfo; a parsed target carries no userinfo and
+/// no delimiter in its host.
 pub fn url_host(data: &[u8]) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -173,6 +176,18 @@ pub fn url_host(data: &[u8]) {
     );
     assert_eq!(parsed.port(), None, "a port the guard did not see");
     assert!(parsed.username().is_empty() && parsed.password().is_none());
+    // With `--tor` the fetcher reads the URL with `hyper::Uri` (#91). A refusal there is a
+    // refusal before any traffic (fail closed); a URI it plans must read the guard's host.
+    if let Ok((uri, tor_host)) = crate::wire::tor_target(text) {
+        assert!(t.https);
+        assert_eq!(
+            normalize_host(&tor_host).as_deref(),
+            Some(name.as_str()),
+            "guard and Tor fetcher disagree on the host of {text:?}"
+        );
+        assert_eq!(uri.port_u16(), None, "a port the guard did not see (Tor)");
+        assert!(uri.authority().is_some_and(|a| !a.as_str().contains('@')));
+    }
 }
 
 /// One request line of the agent API. Oracle: the daemon's parser never panics; a refusal

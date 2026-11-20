@@ -1,7 +1,8 @@
-//! What the untrusted agent sends, parsed: one request line of the agent API (ADR-0011) and
-//! the URL inside it. Pure functions of their input, with no dependency on the rest of the
-//! daemon, so the fuzz targets (`fuzz/`, #41) and the corpus replay test include this file by
-//! path and run the same code the daemon runs. Keep it that way: no `crate::` imports.
+//! What the untrusted agent sends, parsed: one request line of the agent API (ADR-0011), the
+//! URL inside it, and the Tor fetcher's reading of that URL. Pure functions of their input, with
+//! no dependency on the rest of the daemon, so the fuzz targets (`fuzz/`, #41) and the corpus
+//! replay test include this file by path and run the same code the daemon runs. Keep it that
+//! way: no `crate::` imports, and no crate the fuzz tree lacks (`serde_json`, `base64`, `hyper`).
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -147,6 +148,20 @@ pub fn parse_url(url: &str) -> Result<UrlTarget, String> {
         host: authority.to_string(),
         resource,
     })
+}
+
+/// The URI the Tor fetcher sends and the host it connects to. `zcash_client_backend`'s Tor
+/// client connects to `uri.host()` and `uri.port_u16()` of this `hyper::Uri`, a different parser
+/// from the `url` crate the clearnet client uses, so the fuzz target `url_host` compares this
+/// function, not a copy of it, with the guard (#91, I-139). https only; a refusal happens before
+/// any Tor traffic.
+pub fn tor_target(url: &str) -> Result<(hyper::Uri, String), String> {
+    let uri: hyper::Uri = url.parse().map_err(|_| "invalid URL".to_string())?;
+    if uri.scheme_str() != Some("https") {
+        return Err("only https URLs are fetched".into());
+    }
+    let host = uri.host().ok_or("URL has no host")?.to_string();
+    Ok((uri, host))
 }
 
 #[cfg(test)]
