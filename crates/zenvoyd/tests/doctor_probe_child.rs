@@ -1,5 +1,6 @@
 //! The doctor's probe child and the probe checks, run unprivileged against the built binary
-//! (ADR-0028). Without root the child cannot switch identity and must say so.
+//! (ADR-0028). Without root the child cannot switch identity and must say so; the doctor run
+//! as a normal user must leave every probe check NOT CHECKED.
 #![allow(clippy::unwrap_used)]
 #![cfg(target_os = "linux")]
 
@@ -83,5 +84,55 @@ fn the_probe_child_refuses_root_as_a_target_and_bad_specs() {
         assert_eq!(v["state"], "refused", "{spec}");
         assert!(v["reason"].as_str().unwrap().contains(why), "{spec}: {v}");
         assert_eq!(code, Some(4));
+    }
+}
+
+#[test]
+fn the_doctor_as_a_normal_user_leaves_every_probe_check_not_checked() {
+    if is_root() {
+        return;
+    }
+    let out = Command::new(BIN)
+        .args([
+            "--socket",
+            "/run/zenvoy/zenvoyd.sock",
+            "--dir",
+            "/var/lib/zenvoy/testnet",
+            "doctor",
+            "--agent-user",
+            "nobody",
+            "--json",
+        ])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    // 3 on a native host; 1 on WSL, where PLAT-01 fails. Never 0.
+    assert!(matches!(out.status.code(), Some(1 | 3)), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let probe_ids = [
+        "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02",
+        "OPER-03",
+    ];
+    for c in v["checks"].as_array().unwrap() {
+        let id = c["id"].as_str().unwrap();
+        if probe_ids.contains(&id) {
+            assert_eq!(c["status"], "not_checked", "{id}: {c}");
+            assert!(
+                ["needs_root", "precondition_plat02", "not_built"]
+                    .contains(&c["reason_code"].as_str().unwrap()),
+                "{id}: {c}"
+            );
+        }
+    }
+    let seen: Vec<&str> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for id in probe_ids {
+        assert!(seen.contains(&id), "{id} missing");
     }
 }

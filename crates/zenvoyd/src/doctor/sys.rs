@@ -113,7 +113,6 @@ pub trait Sys {
     /// from outside (`probe.rs`), and returns one classified answer per probe. An error means
     /// no answer at all: every check that depends on the run is NOT CHECKED. This is the only
     /// observation made as another account; it only asks, it changes nothing.
-    #[allow(dead_code)] // called by the probe checks, which land in the next commit
     fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String>;
 }
 
@@ -502,6 +501,19 @@ mod fake {
             self
         }
 
+        /// A socket, FIFO or device node: `lstat` shows `Kind::Other`; it cannot be read.
+        pub fn special(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
+            let meta = self.meta(Kind::Other, uid, gid, mode);
+            self.nodes.insert(
+                PathBuf::from(path),
+                FakeNode::File {
+                    meta,
+                    content: Vec::new(),
+                },
+            );
+            self
+        }
+
         pub fn link(&mut self, path: &str, uid: u32, target: &str) -> &mut Self {
             let meta = self.meta(Kind::Symlink, uid, uid, 0o777);
             self.nodes.insert(
@@ -511,6 +523,11 @@ mod fake {
                     target: PathBuf::from(target),
                 },
             );
+            self
+        }
+
+        pub fn probe(&mut self, path: &str, access: Access, raw: Result<(), i32>) -> &mut Self {
+            self.probe_raw.insert((PathBuf::from(path), access), raw);
             self
         }
 

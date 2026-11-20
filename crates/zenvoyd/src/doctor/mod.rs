@@ -5,9 +5,11 @@
 //! memory and printed only once it is complete; every string the doctor did not write is
 //! escaped.
 //!
-//! This version covers the platform, accounts and operator sections. The files, trust, unit,
-//! memory and logs sections and the probes run as the agent are not built yet (#34); the
-//! report says so in its "Not covered" block, and asking for those sections is a usage error.
+//! This version covers the platform, accounts and operator sections, the probes run as the
+//! agent account (`as_agent.rs`, through the probe engine in `probe.rs`), and of the files
+//! section only FILE-05 and SOCK-02. The rest of the files section and the trust, unit, memory
+//! and logs sections are not built yet (#34); the report says so in its "Not covered" block,
+//! and asking for those sections is a usage error.
 
 // Off Linux only the stub runs; the checks are compiled but unused there.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -22,6 +24,7 @@ pub mod trust;
 pub mod warnings;
 
 mod accounts;
+mod as_agent;
 mod operator;
 mod platform;
 pub mod probe;
@@ -71,16 +74,23 @@ pub enum Section {
     Platform,
     Accounts,
     Operator,
+    Files,
 }
 
 impl Section {
-    pub const ALL: [Section; 3] = [Section::Platform, Section::Accounts, Section::Operator];
+    pub const ALL: [Section; 4] = [
+        Section::Platform,
+        Section::Accounts,
+        Section::Operator,
+        Section::Files,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Section::Platform => "platform",
             Section::Accounts => "accounts",
             Section::Operator => "operator",
+            Section::Files => "files",
         }
     }
 
@@ -89,7 +99,8 @@ impl Section {
             "platform" => Ok(Section::Platform),
             "accounts" => Ok(Section::Accounts),
             "operator" => Ok(Section::Operator),
-            "files" | "trust" | "unit" | "memory" | "logs" => {
+            "files" => Ok(Section::Files),
+            "trust" | "unit" | "memory" | "logs" => {
                 Err(format!("section '{s}' is not built in this version (#34)"))
             }
             other => Err(format!("unknown section '{}'", escape(other))),
@@ -123,6 +134,18 @@ pub static PLAT_03: CheckDef = CheckDef {
     section: Section::Platform,
     title: "cgroup v2 present",
     refs: &["ADR-0014"],
+};
+pub static PROBE_01: CheckDef = CheckDef {
+    id: "PROBE-01",
+    section: Section::Platform,
+    title: "Positive control: a probe as the agent is allowed on a directory the agent owns",
+    refs: &["ADR-0028"],
+};
+pub static PROBE_02: CheckDef = CheckDef {
+    id: "PROBE-02",
+    section: Section::Platform,
+    title: "Positive control: a probe as the agent is allowed where only a supplementary group grants it",
+    refs: &["ADR-0028"],
 };
 pub static AGNT_01: CheckDef = CheckDef {
     id: "AGNT-01",
@@ -172,6 +195,30 @@ pub static ACCT_07: CheckDef = CheckDef {
     title: "Privilege-rule files and directories are root-controlled",
     refs: &["ADR-0023"],
 };
+pub static ACCT_08: CheckDef = CheckDef {
+    id: "ACCT-08",
+    section: Section::Accounts,
+    title: "Tested as the agent: it cannot write these known container runtime sockets",
+    refs: &["ADR-0023", "ADR-0028"],
+};
+pub static ACCT_09: CheckDef = CheckDef {
+    id: "ACCT-09",
+    section: Section::Accounts,
+    title: "Tested as the agent: it cannot read the system journal files or these syslog files",
+    refs: &["ADR-0023", "#34"],
+};
+pub static ACCT_10: CheckDef = CheckDef {
+    id: "ACCT-10",
+    section: Section::Accounts,
+    title: "Tested as the agent: it cannot read input devices",
+    refs: &["ADR-0023"],
+};
+pub static ACCT_11: CheckDef = CheckDef {
+    id: "ACCT-11",
+    section: Section::Accounts,
+    title: "Tested as the agent: it cannot write these root-executed locations (a bounded list)",
+    refs: &["ADR-0023"],
+};
 pub static ACCT_12: CheckDef = CheckDef {
     id: "ACCT-12",
     section: Section::Accounts,
@@ -191,10 +238,30 @@ pub static OPER_02: CheckDef = CheckDef {
     refs: &["ADR-0023"],
 };
 
+pub static OPER_03: CheckDef = CheckDef {
+    id: "OPER-03",
+    section: Section::Operator,
+    title: "The agent cannot read or write the operator's login surfaces",
+    refs: &["ADR-0023"],
+};
+pub static FILE_05: CheckDef = CheckDef {
+    id: "FILE-05",
+    section: Section::Files,
+    title: "Tested as the agent: it cannot list the data dir or read or write the keystore, policy, ledger or wallet DB",
+    refs: &["#34", "ADR-0028"],
+};
+pub static SOCK_02: CheckDef = CheckDef {
+    id: "SOCK-02",
+    section: Section::Files,
+    title: "Tested as the agent: it cannot write the socket dir",
+    refs: &["ADR-0011", "ADR-0012"],
+};
+
 /// Every check this version knows, in report order.
 pub static CHECKS: &[&CheckDef] = &[
-    &PLAT_01, &PLAT_02, &PLAT_03, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03, &ACCT_04, &ACCT_05,
-    &ACCT_06, &ACCT_07, &ACCT_12, &OPER_01, &OPER_02,
+    &PLAT_01, &PLAT_02, &PLAT_03, &PROBE_01, &PROBE_02, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03,
+    &ACCT_04, &ACCT_05, &ACCT_06, &ACCT_07, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &ACCT_12,
+    &OPER_01, &OPER_02, &OPER_03, &FILE_05, &SOCK_02,
 ];
 
 /// What the doctor never checks by design, or does not check yet. Printed on every run and
@@ -202,8 +269,8 @@ pub static CHECKS: &[&CheckDef] = &[
 pub static NOT_COVERED: &[&str] = &[
     "ledger integrity chain: needs the passphrase; run `zenvoyd ledger verify`",
     "ledger structure: not read by the doctor",
-    "files, trust, unit, memory and logs sections: not built in this version (#34)",
-    "checks run as the agent account: not built in this version (#34)",
+    "files section: only FILE-05 and SOCK-02 are built in this version (#34)",
+    "trust, unit, memory and logs sections: not built in this version (#34)",
     "what the doctor cannot see: kernel-level and network-level paths to root, anything it has \
      no check for, changes after the run, and an operator session that can edit the doctor; it \
      cannot enumerate every path to root (ADR-0028)",
@@ -319,6 +386,8 @@ pub fn combine(def: &'static CheckDef, findings: &[Finding], empty: (&'static st
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub dir: Option<PathBuf>,
+    /// The agent API socket, only when `--socket` was given (never a default).
+    pub socket: Option<PathBuf>,
     pub agent_users: Vec<String>,
     pub agents_group: Option<String>,
     pub service_user: Option<String>,
@@ -375,7 +444,11 @@ fn valid_account_name(kind: &str, name: &str) -> Result<String, String> {
 }
 
 impl Options {
-    pub fn from_cli(cli: &DoctorCli, dir: Option<PathBuf>) -> Result<Options, String> {
+    pub fn from_cli(
+        cli: &DoctorCli,
+        dir: Option<PathBuf>,
+        socket: Option<PathBuf>,
+    ) -> Result<Options, String> {
         let mut sections: BTreeSet<Section> = BTreeSet::new();
         if cli.section.is_empty() {
             sections.extend(Section::ALL);
@@ -413,8 +486,14 @@ impl Options {
                 return Err("--dir must be an absolute path for doctor".into());
             }
         }
+        if let Some(p) = &socket {
+            if !p.is_absolute() || p.parent().is_none() {
+                return Err("--socket must be an absolute path for doctor".into());
+            }
+        }
         Ok(Options {
             dir,
+            socket,
             agent_users,
             agents_group: opt("--agents-group", &cli.agents_group)?,
             service_user: opt("--service-user", &cli.service_user)?,
@@ -653,6 +732,15 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     if opts.sections.contains(&Section::Operator) {
         report.checks.extend(operator::checks(&ctx));
     }
+    // Probes run only where PLAT-02 was observed and outside a container.
+    report.checks.extend(
+        as_agent::checks(&ctx, opts, plat.host_view && !plat.container)
+            .into_iter()
+            .filter(|c| opts.sections.contains(&c.def.section)),
+    );
+    report
+        .checks
+        .sort_by_key(|c| CHECKS.iter().position(|d| d.id == c.def.id));
     if ctx.same_account() {
         report
             .no_isolation
@@ -723,7 +811,7 @@ pub fn report_and_code(build: impl FnOnce() -> Report, json: bool) -> (String, i
 }
 
 /// Entry point from `main` (dispatched before the data directory or any runtime is touched).
-pub fn run_cli(cli: &DoctorCli, dir: Option<PathBuf>) -> i32 {
+pub fn run_cli(cli: &DoctorCli, dir: Option<PathBuf>, socket: Option<String>) -> i32 {
     // The probe child must start while the process has one thread: before the deadline
     // thread below, and before anything else runs.
     if cli.probe_child {
@@ -732,7 +820,7 @@ pub fn run_cli(cli: &DoctorCli, dir: Option<PathBuf>) -> i32 {
         #[cfg(not(target_os = "linux"))]
         return EXIT_INTERNAL;
     }
-    let opts = match Options::from_cli(cli, dir) {
+    let opts = match Options::from_cli(cli, dir, socket.map(PathBuf::from)) {
         Ok(o) => o,
         Err(msg) => {
             eprintln!("zenvoyd doctor: {msg}");

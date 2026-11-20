@@ -217,7 +217,7 @@ fn main() -> Result<()> {
     // Before logging, the runtime and data_dir() (which creates and chmods): the doctor writes
     // nothing to the deployment and never uses the --network default (ADR-0028).
     if let Cmd::Doctor(args) = &cli.cmd {
-        std::process::exit(doctor::run_cli(args, cli.dir.clone()));
+        std::process::exit(doctor::run_cli(args, cli.dir.clone(), cli.socket.clone()));
     }
     init_logging(cli.log_json);
     // Both ring and aws-lc can end up in the graph; select one explicitly.

@@ -12,9 +12,6 @@
 //! The errno table lives here and only here: only EACCES is a denial (EROFS too, for write
 //! probes); success is "allowed"; anything else is not an answer.
 
-// Called by the probe checks, which land in the next commit.
-#![allow(dead_code)]
-
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -60,6 +57,16 @@ impl Access {
             "exec" => Some(Access::Exec),
             "open_read" => Some(Access::OpenRead),
             _ => None,
+        }
+    }
+
+    /// The verb used in check reasons ("the agent can <verb> <path>").
+    pub fn verb(self) -> &'static str {
+        match self {
+            Access::Read => "read",
+            Access::Write => "write",
+            Access::Exec => "search or execute",
+            Access::OpenRead => "open for reading",
         }
     }
 }

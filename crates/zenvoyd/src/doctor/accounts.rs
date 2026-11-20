@@ -49,6 +49,8 @@ pub struct Pw {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
+    /// The home directory field, when the entry has one.
+    pub home: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub fn parse_passwd(text: &str) -> Vec<Pw> {
                 name: f[0].to_string(),
                 uid: f[2].parse().ok()?,
                 gid: f[3].parse().ok()?,
+                home: f.get(5).filter(|h| !h.is_empty()).map(|h| h.to_string()),
             })
         })
         .collect()
