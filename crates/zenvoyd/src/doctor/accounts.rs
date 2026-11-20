@@ -315,10 +315,14 @@ impl<'a> AccountDb<'a> {
         }
     }
 
+    /// One answer from NSS and the local file. `local`: the database names only local sources.
+    /// A remote source that is down answers "not found" like an absent entry (getent exits 2
+    /// either way), so with a non-local source "not found" is unknown, never absent.
     fn combine<T: Clone + PartialEq>(
         nss: Result<Option<T>, String>,
         file: Result<Option<T>, String>,
         stand_in: bool,
+        local: bool,
         what: &str,
     ) -> Lookup<T> {
         match (nss, file) {
@@ -329,7 +333,10 @@ impl<'a> AccountDb<'a> {
             (Ok(None), Ok(Some(_))) => {
                 Lookup::Unknown(format!("{what}: in the local file but not returned by NSS"))
             }
-            (Ok(None), _) => Lookup::Absent,
+            (Ok(None), _) if local => Lookup::Absent,
+            (Ok(None), _) => Lookup::Unknown(format!(
+                "{what}: not found, and nsswitch.conf names a non-local source (or no usable line), where a source that is down also answers not found"
+            )),
             (Err(_), Ok(f)) if stand_in => f.map_or(Lookup::Absent, Lookup::Found),
             (Err(e), _) => Lookup::Unknown(format!("{what}: {e}")),
         }
@@ -354,6 +361,7 @@ impl<'a> AccountDb<'a> {
             nss,
             file,
             self.files_stand_in(&self.getent),
+            self.passwd_local_only(),
             &format!("account {key}"),
         )
     }
@@ -381,6 +389,7 @@ impl<'a> AccountDb<'a> {
             n_id,
             f_id,
             self.files_stand_in(&self.getent),
+            self.group_local_only(),
             &format!("group {key}"),
         ) {
             Lookup::Found((name, gid)) => {
@@ -1660,7 +1669,12 @@ fn acct07(ctx: &Context) -> Check {
             match walk_consumed(ctx.sys, parent) {
                 Walk::Trusted => {}
                 Walk::NotChecked(e) => findings.push(Finding::not_checked("walk_incomplete", e)),
-                w => findings.push(Finding::fail("untrusted_parent", w.describe())),
+                w => {
+                    // Below a parent that is not root-controlled nothing is read: its FAIL
+                    // stands, and what lies below could have been put there by anyone.
+                    findings.push(Finding::fail("untrusted_parent", w.describe()));
+                    continue;
+                }
             }
         }
         // Breadth-first over the tree, two levels deep (localauthority has subdirectories).
@@ -1878,12 +1892,16 @@ fn acct12(ctx: &Context) -> Check {
         ));
         return combine(&ACCT_12, &f, NO_AGENT);
     }
-    let mut accounts: BTreeMap<u32, (&str, BTreeSet<u32>)> = BTreeMap::new();
+    // Agent accounts by uid. Two accounts can share a uid; a process of that uid may be either,
+    // so a gid outside every one of their group sets is a divergence, and a gid that only some
+    // of them have cannot be judged.
+    let mut accounts: BTreeMap<u32, Vec<(&str, BTreeSet<u32>)>> = BTreeMap::new();
     for p in &agents {
         match ctx.db.gids_of(p) {
-            Ok(g) => {
-                accounts.insert(p.uid, (p.name.as_str(), g));
-            }
+            Ok(g) => accounts
+                .entry(p.uid)
+                .or_default()
+                .push((p.name.as_str(), g)),
             Err(e) => return check.not_checked("groups_unknown", e),
         }
     }
@@ -1920,22 +1938,47 @@ fn acct12(ctx: &Context) -> Check {
             }
         };
         let euid = st.uids[1];
-        if let Some((name, gids)) = accounts.get(&euid) {
+        if let Some(owners) = accounts.get(&euid) {
             examined += 1;
-            let extra: Vec<u32> = st
+            let name = owners
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            // The supplementary groups and the real gid; the effective (and saved) gid of a
+            // setgid program does not count.
+            let held: BTreeSet<u32> = st
                 .groups
                 .iter()
-                .filter(|g| !gids.contains(g))
+                .copied()
+                .chain(st.gids.first().copied())
+                .collect();
+            let names = |gids: &[u32]| {
+                gids.iter()
+                    .map(|g| ctx.db.group_name(*g))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let extra: Vec<u32> = held
+                .iter()
+                .filter(|g| owners.iter().all(|(_, gids)| !gids.contains(g)))
+                .copied()
+                .collect();
+            let ambiguous: Vec<u32> = held
+                .iter()
+                .filter(|g| !extra.contains(g) && owners.iter().any(|(_, gids)| !gids.contains(g)))
                 .copied()
                 .collect();
             if !extra.is_empty() {
                 fails.push(format!(
-                    "pid {pid} ({name}) holds group(s) {} its account does not have",
-                    extra
-                        .iter()
-                        .map(|g| ctx.db.group_name(*g))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "pid {pid} ({name}) holds group(s) {} (supplementary or real gid) its account does not have",
+                    names(&extra)
+                ));
+            }
+            if !ambiguous.is_empty() {
+                incomplete.push(format!(
+                    "pid {pid} runs as uid {euid}, shared by {name}, and holds group(s) {} that not all of them have, so which account it is cannot be told",
+                    names(&ambiguous)
                 ));
             }
             if st.caps_nonzero {
