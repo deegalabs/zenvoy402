@@ -421,7 +421,7 @@ fn zenvoyd_bin() -> std::path::PathBuf {
 }
 
 /// Root only (`sudo env ZENVOYD_BIN=<built zenvoyd> <test binary> --ignored root_probe_engine`,
-/// to be run by the doctor-live CI job, not in the tree yet). It goes through the production
+/// run by the doctor-live CI job, which has not run yet). It goes through the production
 /// entry, so the system precondition is read first; it prints the value the runner has. The
 /// real child with a supplementary group is allowed a 0640 file of that group, denied a
 /// 0600 file, and denied the 0640 file without the group; the engine's outside checks (all
@@ -429,7 +429,7 @@ fn zenvoyd_bin() -> std::path::PathBuf {
 /// on the way. No account is needed: the kernel takes any uid and gid.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs root; to be run by the doctor-live CI job (not in the tree yet)"]
+#[ignore = "needs root; run by the doctor-live CI job (first run pending)"]
 fn root_probe_engine_sees_supplementary_groups_and_denials() {
     use std::os::unix::fs::{chown, PermissionsExt};
     assert!(rustix::process::geteuid().is_root(), "run as root");

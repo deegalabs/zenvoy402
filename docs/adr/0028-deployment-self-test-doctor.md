@@ -110,6 +110,10 @@ This section adds to the decisions above. Where it differs, it replaces these st
 - A unit file is read only from where a trusted walk ends; a unit whose files cannot be read, or whose walk is not trusted, leaves UNIT-03 and SOCK-04 NOT CHECKED.
 - No check in this section has run as root, against a loaded unit or on a native host. The whole-run test asks the build machine's systemd about a unit that does not exist. Confirming the `systemctl show` formats on a native host is open (#103).
 
+## Amendment 2026-11-20: the live CI job is in the tree (#34)
+
+44. **The live job exists.** The `doctor-live` job (.github/workflows/ci.yml, script .github/ci/doctor-live.sh) is in the tree on ubuntu-24.04 and ubuntu-26.04, on main, weekly, tags and manual runs. This replaces "the CI job that would is not in the tree yet" in decision 23, the residual "the live CI job is not in the tree yet" under the probe-engine amendment, and "comes back with the CI change of PR #94" in decision 30. It runs the root-only engine test, a baseline doctor run on a reference deployment without the unit, a run with a sudoers rule for the agent and a run with `fs.suid_dumpable=1`, and records the raw sudo answer. The script refuses to run outside that job. It has not run yet: GitHub Actions is not starting jobs, so the first run is pending, and every statement above that waits for a live run still waits.
+
 ## Alternatives rejected
 
 - **A single overall verdict.** One word cannot carry "observed" versus "could not observe", and it invites reading NOT CHECKED as fine.
