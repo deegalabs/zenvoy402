@@ -1173,7 +1173,12 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
         )),
         Ok(u) => {
             if let Some(svc) = ctx.service_pw() {
-                if svc.name != u && svc.uid.to_string() != u {
+                if svc.uid == 0 && (svc.name == u || svc.uid.to_string() == u) {
+                    findings.push(Finding::fail(
+                        "root_user",
+                        format!("User={u} is uid 0 (reference: the service account)"),
+                    ));
+                } else if svc.name != u && svc.uid.to_string() != u {
                     findings.push(Finding::fail(
                         "user_differs",
                         format!("User={u}, but the service account is {}", svc.name),

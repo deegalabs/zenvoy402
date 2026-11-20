@@ -148,6 +148,7 @@ Every row is tested against a fake host, plus a few tool-runner, probe-child and
 | I-TBD-doctor-acct07-parent | ACCT-07 lists and reads nothing below a rule location whose parent directory is not root-controlled; the parent's FAIL stands alone. | A1 (ADR-0023) | `doctor::accounts::tests::acct07_does_not_read_below_an_untrusted_parent` |
 | I-TBD-doctor-acct12-gids | ACCT-12 compares an agent process's real gid as well as its supplementary groups; with agent accounts that share a uid, a group none of them has is FAIL and a group only some have is NOT CHECKED. | A1 (ADR-0023) | `doctor::accounts::tests::acct12_compares_the_real_gid`, `acct12_two_agent_accounts_sharing_a_uid` |
 | I-TBD-doctor-nss-not-found | An account or group that NSS does not find is absent only when `nsswitch.conf` names only local sources for its database; otherwise the lookup is unknown (a remote source that is down also answers not found). | A1 (ADR-0023) | `doctor::accounts::tests::an_account_not_found_through_a_remote_source_is_not_absent` |
+| I-TBD-doctor-service-source | A service account taken from the data dir's owner never gives FILE-01, FILE-03 or FILE-04 a PASS (NOT CHECKED, pass `--service-user`); a service account with uid 0 named by `--service-user` or `User=` is FAIL in FILE-01, FILE-03, FILE-04, SOCK-01, SOCK-03 and UNIT-03. | A1, A3 | `doctor::files::tests::a_service_account_taken_from_the_data_dirs_owner_never_passes_the_owner_half`, `a_service_account_with_uid_0_is_fail` |
 
 ## Wallet
 

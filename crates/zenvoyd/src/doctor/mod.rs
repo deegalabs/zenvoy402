@@ -570,7 +570,8 @@ pub struct DoctorCli {
     /// Group whose members (supplementary or primary) are agents.
     #[arg(long)]
     pub agents_group: Option<String>,
-    /// The daemon's account (default: the unit's User=, else the owner of the data dir).
+    /// The daemon's account (default: the unit's User=, else the owner of the data dir; taken
+    /// from the owner, FILE-01, FILE-03 and FILE-04 cannot pass, so pass it with --no-unit).
     #[arg(long)]
     pub service_user: Option<String>,
     /// The systemd unit to check (default: zenvoyd.service). When its ExecStart is read, the

@@ -133,6 +133,14 @@ This section adds to the decisions above. Where it differs, it replaces decision
 50. **No sudo: every rule file location.** Without `/usr/bin/sudo`, ACCT-05 is PASS only when root's `lstat` finds no file at `SUDO_ELSEWHERE` and none of `SUDOERS_FILES`: `/etc/sudoers`, `/etc/sudoers.d`, `/etc/sudoers-rs` and the vendor directory `/usr/etc/sudoers`, `/usr/etc/sudoers.d` (openSUSE). ACCT-07's rule trees are unchanged by this.
 51. **Recorded, not changed: sudo's exit code.** ACCT-05 does not compare the exit code of `sudo -n -l -U`: no value has been recorded on a host, and the doctor does not guess one. It is pinned once the `doctor-live` job records it (the job writes it to `sudo-agent.exit`).
 
+## Amendment 2026-11-20: files and unit follow-ups (#110)
+
+This section adds to the decisions above. Where it differs, it replaces decision 39's sentence on SOCK-04.
+
+52. **A service account taken from the data dir's owner.** With no `--service-user` and no unit `User=` (for example with `--no-unit`), the service account is the owner of the data dir (decision 32), so the owner half of FILE-01, FILE-03 and FILE-04 compares the directory with itself. Their PASS is then NOT CHECKED (`service_from_dir_owner`), with a reason that says to pass `--service-user`; a FAIL (a mode, a type, an owner that differs from the directory's) stays. The demo scripts do not call the doctor yet; when they do with `--no-unit`, they need `--service-user` for these checks to pass.
+53. **A service account with uid 0 is FAIL.** When the service account, named by `--service-user` or the unit's `User=`, resolves to uid 0, FILE-01, FILE-03, FILE-04, SOCK-01 and SOCK-03 are FAIL (`service_uid_0`): root owns everything, so the comparison shows nothing, and the daemon would run as root. UNIT-03 fails a `User=` that resolves to uid 0 under any name, as it already failed `root` and `0`. A service account taken from the data dir's owner that is uid 0 is NOT CHECKED under decision 52, not FAIL: what the daemon runs as was not observed.
+54. **SOCK-04 walks the ancestors.** Every ancestor of the unlock socket's directory (`StandardInput=file:` of the unit), walked as consumed (decision 7), must be root-controlled; for one that does not exist, its nearest existing ancestor is judged. An ancestor that is not is FAIL (`untrusted_ancestor`), one that cannot be walked is NOT CHECKED. The directory itself is then judged as before: absent (root's `lstat`) or owned by root with no group or other bits.
+
 ## Alternatives rejected
 
 - **A single overall verdict.** One word cannot carry "observed" versus "could not observe", and it invites reading NOT CHECKED as fine.

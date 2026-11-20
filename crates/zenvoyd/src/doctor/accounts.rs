@@ -507,6 +507,9 @@ pub struct Agent {
 pub struct Service {
     pub lookup: Lookup<Pw>,
     pub source: String,
+    /// Taken from the data dir's owner (no `--service-user`, no unit `User=`): comparing an
+    /// owner in the data dir with it compares the directory with itself.
+    pub from_dir_owner: bool,
 }
 
 /// Everything the account and operator checks need, looked up once.
@@ -555,12 +558,14 @@ impl<'a> Context<'a> {
                     .service_source
                     .clone()
                     .unwrap_or_else(|| "--service-user".into()),
+                from_dir_owner: false,
             })
         } else if let Some(dir) = &opts.dir {
             match sys.lstat(dir) {
                 Ok(m) if m.kind == Kind::Dir => Some(Service {
                     lookup: db.user(&m.uid.to_string()),
                     source: format!("owner of {}", dir.display()),
+                    from_dir_owner: true,
                 }),
                 _ => None,
             }
