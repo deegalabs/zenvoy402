@@ -1423,31 +1423,96 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
-    // #36, ADR-0029: a policy refusal's `retryable` and `owner_action` follow from its code
-    // alone and its message is the same sentence for every rule, so the agent learns no more
-    // than the code about which cap, budget or pin refused.
+    // #36, ADR-0029: a refusal of the payment stage carries one sentence and its code's pair
+    // whatever rule refused (payee pin, per-call cap, domain price cap, rate limit, domain
+    // budget, daily budget), so the agent learns no more than the code; the two price caps and
+    // the two budgets are one answer each, field for field (ZV-36-2).
     #[tokio::test]
     async fn policy_refusals_carry_only_what_their_code_says() {
+        const SENTENCE: &str = "payment refused by the operator's spending policy";
+        const TOP: &str =
+            "max_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10";
         let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
-        let mut refusals = Vec::new();
-        for ch in [
-            challenge(attacker, "50000", json!({})),
-            challenge(PAY_TO, "90000", json!({})),
-            challenge(PAY_TO, "60001", json!({})),
-        ] {
-            let (_d, _m, _p, flow) = setup(ch, 1, false, 60_000);
-            refusals.push(flow.pay_and_fetch(get(URL)).await.unwrap_err());
+        fn with_policy(pay_to: &str, top: &str, domain: &str, amount: &str) -> Setup {
+            let (dir, merchant, payer, flow) =
+                setup(challenge(pay_to, amount, json!({})), 1, false, 60_000);
+            let policy = Policy::from_toml(
+                &format!("network = \"testnet\"\n{top}\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\n{domain}\n"),
+                "testnet",
+            )
+            .unwrap();
+            let sub = dir.path().join("p");
+            std::fs::create_dir(&sub).unwrap();
+            let ledger = Ledger::create(
+                &sub.join(LEDGER_FILE),
+                LedgerKey::derive(&[5u8; 64]).unwrap(),
+                1,
+            )
+            .unwrap();
+            let guard = Arc::new(Mutex::new(
+                Guard::new(policy, ledger).with_observed_spends(vec![]),
+            ));
+            (dir, merchant, payer, Flow { guard, ..flow })
         }
-        let codes: Vec<_> = refusals.iter().map(|e| e.code).collect();
+        // (rule, payee asked, top of the policy, domain section, price asked, paid calls
+        // before, code)
+        let cases: &[(&str, &str, &str, &str, &str, usize, &str)] = &[
+            ("payee pin", attacker, TOP, "max_price_zats = 60000", "50000", 0, "payee_mismatch"),
+            ("per-call cap", PAY_TO, TOP, "max_price_zats = 100000", "100001", 0, "price_not_allowed"),
+            ("domain price cap", PAY_TO, TOP, "max_price_zats = 60000", "60001", 0, "price_not_allowed"),
+            (
+                "rate limit",
+                PAY_TO,
+                "max_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 1",
+                "max_price_zats = 60000",
+                "50000",
+                1,
+                "rate_limited",
+            ),
+            (
+                "domain budget",
+                PAY_TO,
+                TOP,
+                "max_price_zats = 60000\ndaily_budget_zats = 70000",
+                "50000",
+                1,
+                "budget_exhausted",
+            ),
+            (
+                "daily budget",
+                PAY_TO,
+                "max_per_call_zats = 60000\ndaily_budget_zats = 70000\nmax_payments_per_minute = 10",
+                "max_price_zats = 60000",
+                "50000",
+                1,
+                "budget_exhausted",
+            ),
+        ];
+        let mut refusals = Vec::new();
+        for (rule, pay_to, top, domain, amount, before, code) in cases {
+            let (_d, _m, payer, flow) = with_policy(pay_to, top, domain, amount);
+            for _ in 0..*before {
+                flow.pay_and_fetch(get(URL)).await.unwrap();
+            }
+            let e = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(payer.calls.load(Ordering::SeqCst), *before, "{rule}");
+            assert_eq!(e.code, *code, "{rule}");
+            assert_eq!(e.message, SENTENCE, "{rule}");
+            assert_eq!(
+                e.contract,
+                crate::errors::default_contract(e.code),
+                "{rule}"
+            );
+            assert_eq!(e.txid, None, "{rule}");
+            refusals.push(e);
+        }
         assert_eq!(
-            codes,
-            ["payee_mismatch", "price_not_allowed", "price_not_allowed"]
+            refusals[1], refusals[2],
+            "the two price caps are one answer"
         );
-        for e in &refusals {
-            assert_eq!(e.message, refusals[0].message, "{}", e.code);
-            assert_eq!(e.contract, crate::errors::default_contract(e.code));
+        assert_eq!(refusals[4], refusals[5], "the two budgets are one answer");
+        for e in &refusals[..3] {
             assert_eq!(e.contract, NEEDS_OPERATOR, "{}", e.code);
-            assert_eq!(e.txid, None);
         }
     }
 

@@ -163,6 +163,33 @@ mod tests {
         assert_eq!(default_contract("internal_limit"), NEEDS_OPERATOR);
     }
 
+    /// ZV-36-3: where money may have moved and the daemon has a case that must not be retried,
+    /// the fallback for an older daemon is that case (`not_accepted` excepted: the SDKs read its
+    /// message). Pins `payment_failed` at (false, true).
+    #[test]
+    fn a_fallback_where_money_may_have_moved_is_the_cautious_case() {
+        let mut checked = Vec::new();
+        for e in shared() {
+            let code = e["code"].as_str().unwrap();
+            if e["money_moved"] == "no" || code == "not_accepted" {
+                continue;
+            }
+            let cautious: Vec<_> = e["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|k| k["sdk_only"] != true && k["retryable"] == false)
+                .collect();
+            if cautious.is_empty() {
+                continue;
+            }
+            assert_eq!(e["fallback"]["retryable"], false, "{code}");
+            assert_eq!(e["fallback"]["owner_action"], true, "{code}");
+            checked.push(code.to_string());
+        }
+        assert_eq!(checked, ["payment_failed"]);
+    }
+
     /// The fallback an SDK uses for a daemon that omits the fields is one of the code's cases.
     #[test]
     fn every_fallback_is_a_listed_case() {
