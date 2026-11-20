@@ -23,6 +23,7 @@ jobs:
         with:
           prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
           shared-key: slow-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Keystore work-factor test (debug build)
         run: |
           set -o pipefail

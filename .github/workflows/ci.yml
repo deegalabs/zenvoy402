@@ -1,16 +1,21 @@
 name: CI
 
 # Cost rules (issue #42; numbers in CONTRIBUTING.md#ci):
-# - Pull requests run Linux only. macOS and Windows (billed x10 and x2) run on pushes to main, on
-#   v* tags, on the weekly schedule and on manual dispatch.
-# - A cheap `changes` job decides what to run: docs-only changes skip every Rust job, SDK-only
-#   changes run only the SDK job. Scheduled, tag and manual runs run everything.
-# - `ci-ok` always reports and fails if any job failed or was cancelled, so branch protection can
-#   require that one check (protection is off today: GET branches/main/protection returns 404).
+# - Pull requests run Linux only. macOS and Windows run on pushes to main that touch code, on v*
+#   tags, on the weekly schedule and on manual dispatch.
+# - The `changes` job decides what to run (.github/ci/classify.sh, tested by
+#   .github/ci/test-classify.sh): docs-only changes skip every Rust job, SDK-only changes run only
+#   the SDK job, anything else runs everything. Scheduled, tag and manual runs run everything.
+# - `ci-ok` always reports. It fails when a job failed, was cancelled, or was skipped although
+#   `changes` said it had to run, so branch protection can require that one check (protection is
+#   off today: GET branches/main/protection returns 404).
 # - Rust caches are saved from main only and restored by pull requests.
-# - A later job (e.g. `fuzz`, PR #90) follows the same rule: `needs: changes`, run it when
-#   `needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, and add it to
-#   `ci-ok.needs`.
+# - New-job rule (the same text is in CONTRIBUTING.md#ci): every job other than `changes` and
+#   `ci-ok` has `needs: changes`, a job-level `if:` on `needs.changes.outputs`, and an entry in
+#   `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90) uses
+#   `if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, so it runs on
+#   main, weekly, tags and manual runs only. .github/ci/check-workflows.sh fails the run when a job
+#   lacks `needs: changes`, the `if:` or its `ci-ok.needs` entry, or when an action is not pinned.
 # Third-party actions are pinned by full commit SHA; the comment names the tag the SHA was read from.
 
 on:
@@ -50,6 +55,10 @@ jobs:
         with:
           # The PR merge commit and its first parent (the base it was merged onto).
           fetch-depth: 2
+      - name: Classifier tests
+        run: bash .github/ci/test-classify.sh
+      - name: Workflow checks (SHA pins, needs, ci-ok coverage)
+        run: bash .github/ci/check-workflows.sh
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
@@ -61,30 +70,20 @@ jobs:
           [ "$EVENT" = pull_request ] && full=false
 
           # Anything that cannot be classified runs everything: the safe direction is to test.
-          files=""
           if [ "$EVENT" = pull_request ]; then
-            files=$(git diff --name-only HEAD^1 HEAD) || files=""
-            [ -n "$files" ] || files="(unknown)"
+            files=$(bash .github/ci/changed-files.sh HEAD^1 HEAD) || files="(unknown)"
           elif [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] \
               && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
               && git fetch --no-tags --depth=1 origin "$BEFORE"; then
-            files=$(git diff --name-only "$BEFORE" HEAD) || files="(unknown)"
-            [ -n "$files" ] || files="(unknown)"
+            files=$(bash .github/ci/changed-files.sh "$BEFORE" HEAD) || files="(unknown)"
           else
             files="(everything)"
           fi
+          [ -n "$files" ] || files="(unknown)"
 
-          rust=false
-          sdk=false
-          while IFS= read -r f; do
-            case "$f" in
-              # Docs only. No test reads these today; if a crate starts to include_str! a
-              # Markdown file, narrow this pattern.
-              *.md|docs/*|results/*|LICENSE-*|.claude/*|spikes/*) ;;
-              sdk/*) sdk=true ;;
-              *) rust=true; sdk=true ;;
-            esac
-          done <<< "$files"
+          classes=$(printf '%s\n' "$files" | bash .github/ci/classify.sh)
+          rust=$(printf '%s\n' "$classes" | sed -n 's/^rust=//p')
+          sdk=$(printf '%s\n' "$classes" | sed -n 's/^sdk=//p')
 
           if [ "$full" = true ]; then
             test_os='["ubuntu-latest","macos-latest","windows-latest"]'
@@ -101,8 +100,12 @@ jobs:
             echo "sdk_os=$sdk_os"
           } >> "$GITHUB_OUTPUT"
           echo "event=$EVENT full=$full rust=$rust sdk=$sdk"
+          # File names come from the change; stop the runner from reading them as workflow commands.
+          token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          echo "::stop-commands::$token"
           echo "changed files:"
-          printf '%s\n' "$files"
+          printf '%s\n' "$files" | sed 's/^/  /'
+          echo "::$token::"
 
   test:
     name: test (${{ matrix.os }})
@@ -203,8 +206,8 @@ jobs:
       - name: Isolation smoke test
         run: bash deploy/docker/smoke-test.sh
 
-  # The one check to require in branch protection. Skipped jobs count as passed; failed or
-  # cancelled ones fail this job.
+  # The one check to require in branch protection. A job may be skipped only when `changes` said
+  # it has nothing to do; a failed, cancelled or unexpectedly skipped job fails this one.
   ci-ok:
     if: always()
     needs: [changes, test, lint, sdk, deny, docker]
@@ -212,12 +215,39 @@ jobs:
     timeout-minutes: 5
     steps:
       - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          ALL: ${{ join(needs.*.result, ' ') }}
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.changes.outputs.rust }}
+          SDK: ${{ needs.changes.outputs.sdk }}
+          TEST: ${{ needs.test.result }}
+          LINT: ${{ needs.lint.result }}
+          DENY: ${{ needs.deny.result }}
+          DOCKER: ${{ needs.docker.result }}
+          SDK_JOB: ${{ needs.sdk.result }}
         run: |
-          echo "job results: $RESULTS"
-          for r in $RESULTS; do
+          echo "changes=$CHANGES rust=$RUST sdk=$SDK test=$TEST lint=$LINT deny=$DENY docker=$DOCKER sdk_job=$SDK_JOB"
+          echo "all results: $ALL"
+          bad() { echo "::error::$1"; exit 1; }
+          [ "$CHANGES" = success ] || bad "changes ended with '$CHANGES'"
+          case "$RUST" in true|false) ;; *) bad "changes output rust='$RUST'" ;; esac
+          case "$SDK" in true|false) ;; *) bad "changes output sdk='$SDK'" ;; esac
+          want() { # <flag> <job> <result>
+            if [ "$1" = true ]; then
+              [ "$3" = success ] || bad "$2 ended with '$3' but had to run"
+            else
+              [ "$3" = skipped ] || bad "$2 ended with '$3' but should have been skipped"
+            fi
+          }
+          want "$RUST" test "$TEST"
+          want "$RUST" lint "$LINT"
+          want "$RUST" deny "$DENY"
+          want "$RUST" docker "$DOCKER"
+          want "$SDK" sdk "$SDK_JOB"
+          # Any other job in needs (e.g. fuzz): never failed or cancelled.
+          [ -n "$ALL" ] || bad "no job results"
+          for r in $ALL; do
             case "$r" in
               success|skipped) ;;
-              *) echo "::error::a CI job ended with '$r'"; exit 1 ;;
+              *) bad "a CI job ended with '$r'" ;;
             esac
           done
