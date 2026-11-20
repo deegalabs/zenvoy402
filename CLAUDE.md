@@ -62,6 +62,8 @@ MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/daygo/Projects
 
 Use a Linux-side target dir (`export CARGO_TARGET_DIR=/root/zenvoy-target/ws`) — building on `/mnt/c` is slow.
 
+Every agent and every worktree builds in its own `CARGO_TARGET_DIR`: a shared target dir mixes sources across worktrees, because the crates have the same names in each and dep-info paths are relative. Example: `export CARGO_TARGET_DIR=$HOME/.cache/zenvoy-target-<worktree>`.
+
 ```sh
 cargo build --workspace
 cargo test --workspace                                   # all tests (offline)
