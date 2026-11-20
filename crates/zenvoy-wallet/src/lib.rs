@@ -1110,6 +1110,24 @@ mod tests {
         assert_eq!(w.chain_time().unwrap(), Some(1_800_000_100));
     }
 
+    /// A negative block time is not a time: no chain view (never an unbounded one).
+    #[test]
+    fn a_negative_block_time_is_no_chain_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let conn = rusqlite::Connection::open(db_path(dir.path())).unwrap();
+        conn.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                sapling_output_count, orchard_action_count,
+                                ironwood_action_count)
+             VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![4_600_001u32, [1u8; 32].to_vec(), -1i64],
+        )
+        .unwrap();
+        assert_eq!(w.chain_time().unwrap(), None);
+    }
+
     #[test]
     fn outgoing_query_matches_the_migrated_schema() {
         let dir = tempfile::tempdir().unwrap();

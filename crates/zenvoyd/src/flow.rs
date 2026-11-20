@@ -881,9 +881,9 @@ mod tests {
 
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
-    /// The guards' chain view (ADR-0031): ahead of every fake clock in these tests, so it never
-    /// holds one back; the clock-floor test sets its own.
-    const CHAIN_VIEW: u64 = 1_900_000_000;
+    /// The guards' chain view (ADR-0031): the fake clock of these tests; the clock-floor test
+    /// sets its own.
+    const CHAIN_VIEW: u64 = 1_800_000_000;
     const URL: &str = "https://api.example.com/report";
     /// The fee ceiling of the test policy (`max_fee_zats` in [`policy`]); every reservation
     /// counts its price plus this.

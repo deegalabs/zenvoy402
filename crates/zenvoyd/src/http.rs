@@ -1085,8 +1085,8 @@ mod tests {
             guard: Arc::new(std::sync::Mutex::new(
                 Guard::new(policy, ledger)
                     .with_observed_spends(vec![])
-                    // A chain view ahead of the test clock (ADR-0031).
-                    .with_chain_view(u64::MAX / 2),
+                    // The chain view at the test clock (ADR-0031).
+                    .with_chain_view(1_800_000_000),
             )),
             pending: Default::default(),
             gate: Default::default(),

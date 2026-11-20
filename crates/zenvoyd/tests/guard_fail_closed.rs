@@ -232,6 +232,26 @@ fn send_is_refused_without_a_current_chain_view() {
     assert_approved_then_network_failed(&out);
 }
 
+// ADR-0031: `split` reads the chain view from the wallet as stored, like `send`.
+#[test]
+fn split_is_refused_without_a_current_chain_view() {
+    let d = tempfile::tempdir().unwrap();
+    init_unsynced(d.path());
+    let split = |dir: &Path| {
+        zenvoyd(
+            dir,
+            &["split", "--notes", "4", "--min-note-zats", "1000000"],
+            &format!("{PASS}\n"),
+        )
+    };
+    assert_refused(&split(d.path()), "wallet chain view not loaded");
+    scanned(d.path(), 4_600_100, now() - 3 * 3_600);
+    assert_refused(
+        &split(d.path()),
+        "more than 2 h ahead of the wallet's chain view",
+    );
+}
+
 #[test]
 fn deleted_ledger_fails_closed() {
     let d = tempfile::tempdir().unwrap();

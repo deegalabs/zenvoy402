@@ -35,7 +35,7 @@ mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
-    Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
+    ClockState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
@@ -641,8 +641,11 @@ async fn run(cli: Cli) -> Result<()> {
             let wallet = Wallet::open(&dir, cli.network)?;
             let now = unix_now();
             service::load_wallet_view(&mut guard, &wallet, now)?;
-            if guard.clock_ahead(now) {
-                println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h");
+            match guard.clock_state(now) {
+                Some(ClockState::ClockAhead) => println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h"),
+                Some(ClockState::ClockBehind) => println!("the system clock is more than 2 h behind the wallet's chain view: payments are refused until the clock is corrected"),
+                Some(ClockState::LedgerAhead) => println!("the ledger's last entry is dated more than 2 h after the wallet's chain view while the clock agrees with it: payments are refused until the chain reaches that time, or start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`; usage below is counted at the ledger's last entry"),
+                Some(ClockState::Agrees) | None => {}
             }
             let u = guard.usage(now);
             println!(
