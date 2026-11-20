@@ -21,6 +21,17 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 
 Every error carries `retryable` and `owner_action` (see [Error codes](#error-codes)). A client written before they existed ignores them.
 
+### What a request line may contain
+
+The daemon reads a request line strictly and refuses, with `invalid_request` and before anything is sent or paid, what it does not read:
+
+- The top level may carry only `id`, `method` and `params`. Any other key: "unknown field in request".
+- `pay_and_fetch` reads only `url`, `method`, `headers`, `body_base64` and `dry_run` in `params`; `status` reads no parameter (a `params` object with any key is refused). Any other parameter: "unknown parameter".
+- A key may appear only once in any object of the line, at any depth: the top level, `params`, `headers` (a header name given twice with the same spelling) and objects inside arrays. A repeated key: "repeated key in request". To send two values for one header, join them in one value, separated by `, `. Header names that differ only in letter case are different keys to the parser.
+- An unknown `method`: "unknown method".
+
+This is how the dry_run flag is parsed strictly on every route: a field a daemon does not read is refused, never ignored. The bundled SDKs and the MCP adapter apply the same rule to their own options and arguments before they send anything, and the agent CLI refuses a `--header` name given twice (compared without case).
+
 ### Limits
 
 The daemon protects itself from a misbehaving client. The limits are fixed in the daemon; no method reads or changes them.
@@ -42,9 +53,9 @@ Quick test from a shell (Linux/macOS):
 echo '{"id":1,"method":"status"}' | socat - UNIX-CONNECT:$HOME/.zenvoy/testnet/zenvoyd.sock
 ```
 
-Reference client: `zenvoyd agent status | check | fetch` (prints the response JSON; adds `body_text` for UTF-8 bodies).
+Reference client: `zenvoyd agent status | fetch [--dry-run]` (prints the response JSON; adds `body_text` for UTF-8 bodies).
 
-Ready-made clients (no dependencies, no secrets): [Python](../sdk/python/), [TypeScript/Node](../sdk/typescript/), and an [MCP adapter](../sdk/mcp/) exposing `pay_and_fetch`, `check_payment` and `zenvoy_status` to MCP clients.
+Ready-made clients (no dependencies, no secrets): [Python](../sdk/python/), [TypeScript/Node](../sdk/typescript/), and an [MCP adapter](../sdk/mcp/) exposing `pay_and_fetch` (with `dry_run`) and `zenvoy_status` to MCP clients.
 
 ## Methods
 
@@ -57,9 +68,12 @@ Fetches an `https` URL. If the server answers `402` with an x402 v2 challenge of
   "url": "https://api.example.com/premium/report",
   "method": "GET",
   "headers": {"Accept": "application/json"},
-  "body_base64": null
+  "body_base64": null,
+  "dry_run": false
 }}
 ```
+
+`dry_run` is optional (default `false`); see [Dry run](#dry-run-a-price-preview-before-paying). Any value other than a JSON boolean, `null` included, is refused with `invalid_request` and the message "dry_run must be a boolean", before anything is sent: a dry run is never read as a request to pay.
 
 Success:
 
@@ -102,34 +116,52 @@ The other message, for a proof rejected as malformed or unsupported, reads "paym
 
 Before any request, the daemon checks that the host is listed in the operator's allowlist and that payments are not paused; otherwise the call fails with `merchant_not_allowed` or `paused` and nothing is fetched. A host given as an IP address is `invalid_request`.
 
-### `check`
+### Dry run: a price preview before paying
 
-Would the payment a merchant just asked for be allowed right now? It answers only for a (`url` host, `pay_to`, `amount_zats`) that a merchant challenge seen by this daemon in the last ten minutes contained (a `pay_and_fetch` that reached a `402`); for anything else, whatever the host, it answers `{"allowed": false, "code": "no_challenge"}`, so it cannot be used to probe caps, budgets or the allowlist with made-up amounts. Reserves nothing; the answer can change before a real payment. Whether the method is still worth having is tracked in issue #79. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
+`pay_and_fetch` with `"dry_run": true` sends the same unpaid first request a `pay_and_fetch` always sends (after the same checks: https, allowlist, kill switch, no body on GET or HEAD) and stops there. If the answer is a `402` with an x402 v2 challenge offering a compatible Zcash `exact` option, the result is that answer plus `verdict`: what the operator's policy would decide about paying that challenge right now.
 
 ```json
-{"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}
-{"id": 2, "ok": true, "result": {"allowed": false, "code": "payee_mismatch"}}
+{"id": 8, "method": "pay_and_fetch", "params": {"url": "https://api.example.com/premium/report", "dry_run": true}}
+{"id": 8, "ok": true, "result": {"status": 402, "content_type": "application/json", "body_base64": "…", "payment": null,
+  "verdict": {"allowed": false, "code": "payee_mismatch", "amount_zats": 50000}}}
 ```
+
+| `verdict` field | Meaning |
+|---|---|
+| `allowed` | A payment of this challenge would pass the policy now: kill switch, payee pin, price caps, the wallet cross-check, rate limit and budgets. |
+| `code` | Present only when not allowed: a code from the [error codes](#error-codes) list (`payee_mismatch`, `price_not_allowed`, `rate_limited`, `budget_exhausted`, …), with the same coarseness as the error a real payment would get. |
+| `amount_zats` | The price in the merchant's challenge. |
+
+A dry run never pays, reserves, sends a payment proof, writes the ledger (not even a denial) or touches the daemon's pending payments: a payment an earlier call made for the same request stays pending as it was, its proof is not sent, and the verdict does not say whether one exists (a real `pay_and_fetch` would reuse it rather than pay again). The verdict covers only the challenge received in that call and can change before a real payment, because the merchant may ask for another price or payee next time and the budgets move. The budget check is for the price plus the operator's fee ceiling, so a price that fits the remaining budget by itself can still answer `budget_exhausted`.
+
+Everything else is answered as `pay_and_fetch` answers it: a non-402 answer (a free resource) comes back unchanged, with `payment: null` and no `verdict`; a refusal before the request (`merchant_not_allowed`, `paused`, `invalid_request`), an unreachable merchant, a 402 without a usable challenge (`unsupported_challenge`, `no_compatible_option`) or an over-limit answer are the same errors. The unpaid request does reach the merchant, with its method and body, exactly as the first request of a real call would.
+
+A daemon built before this option (issue #79) ignores `dry_run` and handles the call as a real `pay_and_fetch`, which pays; no such daemon was released (see [Versioning](#versioning)). A daemon that supports dry runs lists `"dry_run"` in the `features` of its `status`. A client must send `dry_run` only to a daemon that lists it: the Python and TypeScript SDKs and the MCP adapter read `status` once per client before their first dry run and, when `dry_run` is not listed (or `features` is missing or not a list of strings), refuse locally with `invalid_request`, `retryable: false`, `owner_action: true` and the fixed message "the daemon does not offer dry runs; nothing was sent; …", without sending the request. A failed `status` call is raised as it is and not remembered. A feature list that was read is kept for the life of the client, in both directions: after a daemon downgrade, a client that read `dry_run` earlier still sends it (and an older daemon pays); after an upgrade, a client that read no `dry_run` keeps refusing until it is restarted. Restart long-lived clients, such as the MCP adapter, with the daemon. The reference CLI (`zenvoyd agent fetch --dry-run`) does not read `features`: it assumes the daemon is its own version, which holds only when both are deployed together. The dry_run flag is parsed strictly on every route.
 
 ### `status`
 
 ```json
 {"id": 3, "method": "status"}
-{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
+{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2, "features": ["dry_run"]}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. SDKs treat it as absent on a daemon that predates it. |
+| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. A request field added later is refused by a daemon that does not read it ("unknown parameter"), not ignored; only builds from before issue #79, never released, ignore an unknown field. SDKs treat `api_version` as absent on a daemon that predates it. |
 | `network` | `"testnet"` or `"mainnet"`, the spelling used by `policy.toml` and the CLI (not the CAIP-2 `zcash:testnet` of the x402 wire format). Absent on a daemon that predates it. |
 | `paused` | Operator kill switch engaged. |
 | `synced` | Wallet has scanned up to the chain tip. |
 | `chain_tip` | Chain tip height known to the daemon. |
 | `spendable_notes` | See below. |
+| `features` | Optional behaviours this daemon offers, a list of strings: `["dry_run"]` today. A client uses an optional request field only when its feature is listed. A daemon from issue #79 on refuses a field it does not read; the list matters against builds from before issue #79 (never released), which ignore an unknown field, so they would handle a `dry_run` call as a real payment. Absent on a daemon that predates it (read as none). |
 
-These six keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
+These seven keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
 
 `spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
+
+## Versioning
+
+`api_version` changes only when a field or method is removed or changes meaning. One removal was made without a bump: the `check` method (and its `no_challenge` result code) was removed and `dry_run` added to `pay_and_fetch` (issue #79, 2026-11-20) before any release of zenvoy402 existed, so no released client or daemon used them, and `api_version` stays `"1"`. A request with `"method": "check"` now gets `invalid_request` ("unknown method"). From the first release on, a removal bumps the version. A field added in a later version and sent to an older daemon from issue #79 on is refused as "unknown parameter", not ignored, so a client learns that the daemon does not read it before anything happens; check `features` first to avoid the refusal.
 
 ## Error codes
 
@@ -143,11 +175,10 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Code | Meaning | Money moved? | `retryable` | `owner_action` |
 |---|---|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD` | no | false | false |
+| `invalid_request` | Malformed request (including "unknown field in request", "unknown parameter" and "repeated key in request", see [What a request line may contain](#what-a-request-line-may-contain)), non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD`. The SDKs also raise it themselves for a dry run asked of a daemon whose `status` does not list the `dry_run` feature: nothing was sent, and the pair is `false`, `true` (the daemon never sends that pair) | no | false | false (true for the SDK's dry-run refusal) |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |
-| `no_challenge` | `check` only: no merchant challenge with this host, payee and amount was seen in the last ten minutes. A `check` result, never an error, so it carries neither field | no | — | — |
 | `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no | false | true |
 | `price_not_allowed` | Amount above the operator's caps (or zero) | no | false | true |
 | `rate_limited` | Too many payments in the last minute | no | true | false |
@@ -170,7 +201,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 | "the wallet could not confirm the payment": the id is unknown, so a retry is a new payment decision and may pay again | no | false | true |
 | "invalid txid": the proof could not be built, and the same request fails the same way | yes | false | true |
 
-`check` answers with a code from the same list (`{"allowed": false, "code": …}`); it is a result, not an error, and has no `retryable` or `owner_action`.
+A dry run's `verdict.code` is a code from the same list; it is part of a result, not an error, and has no `retryable` or `owner_action`.
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 

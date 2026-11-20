@@ -27,11 +27,11 @@ use tokio::{
     time::{timeout, timeout_at, Instant},
 };
 use tracing::{debug, info, warn};
-use zenvoy_guard::{Guard, SpendIntent};
+use zenvoy_guard::Guard;
 use zenvoy_x402::ZcashNetwork;
 
 use crate::{
-    flow::{parse_url, AgentError, Flow, HttpRequest},
+    flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
     http::MerchantFetcher,
     service::WalletHandle,
     wire::{self, Call},
@@ -111,7 +111,6 @@ impl Api {
         };
         let result = match req.call {
             Call::PayAndFetch(p) => self.pay_and_fetch(p).await,
-            Call::Check(p) => self.check(&p),
             Call::Status => self.status().await,
         };
         match result {
@@ -121,36 +120,7 @@ impl Api {
     }
 
     async fn pay_and_fetch(&self, p: wire::PayAndFetch) -> Result<Value, AgentError> {
-        let out = self
-            .flow
-            .pay_and_fetch(HttpRequest {
-                url: p.url,
-                method: p.method,
-                headers: p.headers,
-                body: p.body,
-            })
-            .await?;
-        Ok(json!({
-            "status": out.status,
-            "content_type": out.content_type,
-            "body_base64": STANDARD.encode(&out.body),
-            "payment": out.payment.map(|p| json!({
-                "txid": p.txid, "amount_zats": p.amount_zats, "settlement_success": p.settlement_success,
-            })),
-        }))
-    }
-
-    /// Dry run for a payment a merchant has just asked for (a `402` seen by this daemon).
-    fn check(&self, p: &wire::Check) -> Result<Value, AgentError> {
-        let target = parse_url(&p.url).map_err(|m| AgentError::coarse("invalid_request", m))?;
-        let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(check_verdict(
-            &guard,
-            &target,
-            &p.pay_to,
-            p.amount_zats,
-            crate::unix_now(),
-        ))
+        call_pay_and_fetch(&self.flow, p).await
     }
 
     async fn status(&self) -> Result<Value, AgentError> {
@@ -177,6 +147,12 @@ fn log_status_unavailable(detail: &str) {
 /// meaning; adding a field or method does not bump it. Defined here and nowhere else.
 pub const API_VERSION: &str = "1";
 
+/// Optional behaviours of the agent API this daemon offers. A client asks for one only when it is
+/// listed here. A daemon from #79 on refuses a request field it does not read (`wire.rs`); the
+/// list matters against builds from before #79, never released, which ignore an unknown field
+/// and so handle a `dry_run` call as a real payment. Adding a feature adds a name.
+pub const FEATURES: &[&str] = &["dry_run"];
+
 /// Network spelling used across the agent API, policy.toml and the CLI (not CAIP-2).
 fn network_name(n: ZcashNetwork) -> &'static str {
     match n {
@@ -195,6 +171,7 @@ fn status_json(paused: bool, network: ZcashNetwork, s: &zenvoy_wallet::WalletSta
         "synced": s.fully_scanned >= s.chain_tip,
         "chain_tip": s.chain_tip,
         "spendable_notes": s.ironwood_spendable_notes,
+        "features": FEATURES,
     })
 }
 
@@ -215,27 +192,52 @@ impl AgentError {
     }
 }
 
-/// The answer to `check`: the verdict a payment would get, but only for a payee and a price a
-/// merchant has just asked for; `no_challenge` for anything else, alike for every host.
-fn check_verdict(
-    guard: &Guard,
-    target: &crate::flow::UrlTarget,
-    pay_to: &str,
-    amount: u64,
-    now: u64,
-) -> Value {
-    let intent = SpendIntent {
-        https: target.https,
-        host: &target.host,
-        resource: &target.resource,
-        pay_to,
-        amount_zats: amount,
+/// One parsed `pay_and_fetch` call, routed: a dry run goes to [`Flow::dry_run`], which never
+/// pays; every other call to [`Flow::pay_and_fetch`]. Generic so the routing is tested with the
+/// flow's fakes (#79).
+pub(crate) async fn call_pay_and_fetch<F: Fetcher, P: Payer>(
+    flow: &Flow<F, P>,
+    p: wire::PayAndFetch,
+) -> Result<Value, AgentError> {
+    let req = HttpRequest {
+        url: p.url,
+        method: p.method,
+        headers: p.headers,
+        body: p.body,
     };
-    match guard.check_challenge(&intent, now) {
-        Some(Ok(())) => json!({ "allowed": true }),
-        Some(Err(d)) => json!({ "allowed": false, "code": d.code() }),
-        None => json!({ "allowed": false, "code": "no_challenge" }),
+    if p.dry_run {
+        let out = flow.dry_run(req).await?;
+        return Ok(dry_run_json(&out));
     }
+    let out = flow.pay_and_fetch(req).await?;
+    Ok(outcome_json(&out))
+}
+
+/// The result of a `pay_and_fetch`.
+fn outcome_json(out: &FetchOutcome) -> Value {
+    json!({
+        "status": out.status,
+        "content_type": out.content_type,
+        "body_base64": STANDARD.encode(&out.body),
+        "payment": out.payment.as_ref().map(|p| json!({
+            "txid": p.txid, "amount_zats": p.amount_zats, "settlement_success": p.settlement_success,
+        })),
+    })
+}
+
+/// The result of a dry run (#79): the merchant's answer as `pay_and_fetch` returns it and, when
+/// it was a 402 with a compatible Zcash option, `verdict`: `allowed`, the coarse `code` when
+/// not allowed, and the merchant's `amount_zats`. Without a challenge there is no `verdict`.
+fn dry_run_json(out: &DryRunOutcome) -> Value {
+    let mut v = outcome_json(&out.response);
+    if let Some(verdict) = &out.verdict {
+        let mut answer = json!({ "allowed": verdict.allowed, "amount_zats": verdict.amount_zats });
+        if let Some(code) = verdict.code {
+            answer["code"] = json!(code);
+        }
+        v["verdict"] = answer;
+    }
+    v
 }
 
 fn error_response(id: Value, e: &AgentError) -> Value {
@@ -623,61 +625,56 @@ mod tests {
 
     use super::*;
 
-    const PAY_TO: &str = "utest1merchant";
-
-    fn guard_with_cap(dir: &Path, cap: u64) -> Guard {
-        let policy = zenvoy_guard::Policy::from_toml(
-            &format!("network = \"testnet\"\nmax_per_call_zats = 1000000\ndaily_budget_zats = 5000000\nmax_payments_per_minute = 10\nmax_fee_zats = 10000\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {cap}\n"),
-            "testnet",
-        )
-        .unwrap();
-        let ledger = zenvoy_guard::Ledger::create(
-            &dir.join(zenvoy_guard::LEDGER_FILE),
-            zenvoy_guard::LedgerKey::derive(&[5u8; 64]).unwrap(),
-            1,
-        )
-        .unwrap();
-        Guard::new(policy, ledger).with_observed_spends(vec![])
-    }
-
-    /// Bisects the largest amount `check` allows for a pinned payee (what the agent can learn
-    /// without any challenge). `None` when the answers never change with the amount.
-    fn bisect_cap(guard: &Guard) -> Option<u64> {
-        let target = parse_url("https://api.example.com/x").unwrap();
-        let allowed = |amount: u64| {
-            check_verdict(guard, &target, PAY_TO, amount, 1_800_000_000)["allowed"] == true
+    #[test]
+    fn a_dry_run_result_carries_the_verdict_only_for_a_challenge() {
+        let response = FetchOutcome {
+            status: 402,
+            content_type: None,
+            body: vec![],
+            payment: None,
         };
-        if !allowed(1) || allowed(1_000_000) {
-            return None;
-        }
-        let (mut lo, mut hi) = (1u64, 1_000_000u64);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if allowed(mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(lo)
-    }
-
-    #[test]
-    fn check_does_not_reveal_the_price_cap_without_a_challenge() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = guard_with_cap(dir.path(), 54_321);
-        assert_eq!(bisect_cap(&guard), None);
-    }
-
-    #[test]
-    fn check_answers_alike_for_unlisted_hosts_and_unseen_amounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = guard_with_cap(dir.path(), 54_321);
-        let unlisted = parse_url("https://nobody.example.net/x").unwrap();
-        let listed = parse_url("https://api.example.com/x").unwrap();
-        let a = check_verdict(&guard, &unlisted, PAY_TO, 5, 1_800_000_000);
-        let b = check_verdict(&guard, &listed, "utest1elsewhere", 9_999_999, 1_800_000_000);
-        assert_eq!(a, b);
+        let allowed = dry_run_json(&DryRunOutcome {
+            response: response.clone(),
+            verdict: Some(crate::flow::Verdict {
+                allowed: true,
+                code: None,
+                amount_zats: 50_000,
+            }),
+        });
+        assert_eq!(
+            allowed["verdict"],
+            json!({ "allowed": true, "amount_zats": 50_000 })
+        );
+        assert_eq!(
+            (&allowed["status"], &allowed["payment"]),
+            (&json!(402), &Value::Null)
+        );
+        let refused = dry_run_json(&DryRunOutcome {
+            response: response.clone(),
+            verdict: Some(crate::flow::Verdict {
+                allowed: false,
+                code: Some("payee_mismatch"),
+                amount_zats: 50_000,
+            }),
+        });
+        assert_eq!(
+            refused["verdict"],
+            json!({ "allowed": false, "code": "payee_mismatch", "amount_zats": 50_000 })
+        );
+        let free = FetchOutcome {
+            status: 200,
+            ..response
+        };
+        let dry = dry_run_json(&DryRunOutcome {
+            response: free.clone(),
+            verdict: None,
+        });
+        assert_eq!(
+            dry,
+            outcome_json(&free),
+            "a free resource: the pay_and_fetch answer"
+        );
+        assert!(dry.get("verdict").is_none());
     }
 
     #[test]
@@ -694,6 +691,9 @@ mod tests {
             ironwood_spendable_notes: 1,
         };
         let v = status_json(false, ZcashNetwork::Testnet, &s);
+        // #79: clients ask for a dry run only when the daemon lists it; an older daemon would
+        // ignore the flag and pay.
+        assert_eq!(v["features"], json!(["dry_run"]));
         assert_eq!(v["spendable_notes"], 1);
         assert_eq!(v["synced"], true);
         assert_eq!(v["paused"], false);
@@ -724,6 +724,7 @@ mod tests {
             [
                 "api_version",
                 "chain_tip",
+                "features",
                 "network",
                 "paused",
                 "spendable_notes",

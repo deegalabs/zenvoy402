@@ -612,6 +612,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "libfuzzer-sys",
+ "serde",
  "serde_json",
  "url",
  "zenvoy-guard",

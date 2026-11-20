@@ -2,6 +2,7 @@
 
 - **Status:** Proposed
 - **Update 2026-11-18:** the Compose daemon now runs as uid and gid 10499, with group 10500 owning only the setgid socket directory, and the compose.yaml line numbers changed ([ADR-0020](0020-compose-hardening.md)). Where this text says uid 65532 or cites `compose.yaml:32/37/44/48`, read the current file; the own-uid follow-up is done.
+- **Update 2026-11-20 (issue #79):** the agent socket carries `pay_and_fetch` (with an optional dry run) and `status`; `check` was removed ([ADR-0011](0011-agent-api-and-payment-flow.md) amendment of that date). Where section 2 lists `check`, read this. Nothing else in this ADR changes.
 - **Date:** 2026-11-13
 
 ## Context

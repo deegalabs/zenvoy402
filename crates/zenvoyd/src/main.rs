@@ -200,23 +200,16 @@ enum AgentCmd {
         url: String,
         #[arg(long, default_value = "GET")]
         method: String,
-        /// Extra request header, "Name: value" (repeatable).
+        /// Extra request header, "Name: value" (repeatable; each name once, without regard to case).
         #[arg(long = "header")]
         headers: Vec<String>,
         /// Request body (sent as-is).
         #[arg(long)]
         data: Option<String>,
-    },
-    /// Ask whether the payment a merchant just asked for would be allowed (no payment, nothing
-    /// reserved). Answers only for a host, payee and amount from a challenge the daemon saw in
-    /// the last ten minutes; anything else is `no_challenge`.
-    Check {
+        /// Send the unpaid request only: on a 402, print the policy's verdict for that
+        /// challenge and the merchant's price, and never pay (#79).
         #[arg(long)]
-        url: String,
-        #[arg(long)]
-        pay_to: String,
-        #[arg(long)]
-        zats: u64,
+        dry_run: bool,
     },
     /// Coarse daemon status: paused, synced, spendable notes.
     Status,
@@ -478,37 +471,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Agent { cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
-            let req = match cmd {
-                AgentCmd::Fetch {
-                    url,
-                    method,
-                    headers,
-                    data,
-                } => {
-                    let mut map = serde_json::Map::new();
-                    for h in headers {
-                        let (k, v) = h
-                            .split_once(':')
-                            .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
-                        map.insert(
-                            k.trim().to_string(),
-                            serde_json::Value::String(v.trim().to_string()),
-                        );
-                    }
-                    let mut params =
-                        serde_json::json!({ "url": url, "method": method, "headers": map });
-                    if let Some(d) = data {
-                        params["body_base64"] = serde_json::Value::String(
-                            base64::engine::general_purpose::STANDARD.encode(d),
-                        );
-                    }
-                    serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
-                }
-                AgentCmd::Check { url, pay_to, zats } => serde_json::json!({
-                    "id": 1, "method": "check", "params": { "url": url, "pay_to": pay_to, "amount_zats": zats }
-                }),
-                AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
-            };
+            let req = agent_request(cmd)?;
             let mut resp = ipc::request(&endpoint, &req).await?;
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
@@ -1409,6 +1372,120 @@ mod tty_tests {
 
         let plain = tempfile::tempfile().unwrap();
         assert!(super::echo_off(&plain).unwrap().is_none());
+    }
+}
+
+/// The request line the agent client sends for `cmd`. `fetch --dry-run` is the only way it sets
+/// `dry_run`, and it sets it to `true` (#79).
+fn agent_request(cmd: AgentCmd) -> Result<serde_json::Value> {
+    Ok(match cmd {
+        AgentCmd::Fetch {
+            url,
+            method,
+            headers,
+            data,
+            dry_run,
+        } => {
+            let mut map = serde_json::Map::new();
+            for h in headers {
+                let (k, v) = h
+                    .split_once(':')
+                    .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                let name = k.trim();
+                if map.keys().any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(anyhow!(
+                        "header {name:?} is given more than once; join its values with \", \" in one --header"
+                    ));
+                }
+                map.insert(
+                    name.to_string(),
+                    serde_json::Value::String(v.trim().to_string()),
+                );
+            }
+            let mut params = serde_json::json!({ "url": url, "method": method, "headers": map });
+            if let Some(d) = data {
+                params["body_base64"] =
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(d));
+            }
+            if dry_run {
+                params["dry_run"] = serde_json::Value::Bool(true);
+            }
+            serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
+        }
+        AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+    })
+}
+
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.cmd {
+            Cmd::Agent { cmd } => agent_request(cmd).unwrap(),
+            _ => panic!("not an agent command"),
+        }
+    }
+
+    // A header name is given once (names compared without case), as the daemon reads a request
+    // line: two `--header` with one name are refused instead of keeping one of them.
+    #[test]
+    fn fetch_refuses_a_header_name_given_twice() {
+        for second in ["Accept: b", "accept: b"] {
+            let cli = Cli::try_parse_from([
+                "zenvoyd",
+                "agent",
+                "fetch",
+                "https://x.example/r",
+                "--header",
+                "Accept: a",
+                "--header",
+                second,
+            ])
+            .unwrap();
+            let Cmd::Agent { cmd } = cli.cmd else {
+                panic!("not an agent command")
+            };
+            let err = agent_request(cmd).unwrap_err().to_string();
+            assert!(err.contains("given more than once"), "{err}");
+        }
+        let one = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--header",
+            "Accept: a",
+            "--header",
+            "Accept-Language: en",
+        ]);
+        assert_eq!(one["params"]["headers"]["Accept"], "a");
+    }
+
+    // ZV-79-1: the CLI sends the flag it was given, and only then.
+    #[test]
+    fn fetch_dry_run_sends_dry_run_true_and_a_plain_fetch_sends_no_flag() {
+        let dry = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--dry-run",
+        ]);
+        assert_eq!(dry["method"], "pay_and_fetch");
+        assert_eq!(dry["params"]["dry_run"], serde_json::Value::Bool(true));
+        assert_eq!(dry["params"]["url"], "https://x.example/r");
+        let plain = request(&["zenvoyd", "agent", "fetch", "https://x.example/r"]);
+        assert_eq!(plain["method"], "pay_and_fetch");
+        assert!(plain["params"].get("dry_run").is_none(), "{plain}");
+        // The daemon's parser reads both lines as the CLI meant them.
+        for (line, want) in [(dry, true), (plain, false)] {
+            match wire::parse_request(&line.to_string()).unwrap().call {
+                wire::Call::PayAndFetch(p) => assert_eq!(p.dry_run, want),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }
 

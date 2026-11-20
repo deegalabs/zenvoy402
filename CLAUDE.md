@@ -96,7 +96,7 @@ zenvoyd ledger reset --confirm-budget-reset   # operator-only; refuses while the
 zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
 sudo zenvoyd --dir /var/lib/zenvoy/testnet unlock-service   # start deploy/systemd/zenvoyd.service and hand it the passphrase once (ADR-0014)
 zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json
-zenvoyd agent status | check --url … --pay-to … --zats … | fetch <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
+zenvoyd agent status | fetch [--dry-run] <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
 Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>` (run it on another machine) (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
