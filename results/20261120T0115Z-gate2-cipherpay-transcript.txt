@@ -1,0 +1,579 @@
+Gate 2: one paid x402 payment on testnet against CipherPay's open-source middleware and a
+self-hosted CipherPay facilitator, all local in Docker (demo/gate2-cipherpay/run.sh, DEMO ONLY)
+Date: 2026-11-20, 00:46-01:18 UTC (2026-11-19 evening in UTC-3). Testnet only.
+Host: AMD Ryzen 7 5700X3D (16 threads), WSL2, Docker Desktop 29.9.3 (engine: 16 CPUs, 20 GB),
+driven from WSL through docker.exe as the normal user (no sudo).
+
+Paid txid (T1, /premium/report, 50,000 zats): 5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08
+Mined at height 4641057 (lightwalletd GetTransaction at testnet.zec.rocks, through the shim).
+Served bytes: 9,166 bytes, sha256 555aa35af9c612297b4ba069d02a139a32475a389ecd38223f39f6312e478b4a.
+CipherPay's facilitator (Zakura 5.2.0 forks of the Zcash crates) parsed this v6 transaction,
+trial-decrypted its Ironwood output with the merchant's viewing key, found 50,000 zats to the
+merchant's address and consumed the txid ("verified" in its x402 history below).
+
+## Results
+
+| Test | Expected | Result |
+|---|---|---|
+| T1 pay /premium/report | 200, payment.txid, settlement_success true | PASS: 200 in 40 s from the first request (one agent call) |
+| T2 /rogue/report (payTo = another testnet UA) | payee_mismatch, no transaction | PASS: payee_mismatch, no txid; no proof ever reached /rogue/report |
+| T3 /pricey/report (500,000 zats) | price_not_allowed | PASS: price_not_allowed, no txid (guard: exceeds the per-call cap of 100000) |
+| T4 address check both ways | merchant address 200 payment_not_confirmed; other 400 | PASS: 200 payment_not_confirmed / 400 requirements-mismatch |
+| T5 deadline and reuse (/short/report, 30 s, shim stopped) | not_accepted with txid; retry reuses it | PASS: not_accepted after 34 s with b0150d33…a085; retry with the shim back reused it, 200, no second payment (daemon log: one broadcast, two "reusing pending payment") |
+| Replay (curl, paid txid again; tests CipherPay, not Zenvoy402) | 402 payment-replayed | PASS |
+| T6 confirmation rule unit tests | height 0, u64::MAX, above tip -> 0 | PASS (cargo test, see commits); observed live: lightwalletd returned the tx at height 4641057 while its tip read 4641056, the shim answered 0 confirmations, and 1 only at tip 4641057 |
+| T7 network | no route or DNS out of the facilitator; 3080 closed to other containers | PASS: "Could not resolve host", 1.1.1.1 refused, no DNS answer, 3080 refused |
+| T8 secrets scan of this transcript | none of: passphrase, API key, cpay_sk_/cpay_dash_/whsec_, uviewtest, PRIVATE KEY | PASS (scan ran on the raw transcript below, before this header was added; the header names the patterns; the scan's own PASS line is not in the raw transcript, see notes) |
+| /v1/blocks calls | none | 0 calls |
+| http:// negative | (cut first, per the review; unit-tested already) | not run |
+
+Timings (n=1 each):
+- Image builds: zenvoyd 296 s, facilitator 217 s (both built before the first recorded stage, not in
+  the raw transcript; see notes), tools (shim + demo merchant) 280 s, seller 11 s.
+- Faucet: 135 s for the container run (PoW 38.2 s), txid a831985182ad7cb4240ef566b9a5eece998652048d3eebc4dc12569a067b6975.
+  Faucet end to 4 spendable notes: 370 s (split broadcast 01:13:16, txid 64f358b1580a6c31e76a6b45c509c9d172f21f6d6939c138baecdca26d5d207d).
+- T1: request 01:15:15.9; guard approved 01:15:15.93; broadcast 01:15:20.98 (prove+sign 2,822 ms,
+  broadcast 379 ms); first seen mined 01:15:43; 1 confirmation and 200 at 01:15:54.9.
+  Broadcast to 200: 34 s, inside the middleware's default maxTimeoutSeconds of 120 (n=1).
+- T5 payment: prove+sign 1,463 ms.
+
+## Commits, images, hashes
+
+- Product under test: zenvoyd image built from `git archive 6282929add95c2c6d96b125638dcf341c6f235b5`
+  (origin/main) with deploy/docker/Dockerfile: gate2-zenvoyd:6282929add95,
+  sha256:eef77eb1b61775d4f67e5416d7b6c2e7d4abf4769ef740c696e7f04cacaa0842 (+ a layer adding the
+  throwaway CA at /gate2/ca.pem). No product file differs between that commit and the tools commit
+  (preflight check on crates/, deploy/, rust-toolchain.toml).
+- Tools image (shim + demo merchant): `git archive deadbf67aba93184d148cdfae8a89313a2c1528e`
+  (branch zv/demo-gate2-cipherpay), sha256:b3fd3eab9ce257bca0b92f3df725e915ded6bb1a4a6a7c08802fd653a1b1560a.
+- cipherpay-api 0f2f1fa28728197a821b566eff0ee0219a98c7e7 (tree bf89f77ab5c99c58bde5d71f470c6d04cde94c50,
+  git archive sha256 605e11e28b14d3482fe974ed0ee42a33c1fd3de389d73509bc2ef349e47de541, binary sha256
+  de6200b6405eeabd1d60b407096962ca698e1b2202b2e7dc0874417931e1b3a1), image
+  sha256:ecd0034d553235361014b7bca23f91eb734dc9ec0a7f235e1a9a18481f6833e3.
+- cipherpay-x402 f9b944af37cd7cdf6288929bcac323fc2390f795 (tree f73fa7d7ffc14a609216d70a70f4c1f8b5b9b66c,
+  git archive sha256 7fdf94b94533d80624f648b9e9e2ef0841456f244894e116149f9c3f5860048e), seller image
+  sha256:048c437f76f80b30a3af9991b998f9774839a3300a7bea5fe70e494fdc71cbce. Both third-party commits
+  were fetched by full id inside the builds and HEAD compared with it (git object hashes verify the code).
+- Faucet: zcash-faucet@1.2.1, registry dist.integrity sha512-O1pWRlKq8wcm+QIzG7xVq8EB2jKqBFIrst2pIMWjSOI7E7ljKsqAYyMaVMZadjzKrKqnqxImma2oQ+rRdc6LnA==
+  compared before running (gitHead 4b8a3391dc160b9f2fd53130159183a4673f3db9), no dependencies, run
+  with ignore-scripts in a node container with no volumes.
+- Our files (sha256 at commit 048b061, the last commit before this transcript was added):
+  b70d779c2e0fcad82a2ff2b018e6cf4c653bde5b74ec6e3f8cd9acf122c04745  demo/gate2-cipherpay/src/main.rs (shim)
+  b46f84ddd4fb1abf2556ae91734fcc200603cf6bb027b51daddc9b5ffcf38374  demo/merchant/src/chain.rs (shared rule)
+  4d290d9687cc9a8723d0136b22f4e87b9e80d27e0eb2ef3d8232906631733b50  demo/gate2-cipherpay/seller/server.mjs
+  fee41ab3a86fa1620cffc7c3c3d13a2dd179e0a60c00045e14ed3df32ecb9305  demo/gate2-cipherpay/seller/package-lock.json
+  84be4740c038a8befaf0a3a345fdc91f7c59290e4ddb78d62ff15ac4c047628a  demo/gate2-cipherpay/docker/facilitator.Dockerfile
+  e2a7d6e1c7f4410242162c2f70fcf68c5941e6e38224a118733075e10ec5e9e1  demo/gate2-cipherpay/docker/seller.Dockerfile
+  47eef5d61f5fa334ca14b650c48b1f4de90ea227130c79128a3b21ff5d2f0de7  demo/gate2-cipherpay/docker/tools.Dockerfile
+  b96a7cbd63388a0f6e33bc2b376034d0a2f52bbd50298bbb9a7183bfa23bd58e  demo/gate2-cipherpay/run.sh
+  The shim and server.mjs in the images are byte-identical to these (server.mjs sha256 is also
+  recorded inside the seller image, below). run.sh changed after the tools commit (fixes made during
+  the run, commits 492a1f9 and 048b061); the stages below ran with those fixes applied. run.sh
+  changed again after this transcript (secret checks and cleanup made fail-closed); that later
+  version did not run here.
+
+## Notes on this run
+
+- The zenvoyd and facilitator images were built before the first recorded stage: their build lines
+  and the timings 296 s and 217 s are not in the raw transcript, which starts at 00:53:23Z with the
+  second invocation of the script. That gate2-zenvoyd:6282929add95 is commit 6282929 rests on the
+  command used (git archive 6282929add95c2c6d96b125638dcf341c6f235b5 | docker build -f
+  deploy/docker/Dockerfile -) and on the image tag. The daemon log line "reusing pending payment for
+  the same request" below exists on main only from 2c5bcaf (2026-11-18) on.
+- The final secrets scan printed its PASS after the copy it scanned was made, so that line is not in
+  the raw transcript.
+- The facilitator image was built from facilitator.Dockerfile in the working tree a few minutes
+  before it was committed in 4e04ba3; the file did not change afterwards.
+- Partway through, WSL's binfmt entry for Windows executables (WSLInterop) disappeared, so docker.exe
+  could not be started (Exec format error). Re-registering it needs root; instead the docker wrapper
+  calls WSL's interop handler directly (`/init <docker.exe path> docker.exe <args>`). No sudo was used.
+- Failed attempts are kept in the raw transcript: wallet (log options on a log-less container),
+  daemon (agent helper called without a name; the daemon itself kept running), fund twice (npx
+  needs exec on /tmp; then the WSL interop loss). Each was fixed in run.sh and the stage re-run.
+- Two edits to the raw transcript after the run: the secrets scan matched its own PASS line, which
+  named the API-key prefix, so that one line was reworded (marked in place); the two failed scan
+  blocks were removed and run.sh changed to report findings by number. No other line was edited.
+- The wallet passphrase was generated by the script into a 0600 file, given to zenvoyd on stdin
+  only, and checked absent from the container's env, args and logs (PASS lines below).
+
+## What this does not show
+
+- The facilitator's chain view came from our shim. The facilitator's confirmation count and
+  transaction bytes came from a shim we wrote (demo/gate2-cipherpay, DEMO ONLY) over lightwalletd
+  at testnet.zec.rocks. Its responses follow the facilitator's client code and test fixtures at the
+  pinned commit; the real explorer's (ZecBlock/CipherScan) responses were never observed. The
+  facilitator does not check that the bytes hash to the txid, so the shim could have made it accept
+  anything. What CipherPay's code decided here: the challenge format, the payee and amount match,
+  trial decryption of the bytes the shim served, and single use of the txid. It did not decide
+  "this transaction is on the chain"; that came through us.
+- Not the hosted CipherPay service, its dashboard, CipherScan/ZecBlock or any other CipherPay
+  service. No CipherPay, ZecBlock, CipherScan or CoinGecko service was contacted during the run:
+  the facilitator and the seller had no route out (Docker --internal network; probes in the raw
+  transcript below); zenvoyd and the shim only talk to lightwalletd at testnet.zec.rocks (a public
+  third-party endpoint, zenvoyd's default; our code); the faucet client 1.2.1 talks to its own
+  service (read in its single source file). No traffic was captured. Build steps had registry and
+  GitHub access; what they contacted was not monitored.
+- Not mainnet. Testnet only, throwaway wallet, n=1 paid payment on /premium/report (plus one on
+  /short/report for the deadline/reuse check, T5).
+- No request binding. CipherPay's challenge carries no memo-binding nonce (`extra: {}`), so zenvoyd
+  paid without a bound memo and the facilitator never reads memos. Replay protection rested on the
+  facilitator consuming the txid once.
+- The middleware came from git at a pinned commit, built with its own lockfile; not the npm tarball
+  @cipherpay/x402 0.7.0 (whether that tarball matches the commit is UNVERIFIED). It ran inside our
+  Express wrapper (seller/server.mjs), with non-default settings: network zcash:testnet,
+  facilitatorUrl http://127.0.0.1:3080, maxTimeoutSeconds 600 (30 on /short/report).
+- The facilitator ran with non-default settings: NETWORK=testnet, explorer URL pointed at the shim,
+  CoinGecko URL pointed at a closed loopback port, no fee address, no ENCRYPTION_KEY (testnet), API
+  on 127.0.0.1 inside the namespace it shares with the seller.
+- The merchant's keys came from zenvoy-demo-merchant (our derivation, account 0, default Orchard
+  address), not from a CipherPay wallet. The address check shows the facilitator derives the same
+  index-0 address from that viewing key (it accepted it and refused another).
+- The pin in the buyer's policy was written by the script from the merchant's own address file; a
+  real operator would get it out of band. The /rogue/report check shows the guard refuses another
+  payTo; it does not show how an operator learns the right one.
+- Not an isolation demonstration. Docker Desktop on WSL2, run by one user who controls the container
+  runtime, is outside the precondition of ADR-0023; no attack was attempted and the agent was a
+  scripted CLI call.
+- The replay check is curl against CipherPay's middleware: it tests CipherPay's txid consumption,
+  not Zenvoy402.
+- Timings are single samples on one machine (AMD Ryzen 7 5700X3D, 16 threads; Docker Desktop on WSL2, 16 CPUs and 20 GB for the engine) and include
+  testnet block times.
+
+## Raw transcript (run.sh stage output, secrets-scanned)
+
+
+=== [2026-11-20T00:53:23Z] preflight
+PASS  no product change between 6282929add95c2c6d96b125638dcf341c6f235b5 (zenvoyd image) and deadbf67aba93184d148cdfae8a89313a2c1528e (tools image)
+    zenvoyd image commit: 6282929add95c2c6d96b125638dcf341c6f235b5
+    tools image commit:   deadbf67aba93184d148cdfae8a89313a2c1528e
+    cipherpay-api:        0f2f1fa28728197a821b566eff0ee0219a98c7e7
+    cipherpay-x402:       f9b944af37cd7cdf6288929bcac323fc2390f795
+    docker: client 29.9.3 server 29.9.3 (linux/amd64)
+    disk: /dev/sde        196G  161G   26G  87% /
+    (stage preflight: 0 s, exit 0)
+
+=== [2026-11-20T00:53:23Z] build images
++ git archive deadbf67aba93184d148cdfae8a89313a2c1528e | docker build -f demo/gate2-cipherpay/docker/tools.Dockerfile -t gate2-tools:deadbf67aba9 -
+    built in 280 s
++ docker build --build-arg CIPHERPAY_X402_SHA=f9b944af37cd7cdf6288929bcac323fc2390f795 -t gate2-seller:f9b944af37cd (seller.Dockerfile + seller/)
+    built in 11 s
+    gate2-zenvoyd:6282929add95  sha256:eef77eb1b61775d4f67e5416d7b6c2e7d4abf4769ef740c696e7f04cacaa0842  user=10499:10499
+    gate2-tools:deadbf67aba9  sha256:b3fd3eab9ce257bca0b92f3df725e915ded6bb1a4a6a7c08802fd653a1b1560a  user=65532:65532
+    gate2-facilitator:0f2f1fa28728  sha256:ecd0034d553235361014b7bca23f91eb734dc9ec0a7f235e1a9a18481f6833e3  user=cipherpay
+    gate2-seller:f9b944af37cd  sha256:048c437f76f80b30a3af9991b998f9774839a3300a7bea5fe70e494fdc71cbce  user=node
+
+=== [2026-11-20T00:58:15Z] third-party provenance recorded inside the images
+commit 0f2f1fa28728197a821b566eff0ee0219a98c7e7
+tree bf89f77ab5c99c58bde5d71f470c6d04cde94c50
+git-archive-sha256 605e11e28b14d3482fe974ed0ee42a33c1fd3de389d73509bc2ef349e47de541
+de6200b6405eeabd1d60b407096962ca698e1b2202b2e7dc0874417931e1b3a1  target/release/cipherpay
+commit f9b944af37cd7cdf6288929bcac323fc2390f795
+tree f73fa7d7ffc14a609216d70a70f4c1f8b5b9b66c
+git-archive-sha256 7fdf94b94533d80624f648b9e9e2ef0841456f244894e116149f9c3f5860048e
+4d290d9687cc9a8723d0136b22f4e87b9e80d27e0eb2ef3d8232906631733b50  server.mjs
+9f995382e079329b18387788d068d43143157e667ccd9223fbe512c23a354675  package.json
+fee41ab3a86fa1620cffc7c3c3d13a2dd179e0a60c00045e14ed3df32ecb9305  package-lock.json
+1569acc99074ef1fde4145ef20f11c581f7373a9a6bf88b50f930375f4bd1288  dist/client.js
+26e76bf71389c46e14474da35c6634137ae52cd63f3a50856b8ba1bbdbcd7f13  dist/express.js
+b2d3d1b845c7efe0a359b799205ea992cbbb0ef1a4a1c35e0a014d24711d4737  dist/http.js
+4b41499e9e1ed5d9bd5ab04acd40f05a7683fca3c95edfbb0de41e4ac9b47776  dist/index.js
+3e54732b8757c9eef6b385a576c5cf0b4774bddedaa5c7d796e81505174f8096  dist/middleware.js
+3d2f816bdea736372dbf3ee52721533ffa4d66753b2c14c64925a9030a8eef86  dist/security.test.js
+a76365fb360cddad8b846ecc32c9e67f002e533af20094d2d3dce7755cee44cd  dist/test.js
+56cf317368865d24fd385d8b0d72f7429c384e1632534b69c68083a3cf09430b  dist/types.js
+PASS  facilitator image built from cipherpay-api 0f2f1fa28728197a821b566eff0ee0219a98c7e7
+PASS  seller image built from cipherpay-x402 f9b944af37cd7cdf6288929bcac323fc2390f795
+    (stage build: 295 s, exit 0)
+
+=== [2026-11-20T01:00:17Z] merchant keys (zenvoy-demo-merchant) and throwaway TLS certificate for seller.gate2.test
+wrote /work/m/ca.pem, /work/m/cert.pem, /work/m/key.pem for seller.gate2.test
+    merchant address (index 0, Orchard receiver only): utest1u9hk8lcps6enqd4sk504ksujgwf9jh2zmswzpkt8dzpg74e8f59lk3z0p9hdc4t6hk2rzcevj2la6pxhfwynsgdrf2py3uf385tm8k6c
+    CA sha256: 648f5676a58533c8f59768e4cd828113b999cecdf80db01c92942070368bec8c
++ docker build -t gate2-zenvoyd-ca:6282929add95 (FROM gate2-zenvoyd:6282929add95 + /gate2/ca.pem)
+    (stage keys: 9 s, exit 0)
+
+=== [2026-11-20T01:00:26Z] networks, explorer shim, facilitator
++ docker network create --internal gate2-int
++ docker network create gate2-egress
++ docker run -d --name gate2-shim --network gate2-int --network gate2-egress gate2-tools:deadbf67aba9
++ docker run -d --name gate2-fac --network gate2-int --network-alias seller.gate2.test -e NETWORK=testnet -e API_HOST=127.0.0.1 -e ZECBLOCK_API_URL=http://gate2-shim:8080 -e CIPHERSCAN_API_URL=http://gate2-shim:8080 -e COINGECKO_API_URL=http://127.0.0.1:9 gate2-facilitator:0f2f1fa28728
++ docker exec gate2-fac curl http://127.0.0.1:3080/api/x402/supported
+{"extensions":[],"kinds":[{"network":"zcash:testnet","scheme":"exact","x402Version":2}],"signers":{}}
+PASS  facilitator answers on its loopback
++ docker exec gate2-fac curl http://gate2-shim:8080/v1/network/blockchain-info
+{"data":{"blocks":4641027},"meta":{"source":"zenvoy-gate2-shim (DEMO ONLY)"}}
+    (stage facilitator: 5 s, exit 0)
+
+=== [2026-11-20T01:00:35Z] register the merchant's viewing key with the self-hosted facilitator
++ docker exec -i gate2-fac curl -X POST http://127.0.0.1:3080/api/merchants  (body: {"ufvk": <merchant.ufvk>} from stdin)
+    HTTP 201; merchant_id cdf144a4-1458-45ee-94a7-d75d826a0b9e; api_key, dashboard_token, webhook_secret saved 0600 (redacted)
+PASS  API key stored (expected secret-key prefix present, value redacted)   [line reworded after the run, see header]
+    (stage register: 0 s, exit 0)
+
+=== [2026-11-20T01:00:35Z] address check both ways (T4): the pinned address is the one the facilitator accepts
++ POST /api/x402/v2/verify  payTo=<merchant address.txt>  txid=000…000
+{"isValid":false,"invalidReason":"payment_not_confirmed"}
+200
+PASS  merchant address: HTTP 200, payment_not_confirmed (address accepted, dummy txid unknown)
++ POST /api/x402/v2/verify  payTo=<another testnet address>  txid=000…000
+{"detail":"Network and payTo must match this merchant","status":400,"title":"Requirements Mismatch","type":"https://cipherpay.app/errors/requirements-mismatch"}
+400
+PASS  other address: HTTP 400 requirements-mismatch
+    (stage addrcheck: 1 s, exit 0)
+
+=== [2026-11-20T01:00:36Z] seller (our Express wrapper around @cipherpay/x402) in the facilitator's network namespace
+total 20
+-r--------    1 1000     1000           110 Nov 20 01:00 address.txt
+-r--------    1 1000     1000            73 Nov 20 01:00 api-key
+-r--------    1 1000     1000           648 Nov 20 01:00 cert.pem
+-r--------    1 1000     1000           241 Nov 20 01:00 key.pem
+-r--------    1 1000     1000           111 Nov 20 01:00 rogue-address.txt
++ docker run -d --name gate2-seller --network container:gate2-fac --user 1000:1000 -v gate2-seller-files:/run/seller:ro gate2-seller:f9b944af37cd
+PASS  seller listening on :443 as uid 1000:1000 (no root, no sysctl)
+
+=== [2026-11-20T01:00:39Z] a plain request gets CipherPay's 402 (curl from another container on gate2-int)
+HTTP/1.1 402 Payment Required
+    decoded PAYMENT-REQUIRED:
+{
+  "x402Version": 2,
+  "resource": {
+    "url": "/premium/report"
+  },
+  "accepts": [
+    {
+      "scheme": "exact",
+      "network": "zcash:testnet",
+      "asset": "ZEC",
+      "amount": "50000",
+      "payTo": "utest1u9hk8lcps6enqd4sk504ksujgwf9jh2zmswzpkt8dzpg74e8f59lk3z0p9hdc4t6hk2rzcevj2la6pxhfwynsgdrf2py3uf385tm8k6c",
+      "maxTimeoutSeconds": 600,
+      "extra": {}
+    }
+  ],
+  "validUntil": "2026-11-20T01:05:40.389Z"
+}
+    (stage seller: 4 s, exit 0)
+
+=== [2026-11-20T01:00:45Z] zenvoyd wallet (throwaway, testnet) and policy
++ cat passphrase passphrase | docker run -i --log-driver none ... gate2-zenvoyd-ca:6282929add95 init
+docker: invalid logging opts for driver none
+
+Run 'docker run --help' for more information
+    (stage wallet: 1 s, exit 125)
+
+=== [2026-11-20T01:00:53Z] zenvoyd wallet (throwaway, testnet) and policy
++ cat passphrase passphrase | docker run -i --log-driver none ... gate2-zenvoyd-ca:6282929add95 init
+{"timestamp":"2026-11-20T01:01:00.115141Z","level":"INFO","fields":{"message":"keystore created (scrypt N=2^20); run `zenvoyd backup` on a terminal to record the mnemonic","path":"/data/testnet/keystore.age"},"target":"zenvoyd"}
+{"timestamp":"2026-11-20T01:01:00.125355Z","level":"INFO","fields":{"message":"spend ledger created; edit policy.toml to allowlist domains (deny-all by default)"},"target":"zenvoyd"}
++ write /data/testnet/policy.toml (0600, uid 10499)
+# gate 2 (DEMO ONLY, testnet): one seller, pinned to the merchant's index-0 address.
+network = "testnet"
+max_per_call_zats = 100000
+daily_budget_zats = 500000
+max_payments_per_minute = 10
+max_fee_zats = 25000
+
+[domains."seller.gate2.test"]
+pay_to = "utest1u9hk8lcps6enqd4sk504ksujgwf9jh2zmswzpkt8dzpg74e8f59lk3z0p9hdc4t6hk2rzcevj2la6pxhfwynsgdrf2py3uf385tm8k6c"
+max_price_zats = 60000
++ zenvoyd policy-check
+policy OK: per-call 100000 zats, 24h budget 500000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
+  seller.gate2.test -> utest1u9hk8lcps6enqd4sk504ksujgwf9jh2zmswzpkt8dzpg74e8f59lk3z0p9hdc4t6hk2rzcevj2la6pxhfwynsgdrf2py3uf385tm8k6c (max 60000 zats)
+    (stage wallet: 8 s, exit 0)
+
+=== [2026-11-20T01:01:01Z] zenvoyd run (trusted side: gate2-int + gate2-egress, data and socket volumes)
++ cat passphrase | docker run -i --name gate2-zenvoyd --user 10499:10499 --network gate2-int --network gate2-egress gate2-zenvoyd-ca:6282929add95 run --extra-root-ca /gate2/ca.pem --socket-mode 660 --max-wait 600
+    (stage daemon: 205 s, exit 143)
+
+=== [2026-11-20T01:04:38Z] zenvoyd run (trusted side: gate2-int + gate2-egress, data and socket volumes)
+    already running
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "api_version": "1",
+    "chain_tip": 4641033,
+    "network": "testnet",
+    "paused": false,
+    "spendable_notes": 0,
+    "synced": true
+  }
+}
+PASS  agent container (uid 10001:10500, no network) reaches the daemon over the socket volume
+PASS  zenvoyd: read-only root filesystem
+PASS  zenvoyd: all capabilities dropped
+PASS  zenvoyd: passphrase not in container env or args
+PASS  zenvoyd: passphrase not in container logs
+    (stage daemon: 2 s, exit 0)
+
+=== [2026-11-20T01:04:47Z] fund the throwaway wallet from the testnet faucet (zcash-faucet@1.2.1, in a container, no volumes)
+    wallet receiving address: utest1whs8yvgx9fslgm2fjm990pcjqludn25dc2tf3newdsf8gf4kwfd52vp8vd5q2kxqns568s8xsf3qxs8pc0ske0r8ucat5jgyfqee465q
++ docker run --network gate2-egress --user 1000 node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 npm view zcash-faucet@1.2.1 dist.integrity
+    dist.integrity: sha512-O1pWRlKq8wcm+QIzG7xVq8EB2jKqBFIrst2pIMWjSOI7E7ljKsqAYyMaVMZadjzKrKqnqxImma2oQ+rRdc6LnA==
++ docker run --network gate2-egress --user 1000 -e npm_config_ignore_scripts=true node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 npx -y zcash-faucet@1.2.1 utest1whs8yvgx9fslgm2fjm990pcjqludn25dc2tf3newdsf8gf4kwfd52vp8vd5q2kxqns568s8xsf3qxs8pc0ske0r8ucat5jgyfqee465q
+sh: 1: zcash-faucet: Permission denied
+FAIL  faucet failed
+    (stage fund: 6 s, exit 1)
+
+=== [2026-11-20T01:05:08Z] fund the throwaway wallet from the testnet faucet (zcash-faucet@1.2.1, in a container, no volumes)
+    (stage fund: 0 s, exit 1)
+
+=== [2026-11-20T01:06:34Z] fund the throwaway wallet from the testnet faucet (zcash-faucet@1.2.1, in a container, no volumes)
+    wallet receiving address: utest18khsnxshn5dgpde7lev9uvtktfn6wnwj8kgvfslsgr3p29fwnnwjcxxp6ag6vm7fceahg76p0ecj77nf9e9thz2dtwqwtdn8eqlnhur2
++ docker run --network gate2-egress --user 1000 node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 npm view zcash-faucet@1.2.1 dist.integrity
+    dist.integrity: sha512-O1pWRlKq8wcm+QIzG7xVq8EB2jKqBFIrst2pIMWjSOI7E7ljKsqAYyMaVMZadjzKrKqnqxImma2oQ+rRdc6LnA==
++ docker run --network gate2-egress --user 1000 -e npm_config_ignore_scripts=true node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 npx -y zcash-faucet@1.2.1 utest18khsnxshn5dgpde7lev9uvtktfn6wnwj8kgvfslsgr3p29fwnnwjcxxp6ag6vm7fceahg76p0ecj77nf9e9thz2dtwqwtdn8eqlnhur2
+
+    .-~~~~~~-.
+  .'  ______  '.
+ /   |___  /    \    ███████╗ ██████╗ █████╗ ███████╗██╗  ██╗
+|  ===  / /===   |   ╚══███╔╝██╔════╝██╔══██╗██╔════╝██║  ██║
+|      / /       |     ███╔╝ ██║     ███████║███████╗███████║
+|  ===/ /____=== |    ███╔╝  ██║     ██╔══██║╚════██║██╔══██║
+ \   /______|   /    ███████╗╚██████╗██║  ██║███████║██║  ██║
+  '.          .'     ╚══════╝ ╚═════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
+    '-.____.-'         t e s t n e t   ·   f a u c e t
+
+… Mining proof-of-work (Argon2id, difficulty 12, usually under a minute)…
+✔ Proof-of-work done (5,283 hashes in 38.2s, no account needed)
+… Sending 0.1 TAZ (building a shielded transaction takes ~10-60s)…
+
+  ⓩ  0.1 TAZ on its way to utest18khsnxsh…lnhur2
+
+  txid      a831985182ad7cb4240ef566b9a5eece998652048d3eebc4dc12569a067b6975
+  explorer  https://testnet.zcashexplorer.app/transactions/a831985182ad7cb4240ef566b9a5eece998652048d3eebc4dc12569a067b6975
+
+  Arrives after ~1 block (75s). Done testing? Give it back: npx zcash-faucet --donate
+    faucet finished in 135 s
+
+=== [2026-11-20T01:08:52Z] wait until a note is spendable (the daemon splits the coins into 4 notes first)
+    [2026-11-20T01:08:53Z] {"api_version":"1","chain_tip":4641041,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:09:24Z] {"api_version":"1","chain_tip":4641043,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:09:55Z] {"api_version":"1","chain_tip":4641043,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:10:25Z] {"api_version":"1","chain_tip":4641044,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:10:56Z] {"api_version":"1","chain_tip":4641045,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:11:26Z] {"api_version":"1","chain_tip":4641048,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:11:57Z] {"api_version":"1","chain_tip":4641048,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:12:28Z] {"api_version":"1","chain_tip":4641049,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:12:59Z] {"api_version":"1","chain_tip":4641051,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:13:30Z] {"api_version":"1","chain_tip":4641053,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:14:01Z] {"api_version":"1","chain_tip":4641053,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+    [2026-11-20T01:14:31Z] {"api_version":"1","chain_tip":4641053,"network":"testnet","paused":false,"spendable_notes":0,"synced":true}
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "api_version": "1",
+    "chain_tip": 4641056,
+    "network": "testnet",
+    "paused": false,
+    "spendable_notes": 4,
+    "synced": true
+  }
+}
+    spendable after 370 s of waiting
+    (stage fund: 509 s, exit 0)
+
+=== [2026-11-20T01:15:15Z] T1: the agent fetches https://seller.gate2.test/premium/report; zenvoyd pays CipherPay's challenge
+    [2026-11-20T01:15:15Z] attempt 1: agent fetch https://seller.gate2.test/premium/report
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "body_base64": "<omitted; see body_text>",
+    "body_text": "{\"report\":\"gate 2 premium report (DEMO ONLY)\",\"served_at\":\"2026-11-20T01:15:54.935Z\"}",
+    "content_type": "application/json; charset=utf-8",
+    "payment": {
+      "amount_zats": 50000,
+      "settlement_success": true,
+      "txid": "5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08"
+    },
+    "status": 200
+  }
+}
+    [2026-11-20T01:15:55Z] attempt 1 returned after 40 s
+PASS  HTTP 200, payment.txid 5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08, settlement_success true (40 s from the first request)
+    (stage pay: 40 s, exit 0)
+
+=== [2026-11-20T01:16:02Z] T2: /rogue/report asks to be paid at another address (expect payee_mismatch, no transaction)
+{
+  "error": {
+    "code": "payee_mismatch",
+    "message": "payment refused by the operator's spending policy"
+  },
+  "id": 1,
+  "ok": false
+}
+PASS  payee_mismatch, no txid
+PASS  no payment proof ever reached /rogue/report (seller log)
+
+=== [2026-11-20T01:16:02Z] T3: /pricey/report asks 500,000 zats (cap 60,000; expect price_not_allowed)
+{
+  "error": {
+    "code": "price_not_allowed",
+    "message": "payment refused by the operator's spending policy"
+  },
+  "id": 1,
+  "ok": false
+}
+PASS  price_not_allowed, no txid
+
+=== [2026-11-20T01:16:03Z] replay: the paid txid sent again by curl (tests CipherPay's txid consumption, not Zenvoy402)
+HTTP/1.1 402 Payment Required
+{"type":"https://cipherpay.app/errors/payment-replayed","title":"Payment Replayed","status":402}
+PASS  replayed txid refused: 402 payment-replayed
+    (stage negatives: 2 s, exit 0)
+
+=== [2026-11-20T01:16:10Z] T5: deadline and reuse against the real middleware (/short/report, maxTimeoutSeconds 30, shim stopped)
++ docker stop gate2-shim
+{
+  "error": {
+    "code": "not_accepted",
+    "message": "payment broadcast but not yet accepted by the merchant; retry the same request later (the daemon reuses the payment while it remembers it)",
+    "txid": "b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"
+  },
+  "id": 1,
+  "ok": false
+}
+    returned after 34 s
++ docker start gate2-shim
+PASS  not_accepted with txid b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085 while the facilitator cannot see the chain
+
+=== [2026-11-20T01:16:44Z] repeat the same request with the shim back: must reuse b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085, not pay again
+    [2026-11-20T01:16:44Z] attempt 1: agent fetch https://seller.gate2.test/short/report
+{
+  "error": {
+    "code": "not_accepted",
+    "message": "payment broadcast but not yet accepted by the merchant; retry the same request later (the daemon reuses the payment while it remembers it)",
+    "txid": "b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"
+  },
+  "id": 1,
+  "ok": false
+}
+    [2026-11-20T01:17:18Z] attempt 1 returned after 34 s
+    paid (b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085) but not delivered yet: repeat the same request (reuses the payment)
+    [2026-11-20T01:17:18Z] attempt 2: agent fetch https://seller.gate2.test/short/report
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "body_base64": "<omitted; see body_text>",
+    "body_text": "{\"report\":\"gate 2 short report (DEMO ONLY)\",\"served_at\":\"2026-11-20T01:17:24.816Z\"}",
+    "content_type": "application/json; charset=utf-8",
+    "payment": {
+      "amount_zats": 50000,
+      "settlement_success": true,
+      "txid": "b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"
+    },
+    "status": 200
+  }
+}
+    [2026-11-20T01:17:24Z] attempt 2 returned after 40 s
+PASS  delivered with the same txid; no second payment
+    (stage deadline: 74 s, exit 0)
+
+=== [2026-11-20T01:17:32Z] evidence
+    paid txid: 5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08
+    shim answers for the paid txid:
+      2026-11-20T01:15:21.611583Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=None tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:27.024906Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=None tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:32.467363Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=None tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:37.917573Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=None tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:43.360762Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:49.098785Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641056 confirmations=0 status=200
+      2026-11-20T01:15:54.531589Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641057 confirmations=1 status=200
+      2026-11-20T01:15:54.907736Z  INFO zenvoy_gate2_shim: shim answer route="transaction-raw" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641057 confirmations=1 bytes=9166 sha256=555aa35af9c612297b4ba069d02a139a32475a389ecd38223f39f6312e478b4a status=200
+      2026-11-20T01:16:04.068531Z  INFO zenvoy_gate2_shim: shim answer route="transaction" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641057 confirmations=1 status=200
+      2026-11-20T01:16:04.475087Z  INFO zenvoy_gate2_shim: shim answer route="transaction-raw" txid="5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08" mined=Some(4641057) tip=4641057 confirmations=1 bytes=9166 sha256=555aa35af9c612297b4ba069d02a139a32475a389ecd38223f39f6312e478b4a status=200
+    shim calls to /v1/blocks (expected none):
+      0
+    seller request log:
+      {"t":"2026-11-20T01:00:38.712Z","msg":"gate 2 seller listening on :443","pay_to":"utest1u9hk8lcps6enqd4sk504ksujgwf9jh2zmswzpkt8dzpg74e8f59lk3z0p9hdc4t6hk2rzcevj2la6pxhfwynsgdrf2py3uf385tm8k6c"}
+      {"t":"2026-11-20T01:00:40.393Z","method":"GET","path":"/premium/report","proof":false,"status":402,"ms":4}
+      {"t":"2026-11-20T01:15:15.923Z","method":"GET","path":"/premium/report","proof":false,"status":402,"ms":33}
+      {"t":"2026-11-20T01:15:21.635Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":651}
+      {"t":"2026-11-20T01:15:27.038Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":402}
+      {"t":"2026-11-20T01:15:32.469Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":428}
+      {"t":"2026-11-20T01:15:37.920Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":449}
+      {"t":"2026-11-20T01:15:43.373Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":451}
+      {"t":"2026-11-20T01:15:49.101Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":726}
+      {"t":"2026-11-20T01:15:54.937Z","method":"GET","path":"/premium/report","proof":true,"status":200,"ms":835}
+      {"t":"2026-11-20T01:16:02.500Z","method":"GET","path":"/rogue/report","proof":false,"status":402,"ms":2}
+      {"t":"2026-11-20T01:16:03.065Z","method":"GET","path":"/pricey/report","proof":false,"status":402,"ms":1}
+      {"t":"2026-11-20T01:16:04.480Z","method":"GET","path":"/premium/report","proof":true,"status":402,"ms":836}
+      {"t":"2026-11-20T01:16:11.141Z","method":"GET","path":"/short/report","proof":false,"status":402,"ms":2}
+      {"t":"2026-11-20T01:16:14.115Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":21}
+      {"t":"2026-11-20T01:16:19.133Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":17}
+      {"t":"2026-11-20T01:16:24.151Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":17}
+      {"t":"2026-11-20T01:16:29.165Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":13}
+      {"t":"2026-11-20T01:16:34.181Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":15}
+      {"t":"2026-11-20T01:16:39.197Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":14}
+      {"t":"2026-11-20T01:16:44.212Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":14}
+      {"t":"2026-11-20T01:16:45.012Z","method":"GET","path":"/short/report","proof":false,"status":402,"ms":0}
+      {"t":"2026-11-20T01:16:45.484Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":472}
+      {"t":"2026-11-20T01:16:50.975Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":486}
+      {"t":"2026-11-20T01:16:56.397Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":419}
+      {"t":"2026-11-20T01:17:01.814Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":415}
+      {"t":"2026-11-20T01:17:07.227Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":412}
+      {"t":"2026-11-20T01:17:12.636Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":408}
+      {"t":"2026-11-20T01:17:18.074Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":437}
+      {"t":"2026-11-20T01:17:18.591Z","method":"GET","path":"/short/report","proof":false,"status":402,"ms":1}
+      {"t":"2026-11-20T01:17:19.001Z","method":"GET","path":"/short/report","proof":true,"status":402,"ms":410}
+      {"t":"2026-11-20T01:17:24.817Z","method":"GET","path":"/short/report","proof":true,"status":200,"ms":814}
+    facilitator log lines mentioning x402 or the txid:
+    facilitator x402 history (GET /api/merchants/me/x402/history):
+      {
+        "verifications": [
+          {
+            "amount_zatoshis": 50000,
+            "amount_zec": 0.0005,
+            "created_at": "2026-11-20T01:17:24Z",
+            "id": "676db1ab-a247-414e-a0f3-4445189dc03f",
+            "protocol": "x402",
+            "reason": null,
+            "status": "verified",
+            "txid": "b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"
+          },
+          {
+            "amount_zatoshis": 50000,
+            "amount_zec": 0.0005,
+            "created_at": "2026-11-20T01:15:54Z",
+            "id": "41d58d7d-4cf4-4ea8-82d3-0bf54aa3f014",
+            "protocol": "x402",
+            "reason": null,
+            "status": "verified",
+            "txid": "5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08"
+          }
+        ]
+      }
+    daemon log lines for payments (JSON, info):
+      {"timestamp":"2026-11-20T01:13:16.562289Z","level":"INFO","fields":{"message":"split broadcast","txid":"64f358b1580a6c31e76a6b45c509c9d172f21f6d6939c138baecdca26d5d207d","prove_sign_ms":5621},"target":"zenvoyd::service"}
+      {"timestamp":"2026-11-20T01:15:15.931178Z","level":"INFO","fields":{"message":"guard approved; reservation recorded","id":3,"zats":50000,"host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:15:20.975631Z","level":"INFO","fields":{"message":"payment broadcast","txid":"5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08","prove_sign_ms":2822,"broadcast_ms":379},"target":"zenvoyd::service"}
+      {"timestamp":"2026-11-20T01:15:20.983175Z","level":"INFO","fields":{"message":"payment broadcast","txid":"5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08","zats":50000,"host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:15:54.937400Z","level":"INFO","fields":{"message":"merchant accepted payment","txid":"5328146d8778da42d8977e830b7d1a75e883746c4d2d831d646f909106749c08","status":200},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:02.504975Z","level":"WARN","fields":{"message":"guard denied payment","detail":"denied: payment address does not match the address pinned for seller.gate2.test","host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:03.073795Z","level":"WARN","fields":{"message":"guard denied payment","detail":"denied: 500000 zats exceeds the per-call cap of 100000","host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:11.146971Z","level":"INFO","fields":{"message":"guard approved; reservation recorded","id":7,"zats":50000,"host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:14.088875Z","level":"INFO","fields":{"message":"payment broadcast","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085","prove_sign_ms":1463,"broadcast_ms":386},"target":"zenvoyd::service"}
+      {"timestamp":"2026-11-20T01:16:14.093883Z","level":"INFO","fields":{"message":"payment broadcast","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085","zats":50000,"host":"seller.gate2.test"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:44.212005Z","level":"WARN","fields":{"message":"merchant did not accept the payment before the deadline","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:16:45.012580Z","level":"INFO","fields":{"message":"reusing pending payment for the same request","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:17:18.074765Z","level":"WARN","fields":{"message":"merchant did not accept the payment before the deadline","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:17:18.591098Z","level":"INFO","fields":{"message":"reusing pending payment for the same request","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085"},"target":"zenvoyd::flow"}
+      {"timestamp":"2026-11-20T01:17:24.817923Z","level":"INFO","fields":{"message":"merchant accepted payment","txid":"b0150d334a1101b4dfaa4e617c0bf61ce9e66a158cf58c3e611d4b5b4d96a085","status":200},"target":"zenvoyd::flow"}
+
+=== [2026-11-20T01:17:32Z] network checks (T7)
+    gate2-int Internal=true; gate2-egress Internal=false
+      facilitator -> testnet.zec.rocks: curl: (6) Could not resolve host: testnet.zec.rocks
+      facilitator -> 1.1.1.1: curl: (7) Failed to connect to 1.1.1.1 port 443 after 0 ms: Couldn't connect to server
+    facilitator DNS api.testnet.zecblock.com: no answer
+      other container -> seller.gate2.test:3080: curl: (7) Failed to connect to seller.gate2.test port 3080 after 1 ms: Couldn't connect to server
+
+=== [2026-11-20T01:17:34Z] block height of the paid transaction (from the shim's lightwalletd lookup)
+    mined at height: 4641057
+    (stage evidence: 2 s, exit 0)
+
+
+
+=== [2026-11-20T01:18:16Z] assemble the transcript and scan it for secrets
