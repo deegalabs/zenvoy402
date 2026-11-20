@@ -272,35 +272,67 @@ fn unclear(w: &str) -> bool {
             .any(|c| c == '"' || c == '\'' || c == '\\' || c == '$' || c == ';' || c.is_control())
 }
 
-/// The argument boundaries from a source that keeps them: the single effective `ExecStart=`
-/// line of the loaded unit files. A line with a quote, a backslash, `$`, `%`, `;`, a
-/// continuation or a command prefix, or not exactly one effective assignment, cannot be read.
-pub fn exec_words(files: &[(PathBuf, String)]) -> Result<Vec<String>, String> {
-    let mut lines: Vec<String> = Vec::new();
-    for (_, text) in files {
-        for v in assignments(text, "ExecStart") {
-            if v.is_empty() {
-                lines.clear();
-            } else {
-                lines.push(v);
-            }
+/// The single `key` assignment of the loaded unit files, counted in every section, an empty
+/// assignment counting as a line. The doctor does not reproduce systemd's unit-file parser:
+/// with one candidate line there is nothing to choose. More than one assignment, or any line
+/// that ends in a backslash once trailing blanks are removed (a continuation), cannot be read.
+/// `Ok(None)`: never assigned.
+pub fn one_assignment(files: &[(PathBuf, String)], key: &str) -> Result<Option<String>, Why> {
+    let mut found = Vec::new();
+    for (path, text) in files {
+        if text.lines().any(|l| l.trim_end().ends_with('\\')) {
+            return Err((
+                "continuation",
+                format!(
+                    "{} has a line continued onto the next, so its {key}= lines are not read",
+                    path.display()
+                ),
+            ));
         }
+        found.extend(assignments(text, key));
     }
-    let [line] = lines.as_slice() else {
-        return Err(format!(
-            "the unit files have {} effective ExecStart= lines, not one",
-            lines.len()
-        ));
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        many => Err((
+            "several_assignments",
+            format!(
+                "the unit files hold {} {key}= lines, not one, so the one systemd uses is not known",
+                many.len()
+            ),
+        )),
+    }
+}
+
+/// The argument boundaries from a source that keeps them: the single `ExecStart=` line of the
+/// loaded unit files (`one_assignment`). A command prefix on it is a difference from the
+/// reference (`command_prefix`, FAIL in UNIT-03); a quote, a backslash, `$`, `%` or `;` means
+/// its words cannot be read.
+pub fn exec_words(files: &[(PathBuf, String)]) -> Result<Vec<String>, Why> {
+    let line = match one_assignment(files, "ExecStart")? {
+        Some(l) if !l.is_empty() => l,
+        _ => {
+            return Err((
+                "unparseable",
+                "the unit files hold no ExecStart= line with a command".into(),
+            ))
+        }
     };
-    if line.ends_with('\\')
-        || line
-            .chars()
-            .any(|c| matches!(c, '"' | '\'' | '\\' | '$' | '%' | ';') || c.is_control())
-        || line.starts_with(['-', '@', '+', '!', ':', '|'])
+    if line.starts_with(['-', '@', '+', '!', ':', '|']) {
+        return Err((
+            "command_prefix",
+            "the unit file's ExecStart= line carries a command prefix; the reference has none"
+                .into(),
+        ));
+    }
+    if line
+        .chars()
+        .any(|c| matches!(c, '"' | '\'' | '\\' | '$' | '%' | ';') || c.is_control())
     {
-        return Err(
-            "the unit file's ExecStart= line has a quote, a backslash, '$', '%', ';', a continuation or a command prefix, so its words cannot be read".into(),
-        );
+        return Err((
+            "unparseable",
+            "the unit file's ExecStart= line has a quote, a backslash, '$', '%' or ';', so its words cannot be read".into(),
+        ));
     }
     Ok(line.split_whitespace().map(str::to_string).collect())
 }
@@ -408,8 +440,25 @@ pub fn parse_args(argv: &[String]) -> ExecArgs {
         };
         let value = if def.takes_value {
             match inline {
+                Some(v) if v.starts_with('-') => {
+                    out.findings.push(Finding::fail(
+                        "value_looks_like_option",
+                        format!(
+                            "ExecStart argument {name}={v} has a value that looks like an option"
+                        ),
+                    ));
+                    continue;
+                }
                 Some(v) => v,
                 None => match argv.get(i) {
+                    // Not taken as the value: it is read as the next argument.
+                    Some(v) if v.starts_with('-') => {
+                        out.findings.push(Finding::fail(
+                            "value_looks_like_option",
+                            format!("ExecStart argument {name} is followed by {v}, which looks like an option, not a value"),
+                        ));
+                        continue;
+                    }
                     Some(v) => {
                         i += 1;
                         v.clone()
@@ -637,7 +686,8 @@ impl UnitView {
         view.exec = match (props.all("ExecStart"), &view.files) {
             ([], _) => Err(("property_missing", "the unit has no ExecStart".into())),
             ([one], Ok(files)) => match (parse_exec(one, false), exec_words(files)) {
-                (Err(e), _) | (_, Err(e)) => Err(("unparseable", e)),
+                (Err(e), _) => Err(("unparseable", e)),
+                (_, Err(w)) => Err(w),
                 (Ok(e), Ok(words)) if words != e.argv => Err((
                     "unparseable",
                     "the words of ExecStart in systemctl show differ from the unit file's ExecStart= line, so the argument boundaries are not known".into(),
@@ -708,22 +758,10 @@ impl UnitView {
         }
     }
 
-    /// The last assignment of `key` across the loaded unit files, in the order systemd applies
-    /// them; an empty assignment resets. `Ok(None)`: never assigned.
-    fn last_assignment(&self, key: &str) -> Result<Option<String>, Why> {
-        let files = self.files.as_ref().map_err(Clone::clone)?;
-        let mut last = None;
-        for (_, text) in files {
-            for v in assignments(text, key) {
-                last = if v.is_empty() { None } else { Some(v) };
-            }
-        }
-        Ok(last)
-    }
-
     /// The file the unit reads as stdin (`StandardInput=file:<path>`), from the unit files.
     pub fn stdin_file(&self) -> Result<PathBuf, Why> {
-        match self.last_assignment("StandardInput")? {
+        let files = self.files.as_ref().map_err(Clone::clone)?;
+        match one_assignment(files, "StandardInput")?.filter(|v| !v.is_empty()) {
             Some(v) => match v.strip_prefix("file:") {
                 Some(p) if p.starts_with('/') && !p.contains(char::is_whitespace) => {
                     Ok(PathBuf::from(p))
@@ -1160,6 +1198,7 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
         }
     }
     match (&view.exec, props.all("ExecStartEx")) {
+        (Err(w), _) if w.0 == "command_prefix" => findings.push(Finding::fail(w.0, w.1.clone())),
         (Err(w), _) => findings.push(Finding::not_checked(w.0, w.1.clone())),
         (Ok(_), []) => findings.push(Finding::not_checked(
             "property_missing",

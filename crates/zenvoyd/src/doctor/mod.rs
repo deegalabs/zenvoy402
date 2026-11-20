@@ -573,8 +573,9 @@ pub struct DoctorCli {
     /// The daemon's account (default: the unit's User=, else the owner of the data dir).
     #[arg(long)]
     pub service_user: Option<String>,
-    /// The systemd unit to check (default: zenvoyd.service). Its ExecStart supplies the data
-    /// dir and socket when --dir and --socket are not given.
+    /// The systemd unit to check (default: zenvoyd.service). When its ExecStart is read, the
+    /// data dir and socket it names are the ones checked; a --dir or --socket naming another
+    /// path is FAIL.
     #[arg(long, conflicts_with = "no_unit")]
     pub unit: Option<String>,
     /// Check no systemd unit (demo hosts): the unit checks, TRUST-01, AGNT-02 and SOCK-04 are
@@ -905,8 +906,8 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
         .facts
         .push(("fs.suid_dumpable".into(), probe::suid_dumpable_fact(sys)));
 
-    // The unit is read first: its ExecStart names the data dir and socket, and its User= the
-    // service account, when the flags do not.
+    // The unit is read first: when its ExecStart is read, the data dir and socket it names are
+    // the ones checked. Its User= is the service account when --service-user is not given.
     let view = unit::UnitView::load(sys, opts);
     let mut eff = opts.clone();
     // The unit's paths are the ones the daemon uses: when they are known they are checked, and

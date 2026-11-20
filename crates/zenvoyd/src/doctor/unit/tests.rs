@@ -498,10 +498,20 @@ fn unit03_sees_privilege_prefixes_arguments_credentials_and_stdin() {
         );
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:credential_set");
 
-    // A drop-in that moves stdin away from the unlock socket.
+    // A drop-in that resets stdin: two StandardInput= lines, so which one systemd uses is not
+    // known.
     let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
     s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
         .file(dropin, 0, 0, 0o644, "[Service]\nStandardInput=\n");
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "NC:several_assignments");
+
+    // The unit's one StandardInput= line is not a file.
+    let (mut s, o) = reference();
+    let file = UNIT_FILE.replace(
+        "StandardInput=file:/run/zenvoy-unlock/socket",
+        "StandardInput=null",
+    );
+    s.file(UNIT_PATH, 0, 0, 0o644, &file);
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:stdin_not_file");
 }
 
@@ -842,7 +852,7 @@ fn unit01_judges_drop_in_directories_without_a_loaded_file() {
 }
 
 #[test]
-fn an_unit_file_whose_walk_is_not_trusted_is_not_read() {
+fn a_unit_file_whose_walk_is_not_trusted_is_not_read() {
     let (mut s, o) = reference();
     s.file(UNIT_PATH, 1000, 1000, 0o644, UNIT_FILE);
     let r = go(&s, &o);
@@ -850,4 +860,117 @@ fn an_unit_file_whose_walk_is_not_trusted_is_not_read() {
     assert_eq!(st(&r, "UNIT-03"), Status::NotChecked);
     assert_eq!(code(&r, "SOCK-04"), "NC:untrusted_unit_file");
     assert!(!s.seen.borrow().is_empty());
+}
+
+// ---- one candidate line ----
+
+/// The reference unit file with its `ExecStart=` line quoted (so it cannot be read) and `extra`
+/// appended at the end.
+fn with_quoted_line_and(extra: &str) -> (FakeSys, Options) {
+    let argv = reference_argv().join(" ");
+    let quoted = argv.replace("/var/lib/zenvoy/testnet", "\"/var/lib/zenvoy/testnet\"");
+    let (mut s, o) = with_file_execstart(&quoted);
+    let text = match s.read_file(std::path::Path::new(UNIT_PATH), 1 << 20) {
+        Ok(t) => String::from_utf8(t).unwrap(),
+        Err(e) => panic!("{e:?}"),
+    };
+    s.file(UNIT_PATH, 0, 0, 0o644, &format!("{text}\n{extra}\n"));
+    (s, o)
+}
+
+#[test]
+fn an_execstart_line_outside_the_service_section_is_never_the_one_read() {
+    let argv = reference_argv().join(" ");
+    let (s, o) = with_quoted_line_and(&format!("[X-Other]\nExecStart=\nExecStart={argv}"));
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+}
+
+#[test]
+fn an_execstart_line_that_continues_another_line_is_never_the_one_read() {
+    let argv = reference_argv().join(" ");
+    let (s, o) = with_quoted_line_and(&format!(
+        "X-Note=a \\\nExecStart=\nX-Note2=b \\\nExecStart={argv}"
+    ));
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+}
+
+#[test]
+fn a_value_that_looks_like_an_option_is_fail() {
+    let fails = |s: &str| -> Vec<&'static str> {
+        parse_args(&words(s))
+            .findings
+            .iter()
+            .map(|f| f.code)
+            .collect()
+    };
+    let base = "--dir /d --socket /s/x.sock run --socket-mode 660";
+    assert!(fails(&format!("{base} --interval --extra-root-ca /x"))
+        .contains(&"value_looks_like_option"));
+    assert!(fails(&format!("{base} --interval=-5")).contains(&"value_looks_like_option"));
+    assert!(fails("--dir -x --socket /s/x.sock run --socket-mode 660")
+        .contains(&"value_looks_like_option"));
+    // The option after it is still seen as an option.
+    let a = parse_args(&words(&format!("{base} --interval --extra-root-ca /x")));
+    assert_eq!(a.get("--extra-root-ca"), Some("/x"));
+}
+
+#[test]
+fn a_second_standard_input_line_anywhere_is_not_checked() {
+    let (mut s, o) = reference();
+    s.file(
+        UNIT_PATH,
+        0,
+        0,
+        0o644,
+        &format!("{UNIT_FILE}\n[X-Other]\nStandardInput=file:/tmp/elsewhere\n"),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "SOCK-04"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "SOCK-04").reason
+    );
+    // The reference unit still passes.
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    for id in ["UNIT-03", "TRUST-01", "SOCK-04"] {
+        assert_eq!(st(&r, id), Status::Pass, "{id}");
+    }
+}
+
+#[test]
+fn a_command_prefix_in_the_unit_file_is_fail() {
+    let argv = reference_argv().join(" ");
+    let (mut s, o) = with_file_execstart(&format!("-{argv}"));
+    s.run_ok(
+        &show_key(&show_args(UNIT)),
+        0,
+        &unit_show(&[(
+            "ExecStartEx",
+            Some(&exec_line(&argv, "flags=ignore-failure")),
+        )]),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        code(&r, "UNIT-03"),
+        "FAIL:command_prefix",
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
 }
