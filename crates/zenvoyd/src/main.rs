@@ -23,7 +23,9 @@ use zeroize::Zeroize;
 mod flow;
 mod http;
 mod ipc;
+mod sd_notify;
 mod service;
+mod unlock_watch;
 
 use zenvoy_guard::{
     Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
@@ -159,6 +161,10 @@ enum Cmd {
         /// Seconds to wait for systemd to connect.
         #[arg(long, default_value_t = 90)]
         timeout: u64,
+        /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
+        /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown).
+        #[arg(long, default_value_t = 180)]
+        ready_timeout: u64,
     },
 }
 
@@ -301,6 +307,7 @@ async fn run(cli: Cli) -> Result<()> {
             drop(pass);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
+            sd_notify::ready();
             let transport = base_transport(cli.tor, &dir).await?;
             // lightwalletd and merchants never share circuits (ADR-0013).
             let lwd = service::Lightwalletd {
@@ -640,12 +647,18 @@ async fn run(cli: Cli) -> Result<()> {
             unit,
             unlock_socket,
             timeout,
+            ready_timeout,
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             // Catch typos before starting anything: the passphrase must open this keystore.
             drop(zenvoy_keystore::unlock(&keystore, &pass)?);
             unlock_service(&pass, &unit, &unlock_socket, Duration::from_secs(timeout))?;
-            println!("passphrase handed to {unit}; check `systemctl status {unit}`");
+            drop(pass);
+            println!("passphrase handed to {unit}; waiting for it to unlock");
+            println!(
+                "{}",
+                unlock_watch::watch(&unit, Duration::from_secs(ready_timeout))?
+            );
         }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
