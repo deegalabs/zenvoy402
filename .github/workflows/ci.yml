@@ -1,28 +1,129 @@
 name: CI
 
+# Cost rules (issue #42; numbers in CONTRIBUTING.md#ci):
+# - Pull requests run Linux only. macOS and Windows (billed x10 and x2) run on pushes to main, on
+#   v* tags, on the weekly schedule and on manual dispatch.
+# - A cheap `changes` job decides what to run: docs-only changes skip every Rust job, SDK-only
+#   changes run only the SDK job. Scheduled, tag and manual runs run everything.
+# - `ci-ok` always reports and fails if any job failed or was cancelled, so branch protection can
+#   require that one check (protection is off today: GET branches/main/protection returns 404).
+# - Rust caches are saved from main only and restored by pull requests.
+# - A later job (e.g. `fuzz`, PR #90) follows the same rule: `needs: changes`, run it when
+#   `needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, and add it to
+#   `ci-ok.needs`.
+# Third-party actions are pinned by full commit SHA; the comment names the tag the SHA was read from.
+
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays 03:23 UTC: full matrix even when nothing was pushed
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# One run per PR: a new push cancels the superseded run. A started run on main is never cancelled;
+# during a burst of merges GitHub keeps only the newest pending main run, which tests the
+# cumulative state (the skipped commits show as cancelled).
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      sdk: ${{ steps.filter.outputs.sdk }}
+      full: ${{ steps.filter.outputs.full }}
+      test_os: ${{ steps.filter.outputs.test_os }}
+      sdk_os: ${{ steps.filter.outputs.sdk_os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The PR merge commit and its first parent (the base it was merged onto).
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          full=true
+          [ "$EVENT" = pull_request ] && full=false
+
+          # Anything that cannot be classified runs everything: the safe direction is to test.
+          files=""
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD) || files=""
+            [ -n "$files" ] || files="(unknown)"
+          elif [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] \
+              && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+              && git fetch --no-tags --depth=1 origin "$BEFORE"; then
+            files=$(git diff --name-only "$BEFORE" HEAD) || files="(unknown)"
+            [ -n "$files" ] || files="(unknown)"
+          else
+            files="(everything)"
+          fi
+
+          rust=false
+          sdk=false
+          while IFS= read -r f; do
+            case "$f" in
+              # Docs only. No test reads these today; if a crate starts to include_str! a
+              # Markdown file, narrow this pattern.
+              *.md|docs/*|results/*|LICENSE-*|.claude/*|spikes/*) ;;
+              sdk/*) sdk=true ;;
+              *) rust=true; sdk=true ;;
+            esac
+          done <<< "$files"
+
+          if [ "$full" = true ]; then
+            test_os='["ubuntu-latest","macos-latest","windows-latest"]'
+            sdk_os='["ubuntu-latest","windows-latest"]'
+          else
+            test_os='["ubuntu-latest"]'
+            sdk_os='["ubuntu-latest"]'
+          fi
+          {
+            echo "rust=$rust"
+            echo "sdk=$sdk"
+            echo "full=$full"
+            echo "test_os=$test_os"
+            echo "sdk_os=$sdk_os"
+          } >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT full=$full rust=$rust sdk=$sdk"
+          echo "changed files:"
+          printf '%s\n' "$files"
+
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.test_os) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # rust-cache also keys on the rustc version, Cargo.lock and the OS.
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
@@ -32,10 +133,18 @@ jobs:
         run: cargo test -p zenvoy-keystore --release --locked
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust-${{ hashFiles('rust-toolchain.toml') }}
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: rustfmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -43,17 +152,21 @@ jobs:
 
   sdk:
     name: sdk (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.sdk_os) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    # No npm or pip cache: the SDKs have no dependencies (package.json, pyproject.toml).
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
       - name: Python SDK
@@ -64,17 +177,23 @@ jobs:
         run: node --test sdk/mcp/server.test.ts
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
         with:
           command: check
 
   docker:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Compose lint
         run: bash deploy/docker/lint.sh
       - name: Isolation precondition checks (demo scripts)
@@ -83,3 +202,22 @@ jobs:
         run: docker compose -f deploy/docker/compose.yaml build zenvoyd
       - name: Isolation smoke test
         run: bash deploy/docker/smoke-test.sh
+
+  # The one check to require in branch protection. Skipped jobs count as passed; failed or
+  # cancelled ones fail this job.
+  ci-ok:
+    if: always()
+    needs: [changes, test, lint, sdk, deny, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "::error::a CI job ended with '$r'"; exit 1 ;;
+            esac
+          done
