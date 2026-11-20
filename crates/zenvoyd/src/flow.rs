@@ -1785,6 +1785,72 @@ mod tests {
         assert_eq!(same(&flow).await, Some("budget_exhausted"));
     }
 
+    /// #79, ZV-79-4: the declared residual, pinned. A merchant that prices by a request
+    /// parameter lets dry runs find the per-resource cap exactly, with no payment and no ledger
+    /// line (threat model, "What a dry run still shows"). If this stops holding, update the docs.
+    #[tokio::test]
+    async fn dry_runs_find_the_cap_of_a_merchant_that_prices_by_request() {
+        struct PricedByQuery(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for PricedByQuery {
+            async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let n = r.url.rsplit("n=").next().unwrap_or("1");
+                Ok(HttpResponse {
+                    status: 402,
+                    headers: vec![(
+                        HEADER_PAYMENT_REQUIRED.into(),
+                        challenge(PAY_TO, n, json!({})),
+                    )],
+                    body: vec![],
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
+            fail: false,
+        });
+        let flow = Flow {
+            fetcher: PricedByQuery(AtomicUsize::new(0)),
+            payer: payer.clone(),
+            guard: guard(dir.path(), 54_321),
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1_800_000_000,
+        };
+        let before = ledger_text(dir.path());
+        let (mut lo, mut hi) = (1u64, 100_000u64);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let v = flow
+                .dry_run(get(&format!("{URL}?n={mid}")))
+                .await
+                .unwrap()
+                .verdict
+                .unwrap();
+            if v.allowed {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert_eq!(lo, 54_321, "the cap is found");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ledger_text(dir.path()), before);
+        assert!(
+            flow.fetcher.0.load(Ordering::SeqCst) <= 17,
+            "about log2(100000) requests"
+        );
+    }
+
     #[tokio::test]
     async fn a_dry_run_of_a_free_resource_answers_like_pay_and_fetch() {
         struct Plain;
