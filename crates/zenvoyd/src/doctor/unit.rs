@@ -1245,19 +1245,19 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
         Ok(u) => {
             // `User=` counts only when the service account resolved: the comparison and the
             // uid-0 rule need its entry.
-            match ctx.service.as_ref().map(|s| &s.lookup) {
-                Some(Lookup::Found(_)) => {}
-                Some(Lookup::Unknown(e)) => findings.push(Finding::not_checked(
+            match ctx.service.as_ref().map(|s| (&s.lookup, &s.source)) {
+                Some((Lookup::Found(_), _)) => {}
+                Some((Lookup::Unknown(e), source)) => findings.push(Finding::not_checked(
                     "lookup_failed",
-                    format!("User={u}: {e}"),
+                    format!("User={u} is not counted: the service account (from {source}) could not be looked up: {e}"),
                 )),
-                Some(Lookup::Absent) => findings.push(Finding::not_checked(
+                Some((Lookup::Absent, source)) => findings.push(Finding::not_checked(
                     "unknown_service",
-                    format!("User={u}: no such account"),
+                    format!("User={u} is not counted: the service account (from {source}) does not exist"),
                 )),
                 None => findings.push(Finding::not_checked(
                     "no_service",
-                    format!("User={u}: the service account is not identified"),
+                    format!("User={u} is not counted: the service account is not identified"),
                 )),
             }
             if let Some(svc) = ctx.service_pw() {
