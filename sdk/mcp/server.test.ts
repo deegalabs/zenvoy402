@@ -20,12 +20,42 @@ test("initialize negotiates a supported protocol version", async () => {
   assert.equal((r2.result as Json).protocolVersion, "2025-11-25");
 });
 
-test("exposes exactly the three allowed tools and nothing that controls the wallet", () => {
-  assert.deepEqual(TOOLS.map((t) => t.name).sort(), ["check_payment", "pay_and_fetch", "zenvoy_status"]);
+test("exposes exactly the two allowed tools and nothing that controls the wallet", () => {
+  // #79: check_payment is gone; a dry run is pay_and_fetch with dry_run.
+  assert.deepEqual(TOOLS.map((t) => t.name).sort(), ["pay_and_fetch", "zenvoy_status"]);
   const forbidden = /unlock|pause|resume|policy|ledger|key|seed|send|transfer|address|export|backup/i;
   for (const t of TOOLS) assert.ok(!forbidden.test(t.name), `forbidden tool ${t.name}`);
   const payProps = Object.keys((TOOLS[0].inputSchema as Json).properties as Json);
   assert.ok(!payProps.includes("pay_to") && !payProps.includes("amount"), "the agent must not choose payee or amount");
+});
+
+test("a dry run sends dry_run, reports the verdict and the price, and says nothing was paid (#79)", async () => {
+  const sent: Json[] = [];
+  const z = makeClient("x", async (req) => {
+    sent.push(req);
+    return { id: req.id, ok: true, result: { status: 402, content_type: null, body_base64: "", payment: null, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } } };
+  });
+  const schema = (TOOLS[0].inputSchema as Json).properties as Json;
+  assert.equal((schema.dry_run as Json).type, "boolean");
+  const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run: true } } })) as Json;
+  assert.equal((sent[0].params as Json).dry_run, true);
+  const res = r.result as Json;
+  assert.match((res.content as Json[])[0].text as string, /dry run, nothing paid.*50000 zats: not allowed: payee_mismatch/);
+  const structured = res.structuredContent as Json;
+  assert.deepEqual([structured.paid, structured.verdict], [false, { allowed: false, code: "payee_mismatch", amountZats: 50000 }]);
+});
+
+test("a dry_run that is not a boolean is refused before the daemon is called", async () => {
+  let calls = 0;
+  const z = makeClient("x", async (req) => {
+    calls++;
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: null } };
+  });
+  for (const dry_run of ["true", 1, null]) {
+    const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run } } })) as Json;
+    assert.equal((r.result as Json).isError, true, String(dry_run));
+  }
+  assert.equal(calls, 0, "never sent as a real payment");
 });
 
 test("pay_and_fetch returns status and payment in metadata and the body as its own text item", async () => {
@@ -138,7 +168,7 @@ test("stdio framing: one JSON-RPC message per line", async () => {
   input.end();
   await done;
   const parsed = lines.map((l) => JSON.parse(l));
-  assert.equal(parsed.find((m) => m.id === 1).result.tools.length, 3);
+  assert.equal(parsed.find((m) => m.id === 1).result.tools.length, 2);
   assert.equal(parsed.find((m) => m.id === null).error.code, -32700);
   assert.match(parsed.find((m) => m.id === 2).result.content[0].text, /spendable_notes/);
 });

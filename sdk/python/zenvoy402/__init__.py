@@ -20,6 +20,7 @@ __all__ = [
     "Zenvoy",
     "FetchResult",
     "Payment",
+    "Verdict",
     "ZenvoyError",
     "PolicyDenied",
     "NotAccepted",
@@ -42,7 +43,6 @@ ERROR_CODES: Dict[str, Tuple[str, bool, bool]] = {
     "unsupported_challenge": ("MerchantError", False, False),
     "no_compatible_option": ("MerchantError", False, False),
     "merchant_not_allowed": ("PolicyDenied", False, True),
-    "no_challenge": ("check_only", False, False),
     "payee_mismatch": ("PolicyDenied", False, True),
     "price_not_allowed": ("PolicyDenied", False, True),
     "rate_limited": ("PolicyDenied", True, False),
@@ -169,11 +169,24 @@ class Payment:
 
 
 @dataclass(frozen=True)
+class Verdict:
+    """The policy's answer for the challenge a dry run received: `code` is the coarse denial code
+    when not allowed; `amount_zats` is the merchant's price. Nothing was paid or reserved, and the
+    answer can change before a real payment."""
+
+    allowed: bool
+    code: Optional[str]
+    amount_zats: int
+
+
+@dataclass(frozen=True)
 class FetchResult:
     status: int
     content_type: Optional[str]
     body: bytes
     payment: Optional[Payment]
+    # Set only by a dry run that reached a 402 with a Zcash option (#79).
+    verdict: Optional[Verdict] = None
 
     def text(self, encoding: str = "utf-8") -> str:
         return self.body.decode(encoding)
@@ -303,26 +316,28 @@ class Zenvoy:
         method: str = "GET",
         headers: Optional[Dict[str, str]] = None,
         body: Optional[bytes] = None,
+        dry_run: bool = False,
     ) -> FetchResult:
-        """Fetch an https URL, paying its x402 challenge if the operator's policy allows it."""
+        """Fetch an https URL, paying its x402 challenge if the operator's policy allows it.
+
+        With `dry_run=True` zenvoyd sends the same unpaid request and, on a 402 with a Zcash
+        option, returns the policy's `verdict` for that challenge (allowed, code, the merchant's
+        price) and stops: nothing is paid or reserved. Any other answer comes back as usual."""
         params: Dict[str, Any] = {"url": url, "method": method, "headers": headers or {}}
         if body is not None:
             params["body_base64"] = base64.b64encode(body).decode()
+        if dry_run:
+            params["dry_run"] = True
         r = self._call("pay_and_fetch", params)
         p = r.get("payment")
+        v = r.get("verdict")
         return FetchResult(
             status=int(r["status"]),
             content_type=r.get("content_type"),
             body=base64.b64decode(r.get("body_base64") or ""),
             payment=Payment(p["txid"], int(p["amount_zats"]), p.get("settlement_success")) if p else None,
+            verdict=Verdict(v.get("allowed") is True, v["code"] if isinstance(v.get("code"), str) else None, int(v["amount_zats"])) if isinstance(v, dict) else None,
         )
-
-    def check(self, url: str, pay_to: str, amount_zats: int) -> Optional[str]:
-        """Dry run for a payment a merchant just asked for. Returns None if allowed now, else the
-        denial code (`no_challenge` for a host, payee and amount no recent challenge contained).
-        Reserves nothing."""
-        r = self._call("check", {"url": url, "pay_to": pay_to, "amount_zats": amount_zats})
-        return None if r.get("allowed") else r.get("code")
 
     def status(self) -> Dict[str, Any]:
         """Coarse daemon status: paused, synced, chain_tip, spendable_notes, api_version, network.

@@ -103,7 +103,6 @@ mod tests {
     fn the_table_is_the_shared_list_of_error_codes() {
         let file: BTreeSet<String> = shared()
             .iter()
-            .filter(|e| e["sdk_class"] != "check_only")
             .map(|e| e["code"].as_str().unwrap().to_string())
             .collect();
         let table: BTreeSet<String> = CODES.iter().map(|(k, _)| k.to_string()).collect();

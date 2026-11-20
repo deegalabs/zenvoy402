@@ -64,10 +64,9 @@ class ErrorContractTests(unittest.TestCase):
                 cls, retryable, owner_action = zenvoy402.ERROR_CODES[code]
                 self.assertEqual(cls, entry["sdk_class"])
                 self.assertEqual((retryable, owner_action), (entry["fallback"]["retryable"], entry["fallback"]["owner_action"]))
-                if cls != "check_only":
-                    e = raised(err(code))
-                    self.assertEqual(type(e).__name__, cls)
-                    self.assertEqual((e.retryable, e.owner_action), (retryable, owner_action), "fallback when the daemon omits the fields")
+                e = raised(err(code))
+                self.assertEqual(type(e).__name__, cls)
+                self.assertEqual((e.retryable, e.owner_action), (retryable, owner_action), "fallback when the daemon omits the fields")
 
     def test_the_sdks_lost_answer_case_is_listed(self):
         sdk_cases = [c for c in self.shared["unavailable"]["cases"] if c.get("sdk_only")]
@@ -209,9 +208,27 @@ class ClientTests(unittest.TestCase):
             Zenvoy("x", transport=err("not_accepted", txid="cd" * 32)).pay_and_fetch("https://x/")
         self.assertEqual(cm.exception.txid, "cd" * 32)
 
-    def test_check_returns_none_or_code(self):
-        self.assertIsNone(Zenvoy("x", transport=ok({"allowed": True})).check("https://x/", "utest1a", 1))
-        self.assertEqual(Zenvoy("x", transport=ok({"allowed": False, "code": "payee_mismatch"})).check("https://x/", "utest1a", 1), "payee_mismatch")
+    def test_dry_run_sends_the_flag_and_returns_the_verdict(self):
+        # #79: check() is gone; a dry run is pay_and_fetch(..., dry_run=True).
+        self.assertFalse(hasattr(Zenvoy, "check"))
+        sent = []
+
+        def transport(result):
+            def f(req):
+                sent.append(req)
+                return {"id": req["id"], "ok": True, "result": result}
+            return f
+
+        challenge = {"status": 402, "content_type": None, "body_base64": "", "payment": None}
+        r = Zenvoy("x", transport=transport({**challenge, "verdict": {"allowed": False, "code": "payee_mismatch", "amount_zats": 50000}})).pay_and_fetch("https://x/", dry_run=True)
+        self.assertIs(sent[-1]["params"]["dry_run"], True)
+        self.assertEqual((r.status, r.payment), (402, None))
+        self.assertEqual(r.verdict, zenvoy402.Verdict(False, "payee_mismatch", 50000))
+        r = Zenvoy("x", transport=transport({**challenge, "verdict": {"allowed": True, "amount_zats": 7}})).pay_and_fetch("https://x/", dry_run=True)
+        self.assertEqual(r.verdict, zenvoy402.Verdict(True, None, 7))
+        r = Zenvoy("x", transport=transport({**challenge, "status": 200})).pay_and_fetch("https://x/")
+        self.assertNotIn("dry_run", sent[-1]["params"], "a real call sends no flag")
+        self.assertIsNone(r.verdict)
 
     def test_status_exposes_api_version_and_network(self):
         r = {"api_version": "1", "network": "mainnet", "paused": False, "synced": True, "chain_tip": 1, "spendable_notes": 4}

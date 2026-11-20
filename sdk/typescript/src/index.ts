@@ -19,7 +19,6 @@ export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
   unsupported_challenge: ["MerchantError", false, false],
   no_compatible_option: ["MerchantError", false, false],
   merchant_not_allowed: ["PolicyDenied", false, true],
-  no_challenge: ["check_only", false, false],
   payee_mismatch: ["PolicyDenied", false, true],
   price_not_allowed: ["PolicyDenied", false, true],
   rate_limited: ["PolicyDenied", true, false],
@@ -120,11 +119,20 @@ export interface Payment {
   settlementSuccess: boolean | null;
 }
 
+/** The policy's answer for the challenge a dry run received (#79): `code` is the coarse denial code when not allowed; `amountZats` is the merchant's price. Nothing was paid or reserved; the answer can change before a real payment. */
+export interface Verdict {
+  allowed: boolean;
+  code: string | null;
+  amountZats: number;
+}
+
 export interface FetchResult {
   status: number;
   contentType: string | null;
   body: Buffer;
   payment: Payment | null;
+  /** Set only by a dry run that reached a 402 with a Zcash option. */
+  verdict?: Verdict;
 }
 
 export interface Status {
@@ -219,24 +227,26 @@ export class Zenvoy {
     throw errorFor(String(err.code ?? "unknown"), String(err.message ?? ""), err.txid as string | undefined, { retryable: err.retryable, owner_action: err.owner_action });
   }
 
-  /** Fetch an https URL, paying its x402 challenge if the operator's policy allows it. */
-  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer } = {}): Promise<FetchResult> {
+  /**
+   * Fetch an https URL, paying its x402 challenge if the operator's policy allows it. With
+   * `dryRun: true` zenvoyd sends the same unpaid request and, on a 402 with a Zcash option,
+   * returns the policy's `verdict` for that challenge and stops: nothing is paid or reserved.
+   */
+  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer; dryRun?: boolean } = {}): Promise<FetchResult> {
     const params: Json = { url, method: opts.method ?? "GET", headers: opts.headers ?? {} };
     if (opts.body) params.body_base64 = opts.body.toString("base64");
+    if (opts.dryRun) params.dry_run = true;
     const r = await this.call("pay_and_fetch", params);
     const p = r.payment as Json | null;
-    return {
+    const v = r.verdict as Json | undefined;
+    const out: FetchResult = {
       status: Number(r.status),
       contentType: (r.content_type as string | null) ?? null,
       body: Buffer.from(String(r.body_base64 ?? ""), "base64"),
       payment: p ? { txid: String(p.txid), amountZats: Number(p.amount_zats), settlementSuccess: (p.settlement_success as boolean | null) ?? null } : null,
     };
-  }
-
-  /** Dry run for a payment a merchant just asked for: null if allowed now, else the denial code. `no_challenge` for a host, payee and amount no recent challenge contained. Reserves nothing. */
-  async check(url: string, payTo: string, amountZats: number): Promise<string | null> {
-    const r = await this.call("check", { url, pay_to: payTo, amount_zats: amountZats });
-    return r.allowed === true ? null : String(r.code);
+    if (v && typeof v === "object") out.verdict = { allowed: v.allowed === true, code: typeof v.code === "string" ? v.code : null, amountZats: Number(v.amount_zats) };
+    return out;
   }
 
   /** Coarse daemon status. */

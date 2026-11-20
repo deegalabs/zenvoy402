@@ -34,7 +34,6 @@ test("the SDK table is the shared list of error codes", async () => {
     const [cls, retryable, ownerAction] = ERROR_CODES[c.code];
     assert.equal(cls, c.sdk_class, c.code);
     assert.deepEqual([retryable, ownerAction], [c.fallback.retryable, c.fallback.owner_action], c.code);
-    if (cls === "check_only") continue;
     const e = await raised(err(c.code));
     assert.equal(e.constructor.name, cls, c.code);
     assert.deepEqual([e.retryable, e.ownerAction], [retryable, ownerAction], `${c.code}: fallback when the daemon omits the fields`);
@@ -112,9 +111,23 @@ test("not_accepted carries the txid", async () => {
   await assert.rejects(new Zenvoy("x", err("not_accepted", "cd".repeat(32))).payAndFetch("https://x/"), (e: unknown) => e instanceof NotAccepted && e.txid === "cd".repeat(32));
 });
 
-test("check returns null or the denial code", async () => {
-  assert.equal(await new Zenvoy("x", ok({ allowed: true })).check("https://x/", "utest1a", 1), null);
-  assert.equal(await new Zenvoy("x", ok({ allowed: false, code: "payee_mismatch" })).check("https://x/", "utest1a", 1), "payee_mismatch");
+test("a dry run sends the flag and returns the verdict; check() is gone (#79)", async () => {
+  assert.equal("check" in Zenvoy.prototype, false);
+  const sent: Json[] = [];
+  const answer = (result: Json) => async (req: Json) => {
+    sent.push(req);
+    return { id: req.id, ok: true, result };
+  };
+  const challenge = { status: 402, content_type: null, body_base64: "", payment: null };
+  let r = await new Zenvoy("x", answer({ ...challenge, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } })).payAndFetch("https://x/", { dryRun: true });
+  assert.equal((sent.at(-1)!.params as Json).dry_run, true);
+  assert.deepEqual([r.status, r.payment], [402, null]);
+  assert.deepEqual(r.verdict, { allowed: false, code: "payee_mismatch", amountZats: 50000 });
+  r = await new Zenvoy("x", answer({ ...challenge, verdict: { allowed: true, amount_zats: 7 } })).payAndFetch("https://x/", { dryRun: true });
+  assert.deepEqual(r.verdict, { allowed: true, code: null, amountZats: 7 });
+  r = await new Zenvoy("x", answer({ ...challenge, status: 200 })).payAndFetch("https://x/");
+  assert.equal("dry_run" in (sent.at(-1)!.params as Json), false, "a real call sends no flag");
+  assert.equal(r.verdict, undefined);
 });
 
 test("end to end over a real socket / named pipe", async () => {

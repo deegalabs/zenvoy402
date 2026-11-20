@@ -39,15 +39,6 @@
       ]
     },
     {
-      "code": "no_challenge",
-      "sdk_class": "check_only",
-      "money_moved": "no",
-      "fallback": { "retryable": false, "owner_action": false },
-      "cases": [
-        { "when": "check result only, never an error", "retryable": false, "owner_action": false }
-      ]
-    },
-    {
       "code": "payee_mismatch",
       "sdk_class": "PolicyDenied",
       "money_moved": "no",
