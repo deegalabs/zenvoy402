@@ -8,7 +8,7 @@ Tools:
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| `pay_and_fetch` | `url`, optional `method`, `headers`, `body` (UTF-8), `dry_run` (boolean) | The model never supplies payee or amount — those come from the merchant's challenge and are checked against the operator's pinned payee and caps. With `dry_run: true` nothing is paid: on a 402 the result carries the policy's verdict for that challenge and the merchant's price. A `dry_run` that is not a boolean is refused before zenvoyd is called |
+| `pay_and_fetch` | `url`, optional `method`, `headers`, `body` (UTF-8), `dry_run` (boolean) | The model never supplies payee or amount — those come from the merchant's challenge and are checked against the operator's pinned payee and caps. With `dry_run: true` nothing is paid: on a 402 the result carries the policy's verdict for that challenge and the merchant's price. A `dry_run` that is not a boolean is refused before zenvoyd is called, and so is any dry run when zenvoyd's status does not list the `dry_run` feature (an older daemon would pay) |
 | `zenvoy_status` | — | paused / synced / spendable notes / API version / network (the last two only if the daemon sends them) |
 
 ## What `pay_and_fetch` returns

@@ -125,13 +125,13 @@ A dry run never pays, reserves, sends a payment proof, writes the ledger (not ev
 
 Everything else is answered as `pay_and_fetch` answers it: a non-402 answer (a free resource) comes back unchanged, with `payment: null` and no `verdict`; a refusal before the request (`merchant_not_allowed`, `paused`, `invalid_request`), an unreachable merchant, a 402 without a usable challenge (`unsupported_challenge`, `no_compatible_option`) or an over-limit answer are the same errors. The unpaid request does reach the merchant, with its method and body, exactly as the first request of a real call would.
 
-A daemon built before this option (issue #79) ignores `dry_run` and handles the call as a real `pay_and_fetch`, which pays; no such daemon was released (see [Versioning](#versioning)).
+A daemon built before this option (issue #79) ignores `dry_run` and handles the call as a real `pay_and_fetch`, which pays; no such daemon was released (see [Versioning](#versioning)). A daemon that supports dry runs lists `"dry_run"` in the `features` of its `status`. A client must send `dry_run` only to a daemon that lists it: the Python and TypeScript SDKs and the MCP adapter read `status` once per client before their first dry run and, when `dry_run` is not listed (or `features` is missing or not a list of strings), refuse locally with `invalid_request`, `retryable: false`, `owner_action: true` and the fixed message "the daemon does not offer dry runs; nothing was sent; …", without sending the request. A failed `status` call is raised as it is and not remembered.
 
 ### `status`
 
 ```json
 {"id": 3, "method": "status"}
-{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
+{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2, "features": ["dry_run"]}}
 ```
 
 | Field | Meaning |
@@ -142,8 +142,9 @@ A daemon built before this option (issue #79) ignores `dry_run` and handles the 
 | `synced` | Wallet has scanned up to the chain tip. |
 | `chain_tip` | Chain tip height known to the daemon. |
 | `spendable_notes` | See below. |
+| `features` | Optional behaviours this daemon offers, a list of strings: `["dry_run"]` today. A client uses an optional request field only when its feature is listed, because a daemon that predates a field ignores it. Absent on a daemon that predates it (read as none). |
 
-These six keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
+These seven keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
 
 `spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
 
