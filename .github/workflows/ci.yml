@@ -61,7 +61,7 @@ jobs:
         with:
           # The PR merge commit and its first parent (the base it was merged onto).
           fetch-depth: 2
-      - name: CI script tests (classifier, changes, workflow checks, ci-ok)
+      - name: CI script tests (classifier, changes, workflow checks, ci-ok, doctor-live guard)
         run: |
           set -euo pipefail
           for t in .github/ci/test-*.sh; do
@@ -264,6 +264,7 @@ jobs:
           name: doctor-live-${{ matrix.os }}
           path: doctor-live-out
           if-no-files-found: warn
+          retention-days: 14
 
   # The one check to require in branch protection. .github/ci/ci-ok.sh reads every job's gate from
   # this file: a job must succeed when all the `changes` outputs its gate names are 'true' and be
