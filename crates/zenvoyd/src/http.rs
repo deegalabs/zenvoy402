@@ -1628,6 +1628,52 @@ mod tests {
         }
     }
 
+    // #73 (ZV-73-1): a proxy named in the environment is never used. A proxy would be the
+    // address connected to, and it would resolve the merchant's name outside the address check.
+    // The variable is read when the client is built, so it is set before. While the fetcher
+    // ignores it, the other tests of the process are unaffected by it.
+    #[tokio::test]
+    async fn a_proxy_from_the_environment_is_not_used() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_conns = Arc::new(AtomicUsize::new(0));
+        let seen = proxy_conns.clone();
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = proxy.accept().await {
+                seen.fetch_add(1, SeqCst);
+                drop(tcp);
+            }
+        });
+        let (dir, port, task, _cap, merchant_conns) =
+            tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(var, &proxy_url);
+        }
+        let fetcher = HttpsFetcher::with_lookup(
+            Some(&dir.path().join("ca.pem")),
+            local_addresses(),
+            fixed_lookup(vec![ips(&["127.0.0.1"])], Arc::default()),
+        );
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::remove_var(var);
+        }
+        let resp = fetcher
+            .unwrap()
+            .fetch(&get(format!("https://localhost:{port}/x")))
+            .await;
+        task.abort();
+        proxy_task.abort();
+        assert_eq!(
+            proxy_conns.load(SeqCst),
+            0,
+            "the proxy received a connection"
+        );
+        assert_eq!(resp.unwrap().status, 200);
+        assert_eq!(merchant_conns.load(SeqCst), 1);
+    }
+
     // #73, I-120: the refusal's log lines carry no host, address, port, path or amount, and
     // the paid one carries only the txid tag.
     #[tokio::test]
