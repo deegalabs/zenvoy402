@@ -8,6 +8,8 @@ Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a fi
 
 `*-transcript.txt`: live runs (isolation attack demo, Tor check). Each one has a header saying what it shows and what it does not. The isolation demo transcript (`*phase4-demo-transcript.txt`) was recorded on WSL2 before ADR-0023 and is not evidence for a native-Linux deployment (#32).
 
+`20261120T0115Z-gate2-cipherpay-transcript.txt`: gate 2, one paid x402 payment on testnet against CipherPay's open-source middleware and a self-hosted CipherPay facilitator, all local in Docker (`demo/gate2-cipherpay/run.sh`, DEMO ONLY). The facilitator read the chain through our explorer shim over lightwalletd, not through its own explorer; not an isolation demonstration.
+
 ## Proving benchmark (`zenvoy-bench`)
 
 ```sh

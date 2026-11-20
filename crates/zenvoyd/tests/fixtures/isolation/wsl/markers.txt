@@ -1,0 +1,4 @@
+# Case-insensitive substrings of /proc/sys/kernel/osrelease that mark WSL. Shared by the doctor
+# (PLAT-01, start-up warning) and demo/lib-isolation-checks.sh (is_wsl).
+microsoft
+wsl

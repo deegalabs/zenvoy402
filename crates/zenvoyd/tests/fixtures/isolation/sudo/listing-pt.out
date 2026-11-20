@@ -1,0 +1,5 @@
+Entradas de Defaults correspondentes a agent em ci-host-01:
+    env_reset
+
+O usuário agent pode executar os seguintes comandos em ci-host-01:
+    (ALL : ALL) ALL

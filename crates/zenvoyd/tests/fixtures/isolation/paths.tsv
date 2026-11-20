@@ -1,0 +1,18 @@
+# Trust-walk vectors shared by the doctor (Rust, consumed-path rule) and demo/lib-isolation-checks.sh
+# (check_trusted_path, resolved-path rule). Columns, tab-separated:
+#   case  entries  path  shell(ok|refuse)  doctor(trusted|untrusted|missing|not_checked)
+# entries: rel:type:uid:mode[:target] separated by ";" (type d, f or l); "@x" in a target means
+# the absolute path /x inside the tree. Paths are relative to the tree root; the root is uid 0, 0755.
+trusted-tool	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:755	usr/bin/id	ok	trusted
+file-owned-by-a-user	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:1000:755	usr/bin/id	refuse	untrusted
+group-writable-file	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:775	usr/bin/id	refuse	untrusted
+group-writable-directory	usr:d:0:775;usr/bin:d:0:755;usr/bin/id:f:0:755	usr/bin/id	refuse	untrusted
+sticky-world-writable-directory	tmp:d:0:1777;tmp/id:f:0:755	tmp/id	refuse	untrusted
+link-in-user-directory-to-trusted-file	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:755;opt:d:1000:755;opt/id:l:1000:777:@usr/bin/id	opt/id	ok	untrusted
+directory-link-in-user-directory	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:755;srv:d:1000:755;srv/tools:l:1000:777:@usr/bin	srv/tools/id	ok	untrusted
+user-owned-link-in-root-directory	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:755;usr/local:d:0:755;usr/local/id:l:1000:777:@usr/bin/id	usr/local/id	ok	trusted
+relative-directory-link	bin:l:0:777:usr/bin;usr:d:0:755;usr/bin:d:0:755;usr/bin/id:f:0:755	bin/id	ok	trusted
+link-to-file-in-user-directory	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:l:0:777:@home/u/id;home:d:0:755;home/u:d:1000:755;home/u/id:f:1000:755	usr/bin/id	refuse	untrusted
+missing-file	usr:d:0:755;usr/bin:d:0:755	usr/bin/id	refuse	missing
+dangling-link	usr:d:0:755;usr/bin:d:0:755;usr/bin/id:l:0:777:@usr/lib/none	usr/bin/id	refuse	missing
+link-loop	usr:d:0:755;usr/a:l:0:777:b;usr/b:l:0:777:a	usr/a	refuse	not_checked

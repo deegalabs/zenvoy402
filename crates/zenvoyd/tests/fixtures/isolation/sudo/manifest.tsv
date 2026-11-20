@@ -1,0 +1,17 @@
+# case	user	stdout	stderr	verdict
+# verdict: pass | known_warning (NOT CHECKED) | rules_listed (FAIL) | not_understood (FAIL)
+not-allowed	agent	not-allowed.out	-	pass
+not-allowed-fqdn	agent	not-allowed-fqdn.out	-	pass
+not-allowed-with-resolve-warning	agent	not-allowed.out	warning-resolve.err	known_warning
+not-allowed-with-two-warnings	agent	not-allowed.out	warning-resolve-twice.err	known_warning
+not-allowed-with-unknown-stderr	agent	not-allowed.out	warning-and-unknown.err	not_understood
+not-allowed-then-rules	agent	not-allowed-then-rules.out	-	rules_listed
+not-allowed-extra-line	agent	not-allowed-extra-line.out	-	not_understood
+not-allowed-no-newline	agent	not-allowed-no-newline.out	-	not_understood
+not-allowed-for-another-user	agent	other-user.out	-	not_understood
+not-allowed-host-with-space	agent	host-with-space.out	-	not_understood
+listing-english	agent	listing-en.out	-	rules_listed
+listing-translated	agent	listing-pt.out	-	not_understood
+not-allowed-translated	agent	not-allowed-pt.out	-	not_understood
+parse-error	agent	empty.out	parse-error.err	not_understood
+empty	agent	empty.out	-	not_understood
