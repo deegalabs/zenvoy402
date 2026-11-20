@@ -8,14 +8,14 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 g() { git -c user.name=ci -c user.email=ci@invalid -c init.defaultBranch=main "$@"; }
 
-# <name> <want line: "full rust sdk test_os"> <repo dir> <EVENT> <BEFORE> <REF>
+# <name> <want line: "full rust sdk test_os sdk_os"> <repo dir> <EVENT> <BEFORE> <REF>
 expect() {
   local name=$1 want=$2 dir=$3 out got
   count=$((count + 1))
   out="$work/out.$count"
   : > "$out"
   if (cd "$dir" && EVENT=$4 BEFORE=$5 REF=$6 GITHUB_OUTPUT=$out bash "$here/changes.sh" > "$work/log.$count" 2>&1); then
-    got="$(sed -n 's/^full=//p' "$out") $(sed -n 's/^rust=//p' "$out") $(sed -n 's/^sdk=//p' "$out") $(sed -n 's/^test_os=//p' "$out")"
+    got="$(sed -n 's/^full=//p' "$out") $(sed -n 's/^rust=//p' "$out") $(sed -n 's/^sdk=//p' "$out") $(sed -n 's/^test_os=//p' "$out") $(sed -n 's/^sdk_os=//p' "$out")"
   else
     got="(changes.sh failed: $(tail -1 "$work/log.$count"))"
   fi
@@ -26,8 +26,8 @@ expect() {
     fail=1
   fi
 }
-linux='["ubuntu-latest"]'
-all='["ubuntu-latest","macos-latest","windows-latest"]'
+linux='["ubuntu-latest"] ["ubuntu-latest"]'
+all='["ubuntu-latest","macos-latest","windows-latest"] ["ubuntu-latest","windows-latest"]'
 
 r="$work/repo"
 mkdir -p "$r" && cd "$r"
@@ -38,7 +38,6 @@ echo a > crates/x/lib.rs
 g add -A && g commit -qm base
 base=$(git rev-parse HEAD)
 echo b > docs/a.md && g add -A && g commit -qm docs
-docs_commit=$(git rev-parse HEAD)
 
 # A PR merge commit whose first parent is the base.
 g checkout -qb pr "$base"
@@ -64,9 +63,16 @@ expect "push to main, code in the diff from before" "true true true $all" "$r" p
 expect "push to main, before all zeros" "true true true $all" "$r" push 0000000000000000000000000000000000000000 refs/heads/main
 expect "push to main, before not fetchable" "true true true $all" "$r" push 1111111111111111111111111111111111111111 refs/heads/main
 expect "push to main, before empty" "true true true $all" "$r" push "" refs/heads/main
-expect "push of a tag" "true true true $all" "$r" push "$docs_commit" refs/tags/v0.1.0
+expect "push of a tag, docs-only diff from before" "true true true $all" "$r" push "$before" refs/tags/v0.1.0
 expect "schedule" "true true true $all" "$r" schedule "" refs/heads/main
 expect "workflow_dispatch" "true true true $all" "$r" workflow_dispatch "" refs/heads/zv/x
+
+# A PR merge with an empty diff: run everything.
+g checkout -qb pr4 HEAD
+g commit -q --allow-empty -m empty
+g checkout -q main
+g merge -q --no-ff pr4 -m "merge empty PR"
+expect "PR, empty diff" "false true true $linux" "$r" pull_request "" refs/pull/5/merge
 
 # A PR checkout without a parent (HEAD^1 missing): run everything.
 s="$work/single"

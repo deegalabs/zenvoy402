@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Mutation tests for check-workflows.sh (issue #42). Each case copies the repository's .github into
-# a temporary directory, applies one change, runs the check there and compares the exit status.
+# Mutation tests for check-workflows.sh (issue #42). Each case builds a .github tree in a temporary
+# directory from the frozen fixtures/ci.yml (not the live ci.yml, so adding a job to ci.yml needs no
+# edit here), applies one change, runs the check there and compares the exit status and message.
 # Run from anywhere: bash .github/ci/test-check-workflows.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
+fixture=$here/fixtures/ci.yml
 fail=0
 count=0
 work=$(mktemp -d)
@@ -18,7 +19,8 @@ expect() {
   count=$((count + 1))
   d="$work/$count"
   mkdir -p "$d"
-  cp -R "$root/.github" "$d/"
+  mkdir -p "$d/.github/workflows"
+  cp "$fixture" "$d/.github/workflows/ci.yml"
   (cd "$d" && "$mutate")
   if (cd "$d" && bash "$here/check-workflows.sh" > "$d/log" 2>&1); then got=pass; else got=fail; fi
   if [ "$got" = fail ] && [ -n "$msg" ] && ! grep -qF -- "$msg" "$d/log"; then

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Tests for ci-ok.sh (issue #42), against the repository's ci.yml and against a copy with a gated
-# `fuzz` job added. Run from anywhere: bash .github/ci/test-ci-ok.sh
+# Tests for ci-ok.sh (issue #42), against the frozen fixtures/ci.yml (not the live ci.yml, so
+# adding a job to ci.yml needs no edit here) and against a copy with a gated `fuzz` job added.
+# Run from anywhere: bash .github/ci/test-ci-ok.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
 fail=0
 count=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+root="$work/fixture"
+mkdir -p "$root/.github/workflows"
+cp "$here/fixtures/ci.yml" "$root/.github/workflows/ci.yml"
 
 # needs <changes result> <rust> <sdk> <full> <job=result>...
 needs() {
@@ -51,6 +54,9 @@ expect "a job failed" 1 "$root" "$(needs success true true false test=failure li
 expect "a job cancelled" 1 "$root" "$(needs success true true false test=success lint=cancelled sdk=success deny=success docker=success)"
 expect "changes failed" 1 "$root" "$(needs failure - - - "${skip[@]}")"
 expect "changes output missing" 1 "$root" "$(needs success - true false "${ok[@]}")"
+expect "changes output missing, all skipped" 1 "$root" "$(needs success - false false "${skip[@]}")"
+expect "changes output odd, all skipped" 1 "$root" "$(needs success false maybe false "${skip[@]}")"
+expect "changes failed with outputs present" 1 "$root" "$(needs failure false false false "${skip[@]}")"
 expect "changes output odd" 1 "$root" "$(needs success maybe true false "${ok[@]}")"
 expect "a ci.yml job missing from needs" 1 "$root" "$(needs success true true false test=success lint=success sdk=success deny=success)"
 expect "empty needs" 1 "$root" ""
