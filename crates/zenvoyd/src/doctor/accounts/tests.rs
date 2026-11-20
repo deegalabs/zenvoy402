@@ -1307,3 +1307,62 @@ fn acct05_without_sudo_looks_at_every_rule_file_location() {
         assert_eq!(c.reason_code, "sudoers_without_sudo", "{path}");
     }
 }
+
+#[test]
+fn acct07_covers_sudo_rs_and_vendor_sudoers_locations() {
+    // Each new location, loose: FAIL (it was not looked at before).
+    for (dir, file) in [
+        (None, "/etc/sudoers-rs"),
+        (Some("/usr/etc"), "/usr/etc/sudoers"),
+        (Some("/usr/etc/sudoers.d"), "/usr/etc/sudoers.d/90-x"),
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/usr/etc", 0, 0, 0o755);
+        if let Some(d) = dir {
+            s.dir(d, 0, 0, 0o755);
+        }
+        s.file(file, 0, 0, 0o666, "");
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "ACCT-07"),
+            Status::Fail,
+            "{file}: {}",
+            by_id(&r, "ACCT-07").reason
+        );
+    }
+    // openSUSE's vendor file includes /etc/sudoers.d and its own drop-in directory: PASS.
+    let (mut s, o) = reference();
+    s.dir("/usr/etc", 0, 0, 0o755)
+        .dir("/usr/etc/sudoers.d", 0, 0, 0o750)
+        .file(
+            "/usr/etc/sudoers",
+            0,
+            0,
+            0o440,
+            "root ALL=(ALL) ALL\n@includedir /usr/etc/sudoers.d\n@includedir /etc/sudoers.d\n",
+        )
+        .file(
+            "/etc/sudoers-rs",
+            0,
+            0,
+            0o440,
+            "@includedir /etc/sudoers.d\n",
+        );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-07"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-07").reason
+    );
+    // sudo-rs reads rules from a socket named by @socket (sudo-rs sudoers(5)); in any sudoers
+    // file it is an include line the doctor does not read.
+    for file in ["/etc/sudoers-rs", "/etc/sudoers"] {
+        let (mut s, o) = reference();
+        s.file(file, 0, 0, 0o440, "@socket /run/rules.sock\n");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-07");
+        assert_eq!(c.status, Status::NotChecked, "{file}: {}", c.reason);
+        assert_eq!(c.reason_code, "include_not_understood", "{file}");
+    }
+}

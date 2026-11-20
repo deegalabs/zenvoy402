@@ -1527,6 +1527,25 @@ const RULE_TREES: &[RuleTree] = &[
         polkit: false,
         sudoers: true,
     },
+    // sudo-rs reads /etc/sudoers-rs instead of /etc/sudoers when it exists (sudo-rs README);
+    // openSUSE's sudo reads its vendor file /usr/etc/sudoers (openSUSE Factory sudo.spec,
+    // `%{_distconfdir}`). Both use the sudoers include syntax (sudo-rs sudoers(5), "Including
+    // other files from within sudoers"), plus sudo-rs's `@socket`, which is never read.
+    RuleTree {
+        path: "/etc/sudoers-rs",
+        polkit: false,
+        sudoers: true,
+    },
+    RuleTree {
+        path: "/usr/etc/sudoers",
+        polkit: false,
+        sudoers: true,
+    },
+    RuleTree {
+        path: "/usr/etc/sudoers.d",
+        polkit: false,
+        sudoers: true,
+    },
     RuleTree {
         path: "/etc/doas.conf",
         polkit: false,
@@ -1588,7 +1607,8 @@ const INCLUDE_KEYWORDS: [&str; 4] = ["@includedir", "#includedir", "@include", "
 /// Whether sudo could read `line` as an include line. A line whose first non-blank character
 /// is `#` is one when it starts with `#include` or `#includedir` followed by a blank, a quote
 /// or the end of the line (otherwise it is a comment). Any other line is one when it contains
-/// `@include` anywhere.
+/// `@include` anywhere, or sudo-rs's `@socket` (rules read from a socket; sudo-rs sudoers(5)),
+/// which is never in the plain form and so is never read.
 fn is_include_line(line: &str) -> bool {
     let l = line.trim_start();
     if l.starts_with('#') {
@@ -1597,7 +1617,7 @@ fn is_include_line(line: &str) -> bool {
                 .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '"']))
         })
     } else {
-        l.contains("@include")
+        l.contains("@include") || l.contains("@socket")
     }
 }
 
@@ -1660,9 +1680,10 @@ pub fn sudoers_includes(text: &str) -> Vec<SudoersInclude> {
     out
 }
 
-/// An include path counts as inside `/etc/sudoers.d` only when it is written absolute and
-/// normalized (no `.` or `..` component, no repeated or trailing `/`) under that directory. It
-/// is compared as written, never resolved.
+/// An include path counts as inside a drop-in tree ACCT-07 examines (`/etc/sudoers.d`,
+/// `/usr/etc/sudoers.d`) only when it is written absolute and normalized (no `.` or `..`
+/// component, no repeated or trailing `/`) under that directory. It is compared as written,
+/// never resolved.
 fn include_inside_sudoers_d(inc: &str) -> bool {
     use std::path::Component;
     let path = Path::new(inc);
@@ -1673,7 +1694,7 @@ fn include_inside_sudoers_d(inc: &str) -> bool {
     normal
         && path.is_absolute()
         && rebuilt.as_os_str() == path.as_os_str()
-        && path.starts_with("/etc/sudoers.d")
+        && (path.starts_with("/etc/sudoers.d") || path.starts_with("/usr/etc/sudoers.d"))
 }
 
 /// Whether polkit rule text names one of `names` (quoted, or as unix-user:/unix-group:).
@@ -1873,7 +1894,7 @@ fn acct07(ctx: &Context) -> Check {
         Check::new(&ACCT_07).pass(
             "root_controlled",
             format!(
-                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths) and none is a link; every include line found in the sudoers files is in the plain form and names a path written under /etc/sudoers.d (ADR-0028, decision 9); absent: {}",
+                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths) and none is a link; every include line found in the sudoers files is in the plain form and names a path written under /etc/sudoers.d or /usr/etc/sudoers.d (ADR-0028, decisions 9 and 60); absent: {}",
                 if absent.is_empty() { "none".to_string() } else { absent.join(", ") }
             ),
         )
