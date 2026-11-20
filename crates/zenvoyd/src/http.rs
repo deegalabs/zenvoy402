@@ -552,7 +552,8 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
-    // #116: the same limit on the first, unpaid answer: the same code, no txid, nothing paid.
+    // #116: the same limit on the first, unpaid answer: the same code, no txid, nothing paid by
+    // this call.
     #[tokio::test]
     async fn an_oversized_unpaid_response_is_response_too_large_and_pays_nothing() {
         let responder: Responder = Arc::new(|_: &[u8]| oversized_ok().to_vec());

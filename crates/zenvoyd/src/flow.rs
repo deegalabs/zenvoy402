@@ -763,8 +763,10 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
 /// `response_too_large` after paying: the payment stays pending and the txid is attached.
 const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
-/// `response_too_large` before any payment.
-const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's 10 MiB limit and was not delivered; nothing was paid; a retry meets the same limit";
+/// `response_too_large` on the first answer, before this call presented or made a payment. It
+/// speaks only of this call: a payment an earlier call made for the same request may exist and
+/// stays pending (the pending entry is looked up only after a 402 is read).
+const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's 10 MiB limit and was not delivered; this call paid nothing (a payment an earlier call made for the same request, if any, stays pending); a retry meets the same limit";
 
 /// Why a merchant refused a payment proof for good (spec section 4). The agent is told only
 /// the category, never the merchant's text, which is untrusted.
@@ -2674,6 +2676,67 @@ mod tests {
         }
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 2);
+    }
+
+    /// The fake merchant, except that once `big` is set every request without a proof gets an
+    /// answer over the size limit.
+    struct UnpaidTooLarge(Arc<FakeMerchant>, Arc<AtomicBool>);
+
+    #[async_trait]
+    impl Fetcher for UnpaidTooLarge {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            let paid = req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE);
+            if !paid && self.1.load(Ordering::SeqCst) {
+                return Err(FetchError::TooLarge);
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // #116 (security review of #125): an over-limit first answer, before any proof is sent,
+    // speaks only of this call; it never denies a payment an earlier call made for the same
+    // request, which stays pending and is reused.
+    #[tokio::test]
+    async fn an_over_limit_first_answer_does_not_deny_a_pending_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let big = Arc::new(AtomicBool::new(false));
+        let flow = Flow {
+            fetcher: UnpaidTooLarge(merchant.clone(), big.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        let first = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(first.txid.as_deref(), Some(TXID));
+        big.store(true, Ordering::SeqCst);
+        let second = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(second.code, "response_too_large");
+        assert_eq!(second.txid, None);
+        assert!(
+            !second.message.contains("nothing was paid"),
+            "{}",
+            second.message
+        );
+        assert!(
+            second.message.contains("this call paid nothing"),
+            "{}",
+            second.message
+        );
+        big.store(false, Ordering::SeqCst);
+        let third = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(
+            third.txid.as_deref(),
+            Some(TXID),
+            "the payment is still pending"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
     /// A wallet that takes a while to pay, so two calls overlap.
