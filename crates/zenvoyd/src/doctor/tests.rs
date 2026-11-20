@@ -31,9 +31,106 @@ fn status(uid: u32, gid: u32, groups: &str, cap: &str) -> String {
     )
 }
 
-/// The reference deployment for this version's sections: a native host, root doctor run from
-/// the operator's login (uid 1000), service account `zenvoy`, agent `agent` in
-/// `zenvoy-agents`, an agent process and the daemon running.
+/// The shipped reference unit; the fixture's unit files and `ExecStart` come from it.
+pub const UNIT_FILE: &str = include_str!("../../../../deploy/systemd/zenvoyd.service");
+pub const UNIT: &str = "zenvoyd.service";
+pub const UNIT_PATH: &str = "/etc/systemd/system/zenvoyd.service";
+pub const BINARY: &str = "/usr/local/bin/zenvoyd";
+pub const MAIN_PID: u32 = 777;
+
+/// The shipped unit's `ExecStart` words.
+pub fn reference_argv() -> Vec<String> {
+    let line = UNIT_FILE
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .unwrap();
+    line.split(' ').map(str::to_string).collect()
+}
+
+/// `systemctl show` for the reference unit, as systemd 255 prints it, with `over` applied: a
+/// `Some` value replaces or adds the key, `None` removes it.
+pub fn unit_show(over: &[(&str, Option<&str>)]) -> String {
+    let argv = reference_argv().join(" ");
+    let exec = |tail: &str| {
+        format!("{{ path={BINARY} ; argv[]={argv} ; {tail} ; start_time=[n/a] ; stop_time=[n/a] ; pid={MAIN_PID} ; code=(null) ; status=0/0 }}")
+    };
+    let mut lines: Vec<(String, String)> = vec![
+        ("Id".into(), UNIT.into()),
+        ("LoadState".into(), "loaded".into()),
+        ("FragmentPath".into(), UNIT_PATH.into()),
+        ("DropInPaths".into(), String::new()),
+        ("NeedDaemonReload".into(), "no".into()),
+        ("MainPID".into(), MAIN_PID.to_string()),
+        ("User".into(), "zenvoy".into()),
+        ("Group".into(), "zenvoy-agents".into()),
+        ("TimeoutStartUSec".into(), "1min 30s".into()),
+        ("ExecStart".into(), exec("ignore_errors=no")),
+        ("ExecStartEx".into(), exec("flags=")),
+    ];
+    for (k, allowed) in unit::REFERENCE {
+        lines.push(((*k).into(), allowed[0].into()));
+    }
+    for (k, v) in over {
+        lines.retain(|(key, _)| key != k);
+        if let Some(v) = v {
+            lines.push(((*k).into(), (*v).into()));
+        }
+    }
+    lines.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+pub fn show_key(args: &[String]) -> String {
+    format!("{} {}", unit::SYSTEMCTL, args.join(" "))
+}
+
+pub const MANAGER_SHOW: &str = "Version=255.4-1ubuntu8.18\nUnitPath=/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system\n";
+
+/// Installs the reference unit, the binary and the running daemon (pid 777) in `s`.
+fn unit_host(s: &mut FakeSys) {
+    let cmdline: String = reference_argv().iter().map(|w| format!("{w}\0")).collect();
+    s.file(unit::SYSTEMCTL, 0, 0, 0o755, "")
+        .run_ok(&show_key(&unit::manager_args()), 0, MANAGER_SHOW)
+        .run_ok(&show_key(&unit::show_args(UNIT)), 0, &unit_show(&[]))
+        .dir("/etc/systemd", 0, 0, 0o755)
+        .dir("/etc/systemd/system", 0, 0, 0o755)
+        .file(UNIT_PATH, 0, 0, 0o644, UNIT_FILE)
+        .dir("/run/systemd", 0, 0, 0o755)
+        .dir("/run/systemd/system", 0, 0, 0o755)
+        .dir("/usr/lib", 0, 0, 0o755)
+        .dir("/usr/lib/systemd", 0, 0, 0o755)
+        .dir("/usr/lib/systemd/system", 0, 0, 0o755)
+        .file(BINARY, 0, 0, 0o755, "")
+        .link("/proc/self/exe", 0, BINARY)
+        .file("/proc/777/cmdline", 998, 1500, 0o444, &cmdline)
+        .link("/proc/777/exe", 998, BINARY)
+        .file("/proc/777/environ", 998, 1500, 0o400, "")
+        .file("/proc/777/mem", 998, 1500, 0o600, "")
+        .dir("/proc/777/fd", 998, 1500, 0o500)
+        .file(&format!("{DATA_DIR}/ledger.lock"), 998, 998, 0o600, "");
+    for (path, access) in [
+        ("/proc/777/environ", Access::Read),
+        ("/proc/777/environ", Access::OpenRead),
+        ("/proc/777/mem", Access::Read),
+        ("/proc/777/mem", Access::OpenRead),
+        ("/proc/777/fd", Access::Read),
+        // UNIT-01: the search path (the nearest existing ancestor of the missing one).
+        ("/etc/systemd/system", Access::Write),
+        ("/run/systemd/system", Access::Write),
+        ("/usr/lib/systemd/system", Access::Write),
+        ("/usr/local", Access::Write),
+        // FILE-02: the data dir's ancestors.
+        ("/", Access::Write),
+        ("/var", Access::Write),
+        ("/var/lib", Access::Write),
+        ("/var/lib/zenvoy", Access::Write),
+    ] {
+        s.probe(path, access, EACCES);
+    }
+}
+
+/// The reference deployment: a native host, root doctor run from the operator's login (uid
+/// 1000), service account `zenvoy`, agent `agent` in `zenvoy-agents`, an agent process, the
+/// reference unit installed and the daemon running under it.
 pub fn reference() -> (FakeSys, Options) {
     let mut s = native_host();
     s.euid = 0;
@@ -105,11 +202,13 @@ pub fn reference() -> (FakeSys, Options) {
         "User agent is not allowed to run sudo on ci-host-01.\n",
     );
     probe_host(&mut s);
+    unit_host(&mut s);
     let opts = Options {
         dir: Some(PathBuf::from(DATA_DIR)),
         socket: Some(PathBuf::from(SOCKET)),
         agents_group: Some("zenvoy-agents".into()),
         service_user: Some("zenvoy".into()),
+        unit: Some(UNIT.into()),
         sections: Section::ALL.into_iter().collect(),
         ..Options::default()
     };
@@ -125,7 +224,7 @@ pub const DATA_FILES: &[&str] = &[
     "ledger.jsonl",
     "wallet.sqlite",
 ];
-const EACCES: Result<(), i32> = Err(13);
+pub const EACCES: Result<(), i32> = Err(13);
 
 /// What the probes see on the reference deployment: the agent's home (the positive control),
 /// the socket directory and socket of the agents group (the supplementary-group control), the
@@ -142,7 +241,7 @@ fn probe_host(s: &mut FakeSys) {
         .probe("/home/agent", Access::Exec, Ok(()))
         .dir("/run", 0, 0, 0o755)
         .dir("/run/zenvoy", 998, 1500, 0o750)
-        .special(SOCKET, 998, 1500, 0o660)
+        .socket(SOCKET, 998, 1500, 0o660)
         .probe("/run/zenvoy", Access::Exec, Ok(()))
         .probe(SOCKET, Access::Write, Ok(()))
         .probe("/run/zenvoy", Access::Write, EACCES)
@@ -209,7 +308,7 @@ pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
 
 /// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
 /// --allowed-not-checked for each.
-pub const NOT_BUILT: &[&str] = &["OPER-04"];
+pub const NOT_BUILT: &[&str] = &["OPER-04", "MEM-01", "MEM-02", "MEM-03", "LOG-01"];
 
 #[test]
 fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
@@ -486,6 +585,9 @@ fn templates_never_use_verdict_words() {
         include_str!("trust.rs"),
         include_str!("escape.rs"),
         include_str!("sys.rs"),
+        include_str!("files.rs"),
+        include_str!("unit.rs"),
+        include_str!("as_agent.rs"),
     ];
     for src in sources {
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -628,9 +730,17 @@ fn options_reject_unknown_and_unbuilt_sections_ids_and_bad_names() {
         f(&mut c);
         Options::from_cli(&c, None, None)
     };
-    assert!(cli(&|c| c.section = vec!["unit".into()])
-        .unwrap_err()
-        .contains("not built"));
+    for sec in ["trust", "unit", "memory", "logs"] {
+        assert!(cli(&|c| c.section = vec![sec.into()]).is_ok(), "{sec}");
+    }
+    assert!(cli(&|c| c.unit = Some("zenvoyd".into())).is_err());
+    assert!(cli(&|c| c.unit = Some("-x.service".into())).is_err());
+    assert!(cli(&|c| c.unit = Some("a b.service".into())).is_err());
+    assert_eq!(
+        cli(&|_| {}).unwrap().unit.as_deref(),
+        Some("zenvoyd.service")
+    );
+    assert_eq!(cli(&|c| c.no_unit = true).unwrap().unit, None);
     assert!(cli(&|c| c.section = vec!["files".into()]).is_ok());
     assert!(
         Options::from_cli(&DoctorCli::default(), None, Some(PathBuf::from("rel.sock"))).is_err()
@@ -902,4 +1012,61 @@ fn json_carries_only_printable_ascii_and_round_trips() {
     );
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["platform"]["kernel_release"], k);
+}
+
+/// A whole run against the real host, unprivileged, writes nothing: a temp tree (data dir,
+/// socket dir) is identical before and after, and a missing `--dir` is not created. As a
+/// non-root user no probe child is started; tools (`getent`, `id`, `systemctl show`) run if
+/// present.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_whole_run_writes_nothing_to_the_tree_it_checks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn snapshot(root: &std::path::Path) -> Vec<(PathBuf, u32, u64, i64, i64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let content = if m.is_file() {
+                std::fs::read(&p).unwrap()
+            } else {
+                Vec::new()
+            };
+            out.push((p.clone(), m.mode(), m.size(), m.mtime(), m.ctime(), content));
+            if m.is_dir() {
+                for e in std::fs::read_dir(&p).unwrap() {
+                    stack.push(e.unwrap().path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for f in DATA_FILES.iter().chain(&["ledger.lock"]) {
+        std::fs::write(data.join(f), b"content").unwrap();
+    }
+    let run_dir = tmp.path().join("run");
+    std::fs::create_dir(&run_dir).unwrap();
+    let sock = run_dir.join("zenvoyd.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let before = snapshot(tmp.path());
+    let me = rustix::process::geteuid().as_raw().to_string();
+    for dir in [data.clone(), tmp.path().join("missing")] {
+        let opts = Options {
+            dir: Some(dir),
+            socket: Some(sock.clone()),
+            agent_users: vec![me.clone()],
+            unit: Some("zenvoyd-doctor-test-absent.service".into()),
+            sections: Section::ALL.into_iter().collect(),
+            ..Options::default()
+        };
+        let r = run(&sys::LinuxSys, &opts, "linux");
+        assert_eq!(r.checks.len(), CHECKS.len());
+    }
+    assert_eq!(snapshot(tmp.path()), before);
+    assert!(!tmp.path().join("missing").exists());
 }

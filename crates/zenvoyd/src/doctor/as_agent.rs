@@ -1,5 +1,7 @@
 //! Checks observed as the agent account (ADR-0028): PROBE-01, PROBE-02, ACCT-08..11, OPER-03
-//! (the operator's home directory), FILE-05, SOCK-02, and OPER-04 (registered, not built).
+//! (the operator's home directory), FILE-05, SOCK-02, UNIT-05, OPER-04 (registered, not built),
+//! and the probe halves of FILE-02 and UNIT-01 (their root-side halves are in `files.rs` and
+//! `unit.rs`).
 //!
 //! For each agent, the root side first decides which paths exist (`lstat`; absence is decided
 //! only here, never from a probe's ENOENT), then one probe child answers every probe for that
@@ -22,8 +24,8 @@ use super::{
     combine,
     probe::{self, Access, Answer, Probe, Target},
     sys::{Kind, Sys, SysError},
-    CheckDef, Finding, Options, ACCT_08, ACCT_09, ACCT_10, ACCT_11, FILE_05, OPER_03, OPER_04,
-    PROBE_01, PROBE_02, SOCK_02,
+    CheckDef, Finding, Options, ACCT_08, ACCT_09, ACCT_10, ACCT_11, FILE_02, FILE_05, OPER_03,
+    OPER_04, PROBE_01, PROBE_02, SOCK_02, UNIT_01, UNIT_05,
 };
 use crate::doctor::Check;
 
@@ -64,7 +66,38 @@ const DIR_MAX: usize = 4096;
 /// The probe checks in report order (OPER-04, not built, is added separately in `checks`).
 const PROBED: &[&CheckDef] = &[
     &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &OPER_03, &FILE_05, &SOCK_02,
+    &UNIT_05,
 ];
+
+/// Checks with a probe half only: their findings are returned to the caller, which folds them
+/// with the root-side half.
+pub const PROBE_HALF: &[&CheckDef] = &[&FILE_02, &UNIT_01];
+
+/// What the files and unit sections hand to the probes. `Err` carries a reason code and why the
+/// paths are unknown; it becomes a NOT CHECKED finding for that check.
+pub type Targets = Result<Vec<PathBuf>, (&'static str, String)>;
+
+pub struct Extra {
+    /// FILE-02: the directories the walk to the data dir's parent passed through.
+    pub ancestors: Targets,
+    /// UNIT-01: the existing unit search-path directories (or their nearest existing ancestor).
+    pub unit_dirs: Targets,
+    /// UNIT-05: the daemon's main process.
+    pub main_pid: Result<u32, (&'static str, String)>,
+}
+
+impl Extra {
+    /// No targets at all (tests of the other probe checks).
+    #[cfg(test)]
+    pub fn none() -> Extra {
+        let none = || ("no_target", "not given".to_string());
+        Extra {
+            ancestors: Err(none()),
+            unit_dirs: Err(none()),
+            main_pid: Err(none()),
+        }
+    }
+}
 
 /// A path planned for one probe. Only the root side's `lstat` decides absence.
 enum Plan {
@@ -276,7 +309,7 @@ fn plan_group_control(
     let mut out = Vec::new();
     let candidates = [
         (socket.parent(), Access::Exec, Kind::Dir, 0o010, 0o001),
-        (Some(socket), Access::Write, Kind::Other, 0o020, 0o002),
+        (Some(socket), Access::Write, Kind::Socket, 0o020, 0o002),
     ];
     for (path, access, kind, group_bit, other_bit) in candidates {
         let Some(path) = path else { continue };
@@ -455,6 +488,7 @@ fn plan_oper03(pl: &mut Planner, home: &OperatorHome) -> Part {
 fn plan_agent(
     sys: &dyn Sys,
     opts: &Options,
+    extra: &Extra,
     pw: &Pw,
     gids: &BTreeSet<u32>,
     home: &OperatorHome,
@@ -553,6 +587,15 @@ fn plan_agent(
     parts.insert(FILE_05.id, plan_file05(&mut pl, opts));
     parts.insert(SOCK_02.id, plan_sock02(&mut pl, opts));
     parts.insert(OPER_03.id, plan_oper03(&mut pl, home));
+    parts.insert(
+        FILE_02.id,
+        plan_present(&mut pl, &extra.ancestors, Access::Write),
+    );
+    parts.insert(
+        UNIT_01.id,
+        plan_present(&mut pl, &extra.unit_dirs, Access::Write),
+    );
+    parts.insert(UNIT_05.id, plan_unit05(&mut pl, &extra.main_pid));
 
     AgentPlan {
         control,
@@ -692,9 +735,68 @@ fn plan_sock02(pl: &mut Planner, opts: &Options) -> Part {
     p
 }
 
+/// Probes `access` on paths the root side saw. Here a path root no longer finds is not counted
+/// as absent: the caller handed over paths that existed, so a vanished one is NOT CHECKED.
+fn plan_present(pl: &mut Planner, targets: &Targets, access: Access) -> Part {
+    let mut p = Part::default();
+    match targets {
+        Err((code, why)) => p.pre.push(Finding::not_checked(code, why.clone())),
+        Ok(paths) => {
+            for path in paths {
+                match pl.sys.lstat(path) {
+                    Err(SysError::NotFound) => p.pre.push(Finding::not_checked(
+                        "vanished",
+                        format!("{} no longer exists (root lstat)", path.display()),
+                    )),
+                    Err(e) => p.pre.push(Finding::not_checked(
+                        "unobservable",
+                        format!("{}: root lstat: {}", path.display(), e.describe()),
+                    )),
+                    Ok(_) => {
+                        let plan = pl.push(path, access);
+                        p.items.push(pl.mk(path, access, plan));
+                    }
+                }
+            }
+        }
+    }
+    p
+}
+
+/// UNIT-05: the daemon's environment, memory and descriptor list, the resources the attack demo
+/// probes. Read and open for `environ` and `mem`, list for `fd`.
+fn plan_unit05(pl: &mut Planner, pid: &Result<u32, (&'static str, String)>) -> Part {
+    let pid = match pid {
+        Ok(p) => *p,
+        Err((code, why)) => {
+            return Part {
+                pre: vec![Finding::not_checked(code, why.clone())],
+                ..Part::default()
+            }
+        }
+    };
+    let mut paths = Vec::new();
+    for (name, access) in [
+        ("environ", Access::Read),
+        ("environ", Access::OpenRead),
+        ("mem", Access::Read),
+        ("mem", Access::OpenRead),
+        ("fd", Access::Read),
+    ] {
+        paths.push((PathBuf::from(format!("/proc/{pid}/{name}")), access));
+    }
+    let mut p = Part::default();
+    for (path, access) in paths {
+        let one = plan_present(pl, &Ok(vec![path]), access);
+        p.items.extend(one.items);
+        p.pre.extend(one.pre);
+    }
+    p
+}
+
 /// Every probe check gets the same finding.
 fn all(findings: &mut BTreeMap<&'static str, Vec<Finding>>, f: &Finding) {
-    for def in PROBED {
+    for def in PROBED.iter().chain(PROBE_HALF) {
         findings.entry(def.id).or_default().push(f.clone());
     }
 }
@@ -702,6 +804,7 @@ fn all(findings: &mut BTreeMap<&'static str, Vec<Finding>>, f: &Finding) {
 fn probe_agent(
     ctx: &Context,
     opts: &Options,
+    extra: &Extra,
     pw: &Pw,
     home: &OperatorHome,
     findings: &mut BTreeMap<&'static str, Vec<Finding>>,
@@ -723,7 +826,7 @@ fn probe_agent(
             return;
         }
     };
-    let plan = plan_agent(ctx.sys, opts, pw, &gids, home);
+    let plan = plan_agent(ctx.sys, opts, extra, pw, &gids, home);
     let Some((control_path, control_i)) = plan.control.clone() else {
         all(
             findings,
@@ -839,7 +942,13 @@ fn probe_agent(
     }
 }
 
-pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
+/// The probe checks, plus the probe-half findings of FILE-02 and UNIT-01 (by check ID).
+pub fn checks(
+    ctx: &Context,
+    opts: &Options,
+    host_view: bool,
+    extra: &Extra,
+) -> (Vec<Check>, BTreeMap<&'static str, Vec<Finding>>) {
     let mut findings: BTreeMap<&'static str, Vec<Finding>> = BTreeMap::new();
     let mut agents = Vec::new();
     for a in &ctx.agents {
@@ -881,7 +990,7 @@ pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
     } else {
         let home = operator_home(ctx);
         for pw in agents {
-            probe_agent(ctx, opts, pw, &home, &mut findings);
+            probe_agent(ctx, opts, extra, pw, &home, &mut findings);
         }
     }
     let mut out: Vec<Check> = PROBED
@@ -901,7 +1010,18 @@ pub fn checks(ctx: &Context, opts: &Options, host_view: bool) -> Vec<Check> {
         "not_built",
         "not built in this version (#34); exit 0 needs --allowed-not-checked OPER-04",
     ));
-    out
+    let mut halves = BTreeMap::new();
+    for def in PROBE_HALF {
+        let mut fs = findings.remove(def.id).unwrap_or_default();
+        if fs.is_empty() {
+            fs.push(Finding::not_checked(
+                "no_agent",
+                "no agent account known; pass --agent-user or --agents-group",
+            ));
+        }
+        halves.insert(def.id, fs);
+    }
+    (out, halves)
 }
 
 #[cfg(test)]

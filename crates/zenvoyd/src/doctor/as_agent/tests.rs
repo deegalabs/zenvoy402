@@ -13,11 +13,11 @@ use crate::doctor::{
 
 const PROBED_IDS: &[&str] = &[
     "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "OPER-03", "FILE-05",
-    "SOCK-02",
+    "SOCK-02", "UNIT-05", "FILE-02", "UNIT-01",
 ];
 /// The checks whose answers come from probes other than the controls.
 const JUDGED: &[&str] = &[
-    "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02",
+    "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02", "UNIT-05",
 ];
 
 fn go(s: &FakeSys, o: &Options) -> Report {
@@ -67,7 +67,7 @@ fn without_root_or_plat02_no_probe_runs_and_every_probe_check_is_not_checked() {
 
     let (s, o) = reference();
     let ctx = Context::load(&s, &o);
-    let checks = super::checks(&ctx, &o, false);
+    let (checks, _) = super::checks(&ctx, &o, false, &Extra::none());
     for c in checks.iter().filter(|c| PROBED_IDS.contains(&c.def.id)) {
         assert_eq!(c.status, Status::NotChecked, "{}", c.def.id);
         assert_eq!(c.reason_code, "precondition_plat02");
@@ -165,7 +165,7 @@ fn probe02_pass_not_checked_without_a_path_and_a_denial_withdraws_the_agents_pas
     // Other bits also grant it: not a supplementary-group control.
     let (mut s, o) = reference();
     s.dir("/run/zenvoy", 998, 1500, 0o751)
-        .special(SOCKET, 998, 1500, 0o662);
+        .socket(SOCKET, 998, 1500, 0o662);
     assert_eq!(
         by_id(&go(&s, &o), "PROBE-02").reason_code,
         "no_control_path"
@@ -206,7 +206,7 @@ fn acct08_pass_fail_and_not_checked() {
     assert_eq!(by_id(&r, "ACCT-08").reason_code, "absent");
 
     let (mut s, o) = reference();
-    s.special("/var/run/docker.sock", 0, 999, 0o660).probe(
+    s.socket("/var/run/docker.sock", 0, 999, 0o660).probe(
         "/var/run/docker.sock",
         Access::Write,
         Ok(()),
@@ -217,14 +217,14 @@ fn acct08_pass_fail_and_not_checked() {
 
     // The agent's own rootless runtime socket counts too.
     let (mut s, o) = reference();
-    s.special("/run/user/1001/docker.sock", 1001, 1001, 0o600)
+    s.socket("/run/user/1001/docker.sock", 1001, 1001, 0o600)
         .probe("/run/user/1001/docker.sock", Access::Write, Ok(()));
     assert_eq!(st(&go(&s, &o), "ACCT-08"), Status::Fail);
 
     // Present per root, ENOENT or EPERM from the probe: not an answer, never absent.
     for raw in [Err(2), Err(1)] {
         let (mut s, o) = reference();
-        s.special("/run/podman/podman.sock", 0, 0, 0o660).probe(
+        s.socket("/run/podman/podman.sock", 0, 0, 0o660).probe(
             "/run/podman/podman.sock",
             Access::Write,
             raw,
@@ -362,6 +362,8 @@ fn file05_pass_fail_and_not_checked() {
 
     let (s, mut o) = reference();
     o.dir = None;
+    // The unit's ExecStart would name it otherwise.
+    o.unit = None;
     assert_eq!(by_id(&go(&s, &o), "FILE-05").reason_code, "no_dir");
 
     let (s, mut o) = reference();
@@ -396,6 +398,8 @@ fn sock02_pass_fail_and_not_checked() {
 
     let (s, mut o) = reference();
     o.socket = None;
+    // The unit's ExecStart would name it otherwise.
+    o.unit = None;
     assert_eq!(by_id(&go(&s, &o), "SOCK-02").reason_code, "no_socket");
 
     let (mut s, o) = reference();
@@ -441,8 +445,14 @@ fn no_errno_outside_the_table_gives_a_pass_from_a_denial() {
                 c.reason
             );
         }
-        for id in ["ACCT-09", "ACCT-10", "FILE-05"] {
+        for id in ["ACCT-09", "ACCT-10", "FILE-05", "UNIT-05"] {
             assert_eq!(st(&r, id), Status::NotChecked, "errno {n}: {id}");
+        }
+        // The checks with a probe half pass on their root half only with every probe denied.
+        if n != 30 {
+            for id in ["FILE-02", "UNIT-01"] {
+                assert_eq!(st(&r, id), Status::NotChecked, "errno {n}: {id}");
+            }
         }
     }
 }
@@ -459,10 +469,11 @@ fn every_data_file_is_probed_for_read_write_and_open() {
         }
     }
     assert!(asked.contains(&Probe::new(DATA_DIR, Access::Read)));
-    // The no-follow open is planned only for what root saw as a regular file.
-    assert!(!asked
-        .iter()
-        .any(|p| p.access == Access::OpenRead && !p.path.starts_with(DATA_DIR)));
+    // The no-follow open is planned only for the data files and the daemon's /proc entries
+    // (UNIT-05).
+    assert!(!asked.iter().any(|p| p.access == Access::OpenRead
+        && !p.path.starts_with(DATA_DIR)
+        && !p.path.starts_with("/proc/777")));
 }
 
 // ---- the system precondition ----
@@ -508,7 +519,7 @@ fn a_denial_or_absence_on_the_agents_own_paths_is_not_counted() {
     s.dir("/run/user", 0, 0, 0o755)
         .dir("/run/user/1001", 1001, 1001, 0o700)
         .probe("/run/user/1001", Access::Exec, Ok(()))
-        .special("/run/user/1001/docker.sock", 1001, 1001, 0o000)
+        .socket("/run/user/1001/docker.sock", 1001, 1001, 0o000)
         .probe("/run/user/1001/docker.sock", Access::Write, Err(13));
     let r = go(&s, &o);
     assert_ne!(
@@ -521,7 +532,7 @@ fn a_denial_or_absence_on_the_agents_own_paths_is_not_counted() {
     let (mut s, o) = reference();
     s.dir("/run/user", 0, 0, 0o755)
         .dir("/run/user/1001", 1001, 1001, 0o700)
-        .special("/run/user/1001/docker.sock", 1001, 1001, 0o600)
+        .socket("/run/user/1001/docker.sock", 1001, 1001, 0o600)
         .probe("/run/user/1001/docker.sock", Access::Write, Ok(()));
     assert_eq!(st(&go(&s, &o), "ACCT-08"), Status::Fail);
     // Absent under its own directory: not counted, and said so.

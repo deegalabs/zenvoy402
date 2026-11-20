@@ -18,6 +18,8 @@ pub enum Kind {
     File,
     Dir,
     Symlink,
+    Socket,
+    /// A FIFO or a device node.
     Other,
 }
 
@@ -31,6 +33,8 @@ pub struct Meta {
     pub mode: u32,
     pub dev: u64,
     pub ino: u64,
+    /// Hard links to the inode.
+    pub nlink: u64,
 }
 
 /// Why an observation did not give an answer. Only `NotFound` from a root-side `lstat` can
@@ -95,9 +99,14 @@ pub trait Sys {
     /// The doctor's effective uid.
     fn euid(&self) -> u32;
     fn lstat(&self, path: &Path) -> Result<Meta, SysError>;
+    /// Like `lstat` but follows links. Used only to compare file identities (the running
+    /// daemon's `/proc/<pid>/exe`, the doctor's own binary, the `ExecStart` binary); a check
+    /// never takes ownership or mode from it.
+    fn stat(&self, path: &Path) -> Result<Meta, SysError>;
     fn read_link(&self, path: &Path) -> Result<PathBuf, SysError>;
-    /// Reads a regular file of at most `max` bytes. The file must be regular per `lstat`, and the
-    /// opened handle must have the same device and inode.
+    /// Reads a regular file of at most `max` bytes. The file must be regular per `lstat`; it is
+    /// opened without following a final link, without blocking and without taking a terminal,
+    /// and the opened handle must be a regular file with the same device and inode.
     fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError>;
     /// Entry names of a directory, at most `max` of them.
     fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError>;
@@ -127,7 +136,7 @@ mod linux {
     use std::{
         ffi::OsString,
         io::Read,
-        os::unix::fs::MetadataExt,
+        os::unix::fs::{FileTypeExt, MetadataExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
         sync::mpsc,
@@ -177,6 +186,8 @@ mod linux {
             Kind::Dir
         } else if ft.is_file() {
             Kind::File
+        } else if ft.is_socket() {
+            Kind::Socket
         } else {
             Kind::Other
         };
@@ -187,6 +198,7 @@ mod linux {
             mode: m.mode() & 0o7777,
             dev: m.dev(),
             ino: m.ino(),
+            nlink: m.nlink(),
         }
     }
 
@@ -201,6 +213,12 @@ mod linux {
                 .map_err(|e| map_err(&e))
         }
 
+        fn stat(&self, path: &Path) -> Result<Meta, SysError> {
+            std::fs::metadata(path)
+                .map(|m| meta_of(&m))
+                .map_err(|e| map_err(&e))
+        }
+
         fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
             std::fs::read_link(path).map_err(|e| map_err(&e))
         }
@@ -210,10 +228,21 @@ mod linux {
             if before.kind != Kind::File {
                 return Err(SysError::NotRegular);
             }
-            // Residual (ADR-0028): this open can block if the object changes type after the
-            // check; only an account that can write the parent directory can cause that, and
-            // the deadline ends the run with exit 4.
-            let file = std::fs::File::open(path).map_err(|e| map_err(&e))?;
+            // No final link is followed, a FIFO or device swapped in after the `lstat` does not
+            // block the open, and no terminal is taken (ADR-0028). The `fstat` below then
+            // refuses anything that is not the regular file `lstat` saw.
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::RDONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| map_err(&std::io::Error::from(e)))?;
+            let file = std::fs::File::from(fd);
             let after = file.metadata().map_err(|e| map_err(&e))?;
             if !after.file_type().is_file()
                 || after.dev() != before.dev
@@ -425,6 +454,36 @@ mod linux {
         }
 
         #[test]
+        fn lstat_tells_sockets_fifos_and_hard_links_apart_and_stat_follows_links() {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("s.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            assert_eq!(LinuxSys.lstat(&sock).unwrap().kind, Kind::Socket);
+            let fifo = dir.path().join("fifo");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert_eq!(LinuxSys.lstat(&fifo).unwrap().kind, Kind::Other);
+            // A FIFO is refused before any open, so nothing blocks waiting for a writer.
+            assert_eq!(LinuxSys.read_file(&fifo, 16), Err(SysError::NotRegular));
+            let f = dir.path().join("f");
+            std::fs::write(&f, b"x").unwrap();
+            assert_eq!(LinuxSys.lstat(&f).unwrap().nlink, 1);
+            std::fs::hard_link(&f, dir.path().join("g")).unwrap();
+            assert_eq!(LinuxSys.lstat(&f).unwrap().nlink, 2);
+            let l = dir.path().join("l");
+            std::os::unix::fs::symlink(&f, &l).unwrap();
+            let (lm, tm) = (LinuxSys.stat(&l).unwrap(), LinuxSys.lstat(&f).unwrap());
+            assert_eq!((lm.dev, lm.ino, lm.kind), (tm.dev, tm.ino, Kind::File));
+            assert_eq!(LinuxSys.lstat(&l).unwrap().kind, Kind::Symlink);
+        }
+
+        #[test]
         fn lstat_of_a_missing_path_creates_nothing() {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("missing-data-dir");
@@ -505,6 +564,7 @@ mod fake {
                 mode,
                 dev: 1,
                 ino: self.next_ino,
+                nlink: 1,
             }
         }
 
@@ -534,7 +594,32 @@ mod fake {
             self
         }
 
-        /// A socket, FIFO or device node: `lstat` shows `Kind::Other`; it cannot be read.
+        /// A Unix socket: `lstat` shows `Kind::Socket`; it cannot be read.
+        pub fn socket(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
+            let meta = self.meta(Kind::Socket, uid, gid, mode);
+            self.nodes.insert(
+                PathBuf::from(path),
+                FakeNode::File {
+                    meta,
+                    content: Vec::new(),
+                },
+            );
+            self
+        }
+
+        /// Sets the hard-link count of an existing node.
+        pub fn nlink(&mut self, path: &str, n: u64) -> &mut Self {
+            if let Some(node) = self.nodes.get_mut(Path::new(path)) {
+                match node {
+                    FakeNode::File { meta, .. }
+                    | FakeNode::Dir { meta }
+                    | FakeNode::Link { meta, .. } => meta.nlink = n,
+                }
+            }
+            self
+        }
+
+        /// A FIFO or device node: `lstat` shows `Kind::Other`; it cannot be read.
         pub fn special(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
             let meta = self.meta(Kind::Other, uid, gid, mode);
             self.nodes.insert(
@@ -618,6 +703,22 @@ mod fake {
 
         fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
             self.node(path).map(FakeNode::meta)
+        }
+
+        fn stat(&self, path: &Path) -> Result<Meta, SysError> {
+            let mut p = path.to_path_buf();
+            for _ in 0..40 {
+                match self.node(&p)? {
+                    FakeNode::Link { target, .. } => {
+                        p = match p.parent() {
+                            Some(dir) if target.is_relative() => dir.join(target),
+                            _ => target.clone(),
+                        }
+                    }
+                    other => return Ok(other.meta()),
+                }
+            }
+            Err(SysError::Failed("fake: too many links".into()))
         }
 
         fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {

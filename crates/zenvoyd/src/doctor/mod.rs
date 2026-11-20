@@ -5,11 +5,10 @@
 //! memory and printed only once it is complete; every string the doctor did not write is
 //! escaped.
 //!
-//! This version covers the platform, accounts and operator sections, the probes run as the
-//! agent account (`as_agent.rs`, through the probe engine in `probe.rs`), and of the files
-//! section only FILE-05 and SOCK-02. The rest of the files section and the trust, unit, memory
-//! and logs sections are not built yet (#34); the report says so in its "Not covered" block,
-//! and asking for those sections is a usage error.
+//! This version covers the platform, accounts, operator, files, trust and unit sections, with
+//! the probes run as the agent account (`as_agent.rs`, through the probe engine in `probe.rs`).
+//! The memory and logs sections are registered and not built: their checks are always NOT
+//! CHECKED with the change they wait for as the reason.
 
 // Off Linux only the stub runs; the checks are compiled but unused there.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -25,11 +24,13 @@ pub mod warnings;
 
 mod accounts;
 mod as_agent;
+mod files;
 mod operator;
 mod platform;
 pub mod probe;
 #[cfg(target_os = "linux")]
 mod probe_child;
+mod unit;
 
 use escape::escape;
 use sys::Sys;
@@ -43,6 +44,13 @@ pub const EXIT_INTERNAL: i32 = 4;
 
 /// A run that takes longer than this ends with exit 4 and prints nothing (no partial report).
 const DEADLINE: Duration = Duration::from_secs(120);
+
+/// The unit the doctor checks unless `--unit` or `--no-unit` says otherwise.
+pub const DEFAULT_UNIT: &str = "zenvoyd.service";
+
+/// The socket `unlock-service` hands the passphrase over by default; the reference unit names it
+/// in `StandardInput=file:`.
+pub const UNLOCK_SOCKET: &str = "/run/zenvoy-unlock/socket";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -75,14 +83,22 @@ pub enum Section {
     Accounts,
     Operator,
     Files,
+    Trust,
+    Unit,
+    Memory,
+    Logs,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 8] = [
         Section::Platform,
         Section::Accounts,
         Section::Operator,
         Section::Files,
+        Section::Trust,
+        Section::Unit,
+        Section::Memory,
+        Section::Logs,
     ];
 
     pub fn name(self) -> &'static str {
@@ -91,20 +107,18 @@ impl Section {
             Section::Accounts => "accounts",
             Section::Operator => "operator",
             Section::Files => "files",
+            Section::Trust => "trust",
+            Section::Unit => "unit",
+            Section::Memory => "memory",
+            Section::Logs => "logs",
         }
     }
 
     fn parse(s: &str) -> Result<Section, String> {
-        match s {
-            "platform" => Ok(Section::Platform),
-            "accounts" => Ok(Section::Accounts),
-            "operator" => Ok(Section::Operator),
-            "files" => Ok(Section::Files),
-            "trust" | "unit" | "memory" | "logs" => {
-                Err(format!("section '{s}' is not built in this version (#34)"))
-            }
-            other => Err(format!("unknown section '{}'", escape(other))),
-        }
+        Section::ALL
+            .into_iter()
+            .find(|sec| sec.name() == s)
+            .ok_or_else(|| format!("unknown section '{}'", escape(s)))
     }
 }
 
@@ -151,6 +165,12 @@ pub static AGNT_01: CheckDef = CheckDef {
     id: "AGNT-01",
     section: Section::Accounts,
     title: "The agents group was listed from local account sources",
+    refs: &["ADR-0028"],
+};
+pub static AGNT_02: CheckDef = CheckDef {
+    id: "AGNT-02",
+    section: Section::Accounts,
+    title: "--agents-group, the unit's Group= and the socket dir's group are the same group",
     refs: &["ADR-0028"],
 };
 pub static ACCT_01: CheckDef = CheckDef {
@@ -252,11 +272,41 @@ pub static OPER_04: CheckDef = CheckDef {
     title: "The operator's other session resources: not built",
     refs: &["ADR-0023"],
 };
+pub static FILE_01: CheckDef = CheckDef {
+    id: "FILE-01",
+    section: Section::Files,
+    title: "Data dir: a directory owned by the service account, no group or other bits",
+    refs: &["ADR-0012", "ADR-0028"],
+};
+pub static FILE_02: CheckDef = CheckDef {
+    id: "FILE-02",
+    section: Section::Files,
+    title: "Ancestors of the data dir: owned by root or the service account, no group or other write; tested as the agent: not writable",
+    refs: &["ADR-0028"],
+};
+pub static FILE_03: CheckDef = CheckDef {
+    id: "FILE-03",
+    section: Section::Files,
+    title: "Keystore, policy, ledger, ledger lock and wallet DB: regular files of the service account, no group or other bits, one hard link",
+    refs: &["ADR-0008", "ADR-0028"],
+};
+pub static FILE_04: CheckDef = CheckDef {
+    id: "FILE-04",
+    section: Section::Files,
+    title: "Every entry under the data dir: owned by the service account or root, no group or other bits, no symlink pointing out",
+    refs: &["ADR-0028"],
+};
 pub static FILE_05: CheckDef = CheckDef {
     id: "FILE-05",
     section: Section::Files,
     title: "Tested as the agent: it cannot list the data dir or read or write the keystore, policy, ledger or wallet DB",
     refs: &["#34", "ADR-0028"],
+};
+pub static SOCK_01: CheckDef = CheckDef {
+    id: "SOCK-01",
+    section: Section::Files,
+    title: "Socket dir: the service account's, the agents group's, no other bits, no group write, setgid where needed",
+    refs: &["ADR-0011", "ADR-0012"],
 };
 pub static SOCK_02: CheckDef = CheckDef {
     id: "SOCK-02",
@@ -264,12 +314,113 @@ pub static SOCK_02: CheckDef = CheckDef {
     title: "Tested as the agent: it cannot write the socket dir",
     refs: &["ADR-0011", "ADR-0012"],
 };
+pub static SOCK_03: CheckDef = CheckDef {
+    id: "SOCK-03",
+    section: Section::Files,
+    title: "Socket: a socket, mode 0660, the service account's and the agents group's",
+    refs: &["ADR-0011", "ADR-0012"],
+};
+pub static SOCK_04: CheckDef = CheckDef {
+    id: "SOCK-04",
+    section: Section::Files,
+    title: "Unlock socket dir: absent, or root's with no group or other bits",
+    refs: &["ADR-0014"],
+};
+pub static TRUST_01: CheckDef = CheckDef {
+    id: "TRUST-01",
+    section: Section::Trust,
+    title: "The ExecStart binary (and a CA file it names), walked as consumed, is root-controlled at every step",
+    refs: &["ADR-0023", "ADR-0028"],
+};
+pub static TRUST_02: CheckDef = CheckDef {
+    id: "TRUST-02",
+    section: Section::Trust,
+    title: "The doctor's own binary passes the same walk (self-report)",
+    refs: &["ADR-0028"],
+};
+pub static UNIT_01: CheckDef = CheckDef {
+    id: "UNIT-01",
+    section: Section::Unit,
+    title: "The loaded unit files and the unit search path are root-controlled; tested as the agent: the search path is not writable",
+    refs: &["ADR-0014", "ADR-0028"],
+};
+pub static UNIT_02: CheckDef = CheckDef {
+    id: "UNIT-02",
+    section: Section::Unit,
+    title: "NeedDaemonReload=no",
+    refs: &["ADR-0028"],
+};
+pub static UNIT_03: CheckDef = CheckDef {
+    id: "UNIT-03",
+    section: Section::Unit,
+    title: "The effective unit matches the reference unit's compared items",
+    refs: &["ADR-0014", "ADR-0028"],
+};
+pub static UNIT_04: CheckDef = CheckDef {
+    id: "UNIT-04",
+    section: Section::Unit,
+    title: "The running daemon's ids, command line and executable match the unit",
+    refs: &["ADR-0014", "ADR-0028"],
+};
+pub static UNIT_05: CheckDef = CheckDef {
+    id: "UNIT-05",
+    section: Section::Unit,
+    title: "Tested as the agent: it cannot read the daemon's environment or memory or list its descriptors",
+    refs: &["ADR-0012", "ADR-0028"],
+};
+pub static MEM_01: CheckDef = CheckDef {
+    id: "MEM-01",
+    section: Section::Memory,
+    title: "The effective memory limit holds this keystore's unlock: not built",
+    refs: &["#86"],
+};
+pub static MEM_02: CheckDef = CheckDef {
+    id: "MEM-02",
+    section: Section::Memory,
+    title: "The configured memory limit is in the documented range: not built",
+    refs: &["#86"],
+};
+pub static MEM_03: CheckDef = CheckDef {
+    id: "MEM-03",
+    section: Section::Memory,
+    title: "No swap; TasksMax set: not built",
+    refs: &["#86"],
+};
+pub static LOG_01: CheckDef = CheckDef {
+    id: "LOG-01",
+    section: Section::Logs,
+    title: "ExecStart and the running command line carry no payment-detail log flag: not built",
+    refs: &["#85"],
+};
+
+/// Checks registered before they can be built, with the change each waits for. Always NOT
+/// CHECKED (`not_built`), so exit 0 needs each in `--allowed-not-checked`.
+pub static WAITING: &[(&CheckDef, &str)] = &[
+    (
+        &MEM_01,
+        "not built: it needs the unit memory limits of PR #86, not merged",
+    ),
+    (
+        &MEM_02,
+        "not built: it needs the unit memory limits of PR #86, not merged",
+    ),
+    (
+        &MEM_03,
+        "not built: it needs the unit memory limits of PR #86, not merged",
+    ),
+    (
+        &LOG_01,
+        "not built: it needs the log flag of PR #85, not merged",
+    ),
+];
 
 /// Every check this version knows, in report order.
 pub static CHECKS: &[&CheckDef] = &[
-    &PLAT_01, &PLAT_02, &PLAT_03, &PROBE_01, &PROBE_02, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03,
-    &ACCT_04, &ACCT_05, &ACCT_06, &ACCT_07, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &ACCT_12,
-    &OPER_01, &OPER_02, &OPER_03, &OPER_04, &FILE_05, &SOCK_02,
+    &PLAT_01, &PLAT_02, &PLAT_03, &PROBE_01, &PROBE_02, &AGNT_01, &AGNT_02, &ACCT_01, &ACCT_02,
+    &ACCT_03, &ACCT_04, &ACCT_05, &ACCT_06, &ACCT_07, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11,
+    &ACCT_12, &OPER_01, &OPER_02, &OPER_03, &OPER_04, &FILE_01, &FILE_02, &FILE_03, &FILE_04,
+    &FILE_05, &SOCK_01, &SOCK_02, &SOCK_03, &SOCK_04, &TRUST_01, &TRUST_02, &UNIT_01, &UNIT_02,
+    &UNIT_03, &UNIT_04, &UNIT_05, &MEM_01, &MEM_02, &MEM_03, &LOG_01,
 ];
 
 /// What the doctor never checks by design, or does not check yet. Printed on every run and
@@ -277,8 +428,9 @@ pub static CHECKS: &[&CheckDef] = &[
 pub static NOT_COVERED: &[&str] = &[
     "ledger integrity chain: needs the passphrase; run `zenvoyd ledger verify`",
     "ledger structure: not read by the doctor",
-    "files section: only FILE-05 and SOCK-02 are built in this version (#34)",
-    "trust, unit, memory and logs sections: not built in this version (#34)",
+    "memory and logs sections: registered, not built (MEM-* wait for PR #86, LOG-01 for PR #85)",
+    "unit properties outside UNIT-03's reference table: not compared",
+    "binary provenance: TRUST-01 and TRUST-02 show who controls a path, not what was built",
     "what the doctor cannot see: kernel-level and network-level paths to root, anything it has \
      no check for, changes after the run, and an operator session that can edit the doctor; it \
      cannot enumerate every path to root (ADR-0028)",
@@ -399,7 +551,11 @@ pub struct Options {
     pub agent_users: Vec<String>,
     pub agents_group: Option<String>,
     pub service_user: Option<String>,
+    /// Who named the service account when it was not `--service-user` (e.g. the unit's `User=`).
+    pub service_source: Option<String>,
     pub operator_user: Option<String>,
+    /// The systemd unit to check; `None` with `--no-unit`.
+    pub unit: Option<String>,
     pub sections: BTreeSet<Section>,
     pub allowed: Vec<String>,
     pub json: bool,
@@ -414,9 +570,16 @@ pub struct DoctorCli {
     /// Group whose members (supplementary or primary) are agents.
     #[arg(long)]
     pub agents_group: Option<String>,
-    /// The daemon's account (default: the owner of an explicit --dir).
+    /// The daemon's account (default: the unit's User=, else the owner of the data dir).
     #[arg(long)]
     pub service_user: Option<String>,
+    /// The systemd unit to check (default: zenvoyd.service). Its ExecStart supplies the data
+    /// dir and socket when --dir and --socket are not given.
+    #[arg(long, conflicts_with = "no_unit")]
+    pub unit: Option<String>,
+    /// Check no systemd unit (demo hosts): the unit checks are NOT CHECKED.
+    #[arg(long)]
+    pub no_unit: bool,
     /// The operator's login account (default: login uid, then SUDO_UID, PKEXEC_UID, DOAS_USER).
     #[arg(long)]
     pub operator_user: Option<String>,
@@ -489,6 +652,23 @@ impl Options {
                 .map(|n| valid_account_name(kind, n))
                 .transpose()
         };
+        let unit = if cli.no_unit {
+            None
+        } else {
+            let u = cli.unit.clone().unwrap_or_else(|| DEFAULT_UNIT.to_string());
+            let ok = u.len() <= 256
+                && u.ends_with(".service")
+                && !u.starts_with('-')
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:@-\\".contains(&b));
+            if !ok {
+                return Err(format!(
+                    "--unit '{}' is not a service unit name",
+                    escape(&u)
+                ));
+            }
+            Some(u)
+        };
         if let Some(d) = &dir {
             if !d.is_absolute() {
                 return Err("--dir must be an absolute path for doctor".into());
@@ -505,7 +685,9 @@ impl Options {
             agent_users,
             agents_group: opt("--agents-group", &cli.agents_group)?,
             service_user: opt("--service-user", &cli.service_user)?,
+            service_source: None,
             operator_user: opt("--operator-user", &cli.operator_user)?,
+            unit,
             sections,
             allowed,
             json: cli.json,
@@ -721,34 +903,112 @@ pub fn run(sys: &dyn Sys, opts: &Options, os: &str) -> Report {
     report
         .facts
         .push(("fs.suid_dumpable".into(), probe::suid_dumpable_fact(sys)));
+
+    // The unit is read first: its ExecStart names the data dir and socket, and its User= the
+    // service account, when the flags do not.
+    let view = unit::UnitView::load(sys, opts);
+    let mut eff = opts.clone();
+    let mut dir_source = "--dir";
+    if eff.dir.is_none() {
+        if let Some(d) = view.dir() {
+            eff.dir = Some(d);
+            dir_source = "the unit's ExecStart";
+        }
+    }
+    if eff.socket.is_none() {
+        eff.socket = view.socket();
+    }
+    if eff.service_user.is_none() {
+        if let Some(u) = view.user() {
+            eff.service_user = Some(u);
+            eff.service_source = Some("the unit's User=".into());
+        }
+    }
     report.facts.push((
-        "data dir given".into(),
-        opts.dir.as_ref().map_or_else(
-            || "none (no --dir given)".to_string(),
-            |d| {
+        "data dir checked".into(),
+        eff.dir.as_ref().map_or_else(
+            || "none (no --dir given and none from a unit)".to_string(),
+            |d| format!("{} (from {dir_source})", d.display()),
+        ),
+    ));
+    report.facts.push((
+        "socket checked".into(),
+        eff.socket.as_ref().map_or_else(
+            || "none".to_string(),
+            |p| {
                 format!(
-                    "{} (from --dir; only its owner is read, to find the service account)",
-                    d.display()
+                    "{} (from {})",
+                    p.display(),
+                    if opts.socket.is_some() {
+                        "--socket"
+                    } else {
+                        "the unit's ExecStart"
+                    }
                 )
             },
         ),
     ));
+    report.facts.extend(view.facts());
 
-    let ctx = accounts::Context::load(sys, opts);
+    let ctx = accounts::Context::load(sys, &eff);
     report.facts.extend(ctx.facts());
     report.operator = ctx.operator.uid.map(|u| (u, ctx.operator.source_name()));
+    // Only selected sections run their tools (`sudo -l` leaves a line in the auth log); the
+    // other sections only read, and are filtered out below.
     if opts.sections.contains(&Section::Accounts) {
         report.checks.extend(accounts::checks(&ctx));
+        report.checks.push(unit::agnt02(&ctx, &eff, &view));
     }
     if opts.sections.contains(&Section::Operator) {
         report.checks.extend(operator::checks(&ctx));
     }
+
+    let (files_obs, socket_600) = files::observe(&ctx, &eff, &view);
+    report.checks.extend(files_obs.checks);
+    report.checks.push(unit::trust01(sys, &view));
+    let (t02, same) = unit::trust02(sys, &view);
+    report.checks.push(t02);
+    report
+        .facts
+        .push(("doctor binary is the ExecStart binary".into(), same));
+    let (unit01_root, unit_dirs) = unit::unit01_root(sys, &view);
+    report.checks.push(unit::unit02(&view));
+    report.checks.push(unit::unit03(&ctx, &view));
+    report.checks.push(unit::unit04(&ctx, &view));
+    for (def, why) in WAITING {
+        report
+            .checks
+            .push(Check::new(def).not_checked("not_built", *why));
+    }
+
     // Probes run only where PLAT-02 was observed and outside a container.
-    report.checks.extend(
-        as_agent::checks(&ctx, opts, plat.host_view && !plat.container)
-            .into_iter()
-            .filter(|c| opts.sections.contains(&c.def.section)),
-    );
+    let extra = as_agent::Extra {
+        ancestors: files_obs.ancestors,
+        unit_dirs,
+        main_pid: view.main_pid(),
+    };
+    let (probed, halves) = as_agent::checks(&ctx, &eff, plat.host_view && !plat.container, &extra);
+    report.checks.extend(probed);
+    let half = |id: &str| halves.get(id).cloned().unwrap_or_default();
+    let mut f02 = files_obs.file02;
+    f02.extend(half(FILE_02.id));
+    report
+        .checks
+        .push(combine(&FILE_02, &f02, ("not_run", "nothing observed")));
+    let mut u01 = unit01_root;
+    u01.extend(half(UNIT_01.id));
+    report
+        .checks
+        .push(combine(&UNIT_01, &u01, ("not_run", "nothing observed")));
+    report
+        .checks
+        .retain(|c| opts.sections.contains(&c.def.section));
+    let mode_600 = socket_600 || view.exec.as_ref().is_ok_and(|(_, a)| a.mode_600);
+    if mode_600 {
+        report
+            .no_isolation
+            .push("socket mode 600: only the service account can connect".into());
+    }
     report
         .checks
         .sort_by_key(|c| CHECKS.iter().position(|d| d.id == c.def.id));
