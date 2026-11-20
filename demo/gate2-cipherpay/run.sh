@@ -118,6 +118,7 @@ field() { jq -r "$1 // empty" 2>/dev/null; }
 absent() { # absent <label> <secret file> <text>: PASS only if the text was produced and lacks the secret
   local label=$1 secret=$2 text=$3 rc
   [ -s "$secret" ] || die "$label: secret file missing, nothing checked"
+  [ -n "$text" ] || die "$label: empty output, nothing checked"
   grep -qF -f "$secret" <<<"$text" && rc=0 || rc=$?
   case "$rc" in
     0) die "$label: secret found" ;;
