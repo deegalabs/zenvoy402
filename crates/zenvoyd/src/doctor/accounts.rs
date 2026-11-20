@@ -1435,6 +1435,7 @@ pub struct ProcStatus {
 pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
     let mut st = ProcStatus::default();
     let mut caps_seen = 0;
+    let mut groups_seen = false;
     for line in text.lines() {
         let (k, v) = match line.split_once(':') {
             Some(kv) => kv,
@@ -1448,7 +1449,10 @@ pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
         match k {
             "Uid" => st.uids = nums()?,
             "Gid" => st.gids = nums()?,
-            "Groups" => st.groups = nums()?,
+            "Groups" => {
+                st.groups = nums()?;
+                groups_seen = true;
+            }
             "CapPrm" | "CapEff" | "CapAmb" => {
                 caps_seen += 1;
                 if u64::from_str_radix(v.trim(), 16).ok()? != 0 {
@@ -1458,7 +1462,7 @@ pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
             _ => {}
         }
     }
-    (st.uids.len() == 4 && st.gids.len() == 4 && caps_seen == 3).then_some(st)
+    (st.uids.len() == 4 && st.gids.len() == 4 && groups_seen && caps_seen == 3).then_some(st)
 }
 
 fn acct12(ctx: &Context) -> Check {

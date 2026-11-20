@@ -694,6 +694,14 @@ fn acct12_with_no_agent_process_says_so() {
 }
 
 #[test]
+fn proc_status_without_a_groups_line_is_not_understood() {
+    let no_groups = "Uid:\t1\t1\t1\t1\nGid:\t1\t1\t1\t1\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\n";
+    assert!(parse_proc_status(no_groups).is_none());
+    // An empty Groups line is an answer: no supplementary groups.
+    assert!(parse_proc_status(&format!("{no_groups}Groups:\t\n")).is_some());
+}
+
+#[test]
 fn proc_status_needs_all_four_ids_and_three_capability_sets() {
     assert!(parse_proc_status(&proc_status(1, 1, "", "0")).is_some());
     assert!(parse_proc_status(

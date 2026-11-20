@@ -593,19 +593,20 @@ impl Report {
     }
 }
 
-/// `serde_json` escapes U+0000..U+001F only. Every other control or direction character
-/// (DEL, C1, bidi embeddings and isolates, line and paragraph separators) is escaped as
-/// `\uXXXX` too; outside strings the pretty printer emits only ASCII, so this touches strings only.
+/// `serde_json` escapes U+0000..U+001F only. Everything else outside printable ASCII (DEL,
+/// C1 controls, direction marks and every other non-ASCII character) is escaped as `\uXXXX`
+/// (UTF-16 units, so the JSON still decodes to the same text). The pretty printer emits only
+/// ASCII outside strings, so this touches strings only and the output is printable ASCII.
 fn escape_json_controls(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
-        let cp = u32::from(c);
-        let special = (c.is_control() && cp > 0x1f)
-            || matches!(cp, 0x200e | 0x200f | 0x2028 | 0x2029 | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff);
-        if special {
-            out.push_str(&format!("\\u{cp:04x}"));
-        } else {
+        if c == '\n' || (' '..='~').contains(&c) {
             out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{:04x}", u));
+            }
         }
     }
     out

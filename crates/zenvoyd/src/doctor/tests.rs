@@ -772,3 +772,18 @@ fn a_single_failing_observation_never_becomes_a_different_pass() {
         check(&run(&s, &o, "linux"), &call);
     }
 }
+
+#[test]
+fn json_carries_only_printable_ascii_and_round_trips() {
+    let (mut s, o) = reference();
+    let k = "6.8.0\u{61c}\u{e9}\u{1f600}x";
+    s.file("/proc/sys/kernel/osrelease", 0, 0, 0o444, k);
+    let json = run(&s, &o, "linux").render_json().unwrap();
+    assert!(
+        json.bytes()
+            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b)),
+        "non-ASCII or control byte in JSON"
+    );
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["platform"]["kernel_release"], k);
+}
