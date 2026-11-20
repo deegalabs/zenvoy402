@@ -20,10 +20,166 @@ bad_groups() {
   return 0
 }
 
-# agent_sudo_rules USER: returns 1 if sudo or doas grants USER (or a group of USER) any rule.
-# DOAS_CONF can be overridden for tests.
+# _sudoers_lines FILE : prints the logical lines of a sudoers file in the order sudo reads them
+# (sudoers(5)): on each physical line, a '#' outside double quotes, not escaped and not followed by
+# a digit (#uid) starts a comment that runs to the end of that line, trailing backslash included;
+# then a backslash that is the last character of a line joins it to the next. Include directives
+# at the start of a logical line are printed as they are. Escaped characters are kept, without the
+# backslash. Exit code non-zero if the file cannot be read.
+_sudoers_lines() {
+  awk '
+    {
+      line = $0
+      if (buf == "" && !cont && line ~ /^[ \t]*[#@]include(dir)?[ \t]/) { print line; next }
+      if (!cont) q = 0
+      out = ""; esc = 0; cut = 0; n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (esc) { out = out c; esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (c == "\"") { q = !q; out = out c; continue }
+        if (!q && c == "#" && substr(line, i + 1, 1) !~ /[0-9]/) { cut = 1; break }
+        out = out c
+      }
+      if (esc && !cut) { buf = buf out " "; cont = 1; next }
+      print buf out; buf = ""; cont = 0
+    }
+    END { if (cont) print buf }' "$1"
+}
+
+# _doas_lines FILE : prints one line per doas rule, its words separated by single spaces, read
+# the way doas reads doas.conf(5): a backslash escapes the next character, and a backslash before
+# the end of a line joins the lines; double quotes group a word; outside quotes, space and tab end
+# a word, '{' and '}' are words of their own, and an unescaped '#' starts a comment that runs to the
+# end of the physical line (a trailing backslash does not continue it). An unterminated quote
+# prints a line "!unparsed". Exit code non-zero if the file cannot be read.
+_doas_lines() {
+  awk '
+    function eow() { if (inword) { out = out (out == "" ? "" : " ") word; word = ""; inword = 0 } }
+    {
+      line = $0; n = length(line); com = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        if (esc) { word = word c; inword = 1; esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (q) { if (c == "\"") q = 0; else word = word c; continue }
+        if (c == "\"") { q = 1; inword = 1; continue }
+        if (c == " " || c == "\t") { eow(); continue }
+        if (c == "{" || c == "}") { eow(); out = out (out == "" ? "" : " ") c; continue }
+        if (c == "#") { eow(); com = 1; break }
+        word = word c; inword = 1
+      }
+      if (esc && !com) { esc = 0; next }
+      esc = 0
+      if (q) { print "!unparsed"; q = 0; word = ""; inword = 0; out = ""; next }
+      eow(); if (out != "") print out; out = ""
+    }
+    END { eow(); if (out != "") print out }' "$1"
+}
+
+# _ident_match TOKEN NAMES NUMS : true if TOKEN (prefixes stripped by the caller) is one of the
+# space separated NAMES or NUMS.
+_ident_match() {
+  local t="$1" x
+  for x in $2 $3; do [ "$t" = "$x" ] && return 0; done
+  return 1
+}
+
+# _ident_alias NAME KIND : true if NAME resolves through the account database to the account's uid
+# (KIND user) or to one of its gids (KIND group), so another name for the same id counts. Reads
+# uid and gids from agent_sudo_rules (dynamic scope).
+_ident_alias() {
+  local n="$1" db=passwd want="${uid:-}" x id
+  if [ "$2" = group ]; then db=group; want="${gids:-}"; fi
+  case "$n" in ''|-*|*/*) return 1 ;; esac
+  id="$(getent "$db" -- "$n" 2>/dev/null | head -1 | cut -d: -f3)"
+  [ -n "$id" ] || return 1
+  for x in $want; do [ "$id" = "$x" ] && return 0; done
+  return 1
+}
+
+# _sudoers_scan FILE DEPTH NAMES NUMS : returns 1 if FILE, or anything it includes, has a line that
+# names one of NAMES (account and groups) or another name for its ids, #uid / %#gid from NUMS, ALL
+# users, or a netgroup, or if
+# a source cannot be read or an include cannot be resolved.
+_sudoers_scan() {
+  local file="$1" depth="$2" names="$3" nums="$4" line kw arg path f first t tok toks kind lines
+  if [ "$depth" -gt 8 ]; then echo "refusing: sudoers includes nest deeper than 8 at $file" >&2; return 1; fi
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read sudoers source $file" >&2; return 1; fi
+  lines="$(_sudoers_lines "$file")" || { echo "refusing: could not read sudoers source $file" >&2; return 1; }
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in
+      [#@]include[[:space:]]*|[#@]includedir[[:space:]]*)
+        kw="${line%%[[:space:]]*}"; arg="${line#"$kw"}"
+        arg="${arg#"${arg%%[![:space:]]*}"}"; arg="${arg%"${arg##*[![:space:]]}"}"
+        arg="${arg#\"}"; arg="${arg%\"}"
+        case "$arg" in ''|*%*|*[[:space:]]*) echo "refusing: cannot resolve sudoers include '$arg' in $file" >&2; return 1;; esac
+        case "$arg" in /*) path="$arg";; *) path="$(dirname -- "$file")/$arg";; esac
+        case "$kw" in
+          *includedir)
+            [ -e "$path" ] || continue
+            if [ ! -d "$path" ] || [ ! -r "$path" ] || [ ! -x "$path" ]; then echo "refusing: cannot read sudoers directory $path" >&2; return 1; fi
+            for f in "$path"/*; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              [ -d "$f" ] && continue
+              _sudoers_scan "$f" $((depth + 1)) "$names" "$nums" || return 1
+            done ;;
+          *) _sudoers_scan "$path" $((depth + 1)) "$names" "$nums" || return 1 ;;
+        esac
+        continue ;;
+    esac
+    [ -n "${line//[[:space:]]/}" ] || continue
+    first="$(sed -E 's/[[:space:]]*,[[:space:]]*/,/g' <<<"$line")"; first="${first%%[[:space:]]*}"
+    case ",$first," in *,ALL,*) echo "refusing: a sudoers rule in $file applies to ALL users" >&2; return 1;; esac
+    case "$line" in User_Alias*) case " $(tr ',=' '  ' <<<"$line") " in *[[:space:]]ALL[[:space:]]*) echo "refusing: a User_Alias in $file includes ALL" >&2; return 1;; esac;; esac
+    read -ra toks <<<"$(tr -s '[:space:],=():!"' ' ' <<<"$line")"
+    for tok in "${toks[@]}"; do
+      t="${tok#%}"; t="${t#:}"
+      case "$t" in
+        +?*) echo "refusing: $file uses a netgroup ($tok), which this check cannot resolve" >&2; return 1 ;;
+        \#*) _ident_match "${t#\#}" "" "$nums" && { echo "refusing: $file has a rule for '$tok' (an id of the account)" >&2; return 1; } ;;
+        *[!0-9]*) kind=user; case "$tok" in %*) kind=group ;; esac
+           # sudo matches user and group names without case by default (case_insensitive_user,
+           # case_insensitive_group); so does this check.
+           if _ident_match "${t,,}" "${names,,}" "" || _ident_alias "$t" "$kind" || _ident_alias "${t,,}" "$kind"; then
+             echo "refusing: $file mentions '$tok' (the account or one of its groups)" >&2; return 1
+           fi ;;
+      esac
+    done
+  done <<<"$lines"
+  return 0
+}
+
+# _doas_scan FILE NAMES NUMS : returns 1 if FILE cannot be read, has a line that is not a
+# permit/deny rule, or has a rule that names the account, one of its groups, one of its ids, or
+# another name for one of its ids.
+_doas_scan() {
+  local file="$1" names="$2" nums="$3" line tok t first toks kind lines
+  if [ ! -f "$file" ] || [ ! -r "$file" ]; then echo "refusing: cannot read doas rules $file" >&2; return 1; fi
+  lines="$(_doas_lines "$file")" || { echo "refusing: could not read doas rules $file" >&2; return 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    first="${line%% *}"
+    case "$first" in permit|deny) ;; *) echo "refusing: cannot parse a doas line in $file" >&2; return 1;; esac
+    read -ra toks <<<"$line"
+    for tok in "${toks[@]}"; do
+      t="${tok#:}"; kind=user; case "$tok" in :*) kind=group ;; esac
+      if _ident_match "$t" "$names" "$nums" || _ident_alias "$t" "$kind"; then
+        echo "refusing: $file mentions '$tok' (the account, one of its groups or ids)" >&2; return 1
+      fi
+    done
+  done <<<"$lines"
+  return 0
+}
+
+# agent_sudo_rules USER: returns 1 if sudo or doas grants USER (or a group of USER) any rule, or if
+# a rule source exists that cannot be read or parsed. Sources: `sudo -l`, the sudoers files and
+# everything they include (SUDOERS_FILES), doas.conf (DOAS_CONF) and DOAS_DIR/*.conf. All three
+# can be overridden for tests. Rules from a directory service (LDAP, SSSD) are seen only through
+# `sudo -l`.
 agent_sudo_rules() {
-  local user="$1" out groups g conf="${DOAS_CONF:-/etc/doas.conf}"
+  local user="$1" out names nums uid gids f conf="${DOAS_CONF:-/etc/doas.conf}" ddir="${DOAS_DIR:-/etc/doas.d}"
   if command -v sudo >/dev/null 2>&1; then
     # Fail closed: only the explicit "not allowed" answer (in the C locale) passes.
     out="$(LC_ALL=C LANGUAGE= sudo -n -l -U "$user" 2>&1 < /dev/null || true)"
@@ -31,12 +187,19 @@ agent_sudo_rules() {
       echo "refusing: sudo grants account '$user' rules or its answer was not understood: $(head -c 200 <<<"$out" | tr '\n' ' ')" >&2; return 1
     fi
   fi
-  if [ -r "$conf" ]; then
-    groups="$(id -nG "$user" 2>/dev/null)"
-    for g in "$user" $groups; do
-      if grep -E '^[[:space:]]*(permit|deny)' "$conf" | grep -qwF -- "$g"; then
-        echo "refusing: doas.conf mentions '$g' (account '$user')" >&2; return 1
-      fi
+  names="$(id -nG "$user" 2>/dev/null)" && gids="$(id -G "$user" 2>/dev/null)" && uid="$(id -u "$user" 2>/dev/null)" \
+    || { echo "refusing: cannot list the ids and groups of '$user'" >&2; return 1; }
+  names="$user $names"; nums="$uid $gids"
+  for f in ${SUDOERS_FILES:-/etc/sudoers /etc/sudoers-rs}; do
+    { [ -e "$f" ] || [ -L "$f" ]; } || continue
+    _sudoers_scan "$f" 0 "$names" "$nums" || return 1
+  done
+  if [ -e "$conf" ] || [ -L "$conf" ]; then _doas_scan "$conf" "$names" "$nums" || return 1; fi
+  if [ -e "$ddir" ]; then
+    if [ ! -d "$ddir" ] || [ ! -r "$ddir" ] || [ ! -x "$ddir" ]; then echo "refusing: cannot read doas directory $ddir" >&2; return 1; fi
+    for f in "$ddir"/*.conf; do
+      { [ -e "$f" ] || [ -L "$f" ]; } || continue
+      _doas_scan "$f" "$names" "$nums" || return 1
     done
   fi
   return 0
@@ -111,10 +274,39 @@ check_all_agents() {
   return 0
 }
 
+# without_extra_fds CMD... : runs CMD with only file descriptors 0, 1 and 2 open; keeps its exit code.
+# Refuses (exit 1) if the open descriptors cannot be listed.
+without_extra_fds() {
+  (
+    [ -d /proc/self/fd ] || { echo "refusing: cannot list open file descriptors" >&2; exit 1; }
+    for fd in /proc/self/fd/*; do
+      n="${fd##*/}"
+      case "$n" in ''|*[!0-9]*) continue ;; esac
+      [ "$n" -gt 2 ] && eval "exec $n>&-"
+    done
+    exec "$@"
+  )
+}
+
+# agent_output_filter : stdin to stdout with NUL shown as a space, every other non-printable byte
+# (escape sequences included) shown as '?', lines cut at 8192 bytes and at most 200 lines. Reads
+# all input, so the writer never sees a broken pipe.
+agent_output_filter() {
+  LC_ALL=C tr '\000' ' ' | LC_ALL=C tr -c '[:print:]\n' '?' | LC_ALL=C awk 'NR <= 200 { print substr($0, 1, 8192) }'
+}
+
 # journal_probe_script : sh code, run as the agent with directories as arguments. Exits 1 if the
-# agent can read any journal file there (listing a directory is allowed by default and is not a leak).
+# agent can read any journal file there, other than its own user journal (user-<own uid>.journal and
+# its archives, which journald makes readable to that user and which hold only that user's logs).
+# Listing a directory is allowed by default and is not a refusal. If the uid is unknown, no file is
+# exempt.
 journal_probe_script() {
-  printf '%s' 'for d; do for f in "$d"/*/*.journal "$d"/*/*.journal~; do [ -r "$f" ] && exit 1; done; done; exit 0'
+  printf '%s' 'u="$(id -u 2>/dev/null)"; case "$u" in ""|*[!0-9]*) u=;; esac
+for d; do for f in "$d"/*.journal "$d"/*.journal~ "$d"/*/*.journal "$d"/*/*.journal~; do
+  [ -r "$f" ] || continue
+  if [ -n "$u" ]; then case "${f##*/}" in "user-$u.journal"|"user-$u@"*) continue;; esac; fi
+  exit 1
+done; done; exit 0'
 }
 
 # is_wsl: true on WSL, where the claim is not made (#32).
@@ -163,4 +355,34 @@ preconditions_report() {
     *) return 1 ;;
   esac
   return 0
+}
+
+# Bookkeeping for setup-isolation.sh: what this run created, and how to undo exactly that. Until
+# setup_checks_passed is called, a failing exit prints the list and its undo commands (newest
+# first); after it, a failing exit prints the list and asks for a review, with no undo commands,
+# because later steps write files this list does not track.
+SETUP_CREATED=""
+SETUP_UNDO=""
+SETUP_STAGE=checks
+
+# setup_record DESC UNDO_COMMAND
+setup_record() {
+  SETUP_CREATED="${SETUP_CREATED:+$SETUP_CREATED, }$1"
+  SETUP_UNDO="$2${SETUP_UNDO:+; $SETUP_UNDO}"
+}
+
+setup_checks_passed() { SETUP_STAGE=installing; }
+
+# setup_exit_note RC : the note for an exit with code RC, on stderr. Nothing on success.
+setup_exit_note() {
+  [ "${1:-1}" -eq 0 ] && return 0
+  if [ "$SETUP_STAGE" = checks ]; then
+    if [ -n "$SETUP_CREATED" ]; then
+      echo "NOTE: setup stopped before installing anything. This run created: $SETUP_CREATED. To undo exactly that: $SETUP_UNDO" >&2
+    else
+      echo "NOTE: setup stopped before installing anything; this run created no account or group." >&2
+    fi
+  else
+    echo "NOTE: setup failed after the precondition checks passed. Accounts and groups this run created: ${SETUP_CREATED:-none}. Later steps may have written to /usr/local/bin, /var/lib/zenvoy, /run/zenvoy, /var/lib/zenvoy-merchant, /etc/zenvoy and /etc/hosts; review them before running again." >&2
+  fi
 }

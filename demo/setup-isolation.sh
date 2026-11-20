@@ -42,20 +42,28 @@ HOST=api.zenvoy-demo.test
 check_trusted_path "$SRC_TARGET/zenvoyd" || exit 1
 check_trusted_path "$SRC_TARGET/zenvoy-demo-merchant" || exit 1
 
-# Account checks need the accounts to exist. If one refuses, what this run created stays; say so.
-CREATED=""
-on_exit() {
-  rc=$?
-  if [ "$rc" -ne 0 ] && [ -n "$CREATED" ]; then
-    echo "NOTE: this run created:$CREATED. Nothing else was installed. To undo: userdel -r agent; userdel zenvoy; groupdel zenvoy-agents (only the ones listed)." >&2
-  fi
-}
-trap on_exit EXIT
-getent group zenvoy-agents >/dev/null || { groupadd --system zenvoy-agents; CREATED="$CREATED group:zenvoy-agents"; }
-id zenvoy >/dev/null 2>&1 || { useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy; CREATED="$CREATED user:zenvoy"; }
-id agent >/dev/null 2>&1 || { useradd --create-home --shell /bin/bash agent; CREATED="$CREATED user:agent"; }
-usermod -aG zenvoy-agents agent
+# Account checks need the accounts to exist. Each step this run takes is recorded with its undo
+# command; a refusal prints exactly that list (setup_exit_note in lib-isolation-checks.sh).
+trap 'setup_exit_note $?' EXIT
+NEW_GROUP=0; NEW_AGENT=0
+if ! getent group zenvoy-agents >/dev/null; then
+  groupadd --system zenvoy-agents; NEW_GROUP=1; setup_record "group zenvoy-agents" "groupdel zenvoy-agents"
+fi
+if ! id zenvoy >/dev/null 2>&1; then
+  useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy; setup_record "user zenvoy" "userdel zenvoy"
+fi
+if ! id agent >/dev/null 2>&1; then
+  home_base="$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p')"
+  if [ -e "${home_base:-/home}/agent" ]; then undo="userdel agent"; else undo="userdel -r agent"; fi
+  useradd --create-home --shell /bin/bash agent; NEW_AGENT=1; setup_record "user agent" "$undo"
+fi
+case " $(id -nG agent) " in
+  *" zenvoy-agents "*) ;;
+  *) usermod -aG zenvoy-agents agent
+     if [ "$NEW_GROUP$NEW_AGENT" = 00 ]; then setup_record "membership of agent in zenvoy-agents" "gpasswd -d agent zenvoy-agents"; fi ;;
+esac
 preconditions_report agent || exit 1
+setup_checks_passed
 
 install_trusted "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd || exit 1
 install_trusted "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant || exit 1
