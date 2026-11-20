@@ -11,7 +11,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
-use zenvoy_guard::{Guard, ObservedSpend, ReconcileReport, WalletWindow};
+use zenvoy_guard::{ClockState, Guard, ObservedSpend, ReconcileReport, WalletWindow};
 use zenvoy_keystore::UnlockedSeed;
 use zenvoy_wallet::{
     broadcast, Client, Expired, NoteSplit, OutgoingPayment, Transport, Wallet, WalletStatus,
@@ -58,6 +58,18 @@ pub(crate) fn log_synced(s: &WalletStatus, took: Duration) {
 
 /// The wallet window the guard cross-checks and reconciles against (24 h).
 const WINDOW_SECS: u64 = 86_400;
+
+/// Logs a change of the clock floor's state (ADR-0031) once, at the moment the guard sees it:
+/// a fixed sentence per state, with what the operator can do and no time, amount or host.
+pub(crate) fn log_clock_transition(guard: &mut Guard, now: u64) {
+    match guard.clock_transition(now) {
+        Some(ClockState::Agrees) => info!("system clock agrees with the wallet's chain view again; payments and internal operations are allowed"),
+        Some(ClockState::ClockAhead) => warn!("system clock is more than 2 h ahead of the wallet's chain view; payments and internal operations are refused until the wallet syncs or the clock is corrected"),
+        Some(ClockState::ClockBehind) => warn!("system clock is more than 2 h behind the wallet's chain view; payments and internal operations are refused until the clock is corrected, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server"),
+        Some(ClockState::LedgerAhead) => warn!("the spend ledger's last entry is dated more than 2 h after the wallet's chain view while the clock agrees with it (it was written while the clock, or the block times lightwalletd served, ran ahead); `zenvoyd ledger verify` shows how far; payments and internal operations are refused until the chain reaches that time, or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"),
+        None => {}
+    }
+}
 
 enum Command {
     Pay {
@@ -293,6 +305,38 @@ pub fn observed_spends(
     Ok(wallet_window(wallet, now, Expired::Exclude, fallback_fee_zats)?.spends)
 }
 
+/// What the guard needs from the wallet before it approves anything: the cross-check (I-034)
+/// and the chain view (ADR-0031), the time of the newest block the wallet's sync scanned. The
+/// only reader of either for the guard; the chain view has no other source.
+pub struct WalletView {
+    pub spends: Vec<ObservedSpend>,
+    pub chain_time: Option<u64>,
+}
+
+/// The 24 h window is cut at the guard's clock (ADR-0031): `now`, never later than the chain
+/// view plus the tolerance, so a read while the clock is ahead still covers the window the
+/// guard counts. The guard's clock is never earlier than that, so the read always covers it.
+pub fn wallet_view(wallet: &Wallet, now: u64, fallback_fee_zats: u64) -> Result<WalletView> {
+    let chain_time = wallet.chain_time()?;
+    let at = chain_time.map_or(now, |chain| {
+        now.min(chain.saturating_add(zenvoy_guard::CLOCK_TOLERANCE_SECS))
+    });
+    Ok(WalletView {
+        spends: observed_spends(wallet, at, fallback_fee_zats)?,
+        chain_time,
+    })
+}
+
+/// Loads the wallet view into a guard that no payment is using yet (operator commands, start).
+/// An error leaves the guard refusing payments (fail closed).
+pub fn load_wallet_view(guard: &mut Guard, wallet: &Wallet, now: u64) -> Result<()> {
+    guard.clear_observed_spends();
+    let view = wallet_view(wallet, now, guard.policy().max_fee_zats)?;
+    guard.set_observed_spends(view.spends);
+    guard.set_chain_view(view.chain_time);
+    Ok(())
+}
+
 fn wallet_window(
     wallet: &Wallet,
     now: u64,
@@ -367,11 +411,12 @@ where
     Ok(())
 }
 
-/// `send`'s guard: loads the wallet cross-check (fail closed on error) and records the
-/// database the payment will be built in, before the guard can reserve.
+/// `send`'s guard: loads the wallet cross-check and chain view (fail closed on error) and
+/// records the database the payment will be built in, before the guard can reserve. The
+/// wallet is not synced first (no network before the guard decides): after more than the
+/// clock tolerance without a sync, `send` is refused until the wallet syncs (ADR-0031).
 pub fn send_guard(mut guard: Guard, wallet: &Wallet, now: u64) -> Result<Mutex<Guard>> {
-    let fallback = guard.policy().max_fee_zats;
-    guard.set_observed_spends(observed_spends(wallet, now, fallback)?);
+    load_wallet_view(&mut guard, wallet, now)?;
     let guard = Mutex::new(guard);
     record_wallet_database(wallet, &guard, now)?;
     Ok(guard)
@@ -450,19 +495,23 @@ pub async fn shutdown(
     settled
 }
 
-/// Refreshes the guard's cross-check; on failure the guard refuses payments until the next
-/// successful refresh (fail closed). The ledger position is taken before the wallet is read,
-/// so reservations made meanwhile count on top of the view (ADR-0019).
+/// Refreshes the guard's cross-check and chain view (ADR-0031) in one read; on failure the
+/// guard refuses payments until the next successful refresh (fail closed). The ledger position
+/// is taken before the wallet is read, so reservations made meanwhile count on top of the view
+/// (ADR-0019). A change of the clock floor's state is logged here once.
 pub fn refresh_observed(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()> {
     let (marker, fallback_fee) = {
         let g = guard.lock().unwrap_or_else(|e| e.into_inner());
         (g.observation_marker(), g.policy().max_fee_zats)
     };
-    let result = observed_spends(wallet, crate::unix_now(), fallback_fee);
+    let now = crate::unix_now();
+    let result = wallet_view(wallet, now, fallback_fee);
     let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
     match result {
-        Ok(spends) => {
-            g.set_observed_spends_since(spends, marker);
+        Ok(view) => {
+            g.set_observed_spends_since(view.spends, marker);
+            g.set_chain_view(view.chain_time);
+            log_clock_transition(&mut g, now);
             Ok(())
         }
         Err(e) => {
@@ -504,7 +553,9 @@ pub async fn authorize_build_and_send_split<C, T>(
     let (max_fee_zats, authorization) = {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
         let ceiling = g.policy().max_fee_zats;
-        let id = g.authorize_internal(purpose, ceiling, crate::unix_now())?;
+        let now = crate::unix_now();
+        log_clock_transition(&mut g, now);
+        let id = g.authorize_internal(purpose, ceiling, now)?;
         (ceiling, id)
     };
     let built = build(max_fee_zats).await;
@@ -577,6 +628,11 @@ mod tests {
     /// The fee ceiling of the test policies.
     const CEILING: u64 = 25_000;
     const PAY_TO: &str = "utest1merchant";
+    /// The chain view of the test guards: synced up to the moment the guard is made (ADR-0031).
+    /// The clock-floor tests set their own, or read it from a wallet database.
+    fn chain_now() -> u64 {
+        crate::unix_now()
+    }
 
     fn split_guard() -> (tempfile::TempDir, Guard) {
         let policy = Policy::from_toml(
@@ -588,7 +644,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = LedgerKey::derive(&[3u8; 64]).unwrap();
         let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, crate::unix_now()).unwrap();
-        (dir, Guard::new(policy, ledger).with_observed_spends(vec![]))
+        (
+            dir,
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(chain_now()),
+        )
     }
 
     /// A split that fails to build gives its ceiling back; one that was built keeps it.
@@ -727,7 +788,9 @@ mod tests {
         } else {
             Ledger::open(&path, key).unwrap()
         };
-        Guard::new(policy, ledger).with_observed_spends(vec![])
+        Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(chain_now())
     }
 
     fn intent(amount_zats: u64) -> SpendIntent<'static> {
@@ -776,6 +839,9 @@ mod tests {
         g.clear_observed_spends();
         let guard = Arc::new(Mutex::new(g));
         let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        wallet
+            .fixture_scanned_block(4_600_100, crate::unix_now())
+            .unwrap();
         prepare_guard(&wallet, &guard, crate::unix_now()).unwrap();
         let g = guard.lock().unwrap();
         assert!(
@@ -998,6 +1064,8 @@ mod tests {
                 },
             )
             .unwrap();
+        // Synced up to `now` (ADR-0031: the chain view the guard reads).
+        wallet.fixture_scanned_block(4_600_100, now).unwrap();
         wallet
     }
 
@@ -1289,6 +1357,10 @@ mod tests {
         );
         assert!(y.has_account().unwrap());
         assert_eq!(y.database_id().unwrap(), None, "identity not shown");
+        // Creating the second account can rewind the scanned blocks: keep one scanned.
+        if y.chain_time().unwrap().is_none() {
+            y.fixture_scanned_block(4_600_100, now).unwrap();
+        }
         let guard = Arc::new(Mutex::new(guard_at(ledger_dir.path(), false)));
         prepare_guard(&y, &guard, now - 300).unwrap();
         let id = guard
@@ -1323,6 +1395,237 @@ mod tests {
         let id = wallet.database_id().unwrap().unwrap();
         assert!(!logs.contains(&id), "{logs}");
         assert!(!logs.contains(&id[..8]), "{logs}");
+    }
+
+    // ---- ADR-0031: the clock floor, fed by the wallet's chain view ----
+
+    /// Three hours: more than the clock tolerance.
+    const BEHIND: u64 = 3 * 3_600;
+
+    /// A wallet database whose newest scanned block is dated `block_time`.
+    fn wallet_synced_to(dir: &std::path::Path, block_time: u64) -> Wallet {
+        let wallet = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        wallet.fixture_scanned_block(4_600_100, block_time).unwrap();
+        wallet
+    }
+
+    // Restart with the clock ahead: no approval before the first chain view is loaded, none
+    // against a stale one, and payments resume once the wallet's sync moves it.
+    #[test]
+    fn a_restart_with_the_clock_ahead_is_refused_until_the_wallet_syncs() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        {
+            let _ = guard_at(dir.path(), true);
+        }
+        let mut g = guard_at(dir.path(), false);
+        g.clear_observed_spends();
+        let guard = Arc::new(Mutex::new(g));
+        let refused = guard.lock().unwrap().evaluate(&intent(1_000), now);
+        assert_eq!(refused.unwrap_err().code(), "unavailable", "nothing loaded");
+        // The database as the last run left it: synced 25 h ago.
+        let wallet = wallet_synced_to(dir.path(), now - 25 * 3_600);
+        prepare_guard(&wallet, &guard, now).unwrap();
+        let refused = guard.lock().unwrap().evaluate(&intent(1_000), now);
+        assert_eq!(refused, Err(zenvoy_guard::Denial::ClockAhead));
+        // The first sync round scans the chain up to now.
+        wallet.fixture_scanned_block(4_600_200, now - 25).unwrap();
+        refresh_observed(&wallet, &guard).unwrap();
+        assert!(guard.lock().unwrap().evaluate(&intent(1_000), now).is_ok());
+    }
+
+    // The transition is logged once each way, with a fixed sentence and no time or value.
+    #[test]
+    fn the_clock_floor_logs_once_per_transition_without_metadata() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let stale = now - BEHIND;
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
+        let wallet = wallet_synced_to(dir.path(), stale);
+        for _ in 0..3 {
+            refresh_observed(&wallet, &guard).unwrap();
+            let _ = guard.lock().unwrap().evaluate(&intent(1_000), now);
+        }
+        wallet.fixture_scanned_block(4_600_200, now).unwrap();
+        for _ in 0..3 {
+            refresh_observed(&wallet, &guard).unwrap();
+        }
+        let logs = thread_logs();
+        assert_eq!(logs.matches("more than 2 h ahead").count(), 1, "{logs}");
+        assert_eq!(logs.matches("agrees with the wallet").count(), 1, "{logs}");
+        for line in logs.lines().filter(|l| l.contains("chain view")) {
+            for needle in [
+                stale.to_string(),
+                now.to_string(),
+                (now - stale).to_string(),
+            ] {
+                assert!(!line.contains(&needle[..needle.len().min(6)]), "{line}");
+            }
+            assert!(!line.contains("api.example.com"), "{line}");
+        }
+    }
+
+    // A note split (daemon round or operator command) is refused while the clock is ahead,
+    // before anything is built.
+    #[tokio::test]
+    async fn the_split_path_is_refused_while_the_clock_is_ahead() {
+        let (_d, g) = split_guard();
+        let guard = Mutex::new(g.with_chain_view(crate::unix_now() - BEHIND));
+        let built = std::cell::Cell::new(false);
+        let r = authorize_build_and_send_split(
+            &guard,
+            "test split",
+            async |_| -> Result<((), Vec<u8>)> {
+                built.set(true);
+                Ok(((), vec![]))
+            },
+            async |_: &mut (), _: &u8| Ok(()),
+        )
+        .await;
+        let err = r.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<zenvoy_guard::Denial>(),
+            Some(&zenvoy_guard::Denial::ClockAhead)
+        );
+        assert!(!built.get());
+        assert_eq!(total(&guard), 0);
+    }
+
+    struct CountingPayer(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Payer for CountingPayer {
+        async fn pay(
+            &self,
+            _: &str,
+            _: u64,
+            _: Option<String>,
+            _: u64,
+        ) -> Result<String, PayError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("aa".repeat(32))
+        }
+    }
+
+    // The operator `send` reads the chain view from the wallet as stored: a wallet not synced
+    // for longer than the tolerance refuses the payment before the wallet is called.
+    #[tokio::test]
+    async fn the_operator_send_is_refused_while_the_clock_is_ahead() {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let wallet = wallet_synced_to(db.path(), now - BEHIND);
+        let guard = send_guard(guard_at(ledger_dir.path(), true), &wallet, now).unwrap();
+        let payer = CountingPayer(Default::default());
+        let err =
+            crate::flow::reserve_pay_settle(&guard, &payer, &intent(1_000), None, crate::unix_now)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            err,
+            crate::flow::SpendError::Denied(zenvoy_guard::Denial::ClockAhead)
+        );
+        assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(guard.lock().unwrap().open_reservations().is_empty());
+        // Synced: the same send goes through.
+        wallet.fixture_scanned_block(4_600_200, now).unwrap();
+        let guard = send_guard(guard.into_inner().unwrap(), &wallet, now).unwrap();
+        crate::flow::reserve_pay_settle(&guard, &payer, &intent(1_000), None, crate::unix_now)
+            .await
+            .unwrap();
+        assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ADR-0031, one clock: the wallet's 24 h window is cut at the guard's clock, so a wallet
+    // read while the clock is ahead still carries the payments the chain view's window holds.
+    #[test]
+    fn the_wallet_window_is_cut_at_the_guards_clock() {
+        let db = tempfile::tempdir().unwrap();
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(db.path());
+        let now = crate::unix_now();
+        // A payment the wallet made 50 minutes ago (value 50,000 + fee 10,000); synced to now.
+        let wallet = database_with_the_earlier_payment(db.path(), &seed, now);
+        // A ledger without that payment (after `ledger reset`, or a truncated tail: I-034).
+        let mut g = guard_at(ledger_dir.path(), true);
+        load_wallet_view(&mut g, &wallet, now).unwrap();
+        assert_eq!(g.usage(now).wallet_total, 60_000, "control: honest clock");
+        let jumped = now + 25 * 3_600;
+        load_wallet_view(&mut g, &wallet, jumped).unwrap();
+        assert_eq!(g.clock_state(jumped), Some(ClockState::ClockAhead));
+        assert_eq!(g.usage(jumped).wallet_total, 60_000, "read while ahead");
+        assert_eq!(g.usage(now).wallet_total, 60_000, "after the correction");
+    }
+
+    // Each refusing state has its own operator line, and the payment and split paths log the
+    // transition themselves (once each).
+    #[tokio::test]
+    async fn the_clock_log_line_names_the_state_on_every_path() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        const AHEAD: &str = "system clock is more than 2 h ahead";
+        const BEHIND_LINE: &str = "system clock is more than 2 h behind";
+        const LEDGER: &str = "spend ledger's last entry";
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let stale = now - BEHIND;
+        // The payment path.
+        let guard = Mutex::new(guard_at(dir.path(), true).with_chain_view(stale));
+        let payer = CountingPayer(Default::default());
+        for _ in 0..2 {
+            let _ = crate::flow::reserve_pay_settle(
+                &guard,
+                &payer,
+                &intent(1_000),
+                None,
+                crate::unix_now,
+            )
+            .await;
+        }
+        assert_eq!(thread_logs().matches(AHEAD).count(), 1, "payment path");
+        // The split path.
+        let (_d, g) = split_guard();
+        let guard = Mutex::new(g.with_chain_view(stale));
+        for _ in 0..2 {
+            let _ = authorize_build_and_send_split(
+                &guard,
+                "test split",
+                async |_| -> Result<((), Vec<u8>)> { Ok(((), vec![])) },
+                async |_: &mut (), _: &u8| Ok(()),
+            )
+            .await;
+        }
+        assert_eq!(thread_logs().matches(AHEAD).count(), 2, "split path");
+        // A clock behind the chain view.
+        let (_d, g) = split_guard();
+        let mut g = g.with_chain_view(now + BEHIND);
+        log_clock_transition(&mut g, now);
+        assert_eq!(thread_logs().matches(BEHIND_LINE).count(), 1);
+        // A ledger ahead of the chain view with a correct clock: its own line and the way out.
+        let (_d, mut g) = split_guard();
+        g.set_chain_view(None);
+        g.record_policy("changed", now + 30 * 3_600).unwrap();
+        g.set_chain_view(Some(now));
+        log_clock_transition(&mut g, now);
+        let logs = thread_logs();
+        assert_eq!(logs.matches(LEDGER).count(), 1, "{logs}");
+        assert!(
+            logs.contains("zenvoyd ledger reset --confirm-budget-reset"),
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches(AHEAD).count(),
+            2,
+            "not reported as a clock ahead"
+        );
+        // Losing the chain view is not reported as agreement.
+        g.clear_observed_spends();
+        log_clock_transition(&mut g, now);
+        assert!(!thread_logs().contains("agrees with the wallet"));
     }
 
     #[test]

@@ -1083,7 +1083,10 @@ mod tests {
             },
             payer: CountingPayer(calls.clone()),
             guard: Arc::new(std::sync::Mutex::new(
-                Guard::new(policy, ledger).with_observed_spends(vec![]),
+                Guard::new(policy, ledger)
+                    .with_observed_spends(vec![])
+                    // The chain view at the test clock (ADR-0031).
+                    .with_chain_view(1_800_000_000),
             )),
             pending: Default::default(),
             gate: Default::default(),

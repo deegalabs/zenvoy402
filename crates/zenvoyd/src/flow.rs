@@ -209,7 +209,9 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
 ) -> Result<Paid, SpendError> {
     let reservation = {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-        g.evaluate(intent, now())
+        let at = now();
+        crate::service::log_clock_transition(&mut g, at);
+        g.evaluate(intent, at)
     }
     .map_err(|d| {
         warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(intent.host)), "guard denied payment");
@@ -607,11 +609,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             pay_to: &option.pay_to,
             amount_zats: option.amount_zats,
         };
-        let decision = self
-            .guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(&intent, (self.now)());
+        // The real call's clock rule (ADR-0031): the same decision, and the same once-per-change
+        // log line when the clock and the chain view start or stop agreeing (memory only).
+        let decision = {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (self.now)();
+            crate::service::log_clock_transition(&mut g, at);
+            g.check(&intent, at)
+        };
         match &decision {
             Ok(()) => {
                 info!(host = %Meta(clip(&target.host)), zats = %Meta(option.amount_zats), "dry run: the guard would allow this payment; nothing paid")
@@ -966,6 +971,9 @@ mod tests {
 
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    /// The guards' chain view (ADR-0031): the fake clock of these tests; the clock-floor test
+    /// sets its own.
+    const CHAIN_VIEW: u64 = 1_800_000_000;
     const URL: &str = "https://api.example.com/report";
     /// The fee ceiling of the test policy (`max_fee_zats` in [`policy`]); every reservation
     /// counts its price plus this.
@@ -1158,7 +1166,9 @@ mod tests {
         )
         .unwrap();
         Arc::new(Mutex::new(
-            Guard::new(policy, ledger).with_observed_spends(vec![]),
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
         ))
     }
 
@@ -1588,6 +1598,69 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
+    // ADR-0031: while the clock is more than the tolerance ahead of the wallet's chain view an
+    // agent payment is refused with the existing `unavailable` code (retryable, owner action),
+    // the wallet is never called and the merchant sees no payment proof.
+    #[tokio::test]
+    async fn an_agent_payment_is_unavailable_while_the_clock_is_ahead() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let now = (flow.now)();
+        flow.guard
+            .lock()
+            .unwrap()
+            .set_chain_view(Some(now - zenvoy_guard::CLOCK_TOLERANCE_SECS - 1));
+        let e = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(e.code, "unavailable");
+        assert_eq!(e.contract, crate::errors::default_contract("unavailable"));
+        assert_eq!(e.txid, None);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        // The wallet syncs: the same request pays.
+        flow.guard.lock().unwrap().set_chain_view(Some(now - 25));
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // ADR-0031 with #79: a dry run decides on the real call's clock. While the clock is more
+    // than the tolerance ahead of the chain view it answers the real call's code, `unavailable`,
+    // as a refused verdict (the merchant's 402 is returned as for any refused dry run), pays
+    // nothing, sends no proof and writes no ledger line; once the wallet syncs it allows.
+    #[tokio::test]
+    async fn a_dry_run_while_the_clock_is_ahead_reports_unavailable_and_pays_nothing() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let now = (flow.now)();
+        flow.guard
+            .lock()
+            .unwrap()
+            .set_chain_view(Some(now - zenvoy_guard::CLOCK_TOLERANCE_SECS - 1));
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: false,
+                code: Some("unavailable"),
+                amount_zats: 50_000
+            })
+        );
+        assert_eq!((out.response.status, out.response.payment), (402, None));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before, "a dry run records nothing");
+        // The real call in the same state refuses with the same code and pays nothing.
+        let real = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(real.code, "unavailable");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        // The wallet syncs: the dry run allows.
+        flow.guard.lock().unwrap().set_chain_view(Some(now - 25));
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(out.verdict.map(|v| v.allowed), Some(true));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
     fn ledger_text(dir: &std::path::Path) -> String {
         std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap()
     }
@@ -1779,7 +1852,9 @@ mod tests {
         )
         .unwrap();
         flow.guard = Arc::new(Mutex::new(
-            Guard::new(policy, ledger).with_observed_spends(vec![]),
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
         ));
         assert_eq!(same(&flow).await, None);
         assert_eq!(same(&flow).await, Some("budget_exhausted"));
@@ -1938,7 +2013,9 @@ mod tests {
             )
             .unwrap();
             let guard = Arc::new(Mutex::new(
-                Guard::new(policy, ledger).with_observed_spends(vec![]),
+                Guard::new(policy, ledger)
+                    .with_observed_spends(vec![])
+                    .with_chain_view(CHAIN_VIEW),
             ));
             (dir, merchant, payer, Flow { guard, ..flow })
         }
@@ -2256,7 +2333,9 @@ mod tests {
             LedgerKey::derive(&[5u8; 64]).unwrap(),
         )
         .expect("the ledger left by the timed-out shutdown verifies");
-        let mut next = Guard::new(policy(60_000), ledger).with_observed_spends(vec![]);
+        let mut next = Guard::new(policy(60_000), ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(CHAIN_VIEW);
         let later = 1_800_003_600;
         let window = zenvoy_guard::WalletWindow {
             since: later - 86_400,
@@ -2653,7 +2732,9 @@ mod tests {
         )
         .unwrap();
         flow.guard = Arc::new(Mutex::new(
-            Guard::new(policy, ledger).with_observed_spends(vec![]),
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
         ));
         for url in [
             "https://127.0.0.1/x",

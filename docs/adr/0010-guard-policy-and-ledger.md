@@ -7,6 +7,7 @@
 
 **Amendment 2026-11-13:** the wallet cross-check named below as a future item and as "planned" is implemented (commit `102d53e`, issue #8, invariant I-034). Budgets use max(ledger, wallet-observed outgoing payments of the last 24 h) (the per-minute rate limit counts the ledger only), and `Guard::decide` refuses every spend with a ledger denial until the wallet-observed spends are loaded. The evaluation order is now: kill switch → HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → cross-check loaded → rate limit → domain budget → global budget (`crates/zenvoy-guard/src/lib.rs`, `Guard::decide`). The decision above is otherwise unchanged.
 **Amendment 2026-11-17:** budgets count the price plus a per-transaction fee ceiling (`max_fee_zats`), note splits carry a ceiling that counts against the budget, and ledger `reserve`/`internal` entries store that ceiling in their own optional field. Decision, ledger reading of earlier entries and limits: ADR-0019.
+**Amendment 2026-11-20:** time is also held to the wallet's chain view: the guard's clock never runs more than 2 h ahead of the time of the newest block the wallet has scanned, and while the time a decision would take (the clock, or the ledger's last entry) is more than 2 h from it on either side every payment and internal operation is refused (`unavailable`). The cross-check gate includes the chain view. Decision and limits: [ADR-0031](0031-clock-floor-from-the-wallet-chain-view.md) (I-161). The clamp to the ledger's last timestamp below is unchanged.
 
 ## Context
 

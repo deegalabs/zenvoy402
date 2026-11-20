@@ -35,7 +35,7 @@ mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
-    Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
+    ClockState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
@@ -542,8 +542,8 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            let max_fee_zats = guard.policy().max_fee_zats;
-            guard.set_observed_spends(service::observed_spends(&wallet, unix_now(), max_fee_zats)?);
+            // Cross-check and chain view (ADR-0031) as the wallet holds them before this sync.
+            service::load_wallet_view(&mut guard, &wallet, unix_now())?;
             let lwd = service::Lightwalletd {
                 server: server.clone(),
                 transport: base_transport(cli.tor, &dir).await?,
@@ -625,12 +625,22 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(
-                &wallet,
-                unix_now(),
-                guard.policy().max_fee_zats,
-            )?);
-            let u = guard.usage(unix_now());
+            let now = unix_now();
+            service::load_wallet_view(&mut guard, &wallet, now)?;
+            match guard.clock_state(now) {
+                Some(ClockState::ClockAhead) => println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h"),
+                Some(ClockState::ClockBehind) => println!("the system clock is more than 2 h behind the wallet's chain view: payments are refused until the clock is corrected, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server"),
+                Some(ClockState::LedgerAhead) => {
+                    let lead = guard.ledger_lead(now).unwrap_or(0);
+                    println!(
+                        "the ledger's last entry is dated {} after the wallet's chain view while the clock agrees with it (it was written while the clock, or the block times lightwalletd served, ran ahead): payments are refused until the chain has moved about {} more, or start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`; usage below is counted at the ledger's last entry",
+                        approx_duration(lead),
+                        approx_duration(lead.saturating_sub(zenvoy_guard::CLOCK_TOLERANCE_SECS)),
+                    );
+                }
+                Some(ClockState::Agrees) | None => {}
+            }
+            let u = guard.usage(now);
             println!(
                 "ledger OK; 24h usage: {} zats total (wallet observed {} zats), {} payments in the last minute",
                 u.total, u.wallet_total, u.payments_last_minute
@@ -815,6 +825,16 @@ fn x402_network(n: NetworkKind) -> zenvoy_x402::ZcashNetwork {
     match n {
         NetworkKind::Testnet => zenvoy_x402::ZcashNetwork::Testnet,
         NetworkKind::Mainnet => zenvoy_x402::ZcashNetwork::Mainnet,
+    }
+}
+
+/// A duration for an operator line, rounded up: minutes below 2 h, else hours and minutes.
+fn approx_duration(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    if mins < 120 {
+        format!("{mins} min")
+    } else {
+        format!("{} h {} min", mins / 60, mins % 60)
     }
 }
 
@@ -1200,6 +1220,17 @@ fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
 #[cfg(test)]
 mod hygiene_tests {
     use super::*;
+
+    // ADR-0031: `ledger verify` says how far the ledger runs ahead, so the operator can wait
+    // for a small lead instead of resetting the ledger.
+    #[test]
+    fn approx_duration_rounds_up_for_the_operator() {
+        assert_eq!(approx_duration(0), "0 min");
+        assert_eq!(approx_duration(61), "2 min");
+        assert_eq!(approx_duration(7_199), "2 h 0 min");
+        assert_eq!(approx_duration(7_140), "119 min");
+        assert_eq!(approx_duration(30 * 3_600 + 1), "30 h 1 min");
+    }
     use tracing_subscriber::{layer::SubscriberExt, Layer};
 
     /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
