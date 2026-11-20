@@ -94,6 +94,9 @@ fn plat01(sys: &dyn Sys, kernel: &Result<String, SysError>) -> Check {
             )
         }
     };
+    if k.trim().is_empty() {
+        return check.not_checked("empty", "/proc/sys/kernel/osrelease is empty");
+    }
     if osrelease_is_wsl(k) {
         return check
             .fail(
@@ -450,6 +453,13 @@ pub(crate) mod tests {
         for bad in ["", "mnt:[]", "mnt:4026531841", "mnt:[1]x", ":[1]"] {
             assert_eq!(ns_id(Path::new(bad)), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn an_empty_kernel_release_is_not_an_answer() {
+        let mut s = native_host();
+        s.file("/proc/sys/kernel/osrelease", 0, 0, 0o444, "\n");
+        assert_eq!(status_of(&observe(&s), "PLAT-01"), Status::NotChecked);
     }
 
     #[test]

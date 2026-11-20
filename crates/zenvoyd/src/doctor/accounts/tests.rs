@@ -478,6 +478,65 @@ fn acct07_without_a_mention_records_a_fact_not_a_pass_reason() {
 }
 
 #[test]
+fn acct07_does_not_read_below_a_directory_that_failed() {
+    let (mut s, o) = reference();
+    s.dir("/etc/sudoers.d", 1000, 1000, 0o755)
+        .file("/etc/sudoers.d/90-loose", 0, 0, 0o666, "");
+    let c = go(&s, &o);
+    let c = by_id(&c, "ACCT-07");
+    assert_eq!(c.status, Status::Fail);
+    assert!(!c.reason.contains("90-loose"), "{}", c.reason);
+}
+
+#[test]
+fn acct07_a_rule_directory_reached_through_a_link_is_not_checked() {
+    let (mut s, o) = reference();
+    s.dir("/usr/share", 0, 0, 0o755)
+        .dir("/usr/share/polkit-1", 0, 0, 0o755)
+        .dir("/usr/lib", 0, 0, 0o755)
+        .dir("/usr/lib/rules", 0, 0, 0o755)
+        .link("/usr/share/polkit-1/rules.d", 0, "/usr/lib/rules");
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+}
+
+#[test]
+fn acct07_covers_the_other_rule_locations_and_sudoers_includes() {
+    for dir in [
+        "/etc/doas.d",
+        "/run/polkit-1/rules.d",
+        "/usr/local/share/polkit-1/rules.d",
+    ] {
+        let (mut s, o) = reference();
+        let parent = std::path::Path::new(dir).parent().unwrap();
+        let mut acc = String::new();
+        for c in parent.components().skip(1) {
+            acc.push('/');
+            acc.push_str(&c.as_os_str().to_string_lossy());
+            s.dir(&acc, 0, 0, 0o755);
+        }
+        s.dir(dir, 0, 0, 0o777);
+        assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::Fail, "{dir}");
+    }
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/sudoers",
+        0,
+        0,
+        0o440,
+        "root ALL=(ALL) ALL\n@includedir /opt/sudo.d\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+    s.file(
+        "/etc/sudoers",
+        0,
+        0,
+        0o440,
+        "root ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::Pass);
+}
+
+#[test]
 fn polkit_mentions_match_quoted_names_and_unix_identities_only() {
     let names = vec!["agent".to_string()];
     assert!(polkit_mentions("subject.user == \"agent\"", &names).is_some());
@@ -577,6 +636,27 @@ fn acct12_pass_fail_and_not_checked() {
     assert_eq!(
         by_id(&go(&s10, &o), "ACCT-12").reason_code,
         "proc_unreadable"
+    );
+}
+
+#[test]
+fn acct12_a_setuid_program_run_by_the_agent_is_not_another_account() {
+    // Real and saved uid are the agent's, effective uid is root: the process is the agent's
+    // setuid program, outside what ACCT-12 examines (ADR-0028), not an unknown account.
+    let (mut s, o) = reference();
+    s.dir("/proc/5100", 0, 0, 0o555).file(
+        "/proc/5100/status",
+        0,
+        0,
+        0o444,
+        "Uid:\t1001\t0\t0\t0\nGid:\t1001\t1001\t1001\t1001\nGroups:\t1001 1500\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapAmb:\t0000000000000000\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-12").reason
     );
 }
 

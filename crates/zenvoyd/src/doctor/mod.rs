@@ -587,10 +587,28 @@ impl Report {
             "counts": { "pass": counts.pass, "fail": counts.fail, "not_checked": counts.not_checked },
             "exit_code": self.exit_code(),
         });
-        let mut s = serde_json::to_string_pretty(&v)?;
+        let mut s = escape_json_controls(&serde_json::to_string_pretty(&v)?);
         s.push('\n');
         Ok(s)
     }
+}
+
+/// `serde_json` escapes U+0000..U+001F only. Every other control or direction character
+/// (DEL, C1, bidi embeddings and isolates, line and paragraph separators) is escaped as
+/// `\uXXXX` too; outside strings the pretty printer emits only ASCII, so this touches strings only.
+fn escape_json_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        let cp = u32::from(c);
+        let special = (c.is_control() && cp > 0x1f)
+            || matches!(cp, 0x200e | 0x200f | 0x2028 | 0x2029 | 0x202a..=0x202e | 0x2066..=0x2069 | 0xfeff);
+        if special {
+            out.push_str(&format!("\\u{cp:04x}"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Runs every selected check against `sys`. Pure apart from `sys`.

@@ -57,6 +57,7 @@ pub fn reference() -> (FakeSys, Options) {
             0o440,
             "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n",
         )
+        .file("/etc/doas.conf", 0, 0, 0o400, "permit persist :wheel\n")
         .dir("/etc/sudoers.d", 0, 0, 0o750)
         .file("/etc/sudoers.d/README", 0, 0, 0o440, "# drop-ins\n")
         .dir("/etc/polkit-1", 0, 0, 0o755)
@@ -704,4 +705,70 @@ fn duplicate_or_disagreeing_nsswitch_lines_are_not_checked() {
         "passwd: files\ngroup: files\ninitgroups: files\n",
     );
     assert_eq!(by_id(&run(&s, &o, "linux"), "AGNT-01").status, Status::Pass);
+}
+
+#[test]
+fn json_escapes_every_control_and_direction_character() {
+    let (mut s, o) = reference();
+    s.file(
+        "/proc/sys/kernel/osrelease",
+        0,
+        0,
+        0o444,
+        "6.8.0\u{7f}\u{85}\u{9b}2J\u{202e}\u{2066}\u{2028}x",
+    );
+    let json = run(&s, &o, "linux").render_json().unwrap();
+    for c in [
+        '\u{7f}', '\u{85}', '\u{9b}', '\u{202e}', '\u{2066}', '\u{2028}',
+    ] {
+        assert!(!json.contains(c), "raw {:?} in JSON", c);
+    }
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v["platform"]["kernel_release"]
+        .as_str()
+        .unwrap()
+        .contains('\u{202e}'));
+}
+
+/// One observation failing at a time: no check may keep a PASS whose stated observation changed,
+/// i.e. a single error never turns into a different PASS.
+#[test]
+fn a_single_failing_observation_never_becomes_a_different_pass() {
+    let (s0, o) = reference();
+    let base = run(&s0, &o, "linux");
+    let calls: Vec<String> = s0.calls.borrow().clone();
+    // Every path the run asked about, including ones that do not exist.
+    let paths: Vec<std::path::PathBuf> = s0.seen.borrow().iter().cloned().collect();
+    assert!(paths.len() > 30, "{}", paths.len());
+    let check = |r: &Report, what: &str| {
+        for c in &r.checks {
+            if c.status == Status::Pass {
+                let b = by_id(&base, c.def.id);
+                assert_eq!(
+                    c.reason, b.reason,
+                    "{what}: {} passed with a changed observation",
+                    c.def.id
+                );
+            }
+        }
+    };
+    // NotFound is left out: by the absence rule it is an observation (the path is absent).
+    for e in [
+        SysError::Failed("EIO".into()),
+        SysError::Denied,
+        SysError::TooLarge,
+        SysError::NotRegular,
+        SysError::Changed,
+    ] {
+        for p in &paths {
+            let (mut s, _) = reference();
+            s.errors.insert(p.clone(), e.clone());
+            check(&run(&s, &o, "linux"), &format!("{} {e:?}", p.display()));
+        }
+    }
+    for call in calls {
+        let (mut s, _) = reference();
+        s.run_err(&call, SysError::Timeout);
+        check(&run(&s, &o, "linux"), &call);
+    }
 }

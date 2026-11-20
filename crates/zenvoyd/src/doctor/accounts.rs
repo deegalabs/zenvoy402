@@ -1175,6 +1175,18 @@ const RULE_TREES: &[RuleTree] = &[
         polkit: true,
     },
     RuleTree {
+        path: "/etc/doas.d",
+        polkit: false,
+    },
+    RuleTree {
+        path: "/run/polkit-1/rules.d",
+        polkit: true,
+    },
+    RuleTree {
+        path: "/usr/local/share/polkit-1/rules.d",
+        polkit: true,
+    },
+    RuleTree {
         path: "/usr/share/polkit-1/rules.d",
         polkit: true,
     },
@@ -1187,6 +1199,23 @@ const RULE_TREES: &[RuleTree] = &[
         polkit: true,
     },
 ];
+
+/// Paths named by `@include`, `#include`, `@includedir` and `#includedir` lines of a sudoers
+/// file (sudoers(5)); relative paths are returned as written.
+pub fn sudoers_includes(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let rest = ["@includedir", "#includedir", "@include", "#include"]
+                .iter()
+                .find_map(|k| l.strip_prefix(k))?;
+            if !rest.starts_with([' ', '\t']) {
+                return None;
+            }
+            Some(rest.trim().trim_matches('"').to_string())
+        })
+        .collect()
+}
 
 /// Whether polkit rule text names one of `names` (quoted, or as unix-user:/unix-group:).
 pub fn polkit_mentions(text: &str, names: &[String]) -> Option<String> {
@@ -1256,6 +1285,16 @@ fn acct07(ctx: &Context) -> Check {
             let owner_ok = m.uid == 0 || (tree.polkit && polkit_uids.contains(&m.uid));
             if m.kind == Kind::Symlink {
                 match walk_consumed(ctx.sys, &p) {
+                    Walk::Trusted if depth == 0 || tree.polkit => {
+                        // What the link reaches is not walked or scanned here.
+                        findings.push(Finding::not_checked(
+                            "reached_through_link",
+                            format!(
+                                "{} is a link; what it reaches was not examined",
+                                p.display()
+                            ),
+                        ))
+                    }
                     Walk::Trusted => {}
                     Walk::NotChecked(e) => {
                         findings.push(Finding::not_checked("walk_incomplete", e))
@@ -1264,6 +1303,7 @@ fn acct07(ctx: &Context) -> Check {
                 }
                 continue;
             }
+            let failed_before = findings.len();
             if !owner_ok {
                 findings.push(Finding::fail(
                     "bad_owner",
@@ -1279,6 +1319,28 @@ fn acct07(ctx: &Context) -> Check {
                         m.mode
                     ),
                 ));
+            }
+            // Below a node that is not root-controlled nothing is trustworthy; its FAIL stands.
+            if findings.len() > failed_before {
+                continue;
+            }
+            if m.kind == Kind::File && p == Path::new("/etc/sudoers") {
+                match ctx.sys.read_file(&p, FILE_MAX) {
+                    Ok(b) => {
+                        for inc in sudoers_includes(&String::from_utf8_lossy(&b)) {
+                            if !inc.starts_with("/etc/sudoers.d") {
+                                findings.push(Finding::not_checked(
+                                    "include_not_examined",
+                                    format!("/etc/sudoers includes {inc}, which was not examined"),
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => findings.push(Finding::not_checked(
+                        "unreadable",
+                        format!("/etc/sudoers: {}", e.describe()),
+                    )),
+                }
             }
             match m.kind {
                 Kind::Dir if depth < 2 => match ctx.sys.read_dir(&p, budget) {
@@ -1425,7 +1487,7 @@ fn acct12(ctx: &Context) -> Check {
     };
     let mut fails = Vec::new();
     let mut incomplete = Vec::new();
-    let (mut examined, mut namespaced) = (0usize, 0usize);
+    let (mut examined, mut namespaced, mut setuid) = (0usize, 0usize, 0usize);
     for entry in pids {
         let pid = match entry.to_str() {
             Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.to_string(),
@@ -1487,6 +1549,12 @@ fn acct12(ctx: &Context) -> Check {
             }
             continue;
         }
+        // The agent's own setuid program: real or saved uid is an agent's, the effective uid is
+        // not. Outside what ACCT-12 examines (setuid binaries are a "cannot see" item).
+        if st.uids.iter().any(|u| accounts.contains_key(u)) {
+            setuid += 1;
+            continue;
+        }
         let in_agents_group =
             agents_gid.is_some_and(|g| st.gids.contains(&g) || st.groups.contains(&g));
         if in_agents_group && Some(euid) != service_uid {
@@ -1506,7 +1574,8 @@ fn acct12(ctx: &Context) -> Check {
         .with(
             "capabilities_in_other_user_namespaces",
             namespaced.to_string(),
-        );
+        )
+        .with("agent_setuid_processes_not_examined", setuid.to_string());
     if !fails.is_empty() {
         return check.fail("process_diverges", fails.join("; "));
     }

@@ -136,6 +136,8 @@ mod linux {
         match rustix::io::Errno::from_io_error(e) {
             Some(rustix::io::Errno::NOENT) => SysError::NotFound,
             Some(rustix::io::Errno::ACCESS) => SysError::Denied,
+            // A /proc entry whose process exited after it was opened.
+            Some(rustix::io::Errno::SRCH) => SysError::NotFound,
             _ => SysError::Failed(format!("{:?}", e.kind())),
         }
     }
@@ -311,6 +313,12 @@ mod linux {
         }
 
         #[test]
+        fn an_exited_process_reads_as_not_found() {
+            let e = std::io::Error::from_raw_os_error(rustix::io::Errno::SRCH.raw_os_error());
+            assert_eq!(map_err(&e), SysError::NotFound);
+        }
+
+        #[test]
         fn a_relative_tool_path_is_refused() {
             assert!(LinuxSys
                 .run(Path::new("sh"), &[], 16, Duration::from_secs(1))
@@ -420,6 +428,8 @@ mod fake {
         /// Emulates `/usr/bin/getent` and `/usr/bin/id` from passwd and group text.
         pub nss: Option<(String, String)>,
         pub calls: RefCell<Vec<String>>,
+        /// Every path any call asked about, present or not.
+        pub seen: RefCell<std::collections::BTreeSet<PathBuf>>,
         pub next_ino: u64,
     }
 
@@ -501,6 +511,7 @@ mod fake {
         }
 
         fn node(&self, path: &Path) -> Result<&FakeNode, SysError> {
+            self.seen.borrow_mut().insert(path.to_path_buf());
             if self.fail_everything {
                 return Err(SysError::Failed("fake: everything fails".into()));
             }
