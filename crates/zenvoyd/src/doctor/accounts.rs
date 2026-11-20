@@ -876,44 +876,67 @@ pub enum DoasVerdict {
     None,
     Mention(String),
     Unparsed(String),
+    /// An identity could not be resolved through the account database.
+    Unknown(String),
 }
 
-/// Splits a doas.conf into rules of tokens: `#` comments, `\` escapes and line continuations,
-/// `"..."` quoting, `{` and `}` as their own tokens (doas.conf(5)).
-fn doas_rules(text: &str) -> Result<Vec<Vec<String>>, String> {
+/// An identity as written in a rule: an account, or a group (`:name`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoasIdentity<'a> {
+    User(&'a str),
+    Group(&'a str),
+}
+
+/// A word and whether it can be a keyword (doas treats quoted or escaped words as plain words).
+struct Word {
+    text: String,
+    keyword: bool,
+}
+
+/// Splits a doas configuration into rules of words, the way doas reads it: `#` comments,
+/// `"..."` quoting, `\` escapes, `{` and `}` as their own words, and a backslash-newline that
+/// is dropped (it joins the two halves of a word, and separates nothing between words).
+fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
     let mut rules = Vec::new();
-    let mut rule: Vec<String> = Vec::new();
+    let mut rule: Vec<Word> = Vec::new();
     let mut tok = String::new();
     let mut in_tok = false;
+    let mut keyword = true;
     let mut chars = text.chars().peekable();
     let mut line = 1usize;
-    let end_tok = |rule: &mut Vec<String>, tok: &mut String, in_tok: &mut bool| {
-        if *in_tok {
-            rule.push(std::mem::take(tok));
-            *in_tok = false;
-        }
-    };
+    let end_tok =
+        |rule: &mut Vec<Word>, tok: &mut String, in_tok: &mut bool, keyword: &mut bool| {
+            if *in_tok {
+                rule.push(Word {
+                    text: std::mem::take(tok),
+                    keyword: *keyword,
+                });
+                *in_tok = false;
+            }
+            *keyword = true;
+        };
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                Some('\n') => {
-                    line += 1;
-                    end_tok(&mut rule, &mut tok, &mut in_tok);
-                }
+                Some('\n') => line += 1,
                 Some(n) => {
                     tok.push(n);
                     in_tok = true;
+                    keyword = false;
                 }
                 None => return Err(format!("line {line}: trailing backslash")),
             },
             '"' => {
                 in_tok = true;
+                keyword = false;
                 loop {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
+                            Some('\n') | None => {
+                                return Err(format!("line {line}: unterminated quote"))
+                            }
                             Some(n) => tok.push(n),
-                            None => return Err(format!("line {line}: unterminated quote")),
                         },
                         Some('\n') | None => {
                             return Err(format!("line {line}: unterminated quote"))
@@ -922,7 +945,7 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<String>>, String> {
                     }
                 }
             }
-            '#' => {
+            '#' if !in_tok => {
                 while let Some(&n) = chars.peek() {
                     if n == '\n' {
                         break;
@@ -932,89 +955,141 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<String>>, String> {
             }
             '\n' => {
                 line += 1;
-                end_tok(&mut rule, &mut tok, &mut in_tok);
+                end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword);
                 if !rule.is_empty() {
                     rules.push(std::mem::take(&mut rule));
                 }
             }
             '{' | '}' => {
-                end_tok(&mut rule, &mut tok, &mut in_tok);
-                rule.push(c.to_string());
+                end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword);
+                rule.push(Word {
+                    text: c.to_string(),
+                    keyword: true,
+                });
             }
-            c if c.is_whitespace() => end_tok(&mut rule, &mut tok, &mut in_tok),
+            c if c.is_whitespace() => end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword),
             c => {
                 tok.push(c);
                 in_tok = true;
             }
         }
     }
-    end_tok(&mut rule, &mut tok, &mut in_tok);
+    end_tok(&mut rule, &mut tok, &mut in_tok, &mut keyword);
     if !rule.is_empty() {
         rules.push(rule);
     }
     Ok(rules)
 }
 
-/// Whether any rule's identity names the account (by name or uid) or one of its groups (by
-/// name or gid). Anything not understood is `Unparsed`, never `None`.
-pub fn doas_verdict(text: &str, user: &str, uid: u32, groups: &[(String, u32)]) -> DoasVerdict {
+/// The word's text when it can be a keyword.
+fn kw(w: Option<&Word>) -> Option<&str> {
+    w.filter(|w| w.keyword).map(|w| w.text.as_str())
+}
+
+/// Whether any rule's identity is the account or one of its groups, decided by `names`, which
+/// compares by id through the account database. A word not understood is `Unparsed`; an
+/// identity that cannot be resolved is `Unknown`; neither is ever `None`.
+pub fn doas_verdict(
+    text: &str,
+    names: &dyn Fn(DoasIdentity) -> Result<bool, String>,
+) -> DoasVerdict {
     let rules = match doas_rules(text) {
         Ok(r) => r,
         Err(e) => return DoasVerdict::Unparsed(e),
     };
+    let mut unknown = None;
     for rule in rules {
-        let mut it = rule.iter().peekable();
-        match it.next().map(String::as_str) {
-            Some("permit") | Some("deny") => {}
-            Some(other) => return DoasVerdict::Unparsed(format!("unknown keyword '{other}'")),
+        let mut it = rule.iter();
+        match it.next() {
             None => continue,
+            Some(w) => match kw(Some(w)) {
+                Some("permit" | "deny") => {}
+                _ => return DoasVerdict::Unparsed(format!("unknown keyword '{}'", w.text)),
+            },
         }
         let identity = loop {
-            match it.next().map(String::as_str) {
+            let w = match it.next() {
+                Some(w) => w,
+                None => return DoasVerdict::Unparsed("rule without an identity".into()),
+            };
+            match kw(Some(w)) {
                 Some("nopass" | "nolog" | "persist" | "keepenv") => {}
                 Some("setenv") => {
-                    if it.next().map(String::as_str) != Some("{") {
+                    if kw(it.next()) != Some("{") {
                         return DoasVerdict::Unparsed("setenv without '{'".into());
                     }
-                    if !it.any(|t| t == "}") {
+                    if !it.any(|t| t.keyword && t.text == "}") {
                         return DoasVerdict::Unparsed("setenv without '}'".into());
                     }
                 }
                 Some("{" | "}") => return DoasVerdict::Unparsed("unexpected brace".into()),
-                Some(id) => break id.to_string(),
-                None => return DoasVerdict::Unparsed("rule without an identity".into()),
+                _ => break w.text.clone(),
             }
         };
-        let names = match identity.strip_prefix(':') {
-            Some(g) => groups
-                .iter()
-                .any(|(name, gid)| name == g || gid.to_string() == g),
-            None => identity == user || identity == uid.to_string(),
+        let who = match identity.strip_prefix(':') {
+            Some(g) => DoasIdentity::Group(g),
+            None => DoasIdentity::User(&identity),
         };
-        if names {
-            return DoasVerdict::Mention(identity);
+        match names(who) {
+            Ok(true) => return DoasVerdict::Mention(identity),
+            Ok(false) => {}
+            Err(e) => unknown = Some(format!("identity '{identity}': {e}")),
         }
     }
-    DoasVerdict::None
+    unknown.map_or(DoasVerdict::None, DoasVerdict::Unknown)
 }
 
 const DOAS_CONFS: &[&str] = &["/etc/doas.conf", "/usr/local/etc/doas.conf"];
+/// Configuration directory some distributions use instead of, or next to, the file.
+const DOAS_DIR: &str = "/etc/doas.d";
 
 /// Names of an account's groups, with gids.
 fn group_pairs(ctx: &Context, gids: &BTreeSet<u32>) -> Vec<(String, u32)> {
     gids.iter().map(|g| (ctx.db.group_name(*g), *g)).collect()
 }
 
-fn acct06(ctx: &Context) -> Check {
-    let (agents, mut findings) = ctx.resolved();
-    let mut confs: Vec<(&str, Result<String, String>)> = Vec::new();
+/// Every doas configuration that exists, with its text or why it could not be read.
+fn doas_configs(sys: &dyn Sys) -> Vec<(String, Result<String, String>)> {
+    let mut confs = Vec::new();
     for path in DOAS_CONFS {
-        match ctx.sys.lstat(Path::new(path)) {
+        match sys.lstat(Path::new(path)) {
             Err(SysError::NotFound) => {}
-            Err(e) => confs.push((path, Err(format!("{path}: {}", e.describe())))),
-            Ok(_) => confs.push((path, read_text(ctx.sys, path, FILE_MAX))),
+            Err(e) => confs.push((path.to_string(), Err(format!("{path}: {}", e.describe())))),
+            Ok(_) => confs.push((path.to_string(), read_text(sys, path, FILE_MAX))),
         }
     }
+    match sys.read_dir(Path::new(DOAS_DIR), DIR_MAX) {
+        Err(SysError::NotFound) => {}
+        Err(e) => confs.push((
+            DOAS_DIR.into(),
+            Err(format!("{DOAS_DIR}: {}", e.describe())),
+        )),
+        Ok(mut entries) => {
+            entries.sort();
+            for e in entries {
+                let path = Path::new(DOAS_DIR).join(&e);
+                let shown = path.display().to_string();
+                if path.extension().and_then(|x| x.to_str()) == Some("conf") {
+                    let text = sys
+                        .read_file(&path, FILE_MAX)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .map_err(|err| format!("{shown}: {}", err.describe()));
+                    confs.push((shown, text));
+                } else {
+                    confs.push((
+                        shown.clone(),
+                        Err(format!("{shown}: not examined (not a .conf file)")),
+                    ));
+                }
+            }
+        }
+    }
+    confs
+}
+
+fn acct06(ctx: &Context) -> Check {
+    let (agents, mut findings) = ctx.resolved();
+    let confs = doas_configs(ctx.sys);
     for p in agents {
         let gids = match ctx.db.gids_of(p) {
             Ok(g) => g,
@@ -1023,15 +1098,27 @@ fn acct06(ctx: &Context) -> Check {
                 continue;
             }
         };
-        let groups = group_pairs(ctx, &gids);
-        let mut f = Vec::new();
+        let names = |id: DoasIdentity| -> Result<bool, String> {
+            match id {
+                DoasIdentity::User(n) => match ctx.db.user(n) {
+                    Lookup::Found(u) => Ok(u.uid == p.uid),
+                    Lookup::Absent => Ok(n.parse::<u32>().ok() == Some(p.uid)),
+                    Lookup::Unknown(e) => Err(e),
+                },
+                DoasIdentity::Group(g) => match ctx.db.group(g) {
+                    Lookup::Found(gr) => Ok(gids.contains(&gr.gid)),
+                    Lookup::Absent => Ok(g.parse::<u32>().is_ok_and(|x| gids.contains(&x))),
+                    Lookup::Unknown(e) => Err(e),
+                },
+            }
+        };
         for (path, text) in &confs {
-            f.push(match text {
+            findings.push(match text {
                 Err(e) => Finding::not_checked("unreadable", e.clone()),
-                Ok(t) => match doas_verdict(t, &p.name, p.uid, &groups) {
+                Ok(t) => match doas_verdict(t, &names) {
                     DoasVerdict::None => Finding::pass(
                         "no_rule",
-                        format!("{path} names neither {} nor its groups", p.name),
+                        format!("{path} has no rule for {} or its groups", p.name),
                     ),
                     DoasVerdict::Mention(id) => Finding::fail(
                         "doas_rule",
@@ -1040,16 +1127,21 @@ fn acct06(ctx: &Context) -> Check {
                     DoasVerdict::Unparsed(e) => {
                         Finding::not_checked("doas_unparsed", format!("{path}: {e}"))
                     }
+                    DoasVerdict::Unknown(e) => {
+                        Finding::not_checked("doas_identity_unknown", format!("{path}: {e}"))
+                    }
                 },
             });
         }
         if confs.is_empty() {
-            f.push(Finding::pass(
+            findings.push(Finding::pass(
                 "no_doas_conf",
-                format!("{} do not exist", DOAS_CONFS.join(" and ")),
+                format!(
+                    "{}, {} and {DOAS_DIR} do not exist",
+                    DOAS_CONFS[0], DOAS_CONFS[1]
+                ),
             ));
         }
-        findings.extend(f);
     }
     combine(&ACCT_06, &findings, NO_AGENT)
 }

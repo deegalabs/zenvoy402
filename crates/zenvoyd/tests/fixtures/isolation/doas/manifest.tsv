@@ -1,5 +1,7 @@
 # doas.conf vectors for ACCT-06. The agent is "agent", uid 1001, groups agent(1001) and
-# zenvoy-agents(1500). Columns: file <TAB> expected (mention|none|unparsed).
+# zenvoy-agents(1500). The account database also holds "agentalias" (uid 1001) and the group
+# "agentsalias" (gid 1500); looking up "remotename" fails. Identities are compared by id.
+# Columns: file <TAB> expected (mention|none|unparsed|unknown).
 permit-user.conf	mention
 permit-group.conf	mention
 other-accounts.conf	none
@@ -16,3 +18,7 @@ unknown-keyword.conf	unparsed
 unterminated-setenv.conf	unparsed
 unterminated-quote.conf	unparsed
 missing-identity.conf	unparsed
+continuation-inside-word.conf	mention
+alias-account.conf	mention
+alias-group.conf	mention
+unresolvable-name.conf	unknown

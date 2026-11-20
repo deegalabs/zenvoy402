@@ -288,22 +288,112 @@ fn doas_vectors() -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The vectors' account database (see the manifest header).
+fn vector_names(id: DoasIdentity) -> Result<bool, String> {
+    match id {
+        DoasIdentity::User("remotename") | DoasIdentity::Group("remotename") => {
+            Err("lookup failed".into())
+        }
+        DoasIdentity::User(n) => Ok(["agent", "agentalias", "1001"].contains(&n)),
+        DoasIdentity::Group(g) => {
+            Ok(["agent", "zenvoy-agents", "agentsalias", "1001", "1500"].contains(&g))
+        }
+    }
+}
+
 #[test]
 fn the_shared_doas_vectors_give_their_verdicts() {
-    let groups = vec![
-        ("agent".to_string(), 1001),
-        ("zenvoy-agents".to_string(), 1500),
-    ];
     let v = doas_vectors();
-    assert!(v.len() >= 12);
+    assert!(v.len() >= 20);
+    let mut wrong = Vec::new();
     for (file, text, want) in v {
-        let got = match doas_verdict(&text, "agent", 1001, &groups) {
+        let got = match doas_verdict(&text, &vector_names) {
             DoasVerdict::None => "none",
             DoasVerdict::Mention(_) => "mention",
             DoasVerdict::Unparsed(_) => "unparsed",
+            DoasVerdict::Unknown(_) => "unknown",
         };
-        assert_eq!(got, want, "{file}");
+        if got != want {
+            wrong.push(format!("{file}: got {got}, want {want}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn quoted_or_escaped_words_are_never_keywords() {
+    assert!(matches!(
+        doas_verdict("\"permit\" agent\n", &vector_names),
+        DoasVerdict::Unparsed(_)
+    ));
+    // A quoted option is the identity, as doas reads it.
+    assert!(matches!(
+        doas_verdict("permit \"nopass\" agent\n", &vector_names),
+        DoasVerdict::None
+    ));
+}
+
+#[test]
+fn acct06_compares_identities_by_id_through_the_account_database() {
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}agentalias:x:1001:1001::/home/agent:/bin/sh\n");
+    accounts(&mut s, &passwd, GROUP);
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass agentalias as root\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Fail);
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass 1001 as root\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Fail);
+    // A name lookup that fails is not checked.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass remotename as root\n",
+    );
+    s.run_err("/usr/bin/getent passwd -- remotename", SysError::Timeout);
+    assert_eq!(
+        by_id(&go(&s, &o), "ACCT-06").reason_code,
+        "doas_identity_unknown"
+    );
+}
+
+#[test]
+fn acct06_reads_the_configuration_directory() {
+    let (mut s, o) = reference();
+    s.dir("/etc/doas.d", 0, 0, 0o755).file(
+        "/etc/doas.d/agents.conf",
+        0,
+        0,
+        0o400,
+        "permit :zenvoy-agents\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Fail);
+    let (mut s, o) = reference();
+    s.dir("/etc/doas.d", 0, 0, 0o755)
+        .file("/etc/doas.d/README", 0, 0, 0o400, "notes\n");
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::NotChecked);
+    let (mut s, o) = reference();
+    s.dir("/etc/doas.d", 0, 0, 0o700)
+        .error("/etc/doas.d", SysError::Denied);
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::NotChecked);
+    let (mut s, o) = reference();
+    s.dir("/etc/doas.d", 0, 0, 0o755)
+        .file("/etc/doas.d/ops.conf", 0, 0, 0o400, "permit :wheel\n");
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Pass);
 }
 
 #[test]
