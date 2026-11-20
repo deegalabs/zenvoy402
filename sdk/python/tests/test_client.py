@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -140,9 +141,13 @@ class ErrorContractTests(unittest.TestCase):
                     t = threading.Thread(target=serve)
                     t.start()
                     z = Zenvoy(path, timeout=0.5)
+                    started = time.monotonic()
                     with self.assertRaises(Unavailable) as cm:
                         z.pay_and_fetch("https://x/") if method == "pay_and_fetch" else z.status()
+                    # ZV-118-8: the client's timeout ends the stall, not the server giving up.
+                    elapsed = time.monotonic() - started
                     release.set()
+                    self.assertLess(elapsed, 2.0, f"{behaviour}: gave up after {elapsed:.2f} s with timeout=0.5")
                     t.join()
                     srv.close()
                     e = cm.exception
@@ -171,7 +176,9 @@ class ErrorContractTests(unittest.TestCase):
                         if not chunk:
                             break
                         got += len(chunk)
-                    if answer is not None:
+                    if isinstance(answer, bytes):
+                        conn.sendall(answer)
+                    elif answer is not None:
                         conn.sendall((json.dumps(answer) + "\n").encode())
 
             t = threading.Thread(target=serve)
@@ -211,6 +218,20 @@ class ErrorContractTests(unittest.TestCase):
                 self.assertEqual((e.retryable, e.owner_action), (False, True))
                 self.assertIn("a payment may have been made", e.message)
 
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_partial_or_garbled_answer_after_a_failed_write_stays_lost(self):
+        # ZV-118-4: only a complete, parsable answer counts as the daemon's refusal. Half a
+        # `busy` line, or a line that is not a JSON object, after a write the daemon cut short
+        # may follow a request it read: the lost-answer case.
+        busy = json.dumps({"id": None, "ok": False, "error": {"code": "busy", "message": "too many agent connections; retry shortly", "retryable": True, "owner_action": False}}).encode()
+        for answer in (busy[: len(busy) // 2], b"not json\n", b"[]\n", b"null\n", b"\n"):
+            for read_bytes in (0, 64 * 1024):
+                with self.subTest(answer=answer[:20], read_bytes=read_bytes):
+                    e = self._early_close(answer, read_bytes)
+                    self.assertIsInstance(e, Unavailable)
+                    self.assertEqual((e.retryable, e.owner_action), (False, True))
+                    self.assertIn("a payment may have been made", e.message)
+
     def test_an_unreachable_daemon_is_retryable(self):
         with self.assertRaises(Unavailable) as cm:
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).status()
@@ -221,17 +242,35 @@ class ErrorContractTests(unittest.TestCase):
 
 
 class TimeoutTests(unittest.TestCase):
-    """#118: the default wait outlasts a paid call under --tor at the daemon's default settings."""
+    """#118: the default wait and the values the constructor refuses."""
 
-    def test_the_default_timeout_covers_the_daemons_tor_worst_case(self):
-        # Each step at its own limit (crates/zenvoyd, zcash_client_backend 0.25 tor::Timeouts):
-        tor_fetch = 30 + 60 + 60  # Tor connect + TLS, response headers, body; no retries
-        wallet = 30 + 60 + 2 + 60  # lightwalletd connect, one sync call, proving, broadcast
-        retry_phase = 120 + 5 + tor_fetch  # --max-wait, retry interval, the last paid fetch
-        worst = tor_fetch + wallet + retry_phase
-        self.assertEqual(worst, 577)
-        self.assertGreaterEqual(zenvoy402.DEFAULT_TIMEOUT_SECONDS, worst * 1.5)
+    def test_the_default_timeout_is_1200_seconds(self):
+        # ZV-118-2: above the paid-call worst case under --tor derived once in docs/API.md
+        # ("How long a call can take"); pinned here, not re-derived.
+        self.assertEqual(zenvoy402.DEFAULT_TIMEOUT_SECONDS, 1200.0)
         self.assertEqual(inspect.signature(Zenvoy).parameters["timeout"].default, zenvoy402.DEFAULT_TIMEOUT_SECONDS)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_a_timeout_that_is_not_a_positive_finite_number_is_refused_before_connecting(self):
+        # ZV-118-5: 0 made the socket non-blocking (a paid call written, then reported lost at
+        # once while the daemon paid); negative, NaN, infinite or huge values failed later.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "zenvoyd.sock")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            srv.listen(1)
+            srv.settimeout(0.2)
+            try:
+                for bad in (0, 0.0, -1, float("nan"), float("inf"), float("-inf"), 2_147_484, True, "5", None):
+                    with self.subTest(timeout=bad):
+                        with self.assertRaises((ValueError, TypeError)):
+                            Zenvoy(path, timeout=bad)
+                with self.assertRaises(socket.timeout):
+                    srv.accept()
+                Zenvoy(path, timeout=0.5)
+                Zenvoy(path, timeout=2_147_483)
+            finally:
+                srv.close()
 
 
 class ClientTests(unittest.TestCase):

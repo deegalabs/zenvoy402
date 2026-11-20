@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import itertools
 import json
+import math
 import os
 import socket
 import sys
@@ -34,15 +35,14 @@ __all__ = [
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
-# How long to wait for zenvoyd's answer (#118). A paid call under `--tor` with the daemon's
-# defaults, each step at its own limit: the first merchant fetch 150 s (Tor connect + TLS 30 s,
-# headers 60 s, body 60 s, no retries), the wallet step 152 s (lightwalletd connect 30 s, one
-# sync call 60 s, proving ~2 s, broadcast 60 s), then the paid retries up to `--max-wait`
-# 120 s + one 5 s interval + one more fetch 150 s: 577 s. The wallet step has no overall bound
-# in the daemon (a long sync, a queue behind a sync round or another payment), so this keeps a
-# 1.5x margin; raise it with `timeout=` when the operator raises `--max-wait`. A wait that runs
-# out after the request was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
-DEFAULT_TIMEOUT_SECONDS = 900.0
+# How long to wait for zenvoyd's answer (#118): 1200 s, above the worst case of a paid call
+# under `--tor` with the daemon's defaults (derived in docs/API.md, "How long a call can take").
+# Raise it with `timeout=` when the operator raises `--max-wait`. A wait that runs out after the
+# request was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+DEFAULT_TIMEOUT_SECONDS = 1200.0
+
+# The largest timeout accepted, the same as the TypeScript SDK's (2**31 - 1 ms).
+_MAX_TIMEOUT_SECONDS = 2_147_483.0
 
 
 # The agent API's error codes (docs/API.md, ADR-0029): code -> (exception class, retryable,
@@ -300,7 +300,8 @@ class Zenvoy:
 
     `timeout`: seconds the Unix socket may stay silent while sending or waiting for the answer
     (default `DEFAULT_TIMEOUT_SECONDS`, which outlasts a paid call under `--tor` at the daemon's
-    defaults). The Windows named pipe has no timeout.
+    defaults). A number above 0 and at most 2147483; 0, negative, NaN and infinite values are
+    refused with `ValueError` before anything connects. The Windows named pipe has no timeout.
     """
 
     def __init__(
@@ -310,8 +311,13 @@ class Zenvoy:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         transport: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ):
+        # 0 would make the socket non-blocking: a paid call written, then reported lost at once.
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError(f"timeout must be a number of seconds, got {type(timeout).__name__}")
+        if not (math.isfinite(timeout) and 0 < timeout <= _MAX_TIMEOUT_SECONDS):
+            raise ValueError(f"timeout must be a number of seconds above 0 and at most {_MAX_TIMEOUT_SECONDS:.0f}, got {timeout!r}")
         self.endpoint = endpoint or default_endpoint()
-        self._send = transport or _socket_transport(self.endpoint, timeout)
+        self._send = transport or _socket_transport(self.endpoint, float(timeout))
         self._ids = itertools.count(1)
 
     def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
