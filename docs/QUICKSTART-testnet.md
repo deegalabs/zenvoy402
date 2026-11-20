@@ -61,8 +61,10 @@ This does four things:
 
    ```
    policy OK: per-call 100000 zats, 24h budget 300000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
-     api.zenvoy-demo.test -> utest1… (max 60000 zats)
+     api.zenvoy-demo.test -> utest1… (max 60000 zats; private addresses allowed (ADR-0034))
    ```
+
+   The demo merchant runs on this machine (127.0.0.1), so the policy sets `allow_private_addresses = true` on its domain. Without that key zenvoyd refuses to connect to a merchant name that resolves to a loopback, private, link-local or other non-public address: the agent gets `fetch_failed` and the daemon's log says "fetch refused: the merchant's address is not publicly routable". Set the key only for your own local or private test merchant; it is refused on mainnet ([ADR-0034](adr/0034-merchant-address-policy.md)).
 
 Everything lives in `~/.zenvoy-playground`. Your normal wallet in `~/.zenvoy`, if you have one, is not touched.
 
