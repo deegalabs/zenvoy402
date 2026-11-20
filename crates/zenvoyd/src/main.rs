@@ -200,23 +200,16 @@ enum AgentCmd {
         url: String,
         #[arg(long, default_value = "GET")]
         method: String,
-        /// Extra request header, "Name: value" (repeatable).
+        /// Extra request header, "Name: value" (repeatable; each name once, without regard to case).
         #[arg(long = "header")]
         headers: Vec<String>,
         /// Request body (sent as-is).
         #[arg(long)]
         data: Option<String>,
-    },
-    /// Ask whether the payment a merchant just asked for would be allowed (no payment, nothing
-    /// reserved). Answers only for a host, payee and amount from a challenge the daemon saw in
-    /// the last ten minutes; anything else is `no_challenge`.
-    Check {
+        /// Send the unpaid request only: on a 402, print the policy's verdict for that
+        /// challenge and the merchant's price, and never pay (#79).
         #[arg(long)]
-        url: String,
-        #[arg(long)]
-        pay_to: String,
-        #[arg(long)]
-        zats: u64,
+        dry_run: bool,
     },
     /// Coarse daemon status: paused, synced, spendable notes.
     Status,
@@ -478,37 +471,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Agent { cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
-            let req = match cmd {
-                AgentCmd::Fetch {
-                    url,
-                    method,
-                    headers,
-                    data,
-                } => {
-                    let mut map = serde_json::Map::new();
-                    for h in headers {
-                        let (k, v) = h
-                            .split_once(':')
-                            .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
-                        map.insert(
-                            k.trim().to_string(),
-                            serde_json::Value::String(v.trim().to_string()),
-                        );
-                    }
-                    let mut params =
-                        serde_json::json!({ "url": url, "method": method, "headers": map });
-                    if let Some(d) = data {
-                        params["body_base64"] = serde_json::Value::String(
-                            base64::engine::general_purpose::STANDARD.encode(d),
-                        );
-                    }
-                    serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
-                }
-                AgentCmd::Check { url, pay_to, zats } => serde_json::json!({
-                    "id": 1, "method": "check", "params": { "url": url, "pay_to": pay_to, "amount_zats": zats }
-                }),
-                AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
-            };
+            let req = agent_request(cmd)?;
             let mut resp = ipc::request(&endpoint, &req).await?;
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
@@ -643,8 +606,15 @@ async fn run(cli: Cli) -> Result<()> {
             service::load_wallet_view(&mut guard, &wallet, now)?;
             match guard.clock_state(now) {
                 Some(ClockState::ClockAhead) => println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h"),
-                Some(ClockState::ClockBehind) => println!("the system clock is more than 2 h behind the wallet's chain view: payments are refused until the clock is corrected"),
-                Some(ClockState::LedgerAhead) => println!("the ledger's last entry is dated more than 2 h after the wallet's chain view while the clock agrees with it: payments are refused until the chain reaches that time, or start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`; usage below is counted at the ledger's last entry"),
+                Some(ClockState::ClockBehind) => println!("the system clock is more than 2 h behind the wallet's chain view: payments are refused until the clock is corrected, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server"),
+                Some(ClockState::LedgerAhead) => {
+                    let lead = guard.ledger_lead(now).unwrap_or(0);
+                    println!(
+                        "the ledger's last entry is dated {} after the wallet's chain view while the clock agrees with it (it was written while the clock, or the block times lightwalletd served, ran ahead): payments are refused until the chain has moved about {} more, or start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`; usage below is counted at the ledger's last entry",
+                        approx_duration(lead),
+                        approx_duration(lead.saturating_sub(zenvoy_guard::CLOCK_TOLERANCE_SECS)),
+                    );
+                }
                 Some(ClockState::Agrees) | None => {}
             }
             let u = guard.usage(now);
@@ -674,6 +644,15 @@ async fn run(cli: Cli) -> Result<()> {
             let (_ledger, report) = Ledger::reset(&path, &backup, ledger_key(&seed)?, unix_now())?;
             if let Some(b) = &report.backup {
                 warn!(backup = %b.display(), "previous ledger moved aside");
+            }
+            // stdout, not only the log: the operator must learn where the old file went and how
+            // to remove it (I-163, ADR-0021 amendment of 2026-11-20).
+            {
+                use std::io::Write as _;
+                // Not `print!`: it panics on a closed pipe, after the ledger was replaced and
+                // before the lines below; the log line above already names the backup.
+                let _ = std::io::stdout()
+                    .write_all(reset_backup_notice(report.backup.as_deref()).as_bytes());
             }
             if let Some(reason) = &report.carried_pause {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
@@ -823,6 +802,16 @@ fn x402_network(n: NetworkKind) -> zenvoy_x402::ZcashNetwork {
     match n {
         NetworkKind::Testnet => zenvoy_x402::ZcashNetwork::Testnet,
         NetworkKind::Mainnet => zenvoy_x402::ZcashNetwork::Mainnet,
+    }
+}
+
+/// A duration for an operator line, rounded up: minutes below 2 h, else hours and minutes.
+fn approx_duration(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    if mins < 120 {
+        format!("{mins} min")
+    } else {
+        format!("{} h {} min", mins / 60, mins % 60)
     }
 }
 
@@ -1016,6 +1005,66 @@ fn unlock_service(
     match dir {}
 }
 
+/// The busybox image the Docker recipes use for one-off containers on the data volume
+/// (docs/DEPLOY-docker.md, deploy/docker/smoke-test.sh).
+const BUSYBOX_IMAGE: &str =
+    "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+
+/// What `ledger reset` prints about the old ledger (I-163, ADR-0021 amendment of 2026-11-20).
+/// No payment, budget or kill-switch decision reads a file zenvoyd moved aside and zenvoyd never
+/// deletes one (today no code path opens a reset backup); the operator removes it. The
+/// removal commands name the two reference deployments: the systemd unit (service user
+/// `zenvoy`, ADR-0014) and Docker Compose (project `zenvoy402`, data in `/data/testnet` as uid
+/// 10499, ADR-0016); the Compose image has no shell, so removal is a one-off busybox container.
+fn reset_backup_notice(backup: Option<&Path>) -> String {
+    let lock = Path::new(LEDGER_FILE).with_extension("lock");
+    let keep = format!(
+        "never remove {LEDGER_FILE} or {}: they are the live ledger and its lock\n",
+        lock.display()
+    );
+    let Some(backup) = backup else {
+        return format!("there was no previous ledger; no backup was made\n{keep}");
+    };
+    let full = std::path::absolute(backup).unwrap_or_else(|_| backup.to_path_buf());
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Inside the reference container the data directory is under `/data`, so the path this
+    // process sees is the path the one-off container sees (whatever `--dir` is); anywhere else
+    // the line names the reference layout.
+    let in_volume = if full.starts_with("/data") {
+        full.to_string_lossy().into_owned()
+    } else {
+        format!("/data/testnet/{name}")
+    };
+    format!(
+        "previous ledger moved to {shown}\n\
+         zenvoyd never reads it again and never deletes it; remove it once you no longer need \
+         its records (it may hold resource query strings, I-121). Removal is safe while the \
+         daemon runs:\n  \
+         systemd:  sudo -u zenvoy rm -- {full}\n  \
+         Compose:  docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
+         -v zenvoy402_zenvoy-data:/data {BUSYBOX_IMAGE} rm -- {in_volume}\n\
+         {keep}",
+        shown = full.display(),
+        full = shell_quote(&full.to_string_lossy()),
+        in_volume = shell_quote(&in_volume),
+    )
+}
+
+/// Quotes `s` for a POSIX shell when it holds anything outside a plain path alphabet.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@=".contains(c));
+    if plain {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 /// True when the process looks like it runs in a container. Markers: the files Docker and
 /// Podman create, the `container` variable (Podman, systemd-nspawn, LXC), a container runtime
 /// in PID 1's cgroup (Docker, containerd and Kubernetes, CRI-O, Podman) and an overlay root
@@ -1148,6 +1197,17 @@ fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
 #[cfg(test)]
 mod hygiene_tests {
     use super::*;
+
+    // ADR-0031: `ledger verify` says how far the ledger runs ahead, so the operator can wait
+    // for a small lead instead of resetting the ledger.
+    #[test]
+    fn approx_duration_rounds_up_for_the_operator() {
+        assert_eq!(approx_duration(0), "0 min");
+        assert_eq!(approx_duration(61), "2 min");
+        assert_eq!(approx_duration(7_199), "2 h 0 min");
+        assert_eq!(approx_duration(7_140), "119 min");
+        assert_eq!(approx_duration(30 * 3_600 + 1), "30 h 1 min");
+    }
     use tracing_subscriber::{layer::SubscriberExt, Layer};
 
     /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
@@ -1346,6 +1406,120 @@ mod tty_tests {
     }
 }
 
+/// The request line the agent client sends for `cmd`. `fetch --dry-run` is the only way it sets
+/// `dry_run`, and it sets it to `true` (#79).
+fn agent_request(cmd: AgentCmd) -> Result<serde_json::Value> {
+    Ok(match cmd {
+        AgentCmd::Fetch {
+            url,
+            method,
+            headers,
+            data,
+            dry_run,
+        } => {
+            let mut map = serde_json::Map::new();
+            for h in headers {
+                let (k, v) = h
+                    .split_once(':')
+                    .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                let name = k.trim();
+                if map.keys().any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(anyhow!(
+                        "header {name:?} is given more than once; join its values with \", \" in one --header"
+                    ));
+                }
+                map.insert(
+                    name.to_string(),
+                    serde_json::Value::String(v.trim().to_string()),
+                );
+            }
+            let mut params = serde_json::json!({ "url": url, "method": method, "headers": map });
+            if let Some(d) = data {
+                params["body_base64"] =
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(d));
+            }
+            if dry_run {
+                params["dry_run"] = serde_json::Value::Bool(true);
+            }
+            serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
+        }
+        AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+    })
+}
+
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.cmd {
+            Cmd::Agent { cmd } => agent_request(cmd).unwrap(),
+            _ => panic!("not an agent command"),
+        }
+    }
+
+    // A header name is given once (names compared without case), as the daemon reads a request
+    // line: two `--header` with one name are refused instead of keeping one of them.
+    #[test]
+    fn fetch_refuses_a_header_name_given_twice() {
+        for second in ["Accept: b", "accept: b"] {
+            let cli = Cli::try_parse_from([
+                "zenvoyd",
+                "agent",
+                "fetch",
+                "https://x.example/r",
+                "--header",
+                "Accept: a",
+                "--header",
+                second,
+            ])
+            .unwrap();
+            let Cmd::Agent { cmd } = cli.cmd else {
+                panic!("not an agent command")
+            };
+            let err = agent_request(cmd).unwrap_err().to_string();
+            assert!(err.contains("given more than once"), "{err}");
+        }
+        let one = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--header",
+            "Accept: a",
+            "--header",
+            "Accept-Language: en",
+        ]);
+        assert_eq!(one["params"]["headers"]["Accept"], "a");
+    }
+
+    // ZV-79-1: the CLI sends the flag it was given, and only then.
+    #[test]
+    fn fetch_dry_run_sends_dry_run_true_and_a_plain_fetch_sends_no_flag() {
+        let dry = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--dry-run",
+        ]);
+        assert_eq!(dry["method"], "pay_and_fetch");
+        assert_eq!(dry["params"]["dry_run"], serde_json::Value::Bool(true));
+        assert_eq!(dry["params"]["url"], "https://x.example/r");
+        let plain = request(&["zenvoyd", "agent", "fetch", "https://x.example/r"]);
+        assert_eq!(plain["method"], "pay_and_fetch");
+        assert!(plain["params"].get("dry_run").is_none(), "{plain}");
+        // The daemon's parser reads both lines as the CLI meant them.
+        for (line, want) in [(dry, true), (plain, false)] {
+            match wire::parse_request(&line.to_string()).unwrap().call {
+                wire::Call::PayAndFetch(p) => assert_eq!(p.dry_run, want),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1369,5 +1543,94 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("sudo -u zenvoy"), "{err}");
         assert!(check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+    }
+}
+
+// The removal commands are POSIX shell text with POSIX paths (the two deployments are Linux).
+#[cfg(all(test, unix))]
+mod reset_notice_tests {
+    use super::*;
+
+    #[test]
+    fn removal_commands_quote_a_path_the_shell_would_split() {
+        let notice = reset_backup_notice(Some(Path::new("/srv/my data/ledger.jsonl.1.bak")));
+        assert!(
+            notice.contains("previous ledger moved to /srv/my data/ledger.jsonl.1.bak\n"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("sudo -u zenvoy rm -- '/srv/my data/ledger.jsonl.1.bak'\n"),
+            "{notice}"
+        );
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(
+            shell_quote("/var/lib/zenvoy/x.bak"),
+            "/var/lib/zenvoy/x.bak"
+        );
+    }
+
+    #[test]
+    fn everything_a_shell_would_expand_or_split_is_quoted() {
+        for s in [
+            "a b", "a$b", "a`b`", "$(x)", "a\nb", "a\tb", "a;b", "a&b", "a|b", "a*b", "a?b", "a[b",
+            "~a", "a\"b", "a\\b", "a#b", "a!b", "a<b", "a>b", "a(b", "a{b", "",
+        ] {
+            assert_eq!(shell_quote(s), format!("'{s}'"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_compose_command_names_the_real_path_inside_the_data_volume() {
+        // The Compose line alone: the systemd line names the same path when it is under /data.
+        fn compose_line(notice: &str) -> &str {
+            notice.lines().find(|l| l.contains("Compose:")).unwrap()
+        }
+        let mainnet = reset_backup_notice(Some(Path::new("/data/mainnet/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&mainnet).ends_with(" rm -- /data/mainnet/ledger.jsonl.1.bak"),
+            "{mainnet}"
+        );
+        let host = reset_backup_notice(Some(Path::new("/var/lib/zenvoy/x/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&host).ends_with(" rm -- /data/testnet/ledger.jsonl.1.bak"),
+            "{host}"
+        );
+    }
+
+    /// The names in the notice are copies of deploy/ and of the documented recipe: a change
+    /// there (a new uid, volume, image digest or flag) must fail here.
+    #[test]
+    fn removal_commands_name_what_deploy_and_the_docs_name() {
+        let compose = include_str!("../../../deploy/docker/compose.yaml");
+        let dockerfile = include_str!("../../../deploy/docker/Dockerfile");
+        let unit = include_str!("../../../deploy/systemd/zenvoyd.service");
+        let smoke = include_str!("../../../deploy/docker/smoke-test.sh");
+        let doc = include_str!("../../../docs/DEPLOY-docker.md");
+        assert!(compose.lines().any(|l| l == "name: zenvoy402"));
+        assert!(compose.lines().any(|l| l == "  zenvoy-data: {}"));
+        assert!(compose.contains("user: \"10499:10499\""));
+        assert!(dockerfile.contains("USER 10499:10499"));
+        assert!(dockerfile.contains("\"--dir\", \"/data/testnet\""));
+        assert!(unit.lines().any(|l| l == "User=zenvoy"));
+        assert!(smoke.contains(&format!("BUSYBOX={BUSYBOX_IMAGE}\n")));
+
+        let notice =
+            reset_backup_notice(Some(Path::new("/data/testnet/ledger.jsonl.<unix-ts>.bak")));
+        let printed = notice
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("Compose:"))
+            .map(str::trim)
+            .unwrap();
+        // `<unix-ts>` is quoted in the printed form; the recipe shows the placeholder bare.
+        let printed = printed.replace(
+            "'/data/testnet/ledger.jsonl.<unix-ts>.bak'",
+            "/data/testnet/ledger.jsonl.<unix-ts>.bak",
+        );
+        let recipe = doc
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(recipe.contains(&printed), "{printed}");
     }
 }

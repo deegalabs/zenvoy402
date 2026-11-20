@@ -65,8 +65,8 @@ pub(crate) fn log_clock_transition(guard: &mut Guard, now: u64) {
     match guard.clock_transition(now) {
         Some(ClockState::Agrees) => info!("system clock agrees with the wallet's chain view again; payments and internal operations are allowed"),
         Some(ClockState::ClockAhead) => warn!("system clock is more than 2 h ahead of the wallet's chain view; payments and internal operations are refused until the wallet syncs or the clock is corrected"),
-        Some(ClockState::ClockBehind) => warn!("system clock is more than 2 h behind the wallet's chain view; payments and internal operations are refused until the clock is corrected"),
-        Some(ClockState::LedgerAhead) => warn!("the spend ledger's last entry is dated more than 2 h after the wallet's chain view while the clock agrees with it; payments and internal operations are refused until the chain reaches that time, or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"),
+        Some(ClockState::ClockBehind) => warn!("system clock is more than 2 h behind the wallet's chain view; payments and internal operations are refused until the clock is corrected, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server"),
+        Some(ClockState::LedgerAhead) => warn!("the spend ledger's last entry is dated more than 2 h after the wallet's chain view while the clock agrees with it (it was written while the clock, or the block times lightwalletd served, ran ahead); `zenvoyd ledger verify` shows how far; payments and internal operations are refused until the chain reaches that time, or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"),
         None => {}
     }
 }

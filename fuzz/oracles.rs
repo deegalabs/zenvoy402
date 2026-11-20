@@ -167,7 +167,6 @@ pub fn ipc(data: &[u8]) {
         Ok(req) => {
             let url = match &req.call {
                 Call::PayAndFetch(p) => Some(&p.url),
-                Call::Check(c) => Some(&c.url),
                 Call::Status => None,
             };
             if let Some(u) = url {
@@ -175,6 +174,24 @@ pub fn ipc(data: &[u8]) {
             }
             let v: serde_json::Value = serde_json::from_str(line).expect("accepted line is JSON");
             assert_eq!(req.id, v.get("id").cloned().unwrap_or_default());
+            // The dry_run flag is parsed strictly: an accepted pay_and_fetch carries only the
+            // parameters it reads, and is a payment only when `dry_run` is absent or false.
+            if let Call::PayAndFetch(p) = &req.call {
+                if let Some(params) = v.get("params").and_then(|x| x.as_object()) {
+                    assert!(params.keys().all(|k| matches!(
+                        k.as_str(),
+                        "url" | "method" | "headers" | "body_base64" | "dry_run"
+                    )));
+                    let flag = params.get("dry_run");
+                    assert_eq!(
+                        p.dry_run,
+                        flag == Some(&serde_json::Value::Bool(true)),
+                        "dry_run read as {} from {flag:?}",
+                        p.dry_run
+                    );
+                    assert!(flag.is_none_or(serde_json::Value::is_boolean));
+                }
+            }
         }
         Err(rej) => {
             if rej.id.is_null() && rej.message == "request is not valid JSON" {

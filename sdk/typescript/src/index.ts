@@ -19,7 +19,6 @@ export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
   unsupported_challenge: ["MerchantError", false, false],
   no_compatible_option: ["MerchantError", false, false],
   merchant_not_allowed: ["PolicyDenied", false, true],
-  no_challenge: ["check_only", false, false],
   payee_mismatch: ["PolicyDenied", false, true],
   price_not_allowed: ["PolicyDenied", false, true],
   rate_limited: ["PolicyDenied", true, false],
@@ -120,11 +119,20 @@ export interface Payment {
   settlementSuccess: boolean | null;
 }
 
+/** The policy's answer for the challenge a dry run received (#79): `code` is the coarse denial code when not allowed; `amountZats` is the merchant's price. Nothing was paid or reserved; the answer can change before a real payment. */
+export interface Verdict {
+  allowed: boolean;
+  code: string | null;
+  amountZats: number;
+}
+
 export interface FetchResult {
   status: number;
   contentType: string | null;
   body: Buffer;
   payment: Payment | null;
+  /** Set only by a dry run that reached a 402 with a Zcash option. */
+  verdict?: Verdict;
 }
 
 export interface Status {
@@ -154,6 +162,10 @@ export function defaultEndpoint(network = "testnet"): string {
  */
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
+
+/** Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status does not list the `dry_run` feature: an older daemon ignores the flag and pays (#79). */
+export const DRY_RUN_UNSUPPORTED_MESSAGE =
+  "the daemon does not offer dry runs; nothing was sent; ask the operator to upgrade zenvoyd (its status lists no dry_run feature); this client reads the status once, so restart it after an upgrade";
 
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
 export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {
@@ -202,9 +214,14 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
     });
 }
 
+/** The options `payAndFetch` reads; any other is refused. */
+const PAY_AND_FETCH_OPTIONS = ["method", "headers", "body", "dryRun"];
+
 export class Zenvoy {
   private readonly send: Transport;
   private nextId = 1;
+  /** The daemon's status `features`, read once on the first dry run. */
+  private features?: Set<string>;
 
   constructor(endpoint: string = defaultEndpoint(), transport?: Transport) {
     this.send = transport ?? socketTransport(endpoint);
@@ -219,24 +236,45 @@ export class Zenvoy {
     throw errorFor(String(err.code ?? "unknown"), String(err.message ?? ""), err.txid as string | undefined, { retryable: err.retryable, owner_action: err.owner_action });
   }
 
-  /** Fetch an https URL, paying its x402 challenge if the operator's policy allows it. */
-  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer } = {}): Promise<FetchResult> {
+  /**
+   * Fetch an https URL, paying its x402 challenge if the operator's policy allows it. With
+   * `dryRun: true` zenvoyd sends the same unpaid request and, on a 402 with a Zcash option,
+   * returns the policy's `verdict` for that challenge and stops: nothing is paid or reserved.
+   */
+  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer; dryRun?: boolean } = {}): Promise<FetchResult> {
+    // The dry run flag is parsed strictly on every route.
+    if (Object.keys(opts).some((k) => !PAY_AND_FETCH_OPTIONS.includes(k)) || (opts.dryRun !== undefined && typeof opts.dryRun !== "boolean")) {
+      throw new ZenvoyError("invalid_request", "unknown option, or dryRun is not a boolean; nothing was sent", undefined, { retryable: false, owner_action: false });
+    }
     const params: Json = { url, method: opts.method ?? "GET", headers: opts.headers ?? {} };
     if (opts.body) params.body_base64 = opts.body.toString("base64");
+    if (opts.dryRun) {
+      // Only a daemon that lists the feature is sent the flag; an older one would pay.
+      if (!(await this.daemonFeatures()).has("dry_run")) {
+        throw new ZenvoyError("invalid_request", DRY_RUN_UNSUPPORTED_MESSAGE, undefined, { retryable: false, owner_action: true });
+      }
+      params.dry_run = true;
+    }
     const r = await this.call("pay_and_fetch", params);
     const p = r.payment as Json | null;
-    return {
+    const v = r.verdict as Json | undefined;
+    const out: FetchResult = {
       status: Number(r.status),
       contentType: (r.content_type as string | null) ?? null,
       body: Buffer.from(String(r.body_base64 ?? ""), "base64"),
       payment: p ? { txid: String(p.txid), amountZats: Number(p.amount_zats), settlementSuccess: (p.settlement_success as boolean | null) ?? null } : null,
     };
+    if (v && typeof v === "object") out.verdict = { allowed: v.allowed === true, code: typeof v.code === "string" ? v.code : null, amountZats: Number(v.amount_zats) };
+    return out;
   }
 
-  /** Dry run for a payment a merchant just asked for: null if allowed now, else the denial code. `no_challenge` for a host, payee and amount no recent challenge contained. Reserves nothing. */
-  async check(url: string, payTo: string, amountZats: number): Promise<string | null> {
-    const r = await this.call("check", { url, pay_to: payTo, amount_zats: amountZats });
-    return r.allowed === true ? null : String(r.code);
+  /** The daemon's `features`, asked once per client. A failed status call throws and is not cached; anything but a list of strings counts as no features. */
+  private async daemonFeatures(): Promise<Set<string>> {
+    if (!this.features) {
+      const f = (await this.call("status")).features;
+      this.features = new Set(Array.isArray(f) ? f.filter((x): x is string => typeof x === "string") : []);
+    }
+    return this.features;
   }
 
   /** Coarse daemon status. */

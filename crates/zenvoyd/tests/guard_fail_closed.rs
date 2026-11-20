@@ -368,6 +368,70 @@ fn ledger_reset_keeps_an_engaged_kill_switch() {
     assert_refused(&out, "payments are paused by the operator (kill switch)");
 }
 
+/// I-163: `ledger reset` tells the operator, on stdout, where the old ledger went, that the
+/// daemon never reads it, how to remove it in both deployments, and which files must stay.
+#[test]
+fn ledger_reset_names_the_backup_and_how_to_remove_it() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = backups(d.path());
+    assert_eq!(names.len(), 1);
+    let full = std::path::absolute(d.path().join(&names[0])).unwrap();
+    let full = full.to_str().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("previous ledger moved to {full}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("zenvoyd never reads"), "{stdout}");
+    // How the path is quoted is `reset_notice_tests`' subject: a temporary directory may hold
+    // characters the shell needs quoted (every Windows path does).
+    let systemd = stdout
+        .lines()
+        .find(|l| l.contains("sudo -u zenvoy rm -- "))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(systemd.contains(&names[0]), "{stdout}");
+    assert!(
+        stdout.contains(&format!("rm -- /data/testnet/{}", names[0])),
+        "{stdout}"
+    );
+    assert!(stdout.contains("--user 10499:10499"), "{stdout}");
+    assert!(
+        stdout.contains("never remove ledger.jsonl or ledger.lock"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn ledger_reset_without_a_previous_ledger_says_no_backup_was_made() {
+    let d = tempfile::tempdir().unwrap();
+    init(d.path());
+    std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(backups(d.path()).is_empty());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("there was no previous ledger; no backup was made"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(" rm "), "{stdout}");
+    assert!(
+        stdout.contains("never remove ledger.jsonl or ledger.lock"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
     let d = tempfile::tempdir().unwrap();

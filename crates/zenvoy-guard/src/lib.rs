@@ -21,9 +21,6 @@ const DAY_SECS: u64 = 86_400;
 const MINUTE_SECS: u64 = 60;
 const MAX_DENIALS_PER_MINUTE: usize = 20;
 const MAX_RESOURCE_BYTES: usize = 256;
-/// Merchant challenges remembered for `check`: how many, and for how long (seconds).
-const MAX_SEEN_CHALLENGES: usize = 64;
-const SEEN_CHALLENGE_SECS: u64 = 600;
 /// What a denial of a host outside the policy is recorded under.
 const UNLISTED_HOST_LABEL: &str = "<unlisted>";
 /// How far before its reservation a wallet spend may be dated and still match it: a mined
@@ -144,11 +141,11 @@ impl fmt::Display for Denial {
             ),
             Denial::ClockBehind => write!(
                 f,
-                "denied: the system clock is more than 2 h behind the wallet's chain view; correct the clock"
+                "denied: the system clock is more than 2 h behind the wallet's chain view; correct the clock, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server the daemon uses"
             ),
             Denial::LedgerAhead => write!(
                 f,
-                "denied: the spend ledger's last entry is dated more than 2 h after the wallet's chain view (the clock agrees with the chain view); payments resume when the chain reaches that time, or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"
+                "denied: the spend ledger's last entry is dated more than 2 h after the wallet's chain view (the clock agrees with the chain view; the entry was written while the clock, or the block times lightwalletd served, ran ahead); payments resume when the chain reaches that time (`zenvoyd ledger verify` shows how far), or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"
             ),
         }
     }
@@ -351,8 +348,6 @@ pub struct Guard {
     in_flight: Vec<u64>,
     /// Denials the per-minute cap kept out of the ledger since the last one written.
     suppressed_denials: u64,
-    /// (host, payee, price, time) of challenges real merchants made recently. Memory only.
-    seen_challenges: Vec<(String, String, u64, u64)>,
     /// The time of the newest block the wallet has scanned (ADR-0031), `None` until loaded;
     /// payments are refused until then, like without the wallet cross-check.
     chain_view: Option<u64>,
@@ -373,7 +368,6 @@ impl Guard {
             observed: None,
             in_flight: Vec::new(),
             suppressed_denials: 0,
-            seen_challenges: Vec::new(),
             chain_view: None,
             clock_reported: ClockState::Agrees,
             #[cfg(test)]
@@ -408,7 +402,7 @@ impl Guard {
     }
 
     /// The guard's clock (ADR-0031), the one rule for every use of `now`: decisions, usage,
-    /// the denial window, remembered challenges and every ledger entry. `now`, never later than
+    /// the dry run, the denial window and every ledger entry. `now`, never later than
     /// the chain view plus [`CLOCK_TOLERANCE_SECS`] (the clock is never moved forward on the
     /// chain's word, only held back), never earlier than the ledger's last entry (a clock set
     /// back cannot reopen budgets).
@@ -453,6 +447,14 @@ impl Guard {
         } else {
             ClockState::Agrees
         })
+    }
+
+    /// How far the ledger's last entry is dated after the chain view at `now` (seconds, zero
+    /// when it is not after it), `None` without a chain view. With [`ClockState::LedgerAhead`],
+    /// payments resume once the chain view has moved this much minus [`CLOCK_TOLERANCE_SECS`].
+    pub fn ledger_lead(&self, now: u64) -> Option<u64> {
+        let chain = self.chain_at(now)?;
+        Some(self.ledger.last_ts().saturating_sub(chain))
     }
 
     /// Reports a change of [`Guard::clock_state`] at `now` since the last report, so the daemon
@@ -656,43 +658,11 @@ impl Guard {
     }
 
     /// Dry run: would `evaluate` approve this intent right now? Records nothing and
-    /// reserves nothing (the answer can change before a real payment).
+    /// reserves nothing (the answer can change before a real payment). The agent API reaches
+    /// it only through a `pay_and_fetch` dry run, for the challenge a merchant sent in that
+    /// call (#79), never with a payee or amount the agent chose.
     pub fn check(&self, intent: &SpendIntent<'_>, now: u64) -> Result<(), Denial> {
         self.decide(intent, now).map(|_| ())
-    }
-
-    /// Remembers that `host` asked for `amount` to `pay_to` at `now`, so [`Guard::check_challenge`]
-    /// can answer about it. Call only for a host the policy lists. Keeps the newest few.
-    pub fn note_challenge(&mut self, host: &str, pay_to: &str, amount: u64, now: u64) {
-        let Some(host) = normalize_host(host) else {
-            return;
-        };
-        let entry = (host, pay_to.to_string(), amount, self.time(now));
-        self.seen_challenges
-            .retain(|c| (&c.0, &c.1, c.2) != (&entry.0, &entry.1, entry.2));
-        self.seen_challenges.push(entry);
-        if self.seen_challenges.len() > MAX_SEEN_CHALLENGES {
-            self.seen_challenges.remove(0);
-        }
-    }
-
-    /// Like [`Guard::check`], but only for an intent a merchant really asked for in the last
-    /// minutes (see [`Guard::note_challenge`]); `None` otherwise. Answering for arbitrary
-    /// payees and amounts would let a caller bisect the caps and the remaining budget.
-    pub fn check_challenge(
-        &self,
-        intent: &SpendIntent<'_>,
-        now: u64,
-    ) -> Option<Result<(), Denial>> {
-        let host = normalize_host(intent.host)?;
-        let at = self.time(now);
-        let seen = self.seen_challenges.iter().any(|c| {
-            c.0 == host
-                && c.1 == intent.pay_to
-                && c.2 == intent.amount_zats
-                && at.saturating_sub(c.3) <= SEEN_CHALLENGE_SECS
-        });
-        seen.then(|| self.check(intent, now))
     }
 
     /// Records a denial in the ledger for audit. Bounded three ways so an agent cannot grow
@@ -1601,8 +1571,8 @@ max_price_zats = 100000
 
     // ADR-0031: every user of the clock uses the same capped time: entries written while the
     // clock is ahead never carry a time beyond the chain view plus the tolerance, so a later
-    // correct clock is not held back by them, and remembered challenges and the denial window
-    // follow the same time.
+    // correct clock is not held back by them, and the dry run and the denial window follow the
+    // same time.
     #[test]
     fn entries_written_while_the_clock_is_ahead_are_capped() {
         let (_d, g) = guard();
@@ -1619,12 +1589,17 @@ max_price_zats = 100000
         let before = g.ledger.events().len();
         let _ = g.evaluate(&intent("api.example.com", PAY_TO, 1_000), jumped + 600);
         assert_eq!(g.ledger.events().len(), before, "same capped minute");
-        // Remembered challenges age on the same clock: noted at the jumped clock, still known
-        // once the clock is corrected, and refused (not unknown) while the clock is ahead.
-        g.note_challenge("api.example.com", PAY_TO, 1_000, jumped);
+        // The dry run answers on the same clock: refused while the clock is ahead, approved
+        // once it is corrected, and it writes nothing either way.
         let i = intent("api.example.com", PAY_TO, 1_000);
-        assert_eq!(g.check_challenge(&i, jumped), Some(Err(Denial::ClockAhead)));
-        assert_eq!(g.check_challenge(&i, cap), Some(Ok(())));
+        let before = g.ledger.events().len();
+        assert_eq!(g.check(&i, jumped), Err(Denial::ClockAhead));
+        assert_eq!(g.check(&i, cap), Ok(()));
+        assert_eq!(
+            g.ledger.events().len(),
+            before,
+            "the dry run records nothing"
+        );
         // The clock corrected: payments resume at once.
         assert!(g.evaluate(&i, cap).is_ok());
     }
@@ -1729,6 +1704,18 @@ max_price_zats = 100000
             "{text}"
         );
         assert!(!text.contains("correct the clock"), "{text}");
+        assert!(
+            text.contains("lightwalletd"),
+            "names the other cause: {text}"
+        );
+        // `ledger verify` reports the lead: 30 h ahead of the chain view, 28 h beyond the tolerance.
+        assert_eq!(g.ledger_lead(now), Some(ahead - now));
+        let behind = Denial::ClockBehind.to_string();
+        assert!(behind.contains("correct the clock"), "{behind}");
+        assert!(
+            behind.contains("lightwalletd"),
+            "names the other cause: {behind}"
+        );
         let caught_up = ahead - CLOCK_TOLERANCE_SECS;
         g.set_chain_view(Some(caught_up));
         assert!(g.evaluate(&i, caught_up).is_ok());
@@ -1779,20 +1766,6 @@ max_price_zats = 100000
         g.release_internal(id, "not built", T0 + 25 * 3_600)
             .unwrap();
         pays_at_once_after_correction(&mut g);
-    }
-
-    #[test]
-    fn a_challenge_noted_while_the_clock_is_ahead_ages_on_the_capped_time() {
-        let (_d, mut g) = synced(T0);
-        g.note_challenge("api.example.com", PAY_TO, 1_000, T0 + 25 * 3_600);
-        let i = intent("api.example.com", PAY_TO, 1_000);
-        let later = T0 + CLOCK_TOLERANCE_SECS + SEEN_CHALLENGE_SECS + 1;
-        g.set_chain_view(Some(later));
-        assert_eq!(g.check_challenge(&i, later), None);
-        assert!(
-            g.check_challenge(&i, later - 2).is_some(),
-            "known until then"
-        );
     }
 
     // The approved value (ADR-0031): two hours, the edge included.
@@ -2108,20 +2081,6 @@ max_price_zats = 100000
     }
 
     #[test]
-    fn check_challenge_is_bound_to_host_and_payee() {
-        let (_d, mut g) = guard();
-        g.note_challenge("api.example.com", PAY_TO, 50_000, T0);
-        let ask = |host: &str, pay_to: &'static str| {
-            g.check_challenge(&intent(host, pay_to, 50_000), T0)
-                .is_some()
-        };
-        assert!(ask("api.example.com", PAY_TO));
-        assert!(!ask("data.example.org", PAY_TO), "another host");
-        assert!(!ask("evil.example", PAY_TO), "an unlisted host");
-        assert!(!ask("api.example.com", "utest1other"), "another payee");
-    }
-
-    #[test]
     fn the_ledger_keeps_the_path_but_never_the_query_or_fragment() {
         let (d, mut g) = guard();
         let mut i = intent("api.example.com", PAY_TO, 1_000);
@@ -2156,29 +2115,6 @@ max_price_zats = 100000
             stored.is_some_and(|n| n <= MAX_RESOURCE_BYTES),
             "{stored:?}"
         );
-    }
-
-    #[test]
-    fn check_challenge_answers_only_for_a_challenge_a_merchant_made() {
-        let (_d, mut g) = guard();
-        let i = intent("api.example.com", PAY_TO, 70_000);
-        assert!(g.check_challenge(&i, T0).is_none());
-        g.note_challenge("api.example.com", PAY_TO, 70_000, T0);
-        assert!(matches!(
-            g.check_challenge(&i, T0 + 5),
-            Some(Err(Denial::ExceedsResourcePrice { .. }))
-        ));
-        let other = intent("api.example.com", PAY_TO, 70_001);
-        assert!(g.check_challenge(&other, T0 + 5).is_none());
-        assert!(
-            g.check_challenge(&i, T0 + SEEN_CHALLENGE_SECS + 1)
-                .is_none(),
-            "a challenge is remembered for a limited time"
-        );
-        for n in 0..(MAX_SEEN_CHALLENGES as u64 + 5) {
-            g.note_challenge("api.example.com", PAY_TO, 1_000 + n, T0);
-        }
-        assert!(g.seen_challenges.len() <= MAX_SEEN_CHALLENGES);
     }
 
     #[test]

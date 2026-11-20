@@ -365,6 +365,24 @@ pub struct FetchOutcome {
     pub payment: Option<PaymentInfo>,
 }
 
+/// The guard's answer for the challenge a dry run received (#79): what a payment of that
+/// challenge would get right now. `code` is the coarse denial code when not allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub code: Option<&'static str>,
+    /// The merchant's price in the challenge.
+    pub amount_zats: u64,
+}
+
+/// What a dry run returns: the merchant's answer to the unpaid request and, when that answer
+/// was a 402 with a compatible Zcash option, the guard's verdict for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunOutcome {
+    pub response: FetchOutcome,
+    pub verdict: Option<Verdict>,
+}
+
 pub struct FlowConfig {
     pub network: ZcashNetwork,
     /// Upper bound on how long we keep retrying after paying (also capped by the challenge).
@@ -481,8 +499,27 @@ pub struct Flow<F: Fetcher, P: Payer> {
 
 pub use crate::wire::{parse_url, UrlTarget};
 
+/// Where the unpaid first request of a call ended: an answer that needs no payment, or a 402
+/// with a compatible Zcash option.
+enum FirstAnswer {
+    Done(FetchOutcome),
+    Challenge(Box<Challenge>),
+}
+
+/// A 402 with a compatible Zcash option, and what led to it.
+struct Challenge {
+    target: UrlTarget,
+    req: HttpRequest,
+    option: zenvoy_x402::SelectedOption,
+    /// The 402 itself, which a dry run returns.
+    first: HttpResponse,
+}
+
 impl<F: Fetcher, P: Payer> Flow<F, P> {
-    pub async fn pay_and_fetch(&self, mut req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+    /// The part `pay_and_fetch` and its dry run share (#79): the checks before any request,
+    /// the unpaid first request and the reading of a 402. Nothing here pays, reserves, writes
+    /// the ledger or looks at pending payments.
+    async fn first_answer(&self, mut req: HttpRequest) -> Result<FirstAnswer, AgentError> {
         let target = parse_url(&req.url).map_err(|m| AgentError::new("invalid_request", m))?;
         if !target.https {
             return Err(AgentError::new(
@@ -518,7 +555,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
         let first = self.fetch(&req, None).await?;
         if first.status != 402 {
-            return Ok(outcome(first, None));
+            return Ok(FirstAnswer::Done(outcome(first, None)));
         }
 
         let header = first.header(HEADER_PAYMENT_REQUIRED).ok_or_else(|| {
@@ -542,16 +579,69 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             )
         })?;
 
-        // Remembered so `check` can answer about this challenge and no other.
-        self.guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .note_challenge(
-                &target.host,
-                &option.pay_to,
-                option.amount_zats,
-                (self.now)(),
-            );
+        Ok(FirstAnswer::Challenge(Box::new(Challenge {
+            target,
+            req,
+            option,
+            first,
+        })))
+    }
+
+    /// Dry run (#79): sends the same unpaid first request `pay_and_fetch` sends and, on a 402
+    /// with a compatible Zcash option, returns the guard's verdict for that challenge and stops.
+    /// It never pays, reserves, sends a proof, writes the ledger (not even a denial) or touches
+    /// pending payments. Any other answer is returned as `pay_and_fetch` returns it. The verdict
+    /// covers only the challenge received in this call and can change before a real payment.
+    pub async fn dry_run(&self, req: HttpRequest) -> Result<DryRunOutcome, AgentError> {
+        let (target, option, first) = match self.first_answer(req).await? {
+            FirstAnswer::Done(response) => {
+                return Ok(DryRunOutcome {
+                    response,
+                    verdict: None,
+                })
+            }
+            FirstAnswer::Challenge(c) => (c.target, c.option, c.first),
+        };
+        let intent = SpendIntent {
+            https: target.https,
+            host: &target.host,
+            resource: &target.resource,
+            pay_to: &option.pay_to,
+            amount_zats: option.amount_zats,
+        };
+        // The real call's clock rule (ADR-0031): the same decision, and the same once-per-change
+        // log line when the clock and the chain view start or stop agreeing (memory only).
+        let decision = {
+            let mut g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            let at = (self.now)();
+            crate::service::log_clock_transition(&mut g, at);
+            g.check(&intent, at)
+        };
+        match &decision {
+            Ok(()) => {
+                info!(host = %Meta(clip(&target.host)), zats = %Meta(option.amount_zats), "dry run: the guard would allow this payment; nothing paid")
+            }
+            // The same detail a real refusal logs ("guard denied payment"), so the operator sees
+            // a refused dry run (a payee swap included) although nothing reaches the ledger.
+            Err(d) => {
+                warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(&target.host)), "dry run: the guard would deny this payment; nothing paid")
+            }
+        }
+        Ok(DryRunOutcome {
+            response: outcome(first, None),
+            verdict: Some(Verdict {
+                allowed: decision.is_ok(),
+                code: decision.err().map(|d| d.code()),
+                amount_zats: option.amount_zats,
+            }),
+        })
+    }
+
+    pub async fn pay_and_fetch(&self, req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+        let (target, req, option) = match self.first_answer(req).await? {
+            FirstAnswer::Done(out) => return Ok(out),
+            FirstAnswer::Challenge(c) => (c.target, c.req, c.option),
+        };
 
         let url = key_url(&target).ok_or_else(|| {
             AgentError::new(
@@ -1499,28 +1589,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_challenge_seen_is_the_only_thing_check_answers_about() {
-        let (_d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 0, false, 60_000);
-        let i = SpendIntent {
-            https: true,
-            host: "api.example.com",
-            resource: "/data",
-            pay_to: PAY_TO,
-            amount_zats: 50_000,
-        };
-        let seen = |f: &Flow<_, _>| {
-            f.guard
-                .lock()
-                .unwrap()
-                .check_challenge(&i, 1_800_000_000)
-                .is_some()
-        };
-        assert!(!seen(&flow));
-        flow.pay_and_fetch(get(URL)).await.unwrap();
-        assert!(seen(&flow));
-    }
-
-    #[tokio::test]
     async fn payee_swap_in_challenge_is_refused_before_paying() {
         let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
         let (_d, _m, payer, flow) =
@@ -1552,6 +1620,370 @@ mod tests {
         flow.guard.lock().unwrap().set_chain_view(Some(now - 25));
         flow.pay_and_fetch(get(URL)).await.unwrap();
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // ADR-0031 with #79: a dry run decides on the real call's clock. While the clock is more
+    // than the tolerance ahead of the chain view it answers the real call's code, `unavailable`,
+    // as a refused verdict (the merchant's 402 is returned as for any refused dry run), pays
+    // nothing, sends no proof and writes no ledger line; once the wallet syncs it allows.
+    #[tokio::test]
+    async fn a_dry_run_while_the_clock_is_ahead_reports_unavailable_and_pays_nothing() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let now = (flow.now)();
+        flow.guard
+            .lock()
+            .unwrap()
+            .set_chain_view(Some(now - zenvoy_guard::CLOCK_TOLERANCE_SECS - 1));
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: false,
+                code: Some("unavailable"),
+                amount_zats: 50_000
+            })
+        );
+        assert_eq!((out.response.status, out.response.payment), (402, None));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before, "a dry run records nothing");
+        // The real call in the same state refuses with the same code and pays nothing.
+        let real = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(real.code, "unavailable");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        // The wallet syncs: the dry run allows.
+        flow.guard.lock().unwrap().set_chain_view(Some(now - 25));
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(out.verdict.map(|v| v.allowed), Some(true));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn ledger_text(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(LEDGER_FILE)).unwrap()
+    }
+
+    // #79, I-167: a dry run sends the unpaid request, returns the guard's verdict and the
+    // merchant's price for the challenge it received, and stops: no payer call, no proof sent,
+    // no ledger line (not even a reservation), whatever the verdict.
+    #[tokio::test]
+    async fn a_dry_run_returns_the_verdict_and_price_and_pays_nothing() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: true,
+                code: None,
+                amount_zats: 50_000
+            })
+        );
+        assert_eq!((out.response.status, out.response.payment), (402, None));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0, "no payment");
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            1,
+            "one unpaid request"
+        );
+        assert!(
+            merchant.seen_signatures.lock().unwrap().is_empty(),
+            "no proof"
+        );
+        assert_eq!(
+            ledger_text(d.path()),
+            before,
+            "nothing reserved or recorded"
+        );
+        assert_eq!(flow.guard.lock().unwrap().usage(1_800_000_000).total, 0);
+        assert!(flow.pending.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_dry_run_gives_the_coarse_code_and_writes_no_denial() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "70000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(
+            out.verdict,
+            Some(Verdict {
+                allowed: false,
+                code: Some("price_not_allowed"),
+                amount_zats: 70_000
+            })
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before, "a dry run records no denial");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_payee_swap_answers_payee_mismatch_and_sends_no_proof() {
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (d, merchant, payer, flow) =
+            setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        let v = out.verdict.unwrap();
+        assert_eq!((v.allowed, v.code), (false, Some("payee_mismatch")));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before);
+    }
+
+    /// A payment an earlier call made for the same request stays pending as it was: the dry run
+    /// neither sends its proof again nor removes, extends or replaces the entry, and the next
+    /// real call still reuses it.
+    #[tokio::test]
+    async fn a_dry_run_leaves_a_pending_payment_for_the_same_request_untouched() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        let entries = |f: &Flow<_, _>| -> Vec<(String, String, Instant)> {
+            f.pending
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, p)| (k.clone(), p.txid.clone(), p.expires))
+                .collect()
+        };
+        let pending = entries(&flow);
+        assert_eq!(pending.len(), 1);
+        let proofs = merchant.seen_signatures.lock().unwrap().len();
+        let ledger = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert!(out.verdict.is_some());
+        assert_eq!(entries(&flow), pending, "the pending entry is untouched");
+        assert_eq!(
+            merchant.seen_signatures.lock().unwrap().len(),
+            proofs,
+            "no proof sent"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger_text(d.path()), ledger);
+        let _ = flow.pay_and_fetch(get(URL)).await;
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            1,
+            "the real call still reuses it"
+        );
+    }
+
+    /// #79, ZV-79-1: the agent API's routing of a parsed request line. A line with
+    /// `dry_run: true` never reaches the payer; the same line without it pays once.
+    #[tokio::test]
+    async fn a_dry_run_line_never_reaches_the_payer_and_a_plain_line_pays_once() {
+        use crate::wire::{parse_request, Call};
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let call = |line: &str| match parse_request(line).unwrap().call {
+            Call::PayAndFetch(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let dry = crate::ipc::call_pay_and_fetch(
+            &flow,
+            call(r#"{"id":1,"method":"pay_and_fetch","params":{"url":"https://api.example.com/report","dry_run":true}}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dry["verdict"],
+            json!({ "allowed": true, "amount_zats": 50_000 })
+        );
+        assert_eq!(dry["payment"], serde_json::Value::Null);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert!(merchant.seen_signatures.lock().unwrap().is_empty());
+        assert_eq!(ledger_text(d.path()), before);
+        let real = crate::ipc::call_pay_and_fetch(
+            &flow,
+            call(r#"{"id":2,"method":"pay_and_fetch","params":{"url":"https://api.example.com/report"}}"#),
+        )
+        .await
+        .unwrap();
+        assert!(real.get("verdict").is_none());
+        assert_eq!(real["payment"]["txid"], TXID);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// #79, ZV-79-6: for the same challenge and state, a dry run's verdict is the real call's
+    /// decision: allowed when the real call pays, else the code of the real call's error. Covers
+    /// the payee pin, the price cap, the rate limit and the daily budget.
+    #[tokio::test]
+    async fn a_dry_run_verdict_equals_the_real_decision_for_the_same_challenge() {
+        async fn same(flow: &Flow<Arc<FakeMerchant>, Arc<FakePayer>>) -> Option<&'static str> {
+            let dry = flow.dry_run(get(URL)).await.unwrap().verdict.unwrap();
+            let real = flow.pay_and_fetch(get(URL)).await;
+            assert_eq!(dry.allowed, real.is_ok(), "{real:?}");
+            assert_eq!(dry.code, real.as_ref().err().map(|e| e.code), "{real:?}");
+            assert_eq!(dry.amount_zats, 50_000);
+            dry.code
+        }
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (_d, _m, _p, flow) = setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        assert_eq!(same(&flow).await, Some("payee_mismatch"));
+        let (_d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 40_000);
+        assert_eq!(same(&flow).await, Some("price_not_allowed"));
+        // The fixture allows 10 payments a minute and a budget for more: the 11th is rate-limited.
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for _ in 0..10 {
+            assert_eq!(same(&flow).await, None);
+        }
+        assert_eq!(same(&flow).await, Some("rate_limited"));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 10);
+        // A daily budget for one payment (price plus the fee ceiling): the second is refused.
+        let (d, _m, _p, mut flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 60000\ndaily_budget_zats = 70000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let ledger = Ledger::create(
+            &d.path().join("budget-ledger.jsonl"),
+            LedgerKey::derive(&[6u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        flow.guard = Arc::new(Mutex::new(
+            Guard::new(policy, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
+        ));
+        assert_eq!(same(&flow).await, None);
+        assert_eq!(same(&flow).await, Some("budget_exhausted"));
+    }
+
+    /// #79, ZV-79-4: the declared residual, pinned. A merchant that prices by a request
+    /// parameter lets dry runs find the per-resource cap exactly, with no payment and no ledger
+    /// line (threat model, "What a dry run still shows"). If this stops holding, update the docs.
+    #[tokio::test]
+    async fn dry_runs_find_the_cap_of_a_merchant_that_prices_by_request() {
+        struct PricedByQuery(AtomicUsize);
+        #[async_trait]
+        impl Fetcher for PricedByQuery {
+            async fn fetch(&self, r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let n = r.url.rsplit("n=").next().unwrap_or("1");
+                Ok(HttpResponse {
+                    status: 402,
+                    headers: vec![(
+                        HEADER_PAYMENT_REQUIRED.into(),
+                        challenge(PAY_TO, n, json!({})),
+                    )],
+                    body: vec![],
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
+            fail: false,
+        });
+        let flow = Flow {
+            fetcher: PricedByQuery(AtomicUsize::new(0)),
+            payer: payer.clone(),
+            guard: guard(dir.path(), 54_321),
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1_800_000_000,
+        };
+        let before = ledger_text(dir.path());
+        let (mut lo, mut hi) = (1u64, 100_000u64);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let v = flow
+                .dry_run(get(&format!("{URL}?n={mid}")))
+                .await
+                .unwrap()
+                .verdict
+                .unwrap();
+            if v.allowed {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert_eq!(lo, 54_321, "the cap is found");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ledger_text(dir.path()), before);
+        assert!(
+            flow.fetcher.0.load(Ordering::SeqCst) <= 17,
+            "about log2(100000) requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_a_free_resource_answers_like_pay_and_fetch() {
+        struct Plain;
+        #[async_trait]
+        impl Fetcher for Plain {
+            async fn fetch(&self, _r: &HttpRequest) -> Result<HttpResponse, FetchError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/plain".into())],
+                    body: b"free".to_vec(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let payer = Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
+            fail: false,
+        });
+        let flow = Flow {
+            fetcher: Plain,
+            payer: payer.clone(),
+            guard: guard(dir.path(), 60_000),
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(10),
+                retry_interval: Duration::from_millis(1),
+            },
+            now: || 1,
+        };
+        let real = flow.pay_and_fetch(get(URL)).await.unwrap();
+        let dry = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(dry.response, real);
+        assert_eq!(dry.verdict, None);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The checks before any request and the challenge parsing are the same as pay_and_fetch's.
+    #[tokio::test]
+    async fn a_dry_run_refuses_what_pay_and_fetch_refuses_before_paying() {
+        let (_d, merchant, payer, flow) = setup("bm90IGpzb24=".into(), 1, false, 60_000);
+        let err = flow.dry_run(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "unsupported_challenge");
+        let err = flow
+            .dry_run(get("https://nobody.example.net/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
+        let err = flow
+            .dry_run(get("http://api.example.com/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
     // #36, ADR-0029: a refusal of the payment stage carries one sentence and its code's pair
@@ -2160,6 +2592,30 @@ mod tests {
     use crate::redact::test_logs::{
         start_logs, tags_outside_txid, thread_logs, without_timestamps_and_tags,
     };
+
+    // #79, ZV-79-3: a refused dry run leaves the operator a warn line with the same denial
+    // detail a real refusal logs ("guard denied payment"), and still no ledger line.
+    #[tokio::test]
+    async fn a_refused_dry_run_logs_the_denial_detail_at_warn() {
+        start_logs();
+        crate::redact::reveal_on_this_thread(true);
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (d, _m, _p, flow) = setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(out.verdict.unwrap().code, Some("payee_mismatch"));
+        let detail = zenvoy_guard::Denial::PayToMismatch {
+            host: "api.example.com".into(),
+        }
+        .to_string();
+        let text = thread_logs();
+        let line = text
+            .lines()
+            .find(|l| l.contains("dry run") && l.contains("WARN"))
+            .unwrap_or_else(|| panic!("no warn line for the refused dry run: {text}"));
+        assert!(line.contains(&clip(&detail).to_string()), "{line}");
+        assert_eq!(ledger_text(d.path()), before, "still no ledger line");
+    }
 
     // #21/ADR-0017: agent-, merchant- and wallet-supplied text reaches the log clipped and
     // escaped on the shared spend path too (it moved there from Flow::pay).
