@@ -20,6 +20,7 @@ use secrecy::ExposeSecret;
 use tracing::{info, warn};
 use zeroize::Zeroize;
 
+mod doctor;
 mod flow;
 mod http;
 mod ipc;

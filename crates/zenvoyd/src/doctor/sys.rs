@@ -1,0 +1,648 @@
+//! Everything the doctor observes goes through [`Sys`], so every check can be tested against
+//! [`FakeSys`] and no test needs root, real accounts or environment overrides (ADR-0028).
+//!
+//! The trait has no operation that writes, creates, changes modes, locks, connects to a socket
+//! or talks IPC: the doctor writes nothing to the deployment by construction.
+
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// File type as seen by `lstat` (links are never followed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// The parts of `lstat` the checks use. `mode` holds the permission bits including
+/// setuid, setgid and sticky (`st_mode & 0o7777`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub kind: Kind,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Why an observation did not give an answer. Only `NotFound` from a root-side `lstat` can
+/// mean "absent"; nothing here ever means "allowed" or "denied" on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SysError {
+    NotFound,
+    /// EACCES.
+    Denied,
+    /// `read_file` on something that is not a regular file.
+    NotRegular,
+    /// The file opened is not the file `lstat` saw.
+    Changed,
+    /// A byte or entry bound was exceeded.
+    TooLarge,
+    Timeout,
+    Failed(String),
+}
+
+impl SysError {
+    pub fn describe(&self) -> String {
+        match self {
+            SysError::NotFound => "not found".into(),
+            SysError::Denied => "permission denied".into(),
+            SysError::NotRegular => "not a regular file".into(),
+            SysError::Changed => "changed between lstat and open".into(),
+            SysError::TooLarge => "size bound exceeded".into(),
+            SysError::Timeout => "timed out".into(),
+            SysError::Failed(s) => s.clone(),
+        }
+    }
+}
+
+/// Result of a subprocess: exit code (None when killed by a signal) and bounded stdout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+}
+
+/// The only environment variables the doctor reads: the ones that identify the operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperatorVar {
+    SudoUid,
+    PkexecUid,
+    DoasUser,
+}
+
+impl OperatorVar {
+    pub fn name(self) -> &'static str {
+        match self {
+            OperatorVar::SudoUid => "SUDO_UID",
+            OperatorVar::PkexecUid => "PKEXEC_UID",
+            OperatorVar::DoasUser => "DOAS_USER",
+        }
+    }
+}
+
+pub trait Sys {
+    /// The doctor's effective uid.
+    fn euid(&self) -> u32;
+    fn lstat(&self, path: &Path) -> Result<Meta, SysError>;
+    fn read_link(&self, path: &Path) -> Result<PathBuf, SysError>;
+    /// Reads a regular file of at most `max` bytes. The file must be regular per `lstat`, and the
+    /// opened handle must have the same device and inode.
+    fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError>;
+    /// Entry names of a directory, at most `max` of them.
+    fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError>;
+    /// Runs `program` (absolute path) with `args`, a cleared environment (`LC_ALL=C` and a fixed
+    /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes of stdout and a timeout.
+    fn run(
+        &self,
+        program: &Path,
+        args: &[&str],
+        max: usize,
+        timeout: Duration,
+    ) -> Result<Output, SysError>;
+    fn operator_env(&self, var: OperatorVar) -> Option<String>;
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::LinuxSys;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{
+        ffi::OsString,
+        io::Read,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+
+    /// Fixed PATH for subprocesses. Tools are always run by absolute path; this only matters for
+    /// what those tools themselves exec.
+    const CHILD_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+    pub struct LinuxSys;
+
+    fn map_err(e: &std::io::Error) -> SysError {
+        match rustix::io::Errno::from_io_error(e) {
+            Some(rustix::io::Errno::NOENT) => SysError::NotFound,
+            Some(rustix::io::Errno::ACCESS) => SysError::Denied,
+            _ => SysError::Failed(format!("{:?}", e.kind())),
+        }
+    }
+
+    fn meta_of(m: &std::fs::Metadata) -> Meta {
+        let ft = m.file_type();
+        let kind = if ft.is_symlink() {
+            Kind::Symlink
+        } else if ft.is_dir() {
+            Kind::Dir
+        } else if ft.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        };
+        Meta {
+            kind,
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode() & 0o7777,
+            dev: m.dev(),
+            ino: m.ino(),
+        }
+    }
+
+    impl Sys for LinuxSys {
+        fn euid(&self) -> u32 {
+            rustix::process::geteuid().as_raw()
+        }
+
+        fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
+            std::fs::symlink_metadata(path)
+                .map(|m| meta_of(&m))
+                .map_err(|e| map_err(&e))
+        }
+
+        fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
+            std::fs::read_link(path).map_err(|e| map_err(&e))
+        }
+
+        fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
+            let before = self.lstat(path)?;
+            if before.kind != Kind::File {
+                return Err(SysError::NotRegular);
+            }
+            // Residual (ADR-0028): a file swapped for a FIFO between lstat and open makes this
+            // open block; only someone who can write the parent directory can do that, and the
+            // doctor's deadline ends the run with exit 4. Opening without following links and
+            // without blocking lands with the files section.
+            let file = std::fs::File::open(path).map_err(|e| map_err(&e))?;
+            let after = file.metadata().map_err(|e| map_err(&e))?;
+            if !after.file_type().is_file()
+                || after.dev() != before.dev
+                || after.ino() != before.ino
+            {
+                return Err(SysError::Changed);
+            }
+            let mut buf = Vec::new();
+            file.take(max as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| map_err(&e))?;
+            if buf.len() > max {
+                return Err(SysError::TooLarge);
+            }
+            Ok(buf)
+        }
+
+        fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(path).map_err(|e| map_err(&e))? {
+                let entry = entry.map_err(|e| map_err(&e))?;
+                if out.len() == max {
+                    return Err(SysError::TooLarge);
+                }
+                out.push(entry.file_name());
+            }
+            Ok(out)
+        }
+
+        fn run(
+            &self,
+            program: &Path,
+            args: &[&str],
+            max: usize,
+            timeout: Duration,
+        ) -> Result<Output, SysError> {
+            if !program.is_absolute() {
+                return Err(SysError::Failed("tool path is not absolute".into()));
+            }
+            let mut child = Command::new(program)
+                .args(args)
+                .env_clear()
+                .env("PATH", CHILD_PATH)
+                .env("LC_ALL", "C")
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| map_err(&e))?;
+            let deadline = Instant::now() + timeout;
+            let (tx, rx) = mpsc::channel();
+            if let Some(stdout) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let r = stdout.take(max as u64 + 1).read_to_end(&mut buf);
+                    let _ = tx.send(r.map(|_| buf));
+                });
+            }
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SysError::Timeout);
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(map_err(&e));
+                    }
+                }
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let stdout = match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(map_err(&e)),
+                // A descendant still holds the pipe open.
+                Err(_) => return Err(SysError::Timeout),
+            };
+            if stdout.len() > max {
+                return Err(SysError::TooLarge);
+            }
+            Ok(Output {
+                code: status.code(),
+                stdout,
+            })
+        }
+
+        fn operator_env(&self, var: OperatorVar) -> Option<String> {
+            std::env::var(var.name()).ok()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tools_run_with_a_cleared_environment_in_the_root_directory() {
+            let out = LinuxSys
+                .run(
+                    Path::new("/bin/sh"),
+                    &["-c", "env; pwd"],
+                    4096,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let mut lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.pop(), Some("/"), "{text}");
+            lines.retain(|l| {
+                !l.starts_with("PWD=") && !l.starts_with("SHLVL=") && *l != "_=/usr/bin/env"
+            });
+            lines.sort_unstable();
+            assert_eq!(
+                lines,
+                vec!["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_relative_tool_path_is_refused() {
+            assert!(LinuxSys
+                .run(Path::new("sh"), &[], 16, Duration::from_secs(1))
+                .is_err());
+        }
+
+        #[test]
+        fn a_tool_past_its_deadline_is_killed() {
+            let r = LinuxSys.run(
+                Path::new("/bin/sh"),
+                &["-c", "sleep 5"],
+                16,
+                Duration::from_millis(200),
+            );
+            assert_eq!(r, Err(SysError::Timeout));
+        }
+
+        #[test]
+        fn tool_output_over_the_bound_is_refused() {
+            let r = LinuxSys.run(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "i=0; while [ $i -lt 200 ]; do echo xxxxxxxxxx; i=$((i+1)); done",
+                ],
+                1024,
+                Duration::from_secs(5),
+            );
+            assert_eq!(r, Err(SysError::TooLarge));
+        }
+
+        #[test]
+        fn read_file_refuses_non_regular_files_and_large_files() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                LinuxSys.read_file(dir.path(), 16),
+                Err(SysError::NotRegular)
+            );
+            let f = dir.path().join("f");
+            std::fs::write(&f, b"0123456789").unwrap();
+            assert_eq!(LinuxSys.read_file(&f, 9), Err(SysError::TooLarge));
+            assert_eq!(LinuxSys.read_file(&f, 10).unwrap(), b"0123456789");
+            let l = dir.path().join("l");
+            std::os::unix::fs::symlink(&f, &l).unwrap();
+            assert_eq!(LinuxSys.read_file(&l, 16), Err(SysError::NotRegular));
+            assert_eq!(
+                LinuxSys.read_file(&dir.path().join("none"), 16),
+                Err(SysError::NotFound)
+            );
+        }
+
+        #[test]
+        fn lstat_of_a_missing_path_creates_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("missing-data-dir");
+            assert_eq!(LinuxSys.lstat(&p), Err(SysError::NotFound));
+            assert_eq!(LinuxSys.read_dir(&p, 8), Err(SysError::NotFound));
+            assert!(!p.exists());
+        }
+    }
+}
+
+#[cfg(test)]
+pub use fake::FakeSys;
+
+#[cfg(test)]
+mod fake {
+    use std::{
+        cell::RefCell,
+        collections::BTreeMap,
+        ffi::OsString,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+
+    #[derive(Clone, Debug)]
+    pub enum FakeNode {
+        File { meta: Meta, content: Vec<u8> },
+        Dir { meta: Meta },
+        Link { meta: Meta, target: PathBuf },
+    }
+
+    impl FakeNode {
+        fn meta(&self) -> Meta {
+            match self {
+                FakeNode::File { meta, .. }
+                | FakeNode::Dir { meta }
+                | FakeNode::Link { meta, .. } => *meta,
+            }
+        }
+    }
+
+    /// An in-memory host. Unknown paths are `NotFound`; `errors` forces an error for a path;
+    /// `fail_everything` makes every call fail, which must never produce a PASS.
+    #[derive(Default)]
+    pub struct FakeSys {
+        pub euid: u32,
+        pub nodes: BTreeMap<PathBuf, FakeNode>,
+        pub errors: BTreeMap<PathBuf, SysError>,
+        pub runs: BTreeMap<String, Result<Output, SysError>>,
+        pub env: BTreeMap<&'static str, String>,
+        pub fail_everything: bool,
+        /// Every call fails with this error (after `fail_everything`).
+        pub fail_with: Option<SysError>,
+        /// Emulates `/usr/bin/getent` and `/usr/bin/id` from passwd and group text.
+        pub nss: Option<(String, String)>,
+        pub calls: RefCell<Vec<String>>,
+        pub next_ino: u64,
+    }
+
+    impl FakeSys {
+        fn meta(&mut self, kind: Kind, uid: u32, gid: u32, mode: u32) -> Meta {
+            self.next_ino += 1;
+            Meta {
+                kind,
+                uid,
+                gid,
+                mode,
+                dev: 1,
+                ino: self.next_ino,
+            }
+        }
+
+        pub fn dir(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
+            let meta = self.meta(Kind::Dir, uid, gid, mode);
+            self.nodes
+                .insert(PathBuf::from(path), FakeNode::Dir { meta });
+            self
+        }
+
+        pub fn file(
+            &mut self,
+            path: &str,
+            uid: u32,
+            gid: u32,
+            mode: u32,
+            content: &str,
+        ) -> &mut Self {
+            let meta = self.meta(Kind::File, uid, gid, mode);
+            self.nodes.insert(
+                PathBuf::from(path),
+                FakeNode::File {
+                    meta,
+                    content: content.as_bytes().to_vec(),
+                },
+            );
+            self
+        }
+
+        pub fn link(&mut self, path: &str, uid: u32, target: &str) -> &mut Self {
+            let meta = self.meta(Kind::Symlink, uid, uid, 0o777);
+            self.nodes.insert(
+                PathBuf::from(path),
+                FakeNode::Link {
+                    meta,
+                    target: PathBuf::from(target),
+                },
+            );
+            self
+        }
+
+        pub fn other(&mut self, path: &str, uid: u32, mode: u32) -> &mut Self {
+            let meta = self.meta(Kind::Other, uid, uid, mode);
+            self.nodes
+                .insert(PathBuf::from(path), FakeNode::Dir { meta });
+            self
+        }
+
+        pub fn remove(&mut self, path: &str) -> &mut Self {
+            self.nodes.remove(Path::new(path));
+            self
+        }
+
+        pub fn error(&mut self, path: &str, e: SysError) -> &mut Self {
+            self.errors.insert(PathBuf::from(path), e);
+            self
+        }
+
+        pub fn run_ok(&mut self, cmd: &str, code: i32, stdout: &str) -> &mut Self {
+            self.runs.insert(
+                cmd.to_string(),
+                Ok(Output {
+                    code: Some(code),
+                    stdout: stdout.as_bytes().to_vec(),
+                }),
+            );
+            self
+        }
+
+        pub fn run_err(&mut self, cmd: &str, e: SysError) -> &mut Self {
+            self.runs.insert(cmd.to_string(), Err(e));
+            self
+        }
+
+        fn node(&self, path: &Path) -> Result<&FakeNode, SysError> {
+            if self.fail_everything {
+                return Err(SysError::Failed("fake: everything fails".into()));
+            }
+            if let Some(e) = &self.fail_with {
+                return Err(e.clone());
+            }
+            if let Some(e) = self.errors.get(path) {
+                return Err(e.clone());
+            }
+            self.nodes.get(path).ok_or(SysError::NotFound)
+        }
+    }
+
+    impl Sys for FakeSys {
+        fn euid(&self) -> u32 {
+            self.euid
+        }
+
+        fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
+            self.node(path).map(FakeNode::meta)
+        }
+
+        fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
+            match self.node(path)? {
+                FakeNode::Link { target, .. } => Ok(target.clone()),
+                _ => Err(SysError::Failed("not a link".into())),
+            }
+        }
+
+        fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
+            match self.node(path)? {
+                FakeNode::File { content, .. } if content.len() > max => Err(SysError::TooLarge),
+                FakeNode::File { content, .. } => Ok(content.clone()),
+                _ => Err(SysError::NotRegular),
+            }
+        }
+
+        fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
+            match self.node(path)? {
+                FakeNode::Dir { meta } if meta.kind == Kind::Dir => {}
+                _ => return Err(SysError::Failed("not a directory".into())),
+            }
+            let names: Vec<OsString> = self
+                .nodes
+                .keys()
+                .filter(|p| p.parent() == Some(path) && p.as_path() != path)
+                .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
+                .collect();
+            if names.len() > max {
+                return Err(SysError::TooLarge);
+            }
+            Ok(names)
+        }
+
+        fn run(
+            &self,
+            program: &Path,
+            args: &[&str],
+            _max: usize,
+            _timeout: Duration,
+        ) -> Result<Output, SysError> {
+            let mut key = program.display().to_string();
+            for a in args {
+                key.push(' ');
+                key.push_str(a);
+            }
+            self.calls.borrow_mut().push(key.clone());
+            if self.fail_everything {
+                return Err(SysError::Failed("fake: everything fails".into()));
+            }
+            if let Some(e) = &self.fail_with {
+                return Err(e.clone());
+            }
+            if let Some(r) = self.runs.get(&key) {
+                return r.clone();
+            }
+            if let Some((passwd, group)) = &self.nss {
+                if let Some(out) = emulate_nss(passwd, group, &program.display().to_string(), args)
+                {
+                    return Ok(out);
+                }
+            }
+            Err(SysError::Failed(format!("fake: no answer for {key}")))
+        }
+
+        fn operator_env(&self, var: OperatorVar) -> Option<String> {
+            if self.fail_everything || self.fail_with.is_some() {
+                return None;
+            }
+            self.env.get(var.name()).cloned()
+        }
+    }
+
+    fn out(code: i32, s: String) -> Output {
+        Output {
+            code: Some(code),
+            stdout: s.into_bytes(),
+        }
+    }
+
+    /// `getent passwd|group [-- key]` and `id -G -- name` over colon-separated text.
+    fn emulate_nss(passwd: &str, group: &str, program: &str, args: &[&str]) -> Option<Output> {
+        let find = |text: &str, key: &str| -> Option<String> {
+            text.lines()
+                .find(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    f.len() > 2 && (f[0] == key || f[2] == key)
+                })
+                .map(|l| format!("{l}\n"))
+        };
+        match (program, args) {
+            ("/usr/bin/getent", ["passwd"]) => Some(out(0, passwd.to_string())),
+            ("/usr/bin/getent", ["group"]) => Some(out(0, group.to_string())),
+            ("/usr/bin/getent", [db, "--", key]) => {
+                let text = if *db == "passwd" { passwd } else { group };
+                Some(find(text, key).map_or_else(|| out(2, String::new()), |l| out(0, l)))
+            }
+            ("/usr/bin/id", ["-G", "--", name]) => {
+                let pw = passwd.lines().find(|l| l.split(':').next() == Some(*name));
+                let Some(pw) = pw else {
+                    return Some(out(1, String::new()));
+                };
+                let mut gids = vec![pw.split(':').nth(3).unwrap_or("").to_string()];
+                for g in group.lines() {
+                    let f: Vec<&str> = g.split(':').collect();
+                    if f.len() > 3
+                        && f[3].split(',').any(|m| m == *name)
+                        && !gids.contains(&f[2].to_string())
+                    {
+                        gids.push(f[2].to_string());
+                    }
+                }
+                Some(out(0, format!("{}\n", gids.join(" "))))
+            }
+            _ => None,
+        }
+    }
+}
