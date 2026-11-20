@@ -211,11 +211,7 @@ impl Handler for Api {
 
 impl AgentError {
     pub fn coarse(code: &'static str, message: impl Into<String>) -> Self {
-        AgentError {
-            code,
-            message: message.into(),
-            txid: None,
-        }
+        AgentError::new(code, message)
     }
 }
 
@@ -243,7 +239,12 @@ fn check_verdict(
 }
 
 fn error_response(id: Value, e: &AgentError) -> Value {
-    let mut err = json!({ "code": e.code, "message": e.message });
+    let mut err = json!({
+        "code": e.code,
+        "message": e.message,
+        "retryable": e.contract.retryable,
+        "owner_action": e.contract.owner_action,
+    });
     if let Some(t) = &e.txid {
         err["txid"] = json!(t);
     }
@@ -729,6 +730,29 @@ mod tests {
                 "synced"
             ]
         );
+    }
+
+    // #36: every error on the wire carries `retryable` and `owner_action` as booleans, next to
+    // the fields an older client reads; nothing else is added.
+    #[test]
+    fn every_error_response_carries_retryable_and_owner_action() {
+        let cases = [
+            ("payee_mismatch", false, true),
+            ("rate_limited", true, false),
+            ("invalid_request", false, false),
+            ("busy", true, false),
+            ("unavailable", true, true),
+        ];
+        for (code, retryable, owner_action) in cases {
+            let v = error_response(json!(1), &AgentError::coarse(code, "m"));
+            let err = &v["error"];
+            assert_eq!(err["code"], code);
+            assert_eq!(err["retryable"], retryable, "{code}");
+            assert_eq!(err["owner_action"], owner_action, "{code}");
+            let mut keys: Vec<_> = err.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["code", "message", "owner_action", "retryable"]);
+        }
     }
 
     #[cfg(unix)]
