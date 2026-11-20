@@ -23,12 +23,13 @@ merchant's address and consumed the txid ("verified" in its x402 history below).
 | Replay (curl, paid txid again; tests CipherPay, not Zenvoy402) | 402 payment-replayed | PASS |
 | T6 confirmation rule unit tests | height 0, u64::MAX, above tip -> 0 | PASS (cargo test, see commits); observed live: lightwalletd returned the tx at height 4641057 while its tip read 4641056, the shim answered 0 confirmations, and 1 only at tip 4641057 |
 | T7 network | no route or DNS out of the facilitator; 3080 closed to other containers | PASS: "Could not resolve host", 1.1.1.1 refused, no DNS answer, 3080 refused |
-| T8 secrets scan of this transcript | none of: passphrase, API key, cpay_sk_/cpay_dash_/whsec_, uviewtest, PRIVATE KEY | PASS (scan ran on the raw transcript below, before this header was added; the header names the patterns) |
+| T8 secrets scan of this transcript | none of: passphrase, API key, cpay_sk_/cpay_dash_/whsec_, uviewtest, PRIVATE KEY | PASS (scan ran on the raw transcript below, before this header was added; the header names the patterns; the scan's own PASS line is not in the raw transcript, see notes) |
 | /v1/blocks calls | none | 0 calls |
 | http:// negative | (cut first, per the review; unit-tested already) | not run |
 
 Timings (n=1 each):
-- Image builds: zenvoyd 296 s, facilitator 217 s, tools (shim + demo merchant) 280 s, seller 11 s.
+- Image builds: zenvoyd 296 s, facilitator 217 s (both built before the first recorded stage, not in
+  the raw transcript; see notes), tools (shim + demo merchant) 280 s, seller 11 s.
 - Faucet: 135 s for the container run (PoW 38.2 s), txid a831985182ad7cb4240ef566b9a5eece998652048d3eebc4dc12569a067b6975.
   Faucet end to 4 spendable notes: 370 s (split broadcast 01:13:16, txid 64f358b1580a6c31e76a6b45c509c9d172f21f6d6939c138baecdca26d5d207d).
 - T1: request 01:15:15.9; guard approved 01:15:15.93; broadcast 01:15:20.98 (prove+sign 2,822 ms,
@@ -56,7 +57,7 @@ Timings (n=1 each):
 - Faucet: zcash-faucet@1.2.1, registry dist.integrity sha512-O1pWRlKq8wcm+QIzG7xVq8EB2jKqBFIrst2pIMWjSOI7E7ljKsqAYyMaVMZadjzKrKqnqxImma2oQ+rRdc6LnA==
   compared before running (gitHead 4b8a3391dc160b9f2fd53130159183a4673f3db9), no dependencies, run
   with ignore-scripts in a node container with no volumes.
-- Our files (sha256 at the final commit of this branch):
+- Our files (sha256 at commit 048b061, the last commit before this transcript was added):
   b70d779c2e0fcad82a2ff2b018e6cf4c653bde5b74ec6e3f8cd9acf122c04745  demo/gate2-cipherpay/src/main.rs (shim)
   b46f84ddd4fb1abf2556ae91734fcc200603cf6bb027b51daddc9b5ffcf38374  demo/merchant/src/chain.rs (shared rule)
   4d290d9687cc9a8723d0136b22f4e87b9e80d27e0eb2ef3d8232906631733b50  demo/gate2-cipherpay/seller/server.mjs
@@ -67,10 +68,20 @@ Timings (n=1 each):
   b96a7cbd63388a0f6e33bc2b376034d0a2f52bbd50298bbb9a7183bfa23bd58e  demo/gate2-cipherpay/run.sh
   The shim and server.mjs in the images are byte-identical to these (server.mjs sha256 is also
   recorded inside the seller image, below). run.sh changed after the tools commit (fixes made during
-  the run, commits 492a1f9 and 048b061); the stages below ran with those fixes applied.
+  the run, commits 492a1f9 and 048b061); the stages below ran with those fixes applied. run.sh
+  changed again after this transcript (secret checks and cleanup made fail-closed); that later
+  version did not run here.
 
 ## Notes on this run
 
+- The zenvoyd and facilitator images were built before the first recorded stage: their build lines
+  and the timings 296 s and 217 s are not in the raw transcript, which starts at 00:53:23Z with the
+  second invocation of the script. That gate2-zenvoyd:6282929add95 is commit 6282929 rests on the
+  command used (git archive 6282929add95c2c6d96b125638dcf341c6f235b5 | docker build -f
+  deploy/docker/Dockerfile -) and on the image tag. The daemon log line "reusing pending payment for
+  the same request" below exists on main only from 2c5bcaf (2026-11-18) on.
+- The final secrets scan printed its PASS after the copy it scanned was made, so that line is not in
+  the raw transcript.
 - The facilitator image was built from facilitator.Dockerfile in the working tree a few minutes
   before it was committed in 4e04ba3; the file did not change afterwards.
 - Partway through, WSL's binfmt entry for Windows executables (WSLInterop) disappeared, so docker.exe
@@ -96,9 +107,12 @@ Timings (n=1 each):
   trial decryption of the bytes the shim served, and single use of the txid. It did not decide
   "this transaction is on the chain"; that came through us.
 - Not the hosted CipherPay service, its dashboard, CipherScan/ZecBlock or any other CipherPay
-  service. No CipherPay, ZecBlock, CipherScan or CoinGecko service was contacted during the run (the
-  facilitator and the seller were on a Docker --internal network; see the probes above). Build steps
-  had registry and GitHub access; what they contacted was not monitored.
+  service. No CipherPay, ZecBlock, CipherScan or CoinGecko service was contacted during the run:
+  the facilitator and the seller had no route out (Docker --internal network; probes in the raw
+  transcript below); zenvoyd and the shim only talk to lightwalletd at testnet.zec.rocks (a public
+  third-party endpoint, zenvoyd's default; our code); the faucet client 1.2.1 talks to its own
+  service (read in its single source file). No traffic was captured. Build steps had registry and
+  GitHub access; what they contacted was not monitored.
 - Not mainnet. Testnet only, throwaway wallet, n=1 paid payment on /premium/report (plus one on
   /short/report for the deadline/reuse check, T5).
 - No request binding. CipherPay's challenge carries no memo-binding nonce (`extra: {}`), so zenvoyd
