@@ -575,14 +575,29 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
     }
 }
 
-/// How long `zenvoyd agent` waits for the daemon's answer by default: above the about 577 s a
-/// paid call can take under `--tor` with the daemon's defaults (docs/API.md, "How long a call
-/// can take"; the SDKs use the same 900 s, #118).
-pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long `zenvoyd agent` waits for the daemon's answer by default: 1200 s, the SDKs' default,
+/// above the worst case of a paid call under `--tor` with the daemon's defaults (derived in
+/// docs/API.md, "How long a call can take"; #118).
+pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(1200);
 
 /// The SDKs' fixed message for a `pay_and_fetch` whose request reached zenvoyd but whose answer
 /// was lost (ADR-0029): the daemon may have paid, so it is not "retry later".
 pub const LOST_ANSWER_MESSAGE: &str = "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
+
+/// The error [`request`] returns for a `pay_and_fetch` whose request reached zenvoyd but whose
+/// answer was lost: the daemon may have paid. Its text is [`LOST_ANSWER_MESSAGE`];
+/// `zenvoyd agent` exits with its own code for it (3), so a script does not take it for a
+/// daemon that is not running.
+#[derive(Debug)]
+pub struct LostAnswer;
+
+impl std::fmt::Display for LostAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(LOST_ANSWER_MESSAGE)
+    }
+}
+
+impl std::error::Error for LostAnswer {}
 
 /// Client side (used by `zenvoyd agent …`): sends one request, returns the response, waiting
 /// at most `limit` in total.
@@ -617,10 +632,13 @@ async fn exchange<S: AsyncRead + AsyncWrite>(
     req: &Value,
     limit: Duration,
 ) -> Result<Value> {
-    let deadline = Instant::now() + limit;
+    // Nothing is written yet, so a limit too large for the clock is a plain error.
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .ok_or_else(|| anyhow!("timeout of {} s is too large", limit.as_secs()))?;
     let lost = |detail: String| {
         if req.get("method").and_then(Value::as_str) == Some("pay_and_fetch") {
-            anyhow!(LOST_ANSWER_MESSAGE)
+            anyhow::Error::new(LostAnswer)
         } else {
             anyhow!("{detail}")
         }
@@ -1339,6 +1357,16 @@ mod tests {
     /// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
     #[cfg(unix)]
     async fn early_close(answer: Option<Value>, read_bytes: usize, method: &str) -> Result<Value> {
+        early_close_raw(answer.map(|a| format!("{a}\n")), read_bytes, method).await
+    }
+
+    /// [`early_close`] with the answer's exact bytes, which need not be a whole line.
+    #[cfg(unix)]
+    async fn early_close_raw(
+        answer: Option<String>,
+        read_bytes: usize,
+        method: &str,
+    ) -> Result<Value> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SOCKET_FILE);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -1356,12 +1384,17 @@ mod tests {
                 got += n;
             }
             if let Some(a) = answer {
-                conn.write_all(format!("{a}\n").as_bytes()).await.unwrap();
+                conn.write_all(a.as_bytes()).await.unwrap();
             }
         });
         let body = STANDARD.encode(vec![0u8; 4 * 1024 * 1024]);
         let req = json!({"id": 1, "method": method, "params": {"url": "https://x/", "method": "POST", "body_base64": body}});
-        let out = request(&path, &req, Duration::from_secs(5)).await;
+        let out = timeout(
+            Duration::from_secs(20),
+            request(&path, &req, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the client did not give up within 20 s");
         server.await.unwrap();
         out
     }
@@ -1399,6 +1432,39 @@ mod tests {
         }
     }
 
+    /// ZV-118-4: a partial or garbled answer after a write the daemon cut short may follow a
+    /// request it read: a lost answer for `pay_and_fetch`, never the refusal it resembles.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_calls_a_partial_or_garbled_answer_after_a_failed_write_lost() {
+        let busy = format!(
+            "{}",
+            error_response(Value::Null, &AgentError::coarse("busy", "refused"))
+        );
+        let half = busy[..busy.len() / 2].to_string();
+        for answer in [half, "not json\n".into(), "[]\n".into(), "null\n".into()] {
+            for read_bytes in [0, 64 * 1024] {
+                let e = early_close_raw(Some(answer.clone()), read_bytes, "pay_and_fetch")
+                    .await
+                    .unwrap_err();
+                assert!(
+                    e.is::<LostAnswer>(),
+                    "{answer:?} after {read_bytes} bytes: {e:#}"
+                );
+                assert!(
+                    format!("{e:#}").contains("a payment may have been made"),
+                    "{e:#}"
+                );
+            }
+        }
+    }
+
+    /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).
+    #[test]
+    fn the_agent_client_waits_1200_s_by_default() {
+        assert_eq!(DEFAULT_AGENT_TIMEOUT, Duration::from_secs(1200));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn the_agent_client_gives_up_after_its_timeout() {
@@ -1418,12 +1484,17 @@ mod tests {
         });
         for (method, lost) in [("pay_and_fetch", true), ("status", false)] {
             let started = Instant::now();
-            let e = request(
-                &path,
-                &json!({"id": 1, "method": method}),
-                Duration::from_millis(200),
+            // The outer limit turns a missing client timeout into a failure, not a hung job.
+            let e = timeout(
+                Duration::from_secs(5),
+                request(
+                    &path,
+                    &json!({"id": 1, "method": method}),
+                    Duration::from_millis(200),
+                ),
             )
             .await
+            .expect("the client did not give up within 5 s")
             .unwrap_err();
             assert!(started.elapsed() < Duration::from_secs(5));
             assert_eq!(
@@ -1431,6 +1502,7 @@ mod tests {
                 lost,
                 "{e:#}"
             );
+            assert_eq!(e.is::<LostAnswer>(), lost, "{e:#}");
         }
         server.abort();
     }
