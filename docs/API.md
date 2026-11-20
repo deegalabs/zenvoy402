@@ -86,11 +86,11 @@ Repeating the same request (same method, URL, payee and body, whatever the merch
 
 Only a 2xx answer to the paid request completes a call. Any other answer (a redirect, 4xx, 5xx) is also `not_accepted` with the `txid`, and the payment stays pending. A request other than GET or HEAD is sent with the payment at most twice.
 
-When the merchant refuses the proof for good (a 402 naming a terminal code of [the client profile, section 4](spec/x402-zcash-client.md#4-retry-and-idempotency)), the call ends at once, without waiting for the deadline, with `not_accepted`, the `txid` and one of two fixed messages. The merchant's own text is never passed on. The payment stays pending, so repeating the same request sends the same proof again and does not pay again; reconciling with the merchant is the operator's job.
+When the merchant refuses the proof for good (a 402 naming a terminal code of [the client profile, section 4](spec/x402-zcash-client.md#4-retry-and-idempotency)), the call ends at once, without waiting for the deadline, with `not_accepted`, the `txid` and one of two fixed messages. The merchant's own text is never passed on. Repeating the same request while the daemon remembers the payment sends the same proof again, which gets the same refusal, and does not pay again. Once the daemon has forgotten the payment (after the challenge's `maxTimeoutSeconds` plus its retry window, or a restart), a repetition is a new payment, within the operator's budgets. Reconciling with the merchant is the operator's job. Only a 402 can be such a refusal; any other status is handled as described above.
 
 ```json
 {"id": 7, "ok": false, "error": {"code": "not_accepted",
-  "message": "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon keeps the payment pending and does not pay the same request (same method, URL and body bytes) again while it remembers it; ask the operator to reconcile the transaction id with the merchant",
+  "message": "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant",
   "txid": "5ed13c9d…a866"}}
 ```
 
@@ -142,7 +142,7 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 | `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling | no |
 | `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no |
 | `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe |
-| `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which) — retry later; `txid` included; the payment stays pending and is not made again | **yes** |
+| `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which); `txid` included. Retry later: while the daemon remembers the payment a retry reuses it and is not paid again. After a refusal for good a retry gets the same refusal, and once the daemon has forgotten the payment a retry pays again, within the budgets; reconcile with the merchant instead | **yes** |
 | `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
 | `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |
