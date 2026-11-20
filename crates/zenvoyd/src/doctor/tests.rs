@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::platform::tests::native_host;
+use super::probe::Access;
 use super::sys::{FakeSys, SysError};
 use super::*;
 
@@ -40,6 +41,7 @@ pub fn reference() -> (FakeSys, Options) {
         .dir("/usr/bin", 0, 0, 0o755)
         .file("/usr/bin/getent", 0, 0, 0o755, "")
         .file("/usr/bin/id", 0, 0, 0o755, "")
+        .file("/usr/bin/sudo", 0, 0, 0o4755, "")
         .dir("/etc", 0, 0, 0o755)
         .file(
             "/etc/nsswitch.conf",
@@ -97,7 +99,15 @@ pub fn reference() -> (FakeSys, Options) {
             &status(998, 1500, "", "0000000000000000"),
         );
     s.nss = Some((PASSWD.to_string(), GROUP.to_string()));
+    s.run_ok(
+        SUDO_AGENT,
+        1,
+        "User agent is not allowed to run sudo on ci-host-01.\n",
+    );
+    probe_host(&mut s);
     let opts = Options {
+        dir: Some(PathBuf::from(DATA_DIR)),
+        socket: Some(PathBuf::from(SOCKET)),
         agents_group: Some("zenvoy-agents".into()),
         service_user: Some("zenvoy".into()),
         sections: Section::ALL.into_iter().collect(),
@@ -106,13 +116,100 @@ pub fn reference() -> (FakeSys, Options) {
     (s, opts)
 }
 
+pub const SUDO_AGENT: &str = "/usr/bin/sudo -n -l -U agent";
+pub const DATA_DIR: &str = "/var/lib/zenvoy/testnet";
+pub const SOCKET: &str = "/run/zenvoy/zenvoyd.sock";
+pub const DATA_FILES: &[&str] = &[
+    "keystore.age",
+    "policy.toml",
+    "ledger.jsonl",
+    "wallet.sqlite",
+];
+const EACCES: Result<(), i32> = Err(13);
+
+/// What the probes see on the reference deployment: the agent's home (the positive control),
+/// the socket directory and socket of the agents group (the supplementary-group control), the
+/// 0700 data dir, a system journal, a syslog file, an input device and the root-executed
+/// locations that exist; every probe denied with EACCES except the controls.
+fn probe_host(s: &mut FakeSys) {
+    s.file("/proc/sys/fs/suid_dumpable", 0, 0, 0o644, "2\n")
+        .dir("/home", 0, 0, 0o755)
+        .dir("/home/daniel", 1000, 1000, 0o750)
+        .probe("/home/daniel", Access::Read, EACCES)
+        .probe("/home/daniel", Access::Exec, EACCES)
+        .probe("/home/daniel", Access::Write, EACCES)
+        .dir("/home/agent", 1001, 1001, 0o750)
+        .probe("/home/agent", Access::Exec, Ok(()))
+        .dir("/run", 0, 0, 0o755)
+        .dir("/run/zenvoy", 998, 1500, 0o750)
+        .special(SOCKET, 998, 1500, 0o660)
+        .probe("/run/zenvoy", Access::Exec, Ok(()))
+        .probe(SOCKET, Access::Write, Ok(()))
+        .probe("/run/zenvoy", Access::Write, EACCES)
+        .dir("/var", 0, 0, 0o755)
+        .dir("/var/lib", 0, 0, 0o755)
+        .dir("/var/lib/zenvoy", 0, 0, 0o755)
+        .dir(DATA_DIR, 998, 998, 0o700)
+        .probe(DATA_DIR, Access::Read, EACCES)
+        .dir("/var/log", 0, 0, 0o755)
+        .file("/var/log/syslog", 0, 4, 0o640, "")
+        .probe("/var/log/syslog", Access::Read, EACCES)
+        .dir("/var/log/journal", 0, 101, 0o2755)
+        .dir("/var/log/journal/0123abcd", 0, 101, 0o2755)
+        .file(
+            "/var/log/journal/0123abcd/system.journal",
+            0,
+            101,
+            0o640,
+            "",
+        )
+        .probe(
+            "/var/log/journal/0123abcd/system.journal",
+            Access::Read,
+            EACCES,
+        )
+        // The agent's own user journal is readable by the agent and is not counted;
+        // it has no probe answer, so probing it would give a NOT CHECKED.
+        .file(
+            "/var/log/journal/0123abcd/user-1001.journal",
+            0,
+            101,
+            0o640,
+            "",
+        )
+        .file(
+            "/var/log/journal/0123abcd/user-1001@0005f0a1-0001.journal~",
+            0,
+            101,
+            0o640,
+            "",
+        )
+        .dir("/dev", 0, 0, 0o755)
+        .dir("/dev/input", 0, 0, 0o755)
+        .special("/dev/input/event0", 0, 999, 0o660)
+        .special("/dev/input/mice", 0, 999, 0o660)
+        .probe("/dev/input/event0", Access::Read, EACCES)
+        .probe("/etc", Access::Write, EACCES)
+        .probe("/etc/sudoers.d", Access::Write, EACCES)
+        .dir("/usr/local", 0, 0, 0o755)
+        .dir("/usr/local/bin", 0, 0, 0o755)
+        .probe("/usr/local/bin", Access::Write, EACCES);
+    for f in DATA_FILES {
+        let p = format!("{DATA_DIR}/{f}");
+        s.file(&p, 998, 998, 0o600, "");
+        for a in [Access::Read, Access::Write, Access::OpenRead] {
+            s.probe(&p, a, EACCES);
+        }
+    }
+}
+
 pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
     r.checks.iter().find(|c| c.def.id == id).unwrap()
 }
 
 /// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
 /// --allowed-not-checked for each.
-const NOT_BUILT: &[&str] = &["ACCT-05"];
+pub const NOT_BUILT: &[&str] = &["OPER-04"];
 
 #[test]
 fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
@@ -130,7 +227,7 @@ fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
             c.def.id, c.reason_code, c.reason
         );
     }
-    assert_eq!(by_id(&r, "ACCT-05").reason_code, "not_built");
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_built");
     assert_eq!(r.checks.len(), CHECKS.len());
     assert_eq!(
         r.exit_code(),
@@ -255,7 +352,8 @@ fn only_selected_sections_count() {
     let (s, mut o) = reference();
     o.sections = BTreeSet::from([Section::Platform]);
     let r = run(&s, &o, "linux");
-    assert_eq!(r.counts().pass, 3);
+    // PLAT-01..03, PROBE-01 and PROBE-02.
+    assert_eq!(r.counts().pass, 5);
     assert!(r.checks.iter().all(|c| c.def.section == Section::Platform));
 }
 
@@ -528,17 +626,21 @@ fn options_reject_unknown_and_unbuilt_sections_ids_and_bad_names() {
     let cli = |f: &dyn Fn(&mut DoctorCli)| {
         let mut c = DoctorCli::default();
         f(&mut c);
-        Options::from_cli(&c, None)
+        Options::from_cli(&c, None, None)
     };
-    assert!(cli(&|c| c.section = vec!["files".into()])
+    assert!(cli(&|c| c.section = vec!["unit".into()])
         .unwrap_err()
         .contains("not built"));
+    assert!(cli(&|c| c.section = vec!["files".into()]).is_ok());
+    assert!(
+        Options::from_cli(&DoctorCli::default(), None, Some(PathBuf::from("rel.sock"))).is_err()
+    );
     assert!(cli(&|c| c.section = vec!["bogus".into()]).is_err());
     assert!(cli(&|c| c.allowed_not_checked = vec!["OPER-9".into()]).is_err());
     assert!(cli(&|c| c.agent_users = vec!["a\nb".into()]).is_err());
     assert!(cli(&|c| c.agent_users = vec!["a:b".into()]).is_err());
     assert!(cli(&|c| c.operator_user = Some(String::new())).is_err());
-    assert!(Options::from_cli(&DoctorCli::default(), Some(PathBuf::from("rel"))).is_err());
+    assert!(Options::from_cli(&DoctorCli::default(), Some(PathBuf::from("rel")), None).is_err());
     let o = cli(&|c| c.section = vec!["operator".into()]).unwrap();
     assert!(
         o.sections.contains(&Section::Platform),
@@ -771,6 +873,20 @@ fn a_single_failing_observation_never_becomes_a_different_pass() {
         s.run_err(&call, SysError::Timeout);
         check(&run(&s, &o, "linux"), &call);
     }
+    // Each probe answer in turn becomes one that is not in the errno table, and the probe run
+    // as a whole fails.
+    let probes: Vec<_> = s0.probes_asked.borrow().clone();
+    assert!(probes.len() > 20, "{}", probes.len());
+    for p in probes {
+        for raw in [Err(1), Err(2), Err(5)] {
+            let (mut s, _) = reference();
+            s.probe_raw.insert((p.path.clone(), p.access), raw);
+            check(&run(&s, &o, "linux"), &format!("probe {p:?} {raw:?}"));
+        }
+    }
+    let (mut s, _) = reference();
+    s.probe_failure = Some("probe child after the probes: 2 threads, expected 1".into());
+    check(&run(&s, &o, "linux"), "probe run failed");
 }
 
 #[test]

@@ -33,8 +33,10 @@ http-body-util = "0.1"
 
 # The effective uid for the data-directory owner check and unlock-service, in safe Rust and
 # without procfs (macOS has none). Already in the tree through tempfile; `process` adds no crate.
+# `thread` and `fs`: the doctor's probe child (per-thread credential calls, access checks and a
+# no-follow open; ADR-0028). They add no crate either.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process", "termios"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs"] }
 
 [dev-dependencies]
 zenvoy-wallet = { workspace = true, features = ["test-support"] }

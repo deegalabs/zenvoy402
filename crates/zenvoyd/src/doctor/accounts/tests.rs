@@ -4,7 +4,8 @@ use super::*;
 use crate::doctor::{
     run,
     sys::FakeSys,
-    tests::{by_id, reference, GROUP, PASSWD},
+    sys::{Output, SysError},
+    tests::{by_id, reference, GROUP, PASSWD, SUDO_AGENT},
     Options, Report, Status,
 };
 
@@ -150,6 +151,8 @@ fn acct01_pass_fail_and_not_checked() {
     // no service account identified
     let mut o5 = o.clone();
     o5.service_user = None;
+    // The reference --dir would name the service account by its owner.
+    o5.dir = None;
     assert_eq!(st(&go(&s, &o5), "ACCT-01"), Status::NotChecked);
     // no agent at all
     let o6 = Options {
@@ -184,6 +187,8 @@ fn acct02_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s, &o2), "ACCT-02"), Status::Fail);
     let mut o3 = o.clone();
     o3.service_user = None;
+    // The reference --dir would name the service account by its owner.
+    o3.dir = None;
     assert_eq!(st(&go(&s, &o3), "ACCT-02"), Status::NotChecked);
     let mut o4 = o.clone();
     o4.service_user = Some("ghost".into());
@@ -269,6 +274,8 @@ fn acct04_pass_fail_and_not_checked() {
     );
     let mut o4 = o.clone();
     o4.service_user = None;
+    // The reference --dir would name the service account by its owner.
+    o4.dir = None;
     assert_eq!(st(&go(&s, &o4), "ACCT-04"), Status::NotChecked);
 }
 
@@ -755,6 +762,8 @@ fn acct12_pass_fail_and_not_checked() {
     // the daemon (agents gid) with the service account unknown
     let mut o7 = o.clone();
     o7.service_user = None;
+    // The reference --dir would name the service account by its owner.
+    o7.dir = None;
     assert_eq!(st(&go(&s, &o7), "ACCT-12"), Status::NotChecked);
     // a process that vanished during the scan is skipped
     let (mut s8, _) = reference();
@@ -915,4 +924,194 @@ fn oper02_pass_fail_and_not_checked() {
     let (mut s5, _) = reference();
     s5.remove("/proc/self/loginuid");
     assert_eq!(st(&go(&s5, &o), "OPER-02"), Status::NotChecked);
+}
+
+// ---- ACCT-05 ----
+
+fn sudo_file(name: &str) -> Vec<u8> {
+    if name == "-" {
+        return Vec::new();
+    }
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/isolation/sudo")
+        .join(name);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn sudo_out(stdout: &[u8], stderr: &[u8]) -> Output {
+    Output {
+        code: Some(1),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    }
+}
+
+#[test]
+fn the_shared_sudo_vectors_give_their_verdicts() {
+    let manifest = String::from_utf8(sudo_file("manifest.tsv")).unwrap();
+    let mut n = 0;
+    for line in manifest
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let f: Vec<&str> = line.split('\t').collect();
+        assert_eq!(f.len(), 5, "{line}");
+        let got = sudo_verdict(f[1], &sudo_out(&sudo_file(f[2]), &sudo_file(f[3])));
+        let kind = match got {
+            SudoVerdict::NotAllowed => "pass",
+            SudoVerdict::KnownWarning(_) => "known_warning",
+            SudoVerdict::RulesListed => "rules_listed",
+            SudoVerdict::NotUnderstood(_) => "not_understood",
+        };
+        assert_eq!(kind, f[4], "case {}", f[0]);
+        n += 1;
+    }
+    assert!(n >= 15, "{n}");
+}
+
+#[test]
+fn acct05_pass_fail_and_not_checked() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-05"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-05").reason
+    );
+    assert!(s.calls.borrow().iter().any(|c| c == SUDO_AGENT));
+
+    let listing = sudo_file("listing-en.out");
+    let (mut s, o) = reference();
+    s.run_full(SUDO_AGENT, sudo_out(&listing, b""));
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-05"), Status::Fail);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "rules_listed");
+
+    let (mut s, o) = reference();
+    s.run_full(SUDO_AGENT, sudo_out(&sudo_file("listing-pt.out"), b""));
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-05"), Status::Fail);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "answer_not_understood");
+
+    // The not-allowed answer with a known warning: NOT CHECKED, never PASS.
+    let (mut s, o) = reference();
+    s.run_full(
+        SUDO_AGENT,
+        sudo_out(
+            &sudo_file("not-allowed.out"),
+            &sudo_file("warning-resolve.err"),
+        ),
+    );
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-05"), Status::NotChecked);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "sudo_known_warning");
+
+    // Killed by a signal, timed out, not root.
+    let (mut s, o) = reference();
+    s.run_full(
+        SUDO_AGENT,
+        Output {
+            code: None,
+            ..sudo_out(&sudo_file("not-allowed.out"), b"")
+        },
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+    let (mut s, o) = reference();
+    s.run_err(SUDO_AGENT, SysError::Timeout);
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+    let (mut s, o) = reference();
+    s.euid = 1000;
+    let r = go(&s, &o);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "needs_root");
+    assert!(!s
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c.starts_with("/usr/bin/sudo")));
+
+    // Sudo rules from a source other than files.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files systemd\nsudoers: files sss\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "sudoers_source");
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files systemd\nsudoers: files\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::Pass);
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files systemd\nsudoers: files\nsudoers: ldap\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+
+    // An untrusted sudo is never run.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo", 1000, 0, 0o4755, "");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-05"), Status::NotChecked);
+    assert!(!s
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c.starts_with("/usr/bin/sudo")));
+
+    // No sudo at the standard paths: PASS only without sudoers files.
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/sudo");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "ACCT-05"), Status::NotChecked);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "sudoers_without_sudo");
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/sudo")
+        .remove("/etc/sudoers")
+        .remove("/etc/sudoers.d/README")
+        .remove("/etc/sudoers.d");
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-05"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-05").reason
+    );
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "sudo_absent");
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/sudo")
+        .remove("/etc/sudoers")
+        .remove("/etc/sudoers.d/README")
+        .remove("/etc/sudoers.d")
+        .dir("/usr/local", 0, 0, 0o755)
+        .dir("/usr/local/bin", 0, 0, 0o755)
+        .file("/usr/local/bin/sudo", 0, 0, 0o4755, "");
+    let r = go(&s, &o);
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "sudo_elsewhere");
+
+    // Two agents, one with rules.
+    let (mut s, mut o) = reference();
+    o.agent_users = vec!["daniel".into()];
+    s.run_full(
+        "/usr/bin/sudo -n -l -U daniel",
+        sudo_out(&listing.clone(), b""),
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::Fail);
+
+    // No agent.
+    let (s, mut o) = reference();
+    o.agents_group = None;
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
 }

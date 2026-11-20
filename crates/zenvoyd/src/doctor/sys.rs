@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+use super::probe::{Answer, Probe, Target};
+
 /// File type as seen by `lstat` (links are never followed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -62,11 +64,13 @@ impl SysError {
     }
 }
 
-/// Result of a subprocess: exit code (None when killed by a signal) and bounded stdout.
+/// Result of a subprocess: exit code (None when killed by a signal), bounded stdout and
+/// bounded stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// The only environment variables the doctor reads: the ones that identify the operator.
@@ -98,7 +102,8 @@ pub trait Sys {
     /// Entry names of a directory, at most `max` of them.
     fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError>;
     /// Runs `program` (absolute path) with `args`, a cleared environment (`LC_ALL=C` and a fixed
-    /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes of stdout and a timeout.
+    /// PATH only), cwd `/`, stdin from `/dev/null`, at most `max` bytes each of stdout and
+    /// stderr, and a timeout.
     fn run(
         &self,
         program: &Path,
@@ -107,6 +112,11 @@ pub trait Sys {
         timeout: Duration,
     ) -> Result<Output, SysError>;
     fn operator_env(&self, var: OperatorVar) -> Option<String>;
+    /// Runs `probes` with `target`'s credentials in a separate child process that is checked
+    /// from outside (`probe.rs`), and returns one classified answer per probe. An error means
+    /// no answer at all: every check that depends on the run is NOT CHECKED. This is the only
+    /// observation made as another account; it only asks, it changes nothing.
+    fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String>;
 }
 
 #[cfg(target_os = "linux")]
@@ -125,12 +135,29 @@ mod linux {
     };
 
     use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+    use crate::doctor::probe::{self, Answer, Probe, Target};
 
     /// Fixed PATH for subprocesses. Tools are always run by absolute path; this only matters for
     /// what those tools themselves exec.
     const CHILD_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
     pub struct LinuxSys;
+
+    /// Reads at most `max + 1` bytes of a child's pipe on a thread.
+    fn drain<R: Read + Send + 'static>(
+        pipe: Option<R>,
+        max: usize,
+    ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        if let Some(pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let r = pipe.take(max as u64 + 1).read_to_end(&mut buf);
+                let _ = tx.send(r.map(|_| buf));
+            });
+        }
+        rx
+    }
 
     fn map_err(e: &std::io::Error) -> SysError {
         match rustix::io::Errno::from_io_error(e) {
@@ -234,18 +261,12 @@ mod linux {
                 .current_dir("/")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| map_err(&e))?;
             let deadline = Instant::now() + timeout;
-            let (tx, rx) = mpsc::channel();
-            if let Some(stdout) = child.stdout.take() {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let r = stdout.take(max as u64 + 1).read_to_end(&mut buf);
-                    let _ = tx.send(r.map(|_| buf));
-                });
-            }
+            let out_rx = drain(child.stdout.take(), max);
+            let err_rx = drain(child.stderr.take(), max);
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
@@ -262,24 +283,34 @@ mod linux {
                     }
                 }
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let stdout = match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
-                Ok(Ok(buf)) => buf,
-                Ok(Err(e)) => return Err(map_err(&e)),
-                // A descendant still holds the pipe open.
-                Err(_) => return Err(SysError::Timeout),
+            let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(remaining.max(Duration::from_millis(100))) {
+                    Ok(Ok(buf)) if buf.len() > max => Err(SysError::TooLarge),
+                    Ok(Ok(buf)) => Ok(buf),
+                    Ok(Err(e)) => Err(map_err(&e)),
+                    // A descendant still holds the pipe open, or there was no pipe.
+                    Err(_) => Err(SysError::Timeout),
+                }
             };
-            if stdout.len() > max {
-                return Err(SysError::TooLarge);
-            }
+            let stdout = collect(out_rx)?;
+            let stderr = collect(err_rx)?;
             Ok(Output {
                 code: status.code(),
                 stdout,
+                stderr,
             })
         }
 
         fn operator_env(&self, var: OperatorVar) -> Option<String> {
             std::env::var(var.name()).ok()
+        }
+
+        fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String> {
+            if self.euid() != 0 {
+                return Err("probing as an agent account needs root".into());
+            }
+            probe::run_child(self, Path::new("/proc/self/exe"), target, probes)
         }
     }
 
@@ -309,6 +340,30 @@ mod linux {
                 vec!["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
                 "{text}"
             );
+        }
+
+        #[test]
+        fn stderr_is_kept_apart_from_stdout_and_bounded() {
+            let out = LinuxSys
+                .run(
+                    Path::new("/bin/sh"),
+                    &["-c", "echo out; echo err >&2"],
+                    64,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(out.stdout, b"out\n");
+            assert_eq!(out.stderr, b"err\n");
+            let r = LinuxSys.run(
+                Path::new("/bin/sh"),
+                &[
+                    "-c",
+                    "i=0; while [ $i -lt 200 ]; do echo xxxxxxxxxx >&2; i=$((i+1)); done",
+                ],
+                1024,
+                Duration::from_secs(5),
+            );
+            assert_eq!(r, Err(SysError::TooLarge));
         }
 
         #[test]
@@ -394,6 +449,7 @@ mod fake {
     };
 
     use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+    use crate::doctor::probe::{classify, Access, Answer, Probe, Target};
 
     #[derive(Clone, Debug)]
     pub enum FakeNode {
@@ -430,6 +486,13 @@ mod fake {
         /// Every path any call asked about, present or not.
         pub seen: RefCell<std::collections::BTreeSet<PathBuf>>,
         pub next_ino: u64,
+        /// Raw probe results (`Err(errno)`), classified by the real errno table. A probe with
+        /// no entry answers EIO, which is not an answer.
+        pub probe_raw: BTreeMap<(PathBuf, Access), Result<(), i32>>,
+        /// Makes every probe run fail as a whole, as a misbehaving child would.
+        pub probe_failure: Option<String>,
+        pub probe_targets: RefCell<Vec<Target>>,
+        pub probes_asked: RefCell<Vec<Probe>>,
     }
 
     impl FakeSys {
@@ -471,6 +534,19 @@ mod fake {
             self
         }
 
+        /// A socket, FIFO or device node: `lstat` shows `Kind::Other`; it cannot be read.
+        pub fn special(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
+            let meta = self.meta(Kind::Other, uid, gid, mode);
+            self.nodes.insert(
+                PathBuf::from(path),
+                FakeNode::File {
+                    meta,
+                    content: Vec::new(),
+                },
+            );
+            self
+        }
+
         pub fn link(&mut self, path: &str, uid: u32, target: &str) -> &mut Self {
             let meta = self.meta(Kind::Symlink, uid, uid, 0o777);
             self.nodes.insert(
@@ -480,6 +556,11 @@ mod fake {
                     target: PathBuf::from(target),
                 },
             );
+            self
+        }
+
+        pub fn probe(&mut self, path: &str, access: Access, raw: Result<(), i32>) -> &mut Self {
+            self.probe_raw.insert((PathBuf::from(path), access), raw);
             self
         }
 
@@ -499,8 +580,14 @@ mod fake {
                 Ok(Output {
                     code: Some(code),
                     stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
                 }),
             );
+            self
+        }
+
+        pub fn run_full(&mut self, cmd: &str, out: Output) -> &mut Self {
+            self.runs.insert(cmd.to_string(), Ok(out));
             self
         }
 
@@ -542,6 +629,7 @@ mod fake {
 
         fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
             match self.node(path)? {
+                FakeNode::File { meta, .. } if meta.kind != Kind::File => Err(SysError::NotRegular),
                 FakeNode::File { content, .. } if content.len() > max => Err(SysError::TooLarge),
                 FakeNode::File { content, .. } => Ok(content.clone()),
                 _ => Err(SysError::NotRegular),
@@ -602,12 +690,40 @@ mod fake {
             }
             self.env.get(var.name()).cloned()
         }
+
+        fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String> {
+            self.probe_targets.borrow_mut().push(target.clone());
+            self.probes_asked
+                .borrow_mut()
+                .extend(probes.iter().cloned());
+            if self.fail_everything {
+                return Err("fake: everything fails".into());
+            }
+            if let Some(e) = &self.fail_with {
+                return Err(format!("fake: {}", e.describe()));
+            }
+            if let Some(e) = &self.probe_failure {
+                return Err(e.clone());
+            }
+            Ok(probes
+                .iter()
+                .map(|p| {
+                    let raw = self
+                        .probe_raw
+                        .get(&(p.path.clone(), p.access))
+                        .cloned()
+                        .unwrap_or(Err(5));
+                    classify(p.access, raw)
+                })
+                .collect())
+        }
     }
 
     fn out(code: i32, s: String) -> Output {
         Output {
             code: Some(code),
             stdout: s.into_bytes(),
+            stderr: Vec::new(),
         }
     }
 

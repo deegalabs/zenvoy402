@@ -1,0 +1,3 @@
+User agent is not allowed to run sudo on ci-host-01.
+User agent may run the following commands on ci-host-01:
+    (ALL) NOPASSWD: ALL

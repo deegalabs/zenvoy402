@@ -1,0 +1,7 @@
+# The whole stdout of `sudo -n -l -U <agent>` (C locale) for an account with no rules, without
+# its one trailing newline. {user} is the agent's exact name; {host} is one host name token
+# ([A-Za-z0-9._-]). Any other answer is FAIL (ADR-0028).
+# sudo 1.9 message as recalled, not read from source: UNVERIFIED until a live run on
+# ubuntu-24.04 records it (the doctor-live CI job is not in the tree yet). There is no sudo-rs
+# text yet: until a run on ubuntu-26.04 records one, a sudo-rs answer is FAIL.
+User {user} is not allowed to run sudo on {host}.

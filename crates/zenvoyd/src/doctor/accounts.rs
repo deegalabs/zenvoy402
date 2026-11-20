@@ -1,4 +1,4 @@
-//! Accounts: AGNT-01, ACCT-01..04, ACCT-06, ACCT-07, ACCT-12 (ADR-0023, ADR-0028).
+//! Accounts: AGNT-01, ACCT-01..07, ACCT-12 (ADR-0023, ADR-0028).
 //!
 //! Account data comes from two sources: NSS through `getent` and `id` (run by absolute path
 //! only after the consumed-path trust walk passes for the tool), and the local `/etc/passwd`
@@ -49,6 +49,8 @@ pub struct Pw {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
+    /// The home directory field, when the entry has one.
+    pub home: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub fn parse_passwd(text: &str) -> Vec<Pw> {
                 name: f[0].to_string(),
                 uid: f[2].parse().ok()?,
                 gid: f[3].parse().ok()?,
+                home: f.get(5).filter(|h| !h.is_empty()).map(|h| h.to_string()),
             })
         })
         .collect()
@@ -651,7 +654,7 @@ pub fn checks(ctx: &Context) -> Vec<Check> {
         acct02(ctx),
         acct03(ctx),
         acct04(ctx),
-        acct05(),
+        acct05(ctx),
         acct06(ctx),
         acct07(ctx),
         acct12(ctx),
@@ -861,13 +864,258 @@ fn acct04(ctx: &Context) -> Check {
     combine(&ACCT_04, &findings, NO_AGENT)
 }
 
-/// Registered before it is built, so that exit 0 needs an explicit `--allowed-not-checked`
-/// while sudo rules are not checked.
-fn acct05() -> Check {
-    Check::new(&ACCT_05).not_checked(
-        "not_built",
-        "sudo rules are not checked in this version (#34); exit 0 needs --allowed-not-checked ACCT-05",
+// ---- sudo rules (ACCT-05) ----
+
+pub const SUDO: &str = "/usr/bin/sudo";
+/// Where else a sudo binary may live. Only `/usr/bin/sudo` is run; when it is missing, one found
+/// here leaves ACCT-05 NOT CHECKED.
+const SUDO_ELSEWHERE: &[&str] = &[
+    "/bin/sudo",
+    "/usr/sbin/sudo",
+    "/sbin/sudo",
+    "/usr/local/bin/sudo",
+    "/usr/local/sbin/sudo",
+];
+const SUDOERS_FILES: &[&str] = &["/etc/sudoers", "/etc/sudoers.d"];
+const SUDO_MAX: usize = 64 * 1024;
+
+/// Shared vectors: the whole not-allowed answer, and the stderr lines known to be benign.
+const NOT_ALLOWED: &str = include_str!("../../tests/fixtures/isolation/sudo/not-allowed.templates");
+const KNOWN_WARNINGS: &str =
+    include_str!("../../tests/fixtures/isolation/sudo/known-warnings.templates");
+
+fn templates(text: &'static str) -> impl Iterator<Item = &'static str> {
+    text.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+fn host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'
+}
+
+/// Whether `line` is `template` with `{user}` replaced by exactly `user` and `{host}` by one
+/// non-empty host name token.
+pub fn matches_template(line: &str, template: &str, user: &str) -> bool {
+    if let Some(rest) = template.strip_prefix("{user}") {
+        return line
+            .strip_prefix(user)
+            .is_some_and(|l| matches_template(l, rest, user));
+    }
+    if let Some(rest) = template.strip_prefix("{host}") {
+        let max = line.find(|c: char| !host_char(c)).unwrap_or(line.len());
+        // The host token may end in characters the template uses next (e.g. a final '.').
+        return (1..=max.min(253)).rev().any(|n| {
+            line.get(n..)
+                .is_some_and(|l| matches_template(l, rest, user))
+        });
+    }
+    let next = match (template.find("{user}"), template.find("{host}")) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => template.len(),
+    };
+    let (lit, rest) = template.split_at(next);
+    if rest.is_empty() {
+        return line == lit;
+    }
+    line.strip_prefix(lit)
+        .is_some_and(|l| matches_template(l, rest, user))
+}
+
+/// What one `sudo -n -l -U <agent>` answer means (ADR-0028).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SudoVerdict {
+    /// stdout is exactly one not-allowed template and stderr is empty.
+    NotAllowed,
+    /// stdout is exactly one not-allowed template and every stderr line is a known warning.
+    KnownWarning(String),
+    /// stdout lists commands the agent may run.
+    RulesListed,
+    /// Anything else.
+    NotUnderstood(String),
+}
+
+fn lines_of(bytes: &[u8]) -> Option<Vec<&str>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let body = text.strip_suffix('\n')?;
+    Some(body.split('\n').collect())
+}
+
+/// The whole-answer comparison: stdout must be exactly one not-allowed template plus its
+/// newline, and stderr is judged apart.
+pub fn sudo_verdict(user: &str, out: &super::sys::Output) -> SudoVerdict {
+    let short = |b: &[u8]| -> String {
+        let t = String::from_utf8_lossy(b);
+        t.chars().take(200).collect()
+    };
+    let not_allowed = match lines_of(&out.stdout) {
+        Some(l) if l.len() == 1 => templates(NOT_ALLOWED).any(|t| matches_template(l[0], t, user)),
+        _ => false,
+    };
+    if !not_allowed {
+        if String::from_utf8_lossy(&out.stdout).contains("may run the following commands") {
+            return SudoVerdict::RulesListed;
+        }
+        return SudoVerdict::NotUnderstood(format!(
+            "stdout: '{}'; stderr: '{}'",
+            short(&out.stdout),
+            short(&out.stderr)
+        ));
+    }
+    if out.stderr.is_empty() {
+        return SudoVerdict::NotAllowed;
+    }
+    match lines_of(&out.stderr) {
+        Some(lines)
+            if lines.iter().all(|l| {
+                !l.is_empty() && templates(KNOWN_WARNINGS).any(|t| matches_template(l, t, user))
+            }) =>
+        {
+            SudoVerdict::KnownWarning(short(&out.stderr))
+        }
+        _ => SudoVerdict::NotUnderstood(format!(
+            "the not-allowed answer came with unexpected stderr: '{}'",
+            short(&out.stderr)
+        )),
+    }
+}
+
+/// The `sudoers` sources in `nsswitch.conf`; no line means `files` (sudo's default).
+fn sudoers_sources(sys: &dyn Sys) -> Result<Vec<String>, String> {
+    let conf = read_text(sys, "/etc/nsswitch.conf", 64 * 1024)?;
+    let lines = conf
+        .lines()
+        .filter(|l| {
+            l.split('#')
+                .next()
+                .and_then(|l| l.split_once(':'))
+                .is_some_and(|(name, _)| name.trim() == "sudoers")
+        })
+        .count();
+    match lines {
+        0 => Ok(vec!["files".into()]),
+        1 => nss_sources(&conf, "sudoers").ok_or_else(|| "sudoers line not understood".into()),
+        _ => Err("nsswitch.conf has more than one sudoers line".into()),
+    }
+}
+
+/// No sudo at `/usr/bin/sudo`: PASS only when root `lstat` finds no sudo at the other
+/// standard paths and no sudoers files.
+fn acct05_without_sudo(ctx: &Context, missing: &str) -> Check {
+    let check = Check::new(&ACCT_05);
+    for p in SUDO_ELSEWHERE {
+        match ctx.sys.lstat(Path::new(p)) {
+            Err(SysError::NotFound) => {}
+            Ok(_) => {
+                return check.not_checked(
+                    "sudo_elsewhere",
+                    format!("{SUDO} does not exist but {p} does; only {SUDO} is run"),
+                )
+            }
+            Err(e) => return check.not_checked("unreadable", format!("{p}: {}", e.describe())),
+        }
+    }
+    for p in SUDOERS_FILES {
+        match ctx.sys.lstat(Path::new(p)) {
+            Err(SysError::NotFound) => {}
+            Ok(_) => {
+                return check.not_checked(
+                    "sudoers_without_sudo",
+                    format!("no sudo binary at the standard paths ({missing}), but {p} exists"),
+                )
+            }
+            Err(e) => return check.not_checked("unreadable", format!("{p}: {}", e.describe())),
+        }
+    }
+    check.pass(
+        "sudo_absent",
+        format!(
+            "no sudo at {SUDO} or {} and no {} (root lstat)",
+            SUDO_ELSEWHERE.join(", "),
+            SUDOERS_FILES.join(" or ")
+        ),
     )
+}
+
+fn acct05(ctx: &Context) -> Check {
+    let check = Check::new(&ACCT_05);
+    if ctx.sys.euid() != 0 {
+        return check.not_checked(
+            "needs_root",
+            "listing another account's sudo rules needs root",
+        );
+    }
+    let (agents, mut findings) = ctx.resolved();
+    if agents.is_empty() {
+        return combine(&ACCT_05, &findings, NO_AGENT);
+    }
+    match sudoers_sources(ctx.sys) {
+        Ok(s) if s == ["files"] => {}
+        Ok(s) => {
+            return check.not_checked(
+                "sudoers_source",
+                format!(
+                    "sudo rules may come from {} in nsswitch.conf, which sudo -l on this host does not prove empty",
+                    s.join(" ")
+                ),
+            )
+        }
+        Err(e) => return check.not_checked("sudoers_source", e),
+    }
+    let tool = match trusted_tool(ctx.sys, SUDO) {
+        Tool::Trusted(p) => p,
+        Tool::Missing(e) => return acct05_without_sudo(ctx, &e),
+        Tool::Untrusted(e) => {
+            return check.not_checked("untrusted_tool", format!("sudo was not run: {e}"))
+        }
+    };
+    for p in agents {
+        let out = match ctx
+            .sys
+            .run(&tool, &["-n", "-l", "-U", &p.name], SUDO_MAX, TOOL_TIMEOUT)
+        {
+            Ok(o) => o,
+            Err(e) => {
+                findings.push(Finding::not_checked(
+                    "sudo_failed",
+                    format!("sudo -l -U {}: {}", p.name, e.describe()),
+                ));
+                continue;
+            }
+        };
+        if out.code.is_none() {
+            findings.push(Finding::not_checked(
+                "sudo_failed",
+                format!("sudo -l -U {}: killed by a signal", p.name),
+            ));
+            continue;
+        }
+        findings.push(match sudo_verdict(&p.name, &out) {
+            SudoVerdict::NotAllowed => Finding::pass(
+                "not_allowed",
+                format!("sudo answers that {} is not allowed to run sudo", p.name),
+            ),
+            SudoVerdict::KnownWarning(w) => Finding::not_checked(
+                "sudo_known_warning",
+                format!(
+                    "sudo answers that {} is not allowed to run sudo, with a known warning on stderr ('{w}'); a clean answer is needed",
+                    p.name
+                ),
+            ),
+            SudoVerdict::RulesListed => Finding::fail(
+                "rules_listed",
+                format!("sudo lists commands {} may run", p.name),
+            ),
+            SudoVerdict::NotUnderstood(a) => Finding::fail(
+                "answer_not_understood",
+                format!(
+                    "the sudo answer for {} is not the verified not-allowed text ({a})",
+                    p.name
+                ),
+            ),
+        });
+    }
+    combine(&ACCT_05, &findings, NO_AGENT)
 }
 
 // ---- doas (ACCT-06) ----
@@ -1567,6 +1815,11 @@ pub struct ProcStatus {
     pub gids: Vec<u32>,
     pub groups: Vec<u32>,
     pub caps_nonzero: bool,
+    /// `Threads:`, `TracerPid:` and the state letter of `State:`, when present (the probe
+    /// engine requires them; ACCT-12 does not read them).
+    pub threads: Option<u32>,
+    pub tracer_pid: Option<u32>,
+    pub state: Option<char>,
 }
 
 pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
@@ -1590,6 +1843,9 @@ pub fn parse_proc_status(text: &str) -> Option<ProcStatus> {
                 st.groups = nums()?;
                 groups_seen = true;
             }
+            "Threads" => st.threads = Some(v.trim().parse().ok()?),
+            "TracerPid" => st.tracer_pid = Some(v.trim().parse().ok()?),
+            "State" => st.state = v.trim().chars().next(),
             "CapPrm" | "CapEff" | "CapAmb" => {
                 caps_seen += 1;
                 if u64::from_str_radix(v.trim(), 16).ok()? != 0 {
