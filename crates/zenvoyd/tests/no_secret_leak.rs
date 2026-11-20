@@ -241,7 +241,7 @@ fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
 }
 
 /// ZV-B5R-3: the production default. The binary, started without `--log-payment-detail`,
-/// writes a tag where a refusal would name the host; with the flag it names it. (The unit
+/// writes the fixed marker where a refusal would name the host; with the flag it names it. (The unit
 /// tests pin the switch per thread; this one proves the process starts with it off.)
 #[test]
 fn the_binary_starts_with_payment_detail_off() {
