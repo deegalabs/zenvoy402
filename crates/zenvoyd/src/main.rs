@@ -161,6 +161,10 @@ enum Cmd {
         #[arg(long, default_value_t = 90)]
         timeout: u64,
     },
+    /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
+    /// from the operator's login, never through the agent. Exit 0 only with no FAIL and every
+    /// NOT CHECKED allowed; any other exit, or death by a signal, means "not proven".
+    Doctor(doctor::DoctorCli),
 }
 
 #[derive(Subcommand)]
@@ -209,6 +213,11 @@ enum LedgerCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Before logging, the runtime and data_dir() (which creates and chmods): the doctor writes
+    // nothing to the deployment and never uses the --network default (ADR-0028).
+    if let Cmd::Doctor(args) = &cli.cmd {
+        std::process::exit(doctor::run_cli(args, cli.dir.clone()));
+    }
     init_logging(cli.log_json);
     // Both ring and aws-lc can end up in the graph; select one explicitly.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -294,6 +303,10 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
+            // Negative only; never refuses to start (ADR-0023, ADR-0028).
+            for w in doctor::warnings::startup_warnings(&doctor::warnings::gather(socket_mode)) {
+                warn!("{w}");
+            }
             if cli.tor && extra_root_ca.is_some() {
                 bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
             }
@@ -665,6 +678,8 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
+        // Dispatched in main() before this function; never reached.
+        Cmd::Doctor(_) => bail!("doctor is dispatched before the daemon runtime"),
     }
     Ok(())
 }

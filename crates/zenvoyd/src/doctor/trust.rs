@@ -36,6 +36,7 @@ pub enum Walk {
 
 impl Walk {
     /// The value used in `paths.tsv`'s doctor column.
+    #[cfg(test)]
     pub fn vector_name(&self) -> &'static str {
         match self {
             Walk::Trusted => "trusted",

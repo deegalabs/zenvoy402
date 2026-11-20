@@ -8,8 +8,8 @@
 //! memory and logs sections and the probes run as the agent are not built yet (#34); the
 //! report says so in its "Not covered" block, and asking for those sections is a usage error.
 
-// Wired into `main` in the last commit of this change; until then only tests reach it.
-#![allow(dead_code)]
+// Off Linux only the stub runs; the checks are compiled but unused there.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::{
     collections::BTreeSet, io::Write, panic::AssertUnwindSafe, path::PathBuf, time::Duration,

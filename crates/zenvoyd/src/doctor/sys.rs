@@ -474,13 +474,6 @@ mod fake {
             self
         }
 
-        pub fn other(&mut self, path: &str, uid: u32, mode: u32) -> &mut Self {
-            let meta = self.meta(Kind::Other, uid, uid, mode);
-            self.nodes
-                .insert(PathBuf::from(path), FakeNode::Dir { meta });
-            self
-        }
-
         pub fn remove(&mut self, path: &str) -> &mut Self {
             self.nodes.remove(Path::new(path));
             self
@@ -488,17 +481,6 @@ mod fake {
 
         pub fn error(&mut self, path: &str, e: SysError) -> &mut Self {
             self.errors.insert(PathBuf::from(path), e);
-            self
-        }
-
-        pub fn run_ok(&mut self, cmd: &str, code: i32, stdout: &str) -> &mut Self {
-            self.runs.insert(
-                cmd.to_string(),
-                Ok(Output {
-                    code: Some(code),
-                    stdout: stdout.as_bytes().to_vec(),
-                }),
-            );
             self
         }
 
