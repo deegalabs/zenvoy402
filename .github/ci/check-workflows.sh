@@ -1,63 +1,110 @@
 #!/usr/bin/env bash
 # Structural checks on the workflows (issue #42). Run from the repository root:
 #   bash .github/ci/check-workflows.sh
-# 1. Every `uses:` of a remote action is pinned by full commit SHA with a version comment.
-# 2. In ci.yml, every job except `changes` and `ci-ok` has `needs: changes` and a job-level `if:`
-#    on its outputs, and every job except `ci-ok` is listed in `ci-ok.needs` (one line, flow list).
-# Parses the indentation ci.yml uses (2 spaces per level) instead of a YAML library, which the
-# runner may lack; an unexpected layout fails the check rather than passing it.
+# Refuses what it cannot read instead of passing it:
+# 1. Under .github/workflows only *.yml and *.yaml files; no local actions (action.yml/action.yaml)
+#    anywhere under .github, since the actions they use would not be checked.
+# 2. In every workflow, `uses` appears only as `uses: ` or `- uses: ` (no quoted key, no flow
+#    style, no space before the colon), and every such line is `owner/repo@<40-hex SHA> # vX.Y.Z`.
+# 3. In ci.yml, job keys are plain `name:` lines (a trailing comment is allowed); `ci-ok` has
+#    `if: always()` and a one-line `needs: [...]` listing every other job; every job other than
+#    `changes` and `ci-ok` has exactly one `needs:` that names `changes`, and exactly one job-level
+#    `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same) on declared
+#    outputs of `changes`.
+# Tested by test-check-workflows.sh. A separate workflow file that is pinned but ignores the
+# `changes` gate (e.g. a new fuzz.yml on pull_request) is outside what this checks.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib-workflow.sh
+. "$here/lib-workflow.sh"
 fail=0
+err() { echo "::error::$1"; fail=1; }
+list() { printf '%s\n' "$1" | sed 's/^/  /'; }
+
 wf=.github/workflows
-
-unpinned=$(grep -nE '^[[:space:]-]*uses:' "$wf"/*.yml \
-  | grep -vE 'uses:[[:space:]]+\./' \
-  | grep -vE 'uses:[[:space:]]+[^@[:space:]]+@[0-9a-f]{40}[[:space:]]+#[[:space:]]+v[0-9][0-9.]*[[:space:]]*$' || true)
-if [ -n "$unpinned" ]; then
-  echo "::error::actions not pinned by full commit SHA with a '# vX.Y.Z' comment:"
-  printf '%s\n' "$unpinned"
-  fail=1
-fi
-
 ci=$wf/ci.yml
-jobs=$(awk '/^jobs:/{in_jobs=1; next} in_jobs && /^[^ #]/{in_jobs=0} in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{sub(/^  /,""); sub(/:.*/,""); print}' "$ci")
-if [ -z "$jobs" ]; then
-  echo "::error::no jobs found in $ci"
+if [ ! -f "$ci" ]; then
+  echo "::error::$ci not found (run from the repository root)"
   exit 1
 fi
 
-# Prints the lines of one job block (indent 4 and deeper) of ci.yml.
-job_block() {
-  awk -v job="$1" '
-    /^jobs:/ {in_jobs=1; next}
-    in_jobs && /^[^ #]/ {in_jobs=0}
-    in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {name=$0; sub(/^  /,"",name); sub(/:.*/,"",name); cur=(name==job); next}
-    in_jobs && cur {print}
-  ' "$ci"
-}
+# 1. Files.
+other=$({ find "$wf" -type f ! -name '*.yml' ! -name '*.yaml'
+          find .github -type f \( -name action.yml -o -name action.yaml \); } | sort)
+if [ -n "$other" ]; then
+  err "files this check does not read (local actions or non-YAML files under $wf):"
+  list "$other"
+fi
+files=()
+while IFS= read -r f; do files+=("$f"); done < <(find "$wf" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
 
-needs_line=$(job_block ci-ok | grep -E '^    needs:[[:space:]]*\[' || true)
-if [ -z "$needs_line" ]; then
-  echo "::error::ci-ok must have a one-line 'needs: [ ... ]' list"
+# 2. Actions.
+oddkey=$(grep -nHE "(^|[^[:alnum:]_-])[\"']?uses[\"']?[[:space:]]*:" "${files[@]}" \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(- )?uses: ' || true)
+if [ -n "$oddkey" ]; then
+  err "'uses' written in a form this check does not read:"
+  list "$oddkey"
+fi
+unpinned=$(grep -nHE '^[[:space:]]*(- )?uses: ' "${files[@]}" \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v[0-9][0-9.]*[[:space:]]*$' || true)
+if [ -n "$unpinned" ]; then
+  err "actions not pinned by full commit SHA with a '# vX.Y.Z' comment:"
+  list "$unpinned"
+fi
+
+# 3. ci.yml jobs.
+oddjob=$(wf_odd_job_lines "$ci")
+if [ -n "$oddjob" ]; then
+  err "job keys in $ci must be plain 'name:' lines:"
+  list "$oddjob"
+fi
+jobs=$(wf_jobs "$ci")
+case " $(printf '%s' "$jobs" | tr '\n' ' ') " in
+  *" changes "*" ci-ok "*|*" ci-ok "*" changes "*) ;;
+  *) echo "::error::$ci must have the jobs 'changes' and 'ci-ok' as plain job keys"; exit 1 ;;
+esac
+
+okblock=$(wf_job_block "$ci" ci-ok)
+if [ "$(printf '%s\n' "$okblock" | grep -cE '^    if:' || true)" != 1 ] \
+    || ! printf '%s\n' "$okblock" | grep -qE '^    if: always\(\)[[:space:]]*$'; then
+  err "ci-ok must have exactly one job-level 'if: always()'"
+fi
+needs_line=$(printf '%s\n' "$okblock" | grep -E '^    needs:[[:space:]]*\[[^]#]*\][[:space:]]*$' || true)
+if [ -z "$needs_line" ] || [ "$(printf '%s\n' "$okblock" | grep -cE '^    needs:' || true)" != 1 ]; then
+  echo "::error::ci-ok must have exactly one one-line 'needs: [ ... ]' list"
   exit 1
 fi
-okneeds=" $(printf '%s' "$needs_line" | sed -E 's/^ *needs:[[:space:]]*\[//; s/\].*$//; s/,/ /g') "
+okneeds=" $(printf '%s' "$needs_line" | sed -E 's/^ *needs:[[:space:]]*//; s/[][,]/ /g' | tr -s ' ') "
+
+declared=" $(wf_job_block "$ci" changes \
+  | awk '/^    outputs:[[:space:]]*$/ {o=1; next} o && /^      [a-z_]+:/ {s=$0; sub(/^ +/, "", s); sub(/:.*/, "", s); print s; next} o && /^    [^ ]/ {o=0}' \
+  | tr '\n' ' ') "
 
 for j in $jobs; do
   [ "$j" = ci-ok ] && continue
   case "$okneeds" in
     *" $j "*) ;;
-    *) echo "::error::job '$j' is missing from ci-ok.needs"; fail=1 ;;
+    *) err "job '$j' is missing from ci-ok.needs" ;;
   esac
   [ "$j" = changes ] && continue
-  block=$(job_block "$j")
-  if ! printf '%s\n' "$block" | grep -qE '^    needs:[[:space:]]*(changes|\[[^]]*\bchanges\b[^]]*\])[[:space:]]*$'; then
-    echo "::error::job '$j' must have 'needs: changes'"
-    fail=1
+  block=$(wf_job_block "$ci" "$j")
+  jn=" $(printf '%s\n' "$block" | grep -E '^    needs:' | sed -E 's/^ *needs:[[:space:]]*//; s/[][,]/ /g' | tr -s ' ' || true) "
+  if [ "$(printf '%s\n' "$block" | grep -cE '^    needs:[[:space:]]*([A-Za-z0-9_-]+|\[[^]#]*\])[[:space:]]*$' || true)" != 1 ] \
+      || [ "$(printf '%s\n' "$block" | grep -cE '^    needs:' || true)" != 1 ] \
+      || [ "${jn#* changes }" = "$jn" ]; then
+    err "job '$j' must have exactly one 'needs:' that names 'changes'"
   fi
-  if ! printf '%s\n' "$block" | grep -qE '^    if:.*needs\.changes\.outputs\.'; then
-    echo "::error::job '$j' must have a job-level 'if:' on needs.changes.outputs"
-    fail=1
+  if [ "$(printf '%s\n' "$block" | grep -cE '^    if:' || true)" != 1 ] \
+      || ! printf '%s\n' "$block" | grep -qE "$WF_GATE_RE"; then
+    err "job '$j' must have exactly one job-level \"if: needs.changes.outputs.<x> == 'true'\" (optionally '&& ...' more)"
+  else
+    for o in $(wf_job_gate "$ci" "$j"); do
+      case "$declared" in
+        *" $o "*) ;;
+        *) err "job '$j' gates on '$o', which is not an output of 'changes'" ;;
+      esac
+    done
   fi
 done
 
