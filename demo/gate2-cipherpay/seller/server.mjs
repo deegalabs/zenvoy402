@@ -31,6 +31,40 @@ const common = {
   maxTimeoutSeconds: 600,
 };
 
+// One line per facilitator answer to the middleware's settle/verify calls, for the payment time
+// baseline (run.sh latency): when the answer arrived (UTC ms), the txid it was about, the HTTP
+// status and the decision (settle: success, verify: isValid). Only these fields are logged;
+// request headers (the API key) and bodies are not.
+const FACILITATOR_PATHS = ['/api/x402/v2/settle', '/api/x402/v2/verify', '/api/x402/verify'];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+  let path = '';
+  try { path = new URL(url).pathname; } catch { /* not a URL we log */ }
+  if (!FACILITATOR_PATHS.includes(path)) return realFetch(input, init);
+  let txid = null;
+  try {
+    const b = JSON.parse(typeof init?.body === 'string' ? init.body : '');
+    txid = b?.paymentPayload?.payload?.txid ?? b?.txid ?? null;
+  } catch { /* body not JSON: txid stays null */ }
+  const sent = Date.now();
+  const response = await realFetch(input, init);
+  const answered = Date.now();
+  const line = { t: new Date(answered).toISOString(), t_ms: answered, event: 'facilitator', path, txid, http: response.status, ms: answered - sent };
+  response.clone().text()
+    .then((s) => {
+      let v = {};
+      try { v = JSON.parse(s); } catch { /* not JSON */ }
+      if (typeof v.success === 'boolean') line.success = v.success;
+      if (typeof v.isValid === 'boolean') line.success = v.isValid;
+      if (typeof v.valid === 'boolean') line.success = v.valid;
+      for (const k of ['errorReason', 'invalidReason', 'reason']) if (typeof v[k] === 'string') line[k] = v[k].slice(0, 120);
+    })
+    .catch(() => { line.read_error = true; })
+    .finally(() => console.log(JSON.stringify(line)));
+  return response;
+};
+
 const app = express();
 app.disable('x-powered-by');
 

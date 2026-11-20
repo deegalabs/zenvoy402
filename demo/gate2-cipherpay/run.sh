@@ -11,6 +11,13 @@
 # Stages, in order (each is resumable; `all` runs setup to report):
 #   preflight build keys facilitator register addrcheck seller wallet daemon fund pay negatives
 #   deadline evidence report cleanup
+# Payment time baseline (separate, not in `all`): run `watch` before `fund` and `latency` after
+# it, then `report` and `cleanup`:
+#   GATE2_DAILY_BUDGET=2000000 ... run.sh preflight build keys facilitator register addrcheck \
+#     seller wallet daemon watch fund latency report cleanup
+# `latency` makes LAT_N (default 20) paid requests one after another, with a random pause of
+# 0..LAT_MAX_GAP s (default 25) before each, and writes lat/e2e-payment-time.{json,md} in the
+# state dir (latency_report.py joins the logs; python3 on the host). Copy them out before cleanup.
 # `cleanup` removes only gate2-* containers, networks, volumes and images, then the state dir
 # (passphrase, API key, merchant keys): copy $GATE2_STATE/report.txt out first, or set
 # GATE2_KEEP_STATE=1 to keep the directory. GATE2_STATE must be a new empty directory (the script
@@ -18,7 +25,7 @@
 # Nothing here deletes a funded wallet on failure: there is no cleanup trap.
 #
 # Outward traffic: GitHub (two pinned git fetches) and package registries during `build`,
-# testnet.zec.rocks (zenvoyd, shim), the faucet (npm registry + faucet service, in a container).
+# testnet.zec.rocks (zenvoyd, shim, watcher), the faucet (npm registry + faucet service, in a container).
 set -euo pipefail
 
 DOCKER=${DOCKER:-docker}
@@ -38,6 +45,10 @@ NODE=node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00
 
 HOST=seller.gate2.test
 PRICE_ZATS=50000
+# 24 h budget in the buyer's policy. The gate 2 run keeps 500,000; the latency stage's 20 paid
+# requests need 20 x (50,000 + fee), so that run sets GATE2_DAILY_BUDGET=2000000.
+DAILY_BUDGET=${GATE2_DAILY_BUDGET:-500000}
+[[ $DAILY_BUDGET =~ ^[0-9]+$ ]] || { echo "GATE2_DAILY_BUDGET must be a number of zats" >&2; exit 1; }
 # A valid testnet address that is NOT the merchant's (same as demo/local-playground.sh).
 ROGUE=utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju
 
@@ -341,7 +352,7 @@ stage_wallet() {
 # gate 2 (DEMO ONLY, testnet): one seller, pinned to the merchant's index-0 address.
 network = "testnet"
 max_per_call_zats = 100000
-daily_budget_zats = 500000
+daily_budget_zats = $DAILY_BUDGET
 max_payments_per_minute = 10
 max_fee_zats = 25000
 
@@ -553,6 +564,135 @@ stage_report() {
   done_stage report
 }
 
+stage_watch() {
+  say "mempool/block watcher (DEMO ONLY): gate2-egress only, same lightwalletd as zenvoyd and the shim"
+  exists network gate2-egress || die "no gate2-egress network: run the facilitator stage first"
+  if ! exists container gate2-watch; then
+    cmd "docker run -d --name gate2-watch --network gate2-egress --entrypoint /usr/local/bin/zenvoy-gate2-watch $IMG_TOOLS"
+    d run -d --name gate2-watch "${HARD[@]}" --pids-limit 64 --memory 256m --network gate2-egress \
+      --entrypoint /usr/local/bin/zenvoy-gate2-watch "$IMG_TOOLS" >/dev/null
+  fi
+  local ok=""
+  for _ in $(seq 1 30); do d logs gate2-watch 2>&1 | grep -q '"event":"tip-start"' && { ok=1; break; }; sleep 2; done
+  [ -n "$ok" ] || { d logs --tail 20 gate2-watch 2>&1; die "watcher did not read the chain tip"; }
+  d logs gate2-watch 2>&1 | grep -E '"event":"(start|tip-start)"' | sed 's/^/    /'
+  pass "watcher reads the tip and the mempool stream from testnet.zec.rocks"
+  done_stage watch
+}
+
+lat_attempt() { # lat_attempt <container name> <url>: one agent fetch in a named container (kept for docker inspect)
+  local n=$1 url=$2
+  timeout 1100 "$DOCKER" run --name "$n" "${HARD[@]}" --pids-limit 64 --memory 256m \
+    --user 10001:10500 --network none -v gate2-zenvoy-sock:/run/zenvoy \
+    --entrypoint /usr/local/bin/zenvoyd "$IMG_ZENVOYD" --socket /run/zenvoy/zenvoyd.sock agent fetch "$url" </dev/null
+}
+
+lat_meta() { # lat_meta <dir>: machine, network, endpoint, commits and caveats for latency_report.py
+  local L=$1 cpu dock
+  cpu="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'), $(nproc) logical CPUs on the host"
+  dock=$(d info --format 'Docker {{.ServerVersion}} on {{.OperatingSystem}} ({{.KernelVersion}}), {{.NCPU}} CPUs and {{.MemTotal}} bytes for containers')
+  jq -n --arg started "$(cat "$L/started")" --arg finished "$(cat "$L/finished")" \
+    --argjson n "${LAT_N:-20}" --argjson gap "${LAT_MAX_GAP:-25}" --arg cpu "$cpu" --arg dock "$dock" \
+    --arg zsha "$ZENVOYD_SHA" --arg tsha "$TOOLS_SHA" --arg api "$CIPHERPAY_API_SHA" --arg x402 "$CIPHERPAY_X402_SHA" \
+    --argjson price "$PRICE_ZATS" --argjson budget "$DAILY_BUDGET" '{
+    run_started_utc: $started, run_finished_utc: $finished, n_requested: $n, max_gap_s: $gap,
+    network: "testnet", lightwalletd: "https://testnet.zec.rocks:443",
+    price_zats: $price, daily_budget_zats: $budget,
+    zenvoyd_sha: $zsha, tools_sha: $tsha, cipherpay_api_sha: $api, cipherpay_x402_sha: $x402,
+    machine: {cpu: $cpu, docker: $dock},
+    clock: "Docker VM clock for every timestamp: container log lines (zenvoyd, seller, shim, watcher) and docker inspect StartedAt/FinishedAt of the agent containers",
+    definitions: {
+      t0: "agent container started (docker inspect StartedAt of the first attempt); the agent CLI sends pay_and_fetch at once",
+      t1: "zenvoyd log: guard approved; reservation recorded",
+      t2: "t3 minus broadcast_ms from the zenvoyd service line (prove and sign done, broadcast call starts)",
+      t3: "zenvoyd service log: payment broadcast (written after lightwalletd accepted the transaction)",
+      t4: "watcher: first time the txid arrived on GetMempoolStream",
+      t5: "watcher: first GetLatestBlock poll (1 s) that returned a tip at or above the first block containing the txid",
+      t6: "seller log: arrival of the facilitator answer with success=true to the middleware settle call for this txid (the facilitator decision, as the seller sees it)",
+      t7: "zenvoyd log: merchant accepted payment (HTTP 200 received; the agent gets it right after, see agent_exit_ms)"
+    },
+    does_not_show: [
+      "One machine, one lightwalletd endpoint (testnet.zec.rocks) and one time window on testnet. Mainnet block production, mempool load and propagation differ; nothing here is a mainnet number.",
+      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. During setup the endpoint tip was observed to advance in jumps of up to three blocks, so t5 includes the endpoint lag.",
+      "t5 has a resolution of the 1 s tip poll plus the call time.",
+      "t6 is not the earliest moment a facilitator could decide: cipherpay-api decides only when the middleware asks (each zenvoyd retry, about every 5 s) and requires 1 confirmation through our shim, so t6 measures this request-driven, 1-confirmation pipeline.",
+      "Accepting a payment at mempool sight (0 confirmations) was not tested. t3 -> t4 shows what a mempool-watching facilitator could see, not that accepting it is safe (double-spend window).",
+      "Runs were sequential, one payment at a time: no concurrent payments and no note contention.",
+      "t0 is the agent container start, so it includes the agent CLI start but no agent-side (LLM) time.",
+      "All timestamps use the Docker VM clock under Docker Desktop on WSL2. Intervals are on one clock; the absolute UTC values may be offset from true time.",
+      "The facilitator trusts our shim for the chain view (the gate 2 caveat): this is not CipherPay hosted infrastructure, and the facilitator does not check that served bytes hash to the txid.",
+      "Small sample: n is at most 20, and the p90 of 20 values is the 18th."
+    ]}' > "$L/meta.json"
+}
+
+stage_latency() {
+  local n=${LAT_N:-20} maxgap=${LAT_MAX_GAP:-25} first=${LAT_FIRST:-1} L=$S/lat url="https://$HOST/premium/report"
+  [[ $n =~ ^[0-9]+$ && $maxgap =~ ^[0-9]+$ && $first =~ ^[0-9]+$ ]] || die "LAT_N, LAT_MAX_GAP and LAT_FIRST must be numbers"
+  have_stage watch || die "start the watcher (stage watch) before paying"
+  mkdir -p "$L"; chmod 700 "$L"
+  if [ "${LAT_REPORT_ONLY:-0}" != 1 ]; then
+    say "payment time baseline: runs $first..$n to $url, sequential, random 0..$maxgap s pause before each"
+    if [ "$first" = 1 ]; then date -u +%Y-%m-%dT%H:%M:%SZ > "$L/started"; : > "$L/runs.jsonl"; fi
+    local i a c out times st fi ec code txid okf attempts ok gap status settled fails=0
+    for i in $(seq "$first" "$n"); do
+      gap=$(( RANDOM % (maxgap + 1) )); sleep "$gap"
+      attempts='[]'; ok=""; txid=""; out=""
+      for a in $(seq 1 10); do
+        c="gate2-lat-$i-$a"
+        out=$(lat_attempt "$c" "$url" 2>&1 || true)
+        times=$(d inspect "$c" --format '{{.State.StartedAt}} {{.State.FinishedAt}} {{.State.ExitCode}}') || die "docker inspect $c failed"
+        d rm -f "$c" >/dev/null
+        read -r st fi ec <<<"$times"
+        okf=$(field .ok <<<"$out"); code=$(field .error.code <<<"$out")
+        txid=$(field .result.payment.txid <<<"$out"); [ -n "$txid" ] || txid=$(field .error.txid <<<"$out")
+        attempts=$(jq -c --arg s "$st" --arg f "$fi" --arg e "$ec" --arg c "$code" --arg t "$txid" --arg ok "$okf" \
+          '. + [{started: $s, finished: $f, exit: ($e | tonumber? // null), ok: ($ok == "true"),
+                 error_code: (if $c == "" then null else $c end), txid: (if $t == "" then null else $t end)}]' <<<"$attempts")
+        [ "$okf" = true ] && { ok=1; break; }
+        if [[ $code =~ ^(not_accepted|fetch_failed)$ ]] && [ -n "$txid" ]; then
+          note "run $i attempt $a: paid ($txid), not delivered yet: same request again (reuses the payment)"; continue
+        fi
+        break
+      done
+      status=$(field .result.status <<<"$out"); settled=$(field .result.payment.settlement_success <<<"$out")
+      jq -cn --argjson i "$i" --argjson g "$gap" --argjson a "$attempts" --arg t "$txid" --arg s "$status" --arg ss "$settled" \
+        '{run: $i, gap_s: $g, attempts: $a, txid: (if $t == "" then null else $t end),
+          status: ($s | tonumber? // null), settlement_success: ($ss == "true")}' >> "$L/runs.jsonl"
+      if [ -n "$ok" ] && [ "$status" = 200 ] && [ "$settled" = true ]; then
+        printf '    [%s] run %s/%s: pause %s s, 200, settlement_success true, txid %s, %s attempt(s)\n' "$(now)" "$i" "$n" "$gap" "$txid" "$a"
+        fails=0
+      else
+        printf '    [%s] run %s/%s: FAILED: %s\n' "$(now)" "$i" "$n" "$(jq -c '.error // {status: .result.status}' <<<"$out" 2>/dev/null || echo "$out" | head -c 300)"
+        fails=$((fails + 1))
+        [ "$fails" -lt 3 ] || { date -u +%Y-%m-%dT%H:%M:%SZ > "$L/finished"; die "three failed runs in a row; stop (network stall or funds?)"; }
+      fi
+    done
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$L/finished"
+    sleep 5   # let the watcher and the seller flush their last lines
+  fi
+  say "collect logs and join them (latency_report.py)"
+  d logs gate2-zenvoyd > "$L/zenvoyd.log" 2>&1 || die "docker logs gate2-zenvoyd failed"
+  d logs gate2-seller > "$L/seller.log" 2>&1 || die "docker logs gate2-seller failed"
+  d logs gate2-watch > "$L/watch.log" 2>&1 || die "docker logs gate2-watch failed"
+  d logs gate2-shim > "$L/shim.log" 2>&1 || die "docker logs gate2-shim failed"
+  lat_meta "$L"
+  python3 -I "$HERE/latency_report.py" "$L" "$L/e2e-payment-time.json" "$L/e2e-payment-time.md" || die "latency_report.py failed"
+  local f rc p
+  for f in "$L/e2e-payment-time.json" "$L/e2e-payment-time.md"; do
+    for p in "$PASSFILE" "$M/api-key"; do
+      grep -qF -f "$p" "$f" && rc=0 || rc=$?
+      [ "$rc" = 1 ] || die "secret scan of $(basename "$f") failed (grep exit $rc)"
+    done
+    for p in cpay_sk_ cpay_dash_ whsec_ uviewtest 'PRIVATE KEY'; do
+      grep -qF "$p" "$f" && die "a secret pattern is in $(basename "$f")" || true
+    done
+  done
+  pass "results have no passphrase, API key, dashboard token, webhook secret, viewing key or private key"
+  sed -n '/^## Headline/,/^## Per run/p' "$L/e2e-payment-time.md" | head -n -1
+  note "results: $L/e2e-payment-time.json and .md (copy them out before cleanup)"
+  done_stage latency
+}
+
 stage_cleanup() {
   say "cleanup: only gate2-* objects"
   # The state dir holds the only copy of the throwaway wallet's passphrase, so it is removed only
@@ -581,14 +721,15 @@ stage_cleanup() {
   fi
 }
 
-STAGES="preflight build keys facilitator register addrcheck seller wallet daemon fund pay negatives deadline evidence report cleanup"
+STAGES="preflight build keys facilitator register addrcheck seller wallet daemon watch fund pay latency negatives deadline evidence report cleanup"
 
 run_stage() { # each stage runs in its own bash process, so `set -e` holds inside it
   local s=$1 t0 rc
   [[ " $STAGES " == *" $s "* ]] || die "unknown stage $s"
   t0=$(date +%s)
   set +e
-  GATE2_STATE=$S DOCKER=$DOCKER ZENVOYD_SHA=$ZENVOYD_SHA TOOLS_SHA=$TOOLS_SHA bash "$0" __stage "$s" 2>&1 | tee -a "$T"
+  GATE2_STATE=$S DOCKER=$DOCKER ZENVOYD_SHA=$ZENVOYD_SHA TOOLS_SHA=$TOOLS_SHA GATE2_DAILY_BUDGET=$DAILY_BUDGET \
+    bash "$0" __stage "$s" 2>&1 | tee -a "$T"
   rc=${PIPESTATUS[0]}
   set -e
   if [ -d "$S" ]; then
@@ -600,7 +741,7 @@ run_stage() { # each stage runs in its own bash process, so `set -e` holds insid
 }
 
 main() {
-  [ $# -ge 1 ] || { sed -n '2,21p' "$0"; exit 2; }
+  [ $# -ge 1 ] || { sed -n '2,29p' "$0"; exit 2; }
   if [ "$1" = __stage ]; then "stage_$2"; exit; fi
   for s in "$@"; do
     if [ "$s" = all ]; then

@@ -8234,6 +8234,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zcash_client_backend",
+ "zcash_primitives",
+ "zcash_protocol",
  "zenvoy-demo-merchant",
  "zenvoy-wallet",
 ]
