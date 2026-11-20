@@ -201,6 +201,27 @@ check_all_agents() {
   return 0
 }
 
+# without_extra_fds CMD... : runs CMD with only file descriptors 0, 1 and 2 open; keeps its exit code.
+# Refuses (exit 1) if the open descriptors cannot be listed.
+without_extra_fds() {
+  (
+    [ -d /proc/self/fd ] || { echo "refusing: cannot list open file descriptors" >&2; exit 1; }
+    for fd in /proc/self/fd/*; do
+      n="${fd##*/}"
+      case "$n" in ''|*[!0-9]*) continue ;; esac
+      [ "$n" -gt 2 ] && eval "exec $n>&-"
+    done
+    exec "$@"
+  )
+}
+
+# agent_output_filter : stdin to stdout with NUL shown as a space, every other non-printable byte
+# (escape sequences included) shown as '?', lines cut at 8192 bytes and at most 200 lines. Reads
+# all input, so the writer never sees a broken pipe.
+agent_output_filter() {
+  LC_ALL=C tr '\000' ' ' | LC_ALL=C tr -c '[:print:]\n' '?' | LC_ALL=C awk 'NR <= 200 { print substr($0, 1, 8192) }'
+}
+
 # journal_probe_script : sh code, run as the agent with directories as arguments. Exits 1 if the
 # agent can read any journal file there (listing a directory is allowed by default and is not a leak).
 journal_probe_script() {

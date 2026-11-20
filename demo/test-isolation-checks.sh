@@ -101,6 +101,17 @@ rm "$D/30.conf"
 chmod 000 "$T/r87/doas.conf"
 expect_fail "an unreadable doas.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
 
+# #87: commands run as the agent get only fds 0-2, and what they print is filtered
+exec 7</dev/null
+expect_ok "an operator file descriptor is not inherited" without_extra_fds sh -c '[ -e /proc/self/fd/7 ] && exit 1; exit 0'
+exec 7<&-
+expect_rc "the wrapped command's exit code is kept" 3 without_extra_fds sh -c 'exit 3'
+out87="$(printf 'a\033[2Jb\007c\000d\n' | agent_output_filter 2>/dev/null)"
+[ "$out87" = 'a?[2Jb?c d' ] && ok "agent output: control bytes are escaped" || bad "agent output filter gave '$out87'"
+[ "$(head -c 300000 /dev/zero | tr '\0' x | agent_output_filter 2>/dev/null | wc -c)" -le 8200 ] && ok "agent output: long lines are cut" || bad "agent output not cut"
+grep -q 'without_extra_fds' "$HERE/run-demo.sh" && grep -q 'agent_output_filter' "$HERE/run-demo.sh" \
+  && ok "run-demo.sh runs agent commands through both" || bad "run-demo.sh does not use the fd and output wrappers"
+
 # operator identity
 printf '1000' > "$T/loginuid"; printf '4294967295' > "$T/unset"
 [ "$(LOGINUID_FILE="$T/loginuid" operator_uid)" = 1000 ] && ok "operator uid from login uid" || bad "operator uid from login uid"
