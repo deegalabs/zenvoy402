@@ -672,6 +672,15 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(b) = &report.backup {
                 warn!(backup = %b.display(), "previous ledger moved aside");
             }
+            // stdout, not only the log: the operator must learn where the old file went and how
+            // to remove it (I-163, ADR-0021 amendment of 2026-11-20).
+            {
+                use std::io::Write as _;
+                // Not `print!`: it panics on a closed pipe, after the ledger was replaced and
+                // before the lines below; the log line above already names the backup.
+                let _ = std::io::stdout()
+                    .write_all(reset_backup_notice(report.backup.as_deref()).as_bytes());
+            }
             if let Some(reason) = &report.carried_pause {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
@@ -1011,6 +1020,66 @@ fn unlock_service(
     _: Duration,
 ) -> Result<()> {
     match dir {}
+}
+
+/// The busybox image the Docker recipes use for one-off containers on the data volume
+/// (docs/DEPLOY-docker.md, deploy/docker/smoke-test.sh).
+const BUSYBOX_IMAGE: &str =
+    "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+
+/// What `ledger reset` prints about the old ledger (I-163, ADR-0021 amendment of 2026-11-20).
+/// No payment, budget or kill-switch decision reads a file zenvoyd moved aside and zenvoyd never
+/// deletes one (today no code path opens a reset backup); the operator removes it. The
+/// removal commands name the two reference deployments: the systemd unit (service user
+/// `zenvoy`, ADR-0014) and Docker Compose (project `zenvoy402`, data in `/data/testnet` as uid
+/// 10499, ADR-0016); the Compose image has no shell, so removal is a one-off busybox container.
+fn reset_backup_notice(backup: Option<&Path>) -> String {
+    let lock = Path::new(LEDGER_FILE).with_extension("lock");
+    let keep = format!(
+        "never remove {LEDGER_FILE} or {}: they are the live ledger and its lock\n",
+        lock.display()
+    );
+    let Some(backup) = backup else {
+        return format!("there was no previous ledger; no backup was made\n{keep}");
+    };
+    let full = std::path::absolute(backup).unwrap_or_else(|_| backup.to_path_buf());
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Inside the reference container the data directory is under `/data`, so the path this
+    // process sees is the path the one-off container sees (whatever `--dir` is); anywhere else
+    // the line names the reference layout.
+    let in_volume = if full.starts_with("/data") {
+        full.to_string_lossy().into_owned()
+    } else {
+        format!("/data/testnet/{name}")
+    };
+    format!(
+        "previous ledger moved to {shown}\n\
+         zenvoyd never reads it again and never deletes it; remove it once you no longer need \
+         its records (it may hold resource query strings, I-121). Removal is safe while the \
+         daemon runs:\n  \
+         systemd:  sudo -u zenvoy rm -- {full}\n  \
+         Compose:  docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
+         -v zenvoy402_zenvoy-data:/data {BUSYBOX_IMAGE} rm -- {in_volume}\n\
+         {keep}",
+        shown = full.display(),
+        full = shell_quote(&full.to_string_lossy()),
+        in_volume = shell_quote(&in_volume),
+    )
+}
+
+/// Quotes `s` for a POSIX shell when it holds anything outside a plain path alphabet.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@=".contains(c));
+    if plain {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 /// True when the process looks like it runs in a container. Markers: the files Docker and
@@ -1366,5 +1435,94 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("sudo -u zenvoy"), "{err}");
         assert!(check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+    }
+}
+
+// The removal commands are POSIX shell text with POSIX paths (the two deployments are Linux).
+#[cfg(all(test, unix))]
+mod reset_notice_tests {
+    use super::*;
+
+    #[test]
+    fn removal_commands_quote_a_path_the_shell_would_split() {
+        let notice = reset_backup_notice(Some(Path::new("/srv/my data/ledger.jsonl.1.bak")));
+        assert!(
+            notice.contains("previous ledger moved to /srv/my data/ledger.jsonl.1.bak\n"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("sudo -u zenvoy rm -- '/srv/my data/ledger.jsonl.1.bak'\n"),
+            "{notice}"
+        );
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(
+            shell_quote("/var/lib/zenvoy/x.bak"),
+            "/var/lib/zenvoy/x.bak"
+        );
+    }
+
+    #[test]
+    fn everything_a_shell_would_expand_or_split_is_quoted() {
+        for s in [
+            "a b", "a$b", "a`b`", "$(x)", "a\nb", "a\tb", "a;b", "a&b", "a|b", "a*b", "a?b", "a[b",
+            "~a", "a\"b", "a\\b", "a#b", "a!b", "a<b", "a>b", "a(b", "a{b", "",
+        ] {
+            assert_eq!(shell_quote(s), format!("'{s}'"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_compose_command_names_the_real_path_inside_the_data_volume() {
+        // The Compose line alone: the systemd line names the same path when it is under /data.
+        fn compose_line(notice: &str) -> &str {
+            notice.lines().find(|l| l.contains("Compose:")).unwrap()
+        }
+        let mainnet = reset_backup_notice(Some(Path::new("/data/mainnet/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&mainnet).ends_with(" rm -- /data/mainnet/ledger.jsonl.1.bak"),
+            "{mainnet}"
+        );
+        let host = reset_backup_notice(Some(Path::new("/var/lib/zenvoy/x/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&host).ends_with(" rm -- /data/testnet/ledger.jsonl.1.bak"),
+            "{host}"
+        );
+    }
+
+    /// The names in the notice are copies of deploy/ and of the documented recipe: a change
+    /// there (a new uid, volume, image digest or flag) must fail here.
+    #[test]
+    fn removal_commands_name_what_deploy_and_the_docs_name() {
+        let compose = include_str!("../../../deploy/docker/compose.yaml");
+        let dockerfile = include_str!("../../../deploy/docker/Dockerfile");
+        let unit = include_str!("../../../deploy/systemd/zenvoyd.service");
+        let smoke = include_str!("../../../deploy/docker/smoke-test.sh");
+        let doc = include_str!("../../../docs/DEPLOY-docker.md");
+        assert!(compose.lines().any(|l| l == "name: zenvoy402"));
+        assert!(compose.lines().any(|l| l == "  zenvoy-data: {}"));
+        assert!(compose.contains("user: \"10499:10499\""));
+        assert!(dockerfile.contains("USER 10499:10499"));
+        assert!(dockerfile.contains("\"--dir\", \"/data/testnet\""));
+        assert!(unit.lines().any(|l| l == "User=zenvoy"));
+        assert!(smoke.contains(&format!("BUSYBOX={BUSYBOX_IMAGE}\n")));
+
+        let notice =
+            reset_backup_notice(Some(Path::new("/data/testnet/ledger.jsonl.<unix-ts>.bak")));
+        let printed = notice
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("Compose:"))
+            .map(str::trim)
+            .unwrap();
+        // `<unix-ts>` is quoted in the printed form; the recipe shows the placeholder bare.
+        let printed = printed.replace(
+            "'/data/testnet/ledger.jsonl.<unix-ts>.bak'",
+            "/data/testnet/ledger.jsonl.<unix-ts>.bak",
+        );
+        let recipe = doc
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(recipe.contains(&printed), "{printed}");
     }
 }
