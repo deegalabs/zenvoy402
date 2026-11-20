@@ -1,0 +1,789 @@
+//! Framework tests: never PASS by default, exit contract, escaping, privacy, output shape.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use super::platform::tests::native_host;
+use super::sys::{FakeSys, SysError};
+use super::*;
+
+pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash
+daniel:x:1000:1000::/home/daniel:/bin/bash
+polkitd:x:997:997::/:/usr/sbin/nologin
+zenvoy:x:998:998::/var/lib/zenvoy:/usr/sbin/nologin
+agent:x:1001:1001::/home/agent:/bin/bash
+";
+pub const GROUP: &str = "root:x:0:
+adm:x:4:daniel
+sudo:x:27:daniel
+docker:x:999:
+polkitd:x:997:
+zenvoy:x:998:
+daniel:x:1000:
+agent:x:1001:
+zenvoy-agents:x:1500:agent
+";
+
+fn status(uid: u32, gid: u32, groups: &str, cap: &str) -> String {
+    format!(
+        "Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nGroups:\t{groups}\nCapInh:\t0000000000000000\nCapPrm:\t{cap}\nCapEff:\t{cap}\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
+    )
+}
+
+/// The reference deployment for this version's sections: a native host, root doctor run from
+/// the operator's login (uid 1000), service account `zenvoy`, agent `agent` in
+/// `zenvoy-agents`, an agent process and the daemon running.
+pub fn reference() -> (FakeSys, Options) {
+    let mut s = native_host();
+    s.euid = 0;
+    s.dir("/usr", 0, 0, 0o755)
+        .dir("/usr/bin", 0, 0, 0o755)
+        .file("/usr/bin/getent", 0, 0, 0o755, "")
+        .file("/usr/bin/id", 0, 0, 0o755, "")
+        .dir("/etc", 0, 0, 0o755)
+        .file(
+            "/etc/nsswitch.conf",
+            0,
+            0,
+            0o644,
+            "passwd: files systemd\ngroup: files systemd\nhosts: files dns\n",
+        )
+        .file("/etc/passwd", 0, 0, 0o644, PASSWD)
+        .file("/etc/group", 0, 0, 0o644, GROUP)
+        .file(
+            "/etc/sudoers",
+            0,
+            0,
+            0o440,
+            "root ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n",
+        )
+        .file("/etc/doas.conf", 0, 0, 0o400, "permit persist :wheel\n")
+        .dir("/etc/sudoers.d", 0, 0, 0o750)
+        .file("/etc/sudoers.d/README", 0, 0, 0o440, "# drop-ins\n")
+        .dir("/etc/polkit-1", 0, 0, 0o755)
+        .dir("/etc/polkit-1/rules.d", 997, 0, 0o700)
+        .file(
+            "/etc/polkit-1/rules.d/49-admin.rules",
+            0,
+            0,
+            0o644,
+            "polkit.addAdminRule(function(action, subject) { return [\"unix-group:sudo\"]; });\n",
+        )
+        .file("/proc/self/loginuid", 0, 0, 0o644, "1000")
+        .dir("/proc", 0, 0, 0o555)
+        .dir("/proc/1", 0, 0, 0o555)
+        .file(
+            "/proc/1/status",
+            0,
+            0,
+            0o444,
+            &status(0, 0, "", "000001ffffffffff"),
+        )
+        .dir("/proc/4242", 1001, 1001, 0o555)
+        .file(
+            "/proc/4242/status",
+            1001,
+            1001,
+            0o444,
+            &status(1001, 1001, "1001 1500", "0000000000000000"),
+        )
+        .link("/proc/4242/ns/user", 1001, platform::INIT_USER_NS)
+        .dir("/proc/777", 998, 1500, 0o555)
+        .file(
+            "/proc/777/status",
+            998,
+            1500,
+            0o444,
+            &status(998, 1500, "", "0000000000000000"),
+        );
+    s.nss = Some((PASSWD.to_string(), GROUP.to_string()));
+    let opts = Options {
+        agents_group: Some("zenvoy-agents".into()),
+        service_user: Some("zenvoy".into()),
+        sections: Section::ALL.into_iter().collect(),
+        ..Options::default()
+    };
+    (s, opts)
+}
+
+pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
+    r.checks.iter().find(|c| c.def.id == id).unwrap()
+}
+
+/// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
+/// --allowed-not-checked for each.
+const NOT_BUILT: &[&str] = &["ACCT-05"];
+
+#[test]
+fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
+    let (s, mut o) = reference();
+    let r = run(&s, &o, "linux");
+    for c in &r.checks {
+        let want = if NOT_BUILT.contains(&c.def.id) {
+            Status::NotChecked
+        } else {
+            Status::Pass
+        };
+        assert_eq!(
+            c.status, want,
+            "{} {}: {}",
+            c.def.id, c.reason_code, c.reason
+        );
+    }
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "not_built");
+    assert_eq!(r.checks.len(), CHECKS.len());
+    assert_eq!(
+        r.exit_code(),
+        EXIT_NOT_CHECKED,
+        "exit 0 must not be reachable by default"
+    );
+    assert!(r.no_isolation.is_empty());
+    o.allowed = NOT_BUILT.iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(&s, &o, "linux").exit_code(), EXIT_OK);
+}
+
+#[test]
+fn a_sys_where_every_call_fails_gives_zero_pass() {
+    for euid in [0, 1000] {
+        let (_, o) = reference();
+        let s = FakeSys {
+            euid,
+            fail_everything: true,
+            ..FakeSys::default()
+        };
+        let r = run(&s, &o, "linux");
+        assert_eq!(r.counts().pass, 0, "{:#?}", r.checks);
+        assert_ne!(r.exit_code(), EXIT_OK);
+    }
+}
+
+#[test]
+fn no_error_kind_from_any_observation_ever_becomes_a_pass() {
+    let errors = [
+        SysError::NotFound,
+        SysError::Denied,
+        SysError::NotRegular,
+        SysError::Changed,
+        SysError::TooLarge,
+        SysError::Timeout,
+        SysError::Failed("EPERM".into()),
+    ];
+    for e in errors {
+        let (mut s, o) = reference();
+        s.fail_with = Some(e.clone());
+        let r = run(&s, &o, "linux");
+        let passes: Vec<&str> = r
+            .checks
+            .iter()
+            .filter(|c| c.status == Status::Pass)
+            .map(|c| c.def.id)
+            .collect();
+        assert!(passes.is_empty(), "{e:?} gave PASS for {passes:?}");
+    }
+}
+
+#[test]
+fn checks_start_as_not_checked() {
+    for def in CHECKS {
+        assert_eq!(Check::new(def).status, Status::NotChecked);
+    }
+    let empty = combine(&ACCT_01, &[], ("no_agent", "none"));
+    assert_eq!(empty.status, Status::NotChecked);
+}
+
+#[test]
+fn combine_fail_beats_not_checked_beats_pass() {
+    let p = Finding::pass("p", "p");
+    let n = Finding::not_checked("n", "n");
+    let f = Finding::fail("f", "f");
+    let e = ("x", "x");
+    assert_eq!(
+        combine(&ACCT_01, &[p.clone(), n.clone(), f], e).status,
+        Status::Fail
+    );
+    assert_eq!(
+        combine(&ACCT_01, &[p.clone(), n], e).status,
+        Status::NotChecked
+    );
+    assert_eq!(combine(&ACCT_01, &[p], e).status, Status::Pass);
+}
+
+#[test]
+fn a_not_checked_outside_the_allowed_list_gives_3_and_inside_gives_0() {
+    let (s, mut o) = reference();
+    o.operator_user = None;
+    let mut s = s;
+    s.remove("/proc/self/loginuid");
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "OPER-01").status, Status::NotChecked);
+    assert_eq!(r.exit_code(), EXIT_NOT_CHECKED);
+    let ncs: Vec<String> = r
+        .checks
+        .iter()
+        .filter(|c| c.status == Status::NotChecked)
+        .map(|c| c.def.id.to_string())
+        .collect();
+    let mut o2 = o.clone();
+    o2.allowed = ncs.clone();
+    let r2 = run(&s, &o2, "linux");
+    assert_eq!(r2.exit_code(), EXIT_OK, "{ncs:?}");
+    // The allowed list changes only the exit code: the lines still print.
+    let text = r2.render_human();
+    for id in &ncs {
+        assert!(text.contains(&format!("NOT CHECKED  {id}")), "{text}");
+    }
+    assert!(text.contains("allowed NOT CHECKED: "));
+}
+
+#[test]
+fn any_fail_gives_1_even_with_everything_allowed() {
+    let (mut s, mut o) = reference();
+    s.file(
+        "/proc/sys/kernel/osrelease",
+        0,
+        0,
+        0o444,
+        "6.18.40.1-microsoft-standard-WSL2",
+    );
+    o.allowed = CHECKS.iter().map(|c| c.id.to_string()).collect();
+    let r = run(&s, &o, "linux");
+    assert_eq!(r.exit_code(), EXIT_FAIL);
+}
+
+#[test]
+fn only_selected_sections_count() {
+    let (s, mut o) = reference();
+    o.sections = BTreeSet::from([Section::Platform]);
+    let r = run(&s, &o, "linux");
+    assert_eq!(r.counts().pass, 3);
+    assert!(r.checks.iter().all(|c| c.def.section == Section::Platform));
+}
+
+#[test]
+fn a_panic_while_building_the_report_gives_exit_4_and_prints_nothing() {
+    let (text, code) = report_and_code(|| panic!("forced"), false);
+    assert_eq!(code, EXIT_INTERNAL);
+    assert!(text.is_empty());
+}
+
+#[test]
+fn the_not_covered_block_is_printed_and_never_counted() {
+    let (s, o) = reference();
+    let r = run(&s, &o, "linux");
+    let text = r.render_human();
+    assert!(text.contains("Not covered (never counted):"));
+    for n in NOT_COVERED {
+        assert!(text.contains(n));
+    }
+    let c = r.counts();
+    assert_eq!(c.pass + c.fail + c.not_checked, CHECKS.len());
+    assert!(text.contains("point-in-time snapshot; a later change invalidates it"));
+}
+
+fn status_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            l.starts_with("PASS ") || l.starts_with("FAIL ") || l.starts_with("NOT CHECKED ")
+        })
+        .count()
+}
+
+#[test]
+fn hostile_strings_cannot_forge_lines_or_reach_the_terminal() {
+    let (mut s, o) = reference();
+    s.file(
+        "/proc/sys/kernel/osrelease",
+        0,
+        0,
+        0o444,
+        "6.8.0\nPASS         FILE-05  forged — ok\u{1b}[2J",
+    );
+    // A rule file named with a newline and ESC, owned by a non-root account: ACCT-07 names it.
+    s.file(
+        "/etc/sudoers.d/x\nPASS  ACCT-07  ok\u{1b}]0;t\u{7}",
+        1000,
+        1000,
+        0o440,
+        "",
+    );
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-07").status, Status::Fail);
+    let text = r.render_human();
+    assert_eq!(status_lines(&text), CHECKS.len(), "{text}");
+    assert!(
+        text.bytes()
+            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b)),
+        "byte outside printable ASCII in human output"
+    );
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("\\x1b[2J"));
+    let json = r.render_json().unwrap();
+    assert!(!json.contains('\u{1b}'));
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["reason"].as_str().unwrap().contains("\u{1b}[2J")));
+}
+
+#[test]
+fn json_output_follows_the_schema() {
+    let (s, o) = reference();
+    let r = run(&s, &o, "linux");
+    let v: serde_json::Value = serde_json::from_str(&r.render_json().unwrap()).unwrap();
+    assert_eq!(v["schema"], "zenvoyd-doctor/1");
+    for key in [
+        "version",
+        "platform",
+        "sections",
+        "operator",
+        "facts",
+        "checks",
+        "not_covered",
+        "allowed_not_checked",
+        "counts",
+        "no_isolation",
+    ] {
+        assert!(v.get(key).is_some(), "missing {key}");
+    }
+    assert_eq!(v["operator"]["uid"], 1000);
+    assert_eq!(v["operator"]["source"], "/proc/self/loginuid");
+    let checks = v["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), CHECKS.len());
+    for c in checks {
+        for key in [
+            "id",
+            "section",
+            "title",
+            "status",
+            "reason",
+            "reason_code",
+            "evidence",
+            "refs",
+        ] {
+            assert!(c.get(key).is_some(), "check missing {key}");
+        }
+        assert!(["pass", "fail", "not_checked"].contains(&c["status"].as_str().unwrap()));
+    }
+    assert_eq!(v["counts"]["pass"], CHECKS.len() - NOT_BUILT.len());
+}
+
+#[test]
+fn check_ids_are_unique() {
+    let ids: BTreeSet<&str> = CHECKS.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), CHECKS.len());
+}
+
+/// Message templates never pass a verdict. Evidence (paths such as /var/log/secure) is not a
+/// template and is allowed; this scans the doctor's non-test source code lines only.
+#[test]
+fn templates_never_use_verdict_words() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("platform.rs"),
+        include_str!("accounts.rs"),
+        include_str!("operator.rs"),
+        include_str!("warnings.rs"),
+        include_str!("trust.rs"),
+        include_str!("escape.rs"),
+        include_str!("sys.rs"),
+    ];
+    for src in sources {
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for line in code.lines() {
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            for word in ["secure", "isolated"] {
+                assert!(!lower.contains(word), "verdict word '{word}' in: {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rendered_output_never_uses_verdict_words() {
+    let (s, o) = reference();
+    let r = run(&s, &o, "linux");
+    let f = FakeSys {
+        fail_everything: true,
+        ..FakeSys::default()
+    };
+    let r2 = run(&f, &o, "linux");
+    for text in [
+        r.render_human(),
+        r2.render_human(),
+        stub_report(&o, "windows").render_human(),
+    ] {
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("secure") && !lower.contains("isolated"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn output_carries_no_policy_or_ledger_content() {
+    let (mut s, mut o) = reference();
+    s.dir("/var", 0, 0, 0o755)
+        .dir("/var/lib", 0, 0, 0o755)
+        .dir("/var/lib/zenvoy", 998, 998, 0o700)
+        .dir("/var/lib/zenvoy/testnet", 998, 998, 0o700)
+        .file(
+            "/var/lib/zenvoy/testnet/policy.toml",
+            998,
+            998,
+            0o600,
+            "[domains.\"api.private-merchant.test\"]\npay_to = \"utest1privatepayee\"\nmax_price_zats = 424242\n",
+        )
+        .file(
+            "/var/lib/zenvoy/testnet/ledger.jsonl",
+            998,
+            998,
+            0o600,
+            "{\"txid\":\"deadbeefcafe\",\"zats\":31337}\n",
+        );
+    o.dir = Some(PathBuf::from("/var/lib/zenvoy/testnet"));
+    o.service_user = None;
+    let r = run(&s, &o, "linux");
+    assert_eq!(
+        by_id(&r, "ACCT-02").status,
+        Status::Pass,
+        "service from the --dir owner"
+    );
+    let out = format!("{}{}", r.render_human(), r.render_json().unwrap());
+    for secret in [
+        "private-merchant",
+        "utest1privatepayee",
+        "424242",
+        "deadbeefcafe",
+        "31337",
+    ] {
+        assert!(!out.contains(secret), "{secret} leaked");
+    }
+}
+
+#[test]
+fn the_same_account_prints_no_isolation() {
+    let (s, mut o) = reference();
+    o.service_user = Some("agent".into());
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-02").status, Status::Fail);
+    assert!(r.render_human().contains("NO ISOLATION: same account"));
+}
+
+#[test]
+fn inside_a_container_every_check_is_not_checked() {
+    let (mut s, o) = reference();
+    s.file("/.dockerenv", 0, 0, 0o644, "");
+    s.link("/proc/self/ns/pid", 0, "pid:[4026532999]");
+    let r = run(&s, &o, "linux");
+    assert_eq!(r.counts().pass, 0);
+    assert_eq!(r.counts().fail, 0);
+    assert_eq!(r.exit_code(), EXIT_NOT_CHECKED);
+    assert!(r
+        .render_human()
+        .contains("NO ISOLATION: inside a container; host not checked"));
+}
+
+#[test]
+fn without_plat02_a_pass_is_withdrawn_but_a_fail_stays() {
+    // WSL2: the distro runs outside the initial PID namespace.
+    let (mut s, o) = reference();
+    s.file(
+        "/proc/sys/kernel/osrelease",
+        0,
+        0,
+        0o444,
+        "6.18.40.1-microsoft-standard-WSL2",
+    );
+    s.link("/proc/self/ns/pid", 0, "pid:[4026532001]");
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "PLAT-01").status, Status::Fail);
+    assert_eq!(by_id(&r, "PLAT-02").status, Status::NotChecked);
+    assert_eq!(r.counts().pass, 0, "{:#?}", r.checks);
+    assert_eq!(by_id(&r, "OPER-01").reason_code, "precondition_plat02");
+}
+
+#[test]
+fn macos_and_windows_get_the_stub() {
+    let (s, o) = reference();
+    for os in ["macos", "windows"] {
+        let r = run(&s, &o, os);
+        assert_eq!(r.counts().pass, 0);
+        assert_eq!(r.counts().not_checked, CHECKS.len());
+        assert_eq!(r.exit_code(), EXIT_NOT_CHECKED);
+        assert!(r
+            .render_human()
+            .contains(&format!("NO ISOLATION: no isolation checks exist for {os}")));
+    }
+}
+
+#[test]
+fn options_reject_unknown_and_unbuilt_sections_ids_and_bad_names() {
+    let cli = |f: &dyn Fn(&mut DoctorCli)| {
+        let mut c = DoctorCli::default();
+        f(&mut c);
+        Options::from_cli(&c, None)
+    };
+    assert!(cli(&|c| c.section = vec!["files".into()])
+        .unwrap_err()
+        .contains("not built"));
+    assert!(cli(&|c| c.section = vec!["bogus".into()]).is_err());
+    assert!(cli(&|c| c.allowed_not_checked = vec!["OPER-9".into()]).is_err());
+    assert!(cli(&|c| c.agent_users = vec!["a\nb".into()]).is_err());
+    assert!(cli(&|c| c.agent_users = vec!["a:b".into()]).is_err());
+    assert!(cli(&|c| c.operator_user = Some(String::new())).is_err());
+    assert!(Options::from_cli(&DoctorCli::default(), Some(PathBuf::from("rel"))).is_err());
+    let o = cli(&|c| c.section = vec!["operator".into()]).unwrap();
+    assert!(
+        o.sections.contains(&Section::Platform),
+        "platform always runs"
+    );
+    assert_eq!(cli(&|_| {}).unwrap().sections.len(), Section::ALL.len());
+}
+
+fn fact<'a>(r: &'a Report, key: &str) -> Option<&'a str> {
+    r.facts
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+#[test]
+fn untrusted_tools_are_never_run_and_their_checks_are_not_checked() {
+    let (mut s, o) = reference();
+    s.file("/usr/bin/getent", 1000, 1000, 0o755, "");
+    s.dir("/usr/bin", 0, 0, 0o775);
+    let r = run(&s, &o, "linux");
+    assert!(s.calls.borrow().is_empty(), "{:?}", s.calls.borrow());
+    for id in ["ACCT-01", "ACCT-03", "ACCT-04", "OPER-02"] {
+        assert_eq!(
+            by_id(&r, id).status,
+            Status::NotChecked,
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    let f = fact(&r, "tool /usr/bin/getent").unwrap_or("");
+    assert!(f.starts_with("not used"), "{f}");
+}
+
+#[test]
+fn an_incomplete_walk_of_a_tool_is_not_checked() {
+    let (mut s, mut o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    s.error("/usr/bin", SysError::Failed("EIO".into()));
+    o.agents_group = None;
+    o.agent_users = vec!["agent".into()];
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+    assert!(fact(&r, "tool /usr/bin/id")
+        .unwrap_or("")
+        .starts_with("not used"));
+}
+
+#[test]
+fn missing_tools_fall_back_to_the_files_only_when_both_databases_are_exactly_files() {
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/getent").remove("/usr/bin/id");
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    let r = run(&s, &o, "linux");
+    for id in ["ACCT-01", "ACCT-03", "ACCT-04", "OPER-02"] {
+        assert_eq!(
+            by_id(&r, id).status,
+            Status::Pass,
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    // "files systemd" can name accounts the files do not hold.
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files systemd\n",
+    );
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+}
+
+#[test]
+fn a_tool_that_fails_at_run_time_is_never_replaced_by_the_files() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    s.run_err("/usr/bin/id -G -- agent", SysError::Timeout);
+    let r = run(&s, &o, "linux");
+    assert_eq!(by_id(&r, "ACCT-03").status, Status::NotChecked);
+}
+
+#[test]
+fn empty_success_answers_are_not_answers() {
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent passwd -- agent", 0, "");
+    let r = run(&s, &o, "linux");
+    assert_eq!(
+        by_id(&r, "ACCT-01").status,
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "ACCT-01").reason
+    );
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/id -G -- agent", 0, "\n");
+    let r = run(&s, &o, "linux");
+    assert_eq!(
+        by_id(&r, "ACCT-03").status,
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "ACCT-03").reason
+    );
+    let (mut s, o) = reference();
+    s.run_ok(
+        "/usr/bin/getent passwd -- agent",
+        0,
+        "someoneelse:x:1001:1001::/:/bin/sh\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "ACCT-01").status,
+        Status::NotChecked
+    );
+}
+
+#[test]
+fn duplicate_or_disagreeing_nsswitch_lines_are_not_checked() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\npasswd: ldap\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "AGNT-01").status,
+        Status::NotChecked
+    );
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\ninitgroups: files ldap\n",
+    );
+    assert_eq!(
+        by_id(&run(&s, &o, "linux"), "AGNT-01").status,
+        Status::NotChecked
+    );
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\ninitgroups: files\n",
+    );
+    assert_eq!(by_id(&run(&s, &o, "linux"), "AGNT-01").status, Status::Pass);
+}
+
+#[test]
+fn json_escapes_every_control_and_direction_character() {
+    let (mut s, o) = reference();
+    s.file(
+        "/proc/sys/kernel/osrelease",
+        0,
+        0,
+        0o444,
+        "6.8.0\u{7f}\u{85}\u{9b}2J\u{202e}\u{2066}\u{2028}x",
+    );
+    let json = run(&s, &o, "linux").render_json().unwrap();
+    for c in [
+        '\u{7f}', '\u{85}', '\u{9b}', '\u{202e}', '\u{2066}', '\u{2028}',
+    ] {
+        assert!(!json.contains(c), "raw {:?} in JSON", c);
+    }
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(v["platform"]["kernel_release"]
+        .as_str()
+        .unwrap()
+        .contains('\u{202e}'));
+}
+
+/// One observation failing at a time: no check may keep a PASS whose stated observation changed,
+/// i.e. a single error never turns into a different PASS.
+#[test]
+fn a_single_failing_observation_never_becomes_a_different_pass() {
+    let (s0, o) = reference();
+    let base = run(&s0, &o, "linux");
+    let calls: Vec<String> = s0.calls.borrow().clone();
+    // Every path the run asked about, including ones that do not exist.
+    let paths: Vec<std::path::PathBuf> = s0.seen.borrow().iter().cloned().collect();
+    assert!(paths.len() > 30, "{}", paths.len());
+    let check = |r: &Report, what: &str| {
+        for c in &r.checks {
+            if c.status == Status::Pass {
+                let b = by_id(&base, c.def.id);
+                assert_eq!(
+                    c.reason, b.reason,
+                    "{what}: {} passed with a changed observation",
+                    c.def.id
+                );
+            }
+        }
+    };
+    // NotFound is left out: by the absence rule it is an observation (the path is absent).
+    for e in [
+        SysError::Failed("EIO".into()),
+        SysError::Denied,
+        SysError::TooLarge,
+        SysError::NotRegular,
+        SysError::Changed,
+    ] {
+        for p in &paths {
+            let (mut s, _) = reference();
+            s.errors.insert(p.clone(), e.clone());
+            check(&run(&s, &o, "linux"), &format!("{} {e:?}", p.display()));
+        }
+    }
+    for call in calls {
+        let (mut s, _) = reference();
+        s.run_err(&call, SysError::Timeout);
+        check(&run(&s, &o, "linux"), &call);
+    }
+}
+
+#[test]
+fn json_carries_only_printable_ascii_and_round_trips() {
+    let (mut s, o) = reference();
+    let k = "6.8.0\u{61c}\u{e9}\u{1f600}x";
+    s.file("/proc/sys/kernel/osrelease", 0, 0, 0o444, k);
+    let json = run(&s, &o, "linux").render_json().unwrap();
+    assert!(
+        json.bytes()
+            .all(|b| b == b'\n' || (0x20..0x7f).contains(&b)),
+        "non-ASCII or control byte in JSON"
+    );
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["platform"]["kernel_release"], k);
+}

@@ -216,5 +216,62 @@ if grep -q "$T/link" "$T/calls" 2>/dev/null; then bad "unresolved path reached i
 elif [ "$(grep -c -- "$REAL" "$T/calls")" -ge 2 ]; then ok "hash and install both use the resolved, checked file"
 else bad "resolved path not used"; fi
 
+# Shared vectors with `zenvoyd doctor` (crates/zenvoyd/tests/fixtures/isolation/, ADR-0028).
+# While both implementations are live, the shell side is checked against the same files.
+VEC="${VEC:-$HERE/../crates/zenvoyd/tests/fixtures/isolation}"
+want="$(grep -v -e '^#' -e '^$' "$VEC/groups.txt" | sort | tr '\n' ' ')"
+have="$(printf '%s\n' $ISOLATION_BAD_GROUPS | sort | tr '\n' ' ')"
+[ "$want" = "$have" ] && ok "ISOLATION_BAD_GROUPS equals groups.txt" || bad "ISOLATION_BAD_GROUPS differs from groups.txt ($have vs $want)"
+
+want="$(grep -v -e '^#' -e '^$' "$VEC/wsl/markers.txt" | sort | tr '\n' ' ')"
+have="$(declare -f is_wsl | sed -n "s/.*grep -qiE '\([^']*\)'.*/\1/p" | tr '|' '\n' | sort | tr '\n' ' ')"
+[ "$want" = "$have" ] && ok "is_wsl markers equal wsl/markers.txt" || bad "is_wsl markers differ from wsl/markers.txt ($have vs $want)"
+while IFS= read -r line; do
+  case "$line" in ''|\#*) continue;; esac
+  sample="${line%%$'\t'*}"; exp="${line#*$'\t'}"
+  printf '%s\n' "$sample" > "$T/osrelease"
+  got="$(grep() { local a=() x; for x in "$@"; do [ "$x" = /proc/sys/kernel/osrelease ] && x="$T/osrelease"; a+=("$x"); done; command grep "${a[@]}"; }
+         if is_wsl; then echo wsl; else echo native; fi)"
+  [ "$got" = "$exp" ] && ok "wsl vector '$sample' is $exp" || bad "wsl vector '$sample': got $got, want $exp"
+done < "$VEC/wsl/osrelease.tsv"
+
+while IFS= read -r line; do
+  case "$line" in ''|\#*) continue;; esac
+  raw="${line%%$'\t'*}"; exp="${line#*$'\t'}"
+  printf '%b' "$raw" > "$T/lu"
+  got="$(LOGINUID_FILE="$T/lu" SUDO_UID= PKEXEC_UID= DOAS_USER= operator_uid)"
+  [ -n "$got" ] || got=unset
+  [ "$got" = "$exp" ] && ok "loginuid vector '$raw' gives $exp" || bad "loginuid vector '$raw': got $got, want $exp"
+done < "$VEC/loginuid/manifest.tsv"
+
+# paths.tsv, shell column: real files and links under a temp root, with owner and mode taken
+# from the vector through a stat stand-in (a non-root test cannot create root-owned files).
+# Paths outside the temp root (its ancestors) count as root-owned 0755, like the vector's root.
+declare -A META
+while IFS=$'\t' read -r name entries path shell_exp _doctor_exp; do
+  case "$name" in ''|\#*) continue;; esac
+  R="$(mktemp -d "$T/p.XXXXXX")"; R="$(cd "$R" && pwd -P)"
+  META=()
+  IFS=';' read -ra ents <<<"$entries"
+  for e in "${ents[@]}"; do
+    IFS=':' read -r rel typ uid mode target <<<"$e"
+    case "$typ" in
+      d) mkdir -p "$R/$rel" ;;
+      f) mkdir -p "$(dirname "$R/$rel")"; : > "$R/$rel" ;;
+      l) mkdir -p "$(dirname "$R/$rel")"
+         case "$target" in @*) ln -s "$R/${target#@}" "$R/$rel" ;; *) ln -s "$target" "$R/$rel" ;; esac ;;
+    esac
+    META["$R/$rel"]="$uid $mode"
+  done
+  got="$(stat() {
+           local fmt="$2" p="$4" m
+           case "$p" in "$R"/*) m="${META[$p]:-}" ;; *) m="0 755" ;; esac
+           [ -n "$m" ] || { command stat -c "$fmt" -- "$p"; return; }
+           if [ "$fmt" = %u ]; then echo "${m% *}"; else echo "${m#* }"; fi
+         }
+         if check_trusted_path "$R/$path" >/dev/null 2>&1; then echo ok; else echo refuse; fi)"
+  [ "$got" = "$shell_exp" ] && ok "paths.tsv $name: shell rule gives $shell_exp" || bad "paths.tsv $name: shell rule gave $got, want $shell_exp"
+done < "$VEC/paths.tsv"
+
 if [ "$F" -eq 0 ]; then echo "ALL OK"; else echo "$F FAILED"; fi
 exit "$F"

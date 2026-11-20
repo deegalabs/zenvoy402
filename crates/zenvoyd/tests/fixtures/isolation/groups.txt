@@ -1,0 +1,19 @@
+# Group names the agent must not be in (ADR-0023). A signal, not the definition of "no path to
+# root". Shared by the doctor (ACCT-03) and demo/lib-isolation-checks.sh (ISOLATION_BAD_GROUPS);
+# demo/test-isolation-checks.sh asserts both lists are the same set.
+sudo
+wheel
+admin
+root
+docker
+dockerroot
+lxd
+lxc
+incus
+incus-admin
+libvirt
+disk
+adm
+systemd-journal
+input
+staff

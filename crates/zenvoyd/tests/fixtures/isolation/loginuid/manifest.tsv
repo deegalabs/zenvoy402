@@ -1,0 +1,11 @@
+# Content of /proc/self/loginuid (printf %b escapes) <TAB> expected operator uid or "unset".
+# Shared by the doctor (OPER-01) and demo/lib-isolation-checks.sh (operator_uid).
+1000	1000
+0	0
+1000\n	1000
+4294967295	unset
+	unset
+abc	unset
+-1	unset
+ 1000	unset
+10x0	unset
