@@ -100,6 +100,14 @@ expect_fail "an unparsable doas line is refused" rules "$N" "$T/r87/doas.conf" "
 rm "$D/30.conf"
 chmod 000 "$T/r87/doas.conf"
 expect_fail "an unreadable doas.conf is refused" rules "$N" "$T/r87/doas.conf" "$D"
+chmod 644 "$T/r87/doas.conf"
+# another name for the same uid or gid counts as the account (getent stand-in)
+printf '#!/bin/sh\ncase "$1 $3" in "passwd aliasacct") echo "aliasacct:x:65534:1::/:/bin/sh";; "group aliasgrp") echo "aliasgrp:x:65534:";; *) exec /usr/bin/getent "$@";; esac\n' > "$T/b87/getent"; chmod +x "$T/b87/getent"
+printf 'permit aliasacct\n' > "$D/40.conf"
+expect_fail "a doas rule for another name of the same uid is refused" rules "$N" "$T/r87/doas.conf" "$D"
+rm "$D/40.conf"; printf '%%aliasgrp ALL=(ALL) ALL\n' > "$T/r87/alias"
+expect_fail "a sudoers rule for another name of the same gid is refused" rules "$T/r87/alias" "$N" "$N"
+rm "$T/b87/getent"
 
 # #87: commands run as the agent get only fds 0-2, and what they print is filtered
 exec 7</dev/null
