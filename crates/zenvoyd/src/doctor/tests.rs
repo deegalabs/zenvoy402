@@ -370,6 +370,7 @@ fn templates_never_use_verdict_words() {
         include_str!("platform.rs"),
         include_str!("accounts.rs"),
         include_str!("operator.rs"),
+        include_str!("warnings.rs"),
         include_str!("trust.rs"),
         include_str!("escape.rs"),
         include_str!("sys.rs"),
