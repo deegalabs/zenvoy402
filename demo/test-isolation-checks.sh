@@ -181,6 +181,7 @@ n87="$( (setup_exit_note 1) 2>&1)"
 case "$n87" in *userdel*|*groupdel*) bad "undo commands printed with nothing created: '$n87'" ;; *) ok "nothing created: no undo command" ;; esac
 n87="$( (setup_record "user u" "userdel u"; setup_checks_passed; setup_exit_note 1) 2>&1)"
 case "$n87" in *"userdel u"*|*"To undo"*|*"Nothing else"*) bad "undo list printed after the checks passed: '$n87'" ;; *"checks passed"*) ok "after the checks: a review note, no undo list" ;; *) bad "no note after a later failure" ;; esac
+case "$n87" in *"/run/zenvoy"*) ok "the later-failure note names /run/zenvoy" ;; *) bad "the later-failure note omits /run/zenvoy" ;; esac
 c87="$(grep -n 'preconditions_report agent' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
 p87="$(grep -n '^setup_checks_passed' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"
 i87="$(grep -n '^install_trusted' "$HERE/setup-isolation.sh" | head -1 | cut -d: -f1)"

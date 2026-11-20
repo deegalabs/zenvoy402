@@ -53,7 +53,8 @@ if ! id zenvoy >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/zenvoy --shell /usr/sbin/nologin zenvoy; setup_record "user zenvoy" "userdel zenvoy"
 fi
 if ! id agent >/dev/null 2>&1; then
-  if [ -e /home/agent ]; then undo="userdel agent"; else undo="userdel -r agent"; fi
+  home_base="$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p')"
+  if [ -e "${home_base:-/home}/agent" ]; then undo="userdel agent"; else undo="userdel -r agent"; fi
   useradd --create-home --shell /bin/bash agent; NEW_AGENT=1; setup_record "user agent" "$undo"
 fi
 case " $(id -nG agent) " in

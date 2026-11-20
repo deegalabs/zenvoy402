@@ -383,6 +383,6 @@ setup_exit_note() {
       echo "NOTE: setup stopped before installing anything; this run created no account or group." >&2
     fi
   else
-    echo "NOTE: setup failed after the precondition checks passed. Accounts and groups this run created: ${SETUP_CREATED:-none}. Later steps may have written to /usr/local/bin, /var/lib/zenvoy, /var/lib/zenvoy-merchant, /etc/zenvoy and /etc/hosts; review them before running again." >&2
+    echo "NOTE: setup failed after the precondition checks passed. Accounts and groups this run created: ${SETUP_CREATED:-none}. Later steps may have written to /usr/local/bin, /var/lib/zenvoy, /run/zenvoy, /var/lib/zenvoy-merchant, /etc/zenvoy and /etc/hosts; review them before running again." >&2
   fi
 }
