@@ -1163,4 +1163,179 @@ mod tests {
         let s = format!("{tx:?}");
         assert!(s.contains("bytes: 4") && !s.contains("222"));
     }
+
+    // ---- Wallet::status: spendable-note selection (#49) ----
+
+    const TIP: u32 = 4_600_200;
+    const MIN_NOTE: u64 = 1_000_000;
+
+    /// A synced-looking wallet database built offline: one account, a scan queue up to `TIP`, a
+    /// checkpoint 3 blocks behind the tip (the anchor of the default confirmations policy), and
+    /// Ironwood notes written straight into the tables `Wallet::status` reads. The rows follow
+    /// the schema of zcash_client_sqlite 0.23 (a bump of that crate may require updating them).
+    /// `notes` is `(mined_height, value, witness_stabilized, rho)` for each note.
+    fn status_fixture(dir: &Path, notes: &[(u32, u64, bool, [u8; 32])]) -> Wallet {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let seed = test_seed(dir);
+        let mut w = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        w.db.create_account("fixture", seed.as_secret(), &birthday, None)
+            .unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(usk(&seed).orchard());
+        let diversifier = fvk
+            .address_at(0u32, orchard::keys::Scope::External)
+            .diversifier()
+            .as_array()
+            .to_vec();
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let account_id: i64 = conn
+            .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO scan_queue (block_range_start, block_range_end, priority)
+             VALUES (4600001, ?1, 10)",
+            [TIP + 1],
+        )
+        .unwrap();
+        // Anchor: the newest checkpoint at or below target (TIP + 1) minus the confirmations of the
+        // policy. Checkpoints at TIP - 2, TIP - 1 and TIP put the anchor at TIP - 2 under the
+        // default policy (3 confirmations) and at TIP under a 1-confirmation policy, so a test can
+        // tell the two policies apart.
+        for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
+            for height in [TIP - 2, TIP - 1, TIP] {
+                conn.execute(
+                    &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
+                    [height],
+                )
+                .unwrap();
+            }
+        }
+        let mut heights: Vec<u32> = notes.iter().map(|n| n.0).collect();
+        heights.sort_unstable();
+        heights.dedup();
+        for h in &heights {
+            conn.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                    orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                    sapling_output_count, orchard_action_count,
+                                    ironwood_action_count)
+                 VALUES (?1, ?2, 0, x'00', 0, 0, 0, 0, 0, 0)",
+                rusqlite::params![h, [*h as u8; 32].to_vec()],
+            )
+            .unwrap();
+        }
+        for (i, (height, value, stabilized, rho)) in notes.iter().enumerate() {
+            let id = i as i64 + 1;
+            conn.execute(
+                "INSERT INTO transactions (id_tx, txid, block, mined_height, min_observed_height)
+                 VALUES (?1, ?2, ?3, ?3, 1)",
+                rusqlite::params![id, [id as u8; 32].to_vec(), height],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ironwood_received_notes
+                    (id, transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+                     nf, is_change, commitment_tree_position, recipient_key_scope,
+                     witness_stabilized, note_version)
+                 VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, ?8, 3)",
+                rusqlite::params![
+                    id,
+                    account_id,
+                    diversifier,
+                    *value as i64,
+                    rho.to_vec(),
+                    [7u8; 32].to_vec(),
+                    [id as u8; 32].to_vec(),
+                    stabilized
+                ],
+            )
+            .unwrap();
+        }
+        w
+    }
+
+    /// A valid Orchard `rho` (a small field element), distinct per note.
+    fn rho(n: u8) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0] = n;
+        r
+    }
+
+    #[test]
+    fn status_counts_only_confirmed_notes_above_the_minimum_as_spendable() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = status_fixture(
+            dir.path(),
+            &[
+                (4_600_100, 2_000_000, true, rho(1)), // confirmed, above the minimum
+                (4_600_101, 3_000_000, true, rho(2)), // confirmed, above the minimum
+                (4_600_102, 500_000, true, rho(3)),   // confirmed, below the minimum
+                (TIP, 2_000_000, false, rho(4)),      // mined in the tip block: unconfirmed
+                (TIP - 1, 2_000_000, true, rho(5)), // one block below the tip: inside the 3-block window
+            ],
+        );
+        let st = w.status(Zatoshis::const_from_u64(MIN_NOTE)).unwrap();
+        assert_eq!(st.chain_tip, TIP);
+        // The two recent notes are in the wallet's view of notes above the minimum...
+        assert_eq!(st.ironwood_notes_above_min, 4);
+        // ...but the agent status counts only what a payment could spend now under the default
+        // confirmations policy (anchor at TIP - 2). Under a 1-confirmation policy the note at
+        // TIP - 1 would count, so this also pins the policy.
+        assert_eq!(st.ironwood_spendable_notes, 2);
+    }
+
+    #[test]
+    fn status_reports_zero_and_logs_when_the_selection_fails() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // One good note and one row the selection cannot decode (an invalid rho): the selection
+        // fails as a whole, the way a corrupt wallet row would make it fail.
+        let w = status_fixture(
+            dir.path(),
+            &[
+                (4_600_100, 2_000_000, true, rho(1)),
+                (4_600_101, 2_000_000, true, [0xff; 32]),
+            ],
+        );
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let st = tracing::subscriber::with_default(sub, || {
+            w.status(Zatoshis::const_from_u64(MIN_NOTE)).unwrap()
+        });
+        assert_eq!(st.ironwood_spendable_notes, 0);
+        // The rest of the status is still reported.
+        assert_eq!(st.chain_tip, TIP);
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN"), "no warning logged: {log}");
+        assert!(
+            log.contains("spendable note selection failed"),
+            "wrong warning: {log}"
+        );
+    }
 }

@@ -39,6 +39,19 @@ UMask=0077
 # No core dumps, which could contain the seed or spending keys.
 LimitCORE=0
 
+# Resource limits (ADR-0024). The peak is the unlock, not the proving key: scrypt needs 2^(N+10)
+# bytes for work factor N and unlock accepts N up to 21 (2 GiB), so ADR-0008 requires a limit above
+# about 2.5 GiB. Measured in the container image (same binary): 521 MiB at unlock with a factor-19
+# keystore, 1,033 MiB with factor 20, freed right after; 57 MiB once the proving key is built; 65 to
+# 81 MiB at rest and after a flood of the agent API (results/20261119T2030Z-agent-api-flood.md). The
+# rest of the 3 GiB is headroom for ADR-0017's merchant-body bound and for proving (unmeasured). No
+# swap: a swapped page could carry the seed to disk. A kill at the limit (at unlock it gives no
+# message; `systemctl status` shows oom-kill) stops the daemon, and Restart=no means a human unlocks
+# it again.
+MemoryMax=3G
+MemorySwapMax=0
+TasksMax=256
+
 # Filesystem
 ProtectSystem=strict
 ProtectHome=yes
