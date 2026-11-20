@@ -8,7 +8,7 @@
       "money_moved": "no",
       "fallback": { "retryable": false, "owner_action": false },
       "cases": [
-        { "when": "always: the request itself has to change", "retryable": false, "owner_action": false },
+        { "when": "sent by the daemon: the request itself has to change", "retryable": false, "owner_action": false },
         { "when": "raised by an SDK only, never sent by the daemon: a dry run was asked of a daemon whose status does not list the dry_run feature, so nothing was sent (an older daemon would ignore dry_run and pay); fixed message 'the daemon does not offer dry runs; nothing was sent; ...'", "sdk_only": true, "retryable": false, "owner_action": true }
       ]
     },

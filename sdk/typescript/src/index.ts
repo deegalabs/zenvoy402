@@ -165,7 +165,7 @@ export const LOST_ANSWER_MESSAGE =
 
 /** Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status does not list the `dry_run` feature: an older daemon ignores the flag and pays (#79). */
 export const DRY_RUN_UNSUPPORTED_MESSAGE =
-  "the daemon does not offer dry runs; nothing was sent; ask the operator to upgrade zenvoyd (its status lists no dry_run feature)";
+  "the daemon does not offer dry runs; nothing was sent; ask the operator to upgrade zenvoyd (its status lists no dry_run feature); this client reads the status once, so restart it after an upgrade";
 
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
 export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {

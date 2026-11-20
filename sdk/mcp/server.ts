@@ -18,7 +18,7 @@ export const TOOLS = [
   {
     name: "pay_and_fetch",
     description:
-      "Fetch an https URL. If the server requires an x402 payment (HTTP 402), zenvoyd pays it in shielded ZEC only if the operator's spending policy allows; you never handle keys or choose amounts. Returns status, payment info and the body. With dry_run true nothing is paid: on a 402 you get the policy's verdict for that challenge and the merchant's price.",
+      "Fetch an https URL. If the server requires an x402 payment (HTTP 402), zenvoyd pays it in shielded ZEC only if the operator's spending policy allows; you never handle keys or choose amounts. Returns status, payment info and the body. With dry_run true nothing is paid: on a 402 you get the policy's verdict for that challenge and the merchant's price; a later real call may be asked another price.",
     inputSchema: {
       type: "object",
       properties: {

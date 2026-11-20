@@ -81,6 +81,7 @@ mod tests {
         v["codes"].as_array().unwrap().clone()
     }
 
+    /// The pairs the daemon may send for `code`: the shared file's cases, SDK-only ones left out.
     fn cases(code: &str) -> Vec<Contract> {
         let entry = shared()
             .into_iter()
@@ -90,6 +91,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|k| k["sdk_only"] != true)
             .map(|k| {
                 c(
                     k["retryable"].as_bool().unwrap(),
@@ -97,6 +99,15 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The pairs the daemon sends are the shared file's cases without the SDK-only ones: an SDK
+    /// may raise `invalid_request` with (false, true) for a dry run a daemon does not offer, the
+    /// daemon never does (#79).
+    #[test]
+    fn sdk_only_cases_are_not_daemon_pairs() {
+        assert_eq!(cases("invalid_request"), vec![c(false, false)]);
+        assert_eq!(cases("unavailable"), vec![c(true, true)]);
     }
 
     #[test]

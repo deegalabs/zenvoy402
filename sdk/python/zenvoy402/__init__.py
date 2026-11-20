@@ -225,7 +225,8 @@ def _read_line(recv: Callable[[int], bytes]) -> bytes:
 # does not list the dry_run feature: an older daemon ignores the flag and pays (#79).
 DRY_RUN_UNSUPPORTED_MESSAGE = (
     "the daemon does not offer dry runs; nothing was sent; "
-    "ask the operator to upgrade zenvoyd (its status lists no dry_run feature)"
+    "ask the operator to upgrade zenvoyd (its status lists no dry_run feature); "
+    "this client reads the status once, so restart it after an upgrade"
 )
 
 LOST_ANSWER_MESSAGE = (
