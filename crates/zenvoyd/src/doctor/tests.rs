@@ -109,23 +109,36 @@ pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
     r.checks.iter().find(|c| c.def.id == id).unwrap()
 }
 
+/// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
+/// --allowed-not-checked for each.
+const NOT_BUILT: &[&str] = &["ACCT-05"];
+
 #[test]
-fn the_reference_deployment_reaches_exit_0_with_every_check_pass() {
-    let (s, o) = reference();
+fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
+    let (s, mut o) = reference();
     let r = run(&s, &o, "linux");
     for c in &r.checks {
+        let want = if NOT_BUILT.contains(&c.def.id) {
+            Status::NotChecked
+        } else {
+            Status::Pass
+        };
         assert_eq!(
-            c.status,
-            Status::Pass,
+            c.status, want,
             "{} {}: {}",
-            c.def.id,
-            c.reason_code,
-            c.reason
+            c.def.id, c.reason_code, c.reason
         );
     }
+    assert_eq!(by_id(&r, "ACCT-05").reason_code, "not_built");
     assert_eq!(r.checks.len(), CHECKS.len());
-    assert_eq!(r.exit_code(), EXIT_OK);
+    assert_eq!(
+        r.exit_code(),
+        EXIT_NOT_CHECKED,
+        "exit 0 must not be reachable by default"
+    );
     assert!(r.no_isolation.is_empty());
+    o.allowed = NOT_BUILT.iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(&s, &o, "linux").exit_code(), EXIT_OK);
 }
 
 #[test]
@@ -352,7 +365,7 @@ fn json_output_follows_the_schema() {
         }
         assert!(["pass", "fail", "not_checked"].contains(&c["status"].as_str().unwrap()));
     }
-    assert_eq!(v["counts"]["pass"], CHECKS.len());
+    assert_eq!(v["counts"]["pass"], CHECKS.len() - NOT_BUILT.len());
 }
 
 #[test]

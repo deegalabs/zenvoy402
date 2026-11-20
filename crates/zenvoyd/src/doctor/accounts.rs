@@ -17,8 +17,8 @@ use super::{
     platform::{ns_id, INIT_USER_NS},
     sys::{Kind, Sys, SysError},
     trust::{walk_consumed, Walk},
-    Check, Finding, Options, ACCT_01, ACCT_02, ACCT_03, ACCT_04, ACCT_06, ACCT_07, ACCT_12,
-    AGNT_01,
+    Check, Finding, Options, ACCT_01, ACCT_02, ACCT_03, ACCT_04, ACCT_05, ACCT_06, ACCT_07,
+    ACCT_12, AGNT_01,
 };
 
 /// Groups the agent must not be in (shared with the demo scripts).
@@ -650,6 +650,7 @@ pub fn checks(ctx: &Context) -> Vec<Check> {
         acct02(ctx),
         acct03(ctx),
         acct04(ctx),
+        acct05(),
         acct06(ctx),
         acct07(ctx),
         acct12(ctx),
@@ -857,6 +858,15 @@ fn acct04(ctx: &Context) -> Check {
         }
     }
     combine(&ACCT_04, &findings, NO_AGENT)
+}
+
+/// Registered before it is built, so that exit 0 needs an explicit `--allowed-not-checked`
+/// while sudo rules are not checked.
+fn acct05() -> Check {
+    Check::new(&ACCT_05).not_checked(
+        "not_built",
+        "sudo rules are not checked in this version (#34); exit 0 needs --allowed-not-checked ACCT-05",
+    )
 }
 
 // ---- doas (ACCT-06) ----

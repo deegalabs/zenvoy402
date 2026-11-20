@@ -543,6 +543,27 @@ fn oper01_pass_and_not_checked_from_each_source() {
 }
 
 #[test]
+fn an_operator_variable_naming_root_does_not_identify_the_operator() {
+    let (_, o) = reference();
+    for (var, value) in [
+        ("SUDO_UID", "0"),
+        ("PKEXEC_UID", "0"),
+        ("DOAS_USER", "root"),
+    ] {
+        let mut s = reference().0;
+        s.remove("/proc/self/loginuid");
+        s.env.insert(var, value.into());
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "OPER-01"),
+            Status::NotChecked,
+            "{var}={value}: {}",
+            by_id(&r, "OPER-01").reason
+        );
+    }
+}
+
+#[test]
 fn oper02_pass_fail_and_not_checked() {
     let (s, o) = reference();
     assert_eq!(st(&go(&s, &o), "OPER-02"), Status::Pass);

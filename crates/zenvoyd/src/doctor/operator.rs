@@ -84,24 +84,34 @@ pub fn identify(sys: &dyn Sys, db: &AccountDb, flag: Option<&str>) -> Operator {
             };
         }
     }
+    // A variable naming root says root ran the elevation tool: the human is still unknown.
+    let mut note = "direct root login with no login uid".to_string();
     for var in [OperatorVar::SudoUid, OperatorVar::PkexecUid] {
         if let Some(v) = sys.operator_env(var) {
-            if let Ok(uid) = v.parse::<u32>() {
-                return Operator {
-                    uid: Some(uid),
-                    source: Some(Source::Env(var)),
-                    note: None,
-                };
+            match v.parse::<u32>() {
+                Ok(0) => note = format!("{} names root", var.name()),
+                Ok(uid) => {
+                    return Operator {
+                        uid: Some(uid),
+                        source: Some(Source::Env(var)),
+                        note: None,
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
     if let Some(name) = sys.operator_env(OperatorVar::DoasUser) {
         if !name.is_empty() && !name.contains([':', '/', '\n']) {
-            return by_name(&name, Source::Env(OperatorVar::DoasUser));
+            let op = by_name(&name, Source::Env(OperatorVar::DoasUser));
+            if op.uid != Some(0) {
+                return op;
+            }
+            note = "DOAS_USER names root".into();
         }
     }
     Operator {
-        note: Some("direct root login with no login uid".into()),
+        note: Some(note),
         ..Operator::default()
     }
 }

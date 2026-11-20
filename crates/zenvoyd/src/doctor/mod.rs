@@ -150,6 +150,12 @@ pub static ACCT_04: CheckDef = CheckDef {
     title: "The agent shares no group with the service account",
     refs: &["ADR-0012"],
 };
+pub static ACCT_05: CheckDef = CheckDef {
+    id: "ACCT-05",
+    section: Section::Accounts,
+    title: "`sudo -l` lists no rules for the agent",
+    refs: &["ADR-0023", "#34"],
+};
 pub static ACCT_06: CheckDef = CheckDef {
     id: "ACCT-06",
     section: Section::Accounts,
@@ -183,8 +189,8 @@ pub static OPER_02: CheckDef = CheckDef {
 
 /// Every check this version knows, in report order.
 pub static CHECKS: &[&CheckDef] = &[
-    &PLAT_01, &PLAT_02, &PLAT_03, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03, &ACCT_04, &ACCT_06,
-    &ACCT_07, &ACCT_12, &OPER_01, &OPER_02,
+    &PLAT_01, &PLAT_02, &PLAT_03, &AGNT_01, &ACCT_01, &ACCT_02, &ACCT_03, &ACCT_04, &ACCT_05,
+    &ACCT_06, &ACCT_07, &ACCT_12, &OPER_01, &OPER_02,
 ];
 
 /// What the doctor never checks by design, or does not check yet. Printed on every run and
@@ -193,7 +199,7 @@ pub static NOT_COVERED: &[&str] = &[
     "ledger integrity chain: needs the passphrase; run `zenvoyd ledger verify`",
     "ledger structure: not read by the doctor",
     "files, trust, unit, memory and logs sections: not built in this version (#34)",
-    "checks run as the agent account, and sudo rules (ACCT-05): not built in this version (#34)",
+    "checks run as the agent account: not built in this version (#34)",
     "what the doctor cannot see: kernel and network paths to root; container runtimes reached \
      other than through known sockets; setuid and file-capability binaries; polkit beyond file \
      ownership and mentions; LSM policy; library-loading configuration; binary provenance; \
