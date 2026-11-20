@@ -1252,6 +1252,22 @@ pub fn sudoers_includes(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// An include path counts as inside `/etc/sudoers.d` only when it is written absolute and
+/// normalized (no `.` or `..` component, no repeated or trailing `/`) under that directory. It
+/// is compared as written, never resolved.
+fn include_inside_sudoers_d(inc: &str) -> bool {
+    use std::path::Component;
+    let path = Path::new(inc);
+    let normal = path
+        .components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    let rebuilt: PathBuf = path.components().collect();
+    normal
+        && path.is_absolute()
+        && rebuilt.as_os_str() == path.as_os_str()
+        && path.starts_with("/etc/sudoers.d")
+}
+
 /// Whether polkit rule text names one of `names` (quoted, or as unix-user:/unix-group:).
 pub fn polkit_mentions(text: &str, names: &[String]) -> Option<String> {
     names
@@ -1363,7 +1379,7 @@ fn acct07(ctx: &Context) -> Check {
                 match ctx.sys.read_file(&p, FILE_MAX) {
                     Ok(b) => {
                         for inc in sudoers_includes(&String::from_utf8_lossy(&b)) {
-                            if !Path::new(&inc).starts_with("/etc/sudoers.d") {
+                            if !include_inside_sudoers_d(&inc) {
                                 findings.push(Finding::not_checked(
                                     "include_not_examined",
                                     format!("/etc/sudoers includes {inc}, which was not examined"),
@@ -1589,7 +1605,7 @@ fn acct12(ctx: &Context) -> Check {
             continue;
         }
         // The agent's own setuid program: real or saved uid is an agent's, the effective uid is
-        // not. Outside what ACCT-12 examines (setuid binaries are a "cannot see" item).
+        // not. Setuid programs are outside what the doctor checks.
         if st.uids.iter().any(|u| accounts.contains_key(u)) {
             setuid += 1;
             continue;

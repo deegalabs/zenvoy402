@@ -554,6 +554,22 @@ fn acct07_covers_the_other_rule_locations_and_sudoers_includes() {
         "root ALL=(ALL) ALL\n@include /etc/sudoers.d.bak\n",
     );
     assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+    // Compared as written: a path that is not normalized is not taken as inside.
+    for inc in [
+        "/etc/sudoers.d/../rules",
+        "/etc/sudoers.d/./x",
+        "/etc//sudoers.d/x",
+        "sudoers.d/x",
+    ] {
+        s.file(
+            "/etc/sudoers",
+            0,
+            0,
+            0o440,
+            &format!("root ALL=(ALL) ALL\n@include {inc}\n"),
+        );
+        assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked, "{inc}");
+    }
     s.file(
         "/etc/sudoers",
         0,
