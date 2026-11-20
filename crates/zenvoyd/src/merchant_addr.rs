@@ -20,8 +20,9 @@ use std::{
 };
 
 /// IPv4 ranges that are not publicly routable (IANA IPv4 Special-Purpose Address Registry and
-/// RFC 6890, checked 2026-11-20; a few globally reachable special-purpose blocks are refused too,
-/// which only errs on the closed side).
+/// RFC 6890, as recalled on 2026-11-20 and not re-fetched: UNVERIFIED against the live registry,
+/// ADR-0034). A few globally reachable special-purpose blocks are refused too, which only errs on
+/// the closed side.
 const V4_NOT_PUBLIC: &[([u8; 4], u8)] = &[
     ([0, 0, 0, 0], 8),       // "this network", includes the unspecified address
     ([10, 0, 0, 0], 8),      // private
