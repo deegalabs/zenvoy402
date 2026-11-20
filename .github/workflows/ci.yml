@@ -197,22 +197,39 @@ jobs:
         run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .
       # libFuzzer writes new inputs into the corpus directory, so the committed seeds are
       # copied there first and never written to. A crashing input is not published (ADR-0025):
-      # no artifact, and the run's output, which quotes it (libFuzzer and the oracles print
-      # it), stays on the runner; the log shows the seed, the counts and the summary line only.
+      # no artifact, and once libFuzzer has started (its `INFO: Seed:` line) the output, which
+      # may quote the input, stays on the runner; the log shows the seed, the final stats (run
+      # count included, also on a crash) and the summary line. Output without that line comes
+      # from before the fuzzer ran (a build or toolchain error) and is printed whole.
       - name: Run ${{ matrix.target }} for 60 s
         working-directory: fuzz
         run: |
           mkdir -p "corpus/${{ matrix.target }}"
           cp seeds/${{ matrix.target }}/* "corpus/${{ matrix.target }}/"
+          log="$RUNNER_TEMP/fuzz.log"
           status=0
-          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048 > "$RUNNER_TEMP/fuzz.log" 2>&1 || status=$?
-          grep -E '^INFO: Seed: |^Done [0-9]+ runs|^SUMMARY: ' "$RUNNER_TEMP/fuzz.log" || true
+          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048 -print_final_stats=1 > "$log" 2>&1 || status=$?
+          if grep -q '^INFO: Seed: ' "$log"; then
+            grep -E '^INFO: Seed: |^Done [0-9]+ runs|^SUMMARY: |^stat::' "$log" || true
+            echo "exit $status; $(wc -l < "$log") lines of fuzzer output kept on the runner"
+          else
+            cat "$log"
+            echo "exit $status; libFuzzer did not start"
+          fi
           exit "$status"
       - name: Describe the crashing input (not uploaded)
         if: failure()
         working-directory: fuzz
         run: |
-          find "artifacts/${{ matrix.target }}" -type f -exec sha256sum {} + -exec stat -c '%s bytes %n' {} + 2>/dev/null || echo "no input saved"
+          shopt -s nullglob
+          files=("artifacts/${{ matrix.target }}"/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no input saved"
+          fi
+          for f in "${files[@]}"; do
+            sha256sum "$f"
+            stat -c '%s bytes %n' "$f"
+          done
 
   docker:
     needs: changes
