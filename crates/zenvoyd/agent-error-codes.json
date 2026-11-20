@@ -124,6 +124,15 @@
       ]
     },
     {
+      "code": "response_too_large",
+      "sdk_class": "MerchantError",
+      "money_moved": "maybe",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always: the merchant's response is over the daemon's 10 MiB limit and a retry meets the same limit; with a txid the payment was made and stays pending (not paid again while the daemon remembers it), without one this call paid nothing (a payment an earlier call made for the same request, if any, stays pending)", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
       "code": "unavailable",
       "sdk_class": "Unavailable",
       "money_moved": "no from the daemon; maybe for the SDK case",

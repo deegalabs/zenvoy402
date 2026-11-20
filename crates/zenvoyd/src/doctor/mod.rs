@@ -323,7 +323,7 @@ pub static SOCK_03: CheckDef = CheckDef {
 pub static SOCK_04: CheckDef = CheckDef {
     id: "SOCK-04",
     section: Section::Files,
-    title: "Unlock socket dir: absent, or root's with no group or other bits",
+    title: "Unlock socket dir: absent, or root's with no group or other bits, under a root-controlled chain",
     refs: &["ADR-0014"],
 };
 pub static TRUST_01: CheckDef = CheckDef {

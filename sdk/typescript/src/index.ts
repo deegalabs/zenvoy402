@@ -28,6 +28,7 @@ export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
   payment_failed: ["PaymentFailed", false, true],
   not_accepted: ["NotAccepted", true, false],
   fetch_failed: ["MerchantError", true, false],
+  response_too_large: ["MerchantError", false, true],
   unavailable: ["Unavailable", true, true],
   busy: ["Unavailable", true, false],
   too_many_requests: ["Unavailable", true, false],

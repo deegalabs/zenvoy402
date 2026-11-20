@@ -35,8 +35,11 @@ http-body-util = "0.1"
 # without procfs (macOS has none). Already in the tree through tempfile; `process` adds no crate.
 # `thread` and `fs`: the doctor's probe child (per-thread credential calls, access checks and a
 # no-follow open; ADR-0028). They add no crate either.
+# `net`: unlock-service sets the unlock socket's mode on the descriptor before bind (no process
+# umask change) and reads the connecting peer's credentials (SO_PEERCRED); ADR-0014, #111. A
+# feature of the same crate, no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs", "net"] }
 
 [dev-dependencies]
 zenvoy-wallet = { workspace = true, features = ["test-support"] }

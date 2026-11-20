@@ -152,6 +152,16 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suppressed: Option<u64>,
     },
+    /// The daemon started using the wallet database with this identity (ADR-0032): written
+    /// when an account is first seen in a database other than the last one recorded. Startup
+    /// reconciliation releases a reservation only when the record in effect at its `reserve`
+    /// names the database it reconciles against. An empty `id` names no database (the
+    /// daemon could not show which one it uses) and matches nothing. A binary from before
+    /// ADR-0032 refuses a ledger that carries it (unknown kind, fail closed).
+    WalletDatabase {
+        ts: u64,
+        id: String,
+    },
 }
 
 impl Event {
@@ -167,6 +177,7 @@ impl Event {
             Event::Resume { .. } => "resume",
             Event::PolicyLoaded { .. } => "policy_loaded",
             Event::Denied { .. } => "denied",
+            Event::WalletDatabase { .. } => "wallet_database",
         }
     }
 
@@ -180,7 +191,8 @@ impl Event {
             | Event::Pause { ts, .. }
             | Event::Resume { ts }
             | Event::PolicyLoaded { ts, .. }
-            | Event::Denied { ts, .. } => *ts,
+            | Event::Denied { ts, .. }
+            | Event::WalletDatabase { ts, .. } => *ts,
         }
     }
 }
@@ -858,6 +870,35 @@ mod tests {
         l.append(reserve(2, 600)).unwrap();
         drop(l);
         assert_eq!(Ledger::open(&path, key()).unwrap().events().len(), 3);
+    }
+
+    // ADR-0032: the wallet database record is a chained entry like any other, so it cannot
+    // be edited or dropped without the key, and a format 1 or 2 ledger takes it as is.
+    #[test]
+    fn a_wallet_database_record_is_chained_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_FILE);
+        let mut l = create_format(&path, None);
+        l.append(Event::WalletDatabase {
+            ts: 1001,
+            id: "db-1".into(),
+        })
+        .unwrap();
+        l.append(reserve(1, 1002)).unwrap();
+        drop(l);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"kind\":\"wallet_database\""), "{text}");
+        let l = Ledger::open(&path, key()).unwrap();
+        assert!(matches!(
+            l.events().get(1),
+            Some(Event::WalletDatabase { id, .. }) if id == "db-1"
+        ));
+        drop(l);
+        std::fs::write(&path, text.replace("db-1", "db-2")).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Tampered { line: 2, .. })
+        ));
     }
 
     #[test]

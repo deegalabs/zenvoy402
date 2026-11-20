@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::flow::{Fetcher, HttpRequest, HttpResponse};
+use crate::flow::{is_bodyless, FetchError, Fetcher, HttpRequest, HttpResponse};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
@@ -82,6 +82,20 @@ fn outgoing_headers(headers: &[(String, String)]) -> Result<Vec<(&'static str, S
     Ok(out)
 }
 
+/// The body both fetchers send, by one rule (#108): none for GET or HEAD (a non-empty one is an
+/// error, never dropped, so what is sent is what the pending key describes; the flow refuses it
+/// earlier with `invalid_request`), the given bytes for any other method.
+fn request_body(req: &HttpRequest) -> Result<Option<&[u8]>, String> {
+    let body = req.body.as_deref();
+    if is_bodyless(&req.method) {
+        if body.is_some_and(|b| !b.is_empty()) {
+            return Err("a GET or HEAD request cannot carry a body; request not sent".into());
+        }
+        return Ok(None);
+    }
+    Ok(body)
+}
+
 pub struct HttpsFetcher {
     client: reqwest::Client,
 }
@@ -108,21 +122,22 @@ impl HttpsFetcher {
 
 #[async_trait]
 impl Fetcher for HttpsFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         let method = match req.method.to_ascii_uppercase().as_str() {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
             "PUT" => reqwest::Method::PUT,
             "DELETE" => reqwest::Method::DELETE,
             "HEAD" => reqwest::Method::HEAD,
-            other => return Err(format!("method {other} not supported")),
+            other => return Err(format!("method {other} not supported").into()),
         };
+        let body = request_body(req)?;
         let mut builder = self.client.request(method, &req.url);
         for (k, v) in outgoing_headers(&req.headers)? {
             builder = builder.header(k, v);
         }
-        if let Some(body) = &req.body {
-            builder = builder.body(body.clone());
+        if let Some(body) = body {
+            builder = builder.body(body.to_vec());
         }
         let mut resp = builder.send().await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
@@ -138,7 +153,7 @@ impl Fetcher for HttpsFetcher {
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             if body.len() + chunk.len() > MAX_BODY_BYTES {
-                return Err("response body exceeds 10 MiB".into());
+                return Err(FetchError::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }
@@ -172,7 +187,7 @@ pub enum MerchantFetcher {
 
 #[async_trait]
 impl Fetcher for MerchantFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         match self {
             MerchantFetcher::Direct(f) => f.fetch(req).await,
             MerchantFetcher::Tor(f) => f.fetch(req).await,
@@ -211,8 +226,10 @@ enum TorMethod {
     Post,
 }
 
-/// Validates a request before any Tor traffic: https only, GET/POST only, a host present.
+/// Validates a request before any Tor traffic: https only, GET/POST only, a host present, no
+/// body on a GET (`request_body`, the clearnet rule; the GET path sends none).
 fn plan_tor_request(req: &HttpRequest) -> Result<(hyper::Uri, String, TorMethod), String> {
+    request_body(req)?;
     let uri: hyper::Uri = req.url.parse().map_err(|_| "invalid URL".to_string())?;
     if uri.scheme_str() != Some("https") {
         return Err("only https URLs are fetched".into());
@@ -230,22 +247,30 @@ fn plan_tor_request(req: &HttpRequest) -> Result<(hyper::Uri, String, TorMethod)
     Ok((uri, host, method))
 }
 
-/// Reads a response body, refusing anything over `MAX_BODY_BYTES`.
+/// A response body read over Tor: whole, or over `MAX_BODY_BYTES` (reading stopped there).
+/// A value rather than an error, so the flow can tell it from a failure (#116).
+#[derive(Debug, PartialEq, Eq)]
+enum Capped {
+    Body(Vec<u8>),
+    TooLarge,
+}
+
+/// Reads a response body, stopping at `MAX_BODY_BYTES`.
 async fn read_capped(
     mut body: hyper::body::Incoming,
-) -> Result<Vec<u8>, zcash_client_backend::tor::Error> {
+) -> Result<Capped, zcash_client_backend::tor::Error> {
     use http_body_util::BodyExt;
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(std::io::Error::other)?;
         if let Some(data) = frame.data_ref() {
             if out.len() + data.len() > MAX_BODY_BYTES {
-                return Err(std::io::Error::other("response body exceeds 10 MiB").into());
+                return Ok(Capped::TooLarge);
             }
             out.extend_from_slice(data);
         }
     }
-    Ok(out)
+    Ok(Capped::Body(out))
 }
 
 /// Fetches merchant URLs over Tor: https only, GET/POST only, no redirects, no retries, 10 MiB
@@ -266,7 +291,7 @@ impl TorFetcher {
 
 #[async_trait]
 impl Fetcher for TorFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
         let (uri, host, method) = plan_tor_request(req)?;
         let headers = outgoing_headers(&req.headers)?;
         let set_headers = move |b: hyper::http::request::Builder| apply_headers(b, &headers);
@@ -286,7 +311,7 @@ impl Fetcher for TorFetcher {
                     .await
             }
         }
-        .map_err(|e| format!("tor: {e}"))?;
+        .map_err(|e| FetchError::Failed(format!("tor: {e}")))?;
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
@@ -297,11 +322,14 @@ impl Fetcher for TorFetcher {
                     .map(|v| (k.as_str().to_string(), v.to_string()))
             })
             .collect();
-        Ok(HttpResponse {
-            status,
-            headers,
-            body: resp.into_body(),
-        })
+        match resp.into_body() {
+            Capped::Body(body) => Ok(HttpResponse {
+                status,
+                headers,
+                body,
+            }),
+            Capped::TooLarge => Err(FetchError::TooLarge),
+        }
     }
 }
 
@@ -472,23 +500,197 @@ mod tests {
     #[tokio::test]
     async fn oversized_bodies_are_refused() {
         // Declares and sends just over 10 MiB.
+        let (dir, port, task) = tls_server(oversized_ok()).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let err = fetcher
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, FetchError::TooLarge, "{err}");
+        task.abort();
+    }
+
+    /// A 200 that declares and sends one byte over the fetchers' limit.
+    fn oversized_ok() -> &'static [u8] {
         static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let body = BIG.get_or_init(|| {
+        BIG.get_or_init(|| {
             let n = MAX_BODY_BYTES + 1;
             let mut v =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
                     .into_bytes();
             v.extend(std::iter::repeat_n(b'a', n));
             v
+        })
+    }
+
+    // #116: a paid response over the 10 MiB limit, through the real clearnet fetcher, is
+    // `response_too_large` with the txid, not retryable and for the operator, never a
+    // retryable `fetch_failed` saying the merchant could not be reached. Paid once.
+    #[tokio::test]
+    async fn an_oversized_paid_response_is_a_clear_non_retryable_error_with_the_txid() {
+        let ch = challenge_header();
+        let responder: Responder = Arc::new(move |req: &[u8]| {
+            let text = String::from_utf8_lossy(req).to_ascii_lowercase();
+            if text.contains("\r\npayment-signature:") {
+                oversized_ok().to_vec()
+            } else {
+                format!("HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {ch}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+            }
         });
-        let (dir, port, task) = tls_server(body.as_slice()).await;
+        let (out, calls, _cap) = paid_flow_with_responder(vec![], responder).await;
+        let err = out.unwrap_err();
+        assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert!(!err.contract.retryable, "a retry meets the same limit");
+        assert!(err.contract.owner_action);
+        assert!(err.message.contains("10 MiB"), "{}", err.message);
+        assert!(
+            !err.message.contains("could not be reached"),
+            "{}",
+            err.message
+        );
+        assert_eq!(calls, 1);
+    }
+
+    // #116: the same limit on the first, unpaid answer: the same code, no txid, nothing paid by
+    // this call.
+    #[tokio::test]
+    async fn an_oversized_unpaid_response_is_response_too_large_and_pays_nothing() {
+        let responder: Responder = Arc::new(|_: &[u8]| oversized_ok().to_vec());
+        let (out, calls, _cap) = paid_flow_with_responder(vec![], responder).await;
+        let err = out.unwrap_err();
+        assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.txid, None);
+        assert!(!err.contract.retryable && err.contract.owner_action);
+        assert_eq!(calls, 0);
+    }
+
+    // #116: the clearnet reader stops at the limit instead of reading the whole body. The
+    // server declares three times the limit, sends one byte over it and closes: a reader that
+    // stops at the limit says TooLarge; one that reads to the end meets a broken body.
+    #[tokio::test]
+    async fn the_clearnet_reader_stops_at_the_limit() {
+        let responder: Responder = Arc::new(|_: &[u8]| {
+            let mut v = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                3 * MAX_BODY_BYTES
+            )
+            .into_bytes();
+            v.extend(std::iter::repeat_n(b'a', MAX_BODY_BYTES + 1));
+            v
+        });
+        let (dir, port, task, _cap) = tls_server_dyn(responder).await;
         let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
         let err = fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
             .unwrap_err();
-        assert!(err.contains("10 MiB"), "{err}");
+        assert_eq!(err, FetchError::TooLarge, "{err}");
         task.abort();
+    }
+
+    /// hyper's I/O traits over a tokio stream, for the tests only.
+    struct Io<T>(T);
+
+    impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for Io<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut tmp = [0u8; 16 * 1024];
+            let cap = tmp.len().min(buf.remaining());
+            let mut rb = tokio::io::ReadBuf::new(&mut tmp[..cap]);
+            match std::pin::Pin::new(&mut self.0).poll_read(cx, &mut rb) {
+                std::task::Poll::Ready(Ok(())) => {
+                    buf.put_slice(rb.filled());
+                    std::task::Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for Io<T> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// The body of a response a local peer sends over an in-memory stream: `declared` in
+    /// `content-length`, `sent` bytes written, then the stream is left open. The sender is
+    /// returned so the connection outlives the call.
+    async fn incoming(
+        declared: usize,
+        sent: usize,
+    ) -> (
+        hyper::body::Incoming,
+        hyper::client::conn::http1::SendRequest<http_body_util::Empty<hyper::body::Bytes>>,
+    ) {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut head = [0u8; 1024];
+            let _ = server.read(&mut head).await;
+            let _ = server
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {declared}\r\n\r\n").as_bytes(),
+                )
+                .await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut left = sent;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if server.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                left -= n;
+            }
+            std::future::pending::<()>().await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(Io(client))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::builder()
+            .uri("/")
+            .header("host", "merchant.test")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let body = sender.send_request(req).await.unwrap().into_body();
+        (body, sender)
+    }
+
+    // #116: the Tor body reader, without a Tor circuit. The peer declares three times the
+    // limit, sends one byte over it and stalls: a reader that stops at the limit answers at
+    // once; one that reads on never does. A body of exactly the limit is returned whole.
+    #[tokio::test]
+    async fn the_tor_reader_stops_at_the_limit() {
+        let (body, _keep) = incoming(3 * MAX_BODY_BYTES, MAX_BODY_BYTES + 1).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
+            .await
+            .expect("the reader went on past the limit");
+        assert!(matches!(got, Ok(Capped::TooLarge)));
+        let (body, _keep) = incoming(MAX_BODY_BYTES, MAX_BODY_BYTES).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
+            .await
+            .expect("a body at the limit is read whole");
+        assert!(matches!(got, Ok(Capped::Body(b)) if b.len() == MAX_BODY_BYTES));
     }
 
     #[test]
@@ -513,6 +715,58 @@ mod tests {
             .unwrap_err()
             .contains("not supported over Tor"));
         assert!(plan_tor_request(&req("not a url", "GET")).is_err());
+    }
+
+    // #109: the pending key leaves the fragment out because neither fetcher sends it: not on
+    // the clearnet request line, not in the URI the Tor path builds its request from.
+    #[tokio::test]
+    async fn neither_fetcher_sends_the_fragment() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let req = get(format!("https://localhost:{port}/r?a=1#frag"));
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        assert!(
+            raw.starts_with(b"GET /r?a=1 HTTP/1.1\r\n"),
+            "{:?}",
+            lines(&raw)
+        );
+        let (uri, _, _) = plan_tor_request(&req).unwrap();
+        assert_eq!(
+            uri.path_and_query().map(|p| p.as_str()),
+            Some("/r?a=1"),
+            "{uri}"
+        );
+    }
+
+    // #108: neither fetcher sends a GET or HEAD with a body; both refuse it before any traffic
+    // (the flow refuses it earlier still, with `invalid_request`). An empty body is no body.
+    #[tokio::test]
+    async fn a_get_or_head_with_a_body_is_refused_by_both_fetchers() {
+        let (dir, port, task, cap) = tls_server_capture(OK).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        for method in ["GET", "head"] {
+            let mut req = get(format!("https://localhost:{port}/x"));
+            req.method = method.into();
+            req.body = Some(b"x".to_vec());
+            let err = fetcher.fetch(&req).await.unwrap_err();
+            assert!(err.to_string().contains("cannot carry a body"), "{err}");
+            let err = plan_tor_request(&req).unwrap_err();
+            assert!(err.contains("cannot carry a body"), "{err}");
+        }
+        assert!(cap.lock().unwrap().is_empty(), "nothing reached the server");
+        let mut req = get(format!("https://localhost:{port}/x"));
+        req.body = Some(Vec::new());
+        assert_eq!(plan_tor_request(&req).unwrap().2, TorMethod::Get);
+        fetcher.fetch(&req).await.unwrap();
+        task.abort();
+        let raw = last(&cap);
+        assert!(
+            !names(&raw).contains(&"content-length".to_string()),
+            "an empty body on GET goes out as no body, as on the Tor path: {:?}",
+            lines(&raw)
+        );
     }
 
     #[test]
@@ -730,7 +984,7 @@ mod tests {
 
     #[async_trait]
     impl Fetcher for ToLocal {
-        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, String> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
             let mut r = req.clone();
             r.url = r
                 .url
@@ -796,8 +1050,19 @@ mod tests {
         usize,
         Captured,
     ) {
+        paid_flow_with_responder(agent_headers, merchant_responder(challenge)).await
+    }
+
+    async fn paid_flow_with_responder(
+        agent_headers: Vec<(String, String)>,
+        responder: Responder,
+    ) -> (
+        Result<crate::flow::FetchOutcome, crate::flow::AgentError>,
+        usize,
+        Captured,
+    ) {
         use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, LEDGER_FILE};
-        let (dir, port, task, cap) = tls_server_dyn(merchant_responder(challenge)).await;
+        let (dir, port, task, cap) = tls_server_dyn(responder).await;
         let policy = Policy::from_toml(
             &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
             "testnet",

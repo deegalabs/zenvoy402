@@ -331,6 +331,24 @@ fn sock04_pass_fail_and_not_checked() {
     s.error("/run/zenvoy-unlock", SysError::Denied);
     assert_eq!(code(&go(&s, &o), "SOCK-04"), "NC:unobservable");
 
+    // The directory is judged with every directory above it, walked as consumed (#111).
+    let (mut s, o) = reference();
+    s.dir("/run/zenvoy-unlock", 0, 0, 0o700);
+    s.dir("/run", 0, 0, 0o777);
+    assert_eq!(code(&go(&s, &o), "SOCK-04"), "FAIL:untrusted_ancestor");
+    let (mut s, o) = reference();
+    s.dir("/run", 0, 0, 0o777);
+    assert_eq!(code(&go(&s, &o), "SOCK-04"), "FAIL:untrusted_ancestor");
+    let (mut s, o) = reference();
+    s.dir("/run/zenvoy-unlock", 0, 0, 0o700);
+    s.dir("/run", 1000, 1000, 0o755);
+    assert_eq!(code(&go(&s, &o), "SOCK-04"), "FAIL:untrusted_ancestor");
+    // A root-owned link to a root-only directory is still not a directory.
+    let (mut s, o) = reference();
+    s.dir("/var/unlock", 0, 0, 0o700);
+    s.link("/run/zenvoy-unlock", 0, "/var/unlock");
+    assert_eq!(code(&go(&s, &o), "SOCK-04"), "FAIL:not_a_directory");
+
     // Without a unit the unlock socket's path is unknown: never PASS by absence.
     let (s, mut o) = reference();
     o.unit = None;

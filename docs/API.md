@@ -76,6 +76,8 @@ Success:
 
 Of the request `headers`, only `Accept`, `Accept-Language`, `Content-Type` and `Authorization` are forwarded to the merchant. A value must be 1 to 2048 bytes of visible ASCII, space or tab; otherwise that occurrence is dropped. For each name the first valid occurrence is sent. If you send no `Accept`, `Accept: */*` is sent. Every other header, including `User-Agent` and any payment header, is dropped; the daemon sends its own generic `User-Agent` and its own `PAYMENT-SIGNATURE` on the paid retry.
 
+A `GET` or `HEAD` (in any case) with a non-empty `body_base64` is refused with `invalid_request` and the message "a GET or HEAD request cannot carry a body" before anything is sent or paid; an empty body counts as no body. The body is part of what identifies a paid request (below), so the daemon accepts only a body it sends the same way over clearnet and Tor.
+
 Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmation):
 
 ```json
@@ -84,7 +86,7 @@ Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmati
   "retryable": true, "owner_action": false, "txid": "5ed13c9d…a866"}}
 ```
 
-Repeating the same request (same method, URL, payee and body, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. A request with another body, even one that differs only in whitespace or letter case, is a new payment decision; no body and an empty body count as the same body. Request headers do not count: the same method, URL, payee and body with other headers reuses the payment. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
+Repeating the same request (same method, URL, payee and body, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. A request with another body, even one that differs only in whitespace or letter case, is a new payment decision; no body and an empty body count as the same body. Request headers do not count: the same method, URL, payee and body with other headers reuses the payment. URLs are compared with the host in lower case and without a trailing dot (as the operator's allowlist reads it), an empty path as `/` and without the `#fragment`; the path and query are compared byte for byte, so `/report?a=1&b=2` and `/report?b=2&a=1`, or `/report` and `/report/`, are different requests ([client profile, section 4](spec/x402-zcash-client.md#4-retry-and-idempotency)). A URL with a port, even `:443`, is `invalid_request`. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
 
 Only a 2xx answer to the paid request completes a call. Any other answer (a redirect, 4xx, 5xx) is also `not_accepted` with the `txid`, and the payment stays pending. A request other than GET or HEAD is sent with the payment at most twice.
 
@@ -143,7 +145,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Code | Meaning | Money moved? | `retryable` | `owner_action` |
 |---|---|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no | false | false |
+| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD` | no | false | false |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |
@@ -155,7 +157,8 @@ The two booleans depend only on what the error already shows: the code, its fixe
 | `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no | false | true |
 | `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe | see below | see below |
 | `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which); `txid` included. While the daemon remembers the payment a retry reuses it and is not paid again. After a refusal for good a retry gets the same refusal, and once the daemon has forgotten the payment a retry pays again, within the budgets; reconcile with the merchant instead | **yes** | true if not yet, false if refused for good | false if not yet, true if refused for good |
-| `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included and a retry reuses the payment) | maybe | true | false |
+| `fetch_failed` | Merchant unreachable or timeout (if after payment, `txid` included and a retry reuses the payment) | maybe | true | false |
+| `response_too_large` | The merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit. After payment the `txid` is included and the payment stays pending (a retry while the daemon remembers it is not paid again); without a `txid` this call paid nothing, and a payment an earlier call made for the same request, if any, stays pending. The limit is a daemon constant | maybe | false | true |
 | `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down. The SDKs also raise it themselves: when they cannot connect (`true`, `true`, nothing was sent) and, for `pay_and_fetch` only, when the request was written but its answer was lost (connection closed with no answer, timeout, unreadable answer). An answer the daemon sent before it read the whole request (`busy`, or `invalid_request` for a request line over 1 MiB) is returned as that error, not as a lost answer. The lost-answer case is never sent by the daemon; it carries `false`, `true` and the fixed message "the request reached zenvoyd but its answer was lost; a payment may have been made; …", because the daemon may have paid and, after a restart, no longer remembers it | no from the daemon; maybe for the SDK's lost answer | true (false for the SDK's lost answer) | true |
 | `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no | true | false |
 | `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no | true | false |
