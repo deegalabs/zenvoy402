@@ -6,10 +6,10 @@
 //! walked by the same rule. The final object must be root-owned with no group or other write.
 //!
 //! This differs on purpose from the shell bootstrap rule in `demo/lib-isolation-checks.sh`
-//! (`check_trusted_path`), which checks only the resolved path and its ancestors: a symlink
-//! sitting in a directory another account can write passes the shell rule when its target is
-//! trusted, but that account can repoint it at any time. `tests/fixtures/isolation/paths.tsv`
-//! holds one expected column per rule and both implementations are tested against it.
+//! (`check_trusted_path`), which checks the resolved path and its ancestors. The doctor runs a
+//! tool by its path after the check, so it also requires the directory holding each link to be
+//! root-controlled. `tests/fixtures/isolation/paths.tsv` holds one expected column per rule and
+//! both implementations are tested against it.
 
 use std::{
     collections::VecDeque,

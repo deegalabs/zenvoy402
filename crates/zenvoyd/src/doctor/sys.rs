@@ -183,10 +183,9 @@ mod linux {
             if before.kind != Kind::File {
                 return Err(SysError::NotRegular);
             }
-            // Residual (ADR-0028): a file swapped for a FIFO between lstat and open makes this
-            // open block; only someone who can write the parent directory can do that, and the
-            // doctor's deadline ends the run with exit 4. Opening without following links and
-            // without blocking lands with the files section.
+            // Residual (ADR-0028): this open can block if the object changes type after the
+            // check; only an account that can write the parent directory can cause that, and
+            // the deadline ends the run with exit 4.
             let file = std::fs::File::open(path).map_err(|e| map_err(&e))?;
             let after = file.metadata().map_err(|e| map_err(&e))?;
             if !after.file_type().is_file()
