@@ -6,13 +6,16 @@
 #    anywhere under .github, since the actions they use would not be checked.
 # 2. In every workflow, `uses` appears only as `uses: ` or `- uses: ` (no quoted key, no flow
 #    style, no space before the colon), and every such line is `owner/repo@<40-hex SHA> # vX.Y.Z`.
-# 3. In ci.yml, job keys are plain `name:` lines (a trailing comment is allowed); `ci-ok` has
-#    `if: always()` and a one-line `needs: [...]` listing every other job; every job other than
-#    `changes` and `ci-ok` has exactly one `needs:` that names `changes`, and exactly one job-level
+# 3. In ci.yml, job keys are plain `name:` lines (a trailing comment is allowed) and appear once;
+#    `ci-ok` has `if: always()` and a one-line `needs: [...]` listing every other job; every job
+#    other than `changes` and `ci-ok` has exactly `needs: changes` (no other dependency: GitHub skips
+#    a job whose dependency was skipped, whatever its own gate says), exactly one job-level
 #    `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same) on declared
-#    outputs of `changes`.
+#    outputs of `changes`. No job, `changes` and `ci-ok` included, has a job-level
+#    `continue-on-error`.
 # Tested by test-check-workflows.sh. A separate workflow file that is pinned but ignores the
-# `changes` gate (e.g. a new fuzz.yml on pull_request) is outside what this checks.
+# `changes` gate (e.g. a new fuzz.yml on pull_request) is outside what this checks. The check guards
+# against accidents, not against its author: a change can edit this script too.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib-workflow.sh
@@ -60,6 +63,12 @@ if [ -n "$oddjob" ]; then
   list "$oddjob"
 fi
 jobs=$(wf_jobs "$ci")
+dups=$(printf '%s\n' "$jobs" | sort | uniq -d)
+if [ -n "$dups" ]; then
+  err "duplicate job keys in $ci:"
+  list "$dups"
+fi
+jobs=$(printf '%s\n' "$jobs" | awk 'NF && !seen[$0]++')
 case " $(printf '%s' "$jobs" | tr '\n' ' ') " in
   *" changes "*" ci-ok "*|*" ci-ok "*" changes "*) ;;
   *) echo "::error::$ci must have the jobs 'changes' and 'ci-ok' as plain job keys"; exit 1 ;;
@@ -82,6 +91,9 @@ declared=" $(wf_job_block "$ci" changes \
   | tr '\n' ' ') "
 
 for j in $jobs; do
+  if wf_job_block "$ci" "$j" | grep -qE '^    continue-on-error:'; then
+    err "job '$j' must not have a job-level 'continue-on-error'"
+  fi
   [ "$j" = ci-ok ] && continue
   case "$okneeds" in
     *" $j "*) ;;
@@ -89,11 +101,9 @@ for j in $jobs; do
   esac
   [ "$j" = changes ] && continue
   block=$(wf_job_block "$ci" "$j")
-  jn=" $(printf '%s\n' "$block" | grep -E '^    needs:' | sed -E 's/^ *needs:[[:space:]]*//; s/[][,]/ /g' | tr -s ' ' || true) "
-  if [ "$(printf '%s\n' "$block" | grep -cE '^    needs:[[:space:]]*([A-Za-z0-9_-]+|\[[^]#]*\])[[:space:]]*$' || true)" != 1 ] \
-      || [ "$(printf '%s\n' "$block" | grep -cE '^    needs:' || true)" != 1 ] \
-      || [ "${jn#* changes }" = "$jn" ]; then
-    err "job '$j' must have exactly one 'needs:' that names 'changes'"
+  if [ "$(printf '%s\n' "$block" | grep -cE '^    needs:' || true)" != 1 ] \
+      || ! printf '%s\n' "$block" | grep -qE '^    needs:[[:space:]]*(changes|\[[[:space:]]*changes[[:space:]]*\])[[:space:]]*$'; then
+    err "job '$j' must have exactly 'needs: changes' (no other dependency)"
   fi
   if [ "$(printf '%s\n' "$block" | grep -cE '^    if:' || true)" != 1 ] \
       || ! printf '%s\n' "$block" | grep -qE "$WF_GATE_RE"; then

@@ -79,6 +79,13 @@ g28() { in_job deny '^    needs:' '    needs: [changes-x]'; }
 undeclared() { in_job deny '^    if:' "    if: needs.changes.outputs.rustt == 'true'"; }
 second_if() { in_job deny '^    timeout-minutes:' "    timeout-minutes: 10
     if: always()"; }
+extra_need() { in_job deny '^    needs:' '    needs: [changes, test]'; }
+job_coe() { in_job deny '^    timeout-minutes:' '    timeout-minutes: 10
+    continue-on-error: true'; }
+ok_coe() { in_job ci-ok '^    timeout-minutes:' '    timeout-minutes: 5
+    continue-on-error: true'; }
+dup_job() { add_job '  deny:' '    needs: changes' "    if: needs.changes.outputs.rust == 'true'" \
+              '    runs-on: ubuntu-latest' '    steps:' '      - run: "true"'; }
 gated_fuzz() { in_job ci-ok '^    needs:' '    needs: [changes, test, lint, sdk, deny, docker, fuzz]'
                add_job '  fuzz: # ADR-0025' '    needs: changes' \
                  "    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'" \
@@ -104,9 +111,13 @@ expect "G18 pinned separate workflow (outside scope, passes)" pass g18
 expect "G21 local composite action" fail g21 "files this check does not read"
 expect "G24 jobs indented by 4" fail g24 "must have the jobs 'changes' and 'ci-ok'"
 expect "G27 gate only in a comment" fail g27 "job 'deny' must have exactly one job-level"
-expect "G28 needs: [changes-x]" fail g28 "job 'deny' must have exactly one 'needs:'"
+expect "G28 needs: [changes-x]" fail g28 "job 'deny' must have exactly 'needs: changes'"
 expect "gate on an undeclared output" fail undeclared "not an output of 'changes'"
 expect "second job-level if:" fail second_if "job 'deny' must have exactly one job-level"
+expect "gated job that also needs another job" fail extra_need "job 'deny' must have exactly 'needs: changes'"
+expect "job-level continue-on-error" fail job_coe "job 'deny' must not have a job-level 'continue-on-error'"
+expect "continue-on-error on ci-ok" fail ok_coe "job 'ci-ok' must not have a job-level 'continue-on-error'"
+expect "duplicate job key" fail dup_job "duplicate job keys"
 expect "fuzz job that follows the rule" pass gated_fuzz
 
 if [ "$fail" -ne 0 ]; then

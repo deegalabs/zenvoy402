@@ -12,15 +12,16 @@ name: CI
 #   branches/main/protection returns 404).
 # - Rust caches are saved from main only and restored by pull requests.
 # - New-job rule (the same text is in CONTRIBUTING.md#ci): every job other than `changes` and
-#   `ci-ok` has one `needs:` that names `changes`, one job-level gate of the form
-#   `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same), and an entry
-#   in the one-line `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90)
+#   `ci-ok` has exactly `needs: changes` (no other dependency), one job-level gate of the form
+#   `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same), no job-level
+#   `continue-on-error`, and an entry in the one-line `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90)
 #   uses `if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, so it
 #   runs on main, weekly, tags and manual runs only.
 # - .github/ci/check-workflows.sh enforces that rule and refuses unpinned actions, `uses` in forms
 #   it cannot read, local actions and non-YAML files under workflows/. A separate workflow file
 #   that is pinned but ignores the gate is outside what it checks.
-# - The scripts are tested by .github/ci/test-*.sh in the `changes` job on every run.
+# - The scripts are tested by .github/ci/test-*.sh in the `changes` job on every run, against the
+#   frozen .github/ci/fixtures/ci.yml, so a new job needs no test edit.
 # Third-party actions are pinned by full commit SHA; the comment names the tag the SHA was read from.
 
 on:
