@@ -9,6 +9,8 @@
 
 **Amendment 2026-11-20 (issue #79):** `check` is removed and `pay_and_fetch` gains `dry_run`; see "Amendment 2026-11-20: `check` replaced by a dry run of `pay_and_fetch`" at the end. The **Methods** list below is historical.
 
+**Amendment 2026-11-20 (issue #73):** after the host check of the 2026-11-18 amendment, the clearnet fetcher connects a merchant only at publicly routable addresses: the HTTP client's only resolver resolves the name once, checks every address of the answer and hands the client exactly those, so the address checked is the address connected to, for every connection of a call including the paid retry. A refusal is `fetch_failed` (with the txid after payment) and writes nothing to the ledger. A domain may opt out with `allow_private_addresses = true` in `policy.toml`, refused on mainnet. Over Tor the exit resolves and the rule does not apply. See [ADR-0034](0034-merchant-address-policy.md).
+
 ## Context
 
 ADR-0006 chose a local API as the primary interface (no MITM proxy) with the daemon itself performing the HTTPS request. ADR-0003 forbids any agent-reachable path to secrets or policy. Issue #5 required a single owner for the wallet before agents can issue concurrent requests. The sibling-project review (Phase 2.5) asked for two-tier errors and a read-only budget check.

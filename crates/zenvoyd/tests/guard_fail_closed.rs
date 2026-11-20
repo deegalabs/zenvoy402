@@ -710,6 +710,43 @@ fn mainnet_requires_explicit_opt_in() {
     );
 }
 
+/// #73 (ADR-0034): `allow_private_addresses` is refused when the policy loads on mainnet, and
+/// `policy-check` names it on testnet.
+#[cfg(unix)]
+#[test]
+fn allow_private_addresses_is_refused_on_mainnet_and_shown_on_testnet() {
+    use std::os::unix::fs::PermissionsExt;
+    let policy = |network: &str| {
+        format!(
+            "network = \"{network}\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\n\n[domains.\"local.test\"]\npay_to = \"{ADDR}\"\n\
+             max_price_zats = 50000\nallow_private_addresses = true\n"
+        )
+    };
+    let write = |dir: &Path, text: &str| {
+        let path = dir.join("policy.toml");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), &policy("mainnet"));
+    let out = zenvoyd(
+        d.path(),
+        &["--network", "mainnet", "--allow-mainnet", "policy-check"],
+        "",
+    );
+    assert_refused(&out, "allow_private_addresses is refused on mainnet");
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), &policy("testnet"));
+    let out = zenvoyd(d.path(), &["policy-check"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout.contains("local.test -> ") && stdout.contains("private addresses allowed"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn tor_refuses_a_private_merchant_ca_before_unlocking() {
     let d = tempfile::tempdir().unwrap();

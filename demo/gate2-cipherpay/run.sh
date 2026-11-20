@@ -360,6 +360,7 @@ max_fee_zats = 25000
 [domains."$HOST"]
 pay_to = "$addr"
 max_price_zats = 60000
+allow_private_addresses = true   # the seller is on a private Docker network (testnet only, ADR-0034)
 EOF
   cat "$S/policy.toml"
   cmd "zenvoyd policy-check"

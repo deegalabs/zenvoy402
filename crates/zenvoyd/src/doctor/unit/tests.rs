@@ -763,6 +763,113 @@ fn unit_file_words_that_differ_from_systemctl_show_are_not_checked() {
     assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::NotChecked);
 }
 
+// ---- the opt-in IP filter (ADR-0034, I-169) ----
+
+/// The shipped unit's commented IP filter lines for `key`, uncommented, as one prefix list.
+fn shipped_block(key: &str) -> String {
+    UNIT_FILE
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("#{key}=")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_opt_in_ip_filter_is_commented_in_the_shipped_unit_and_matches_the_doctor() {
+    for (key, reference) in IP_FILTER {
+        assert!(
+            assignments(UNIT_FILE, key).is_empty(),
+            "{key} must stay off (commented) in the shipped unit"
+        );
+        let block = shipped_block(key);
+        assert!(!block.is_empty(), "the unit documents the opt-in {key}");
+        assert_eq!(
+            prefix_set(&block),
+            prefix_set(&reference.join(" ")),
+            "{key}: the unit's commented block and the doctor's reference differ"
+        );
+    }
+}
+
+#[test]
+fn unit03_accepts_the_opt_in_ip_filter_and_fails_another_value() {
+    // Off (absent, as in the fixture) passes.
+    assert!(!unit_show(&[]).contains("IPAddressDeny="));
+    let (s, o) = reference();
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "PASS:matches_reference");
+    // Empty values pass too.
+    let (s, o) = with_show(&[("IPAddressDeny", Some("")), ("IPAddressAllow", Some(""))]);
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "PASS:matches_reference");
+    // The shipped opt-in block, in another order and with the mapped prefix in dotted form
+    // (systemd's own order and notation are not known), passes.
+    let mut deny: Vec<String> = shipped_block("IPAddressDeny")
+        .split_whitespace()
+        .map(|w| {
+            if w == "::ffff:0:0/96" {
+                "::ffff:0.0.0.0/96".into()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    deny.reverse();
+    let deny = deny.join(" ");
+    let allow = shipped_block("IPAddressAllow");
+    let (s, o) = with_show(&[
+        ("IPAddressDeny", Some(&deny)),
+        ("IPAddressAllow", Some(&allow)),
+    ]);
+    let r = go(&s, &o);
+    assert_eq!(
+        code(&r, "UNIT-03"),
+        "PASS:matches_reference",
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert!(
+        r.facts
+            .iter()
+            .any(|(k, v)| k == "IP filter (from the unit)" && v == "IPAddressDeny set"),
+        "{:?}",
+        r.facts
+    );
+    // Any other value fails: a narrower deny list, an allow list that reopens everything, a
+    // word that is not a prefix.
+    for over in [
+        vec![("IPAddressDeny", Some("127.0.0.0/8 ::1/128"))],
+        vec![("IPAddressDeny", Some(format!("{deny} 8.8.8.0/24").as_str()))],
+        vec![
+            ("IPAddressDeny", Some(deny.as_str())),
+            ("IPAddressAllow", Some("0.0.0.0/0 ::/0")),
+        ],
+        vec![("IPAddressAllow", Some("any"))],
+        vec![("IPAddressDeny", Some("localhost"))],
+    ] {
+        let over: Vec<(&str, Option<&str>)> = over;
+        let (s, o) = with_show(&over);
+        let r = go(&s, &o);
+        assert_eq!(
+            code(&r, "UNIT-03"),
+            "FAIL:property_differs",
+            "{over:?}: {}",
+            by_id(&r, "UNIT-03").reason
+        );
+    }
+}
+
+#[test]
+fn prefix_sets_normalize_order_notation_and_host_bits() {
+    assert_eq!(prefix_set("10.1.2.3/8"), prefix_set("10.0.0.0/8"));
+    assert_eq!(
+        prefix_set("::1 10.0.0.0/8"),
+        prefix_set("10.0.0.0/8 ::1/128")
+    );
+    assert_eq!(prefix_set("::ffff:0.0.0.0/96"), prefix_set("::ffff:0:0/96"));
+    assert_eq!(prefix_set(""), Some(Default::default()));
+    assert_eq!(prefix_set("10.0.0.0/33"), None);
+    assert_eq!(prefix_set("localhost"), None);
+}
+
 // ---- environment files ----
 
 #[test]

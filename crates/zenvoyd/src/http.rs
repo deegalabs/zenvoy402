@@ -1,11 +1,12 @@
 //! Merchant fetchers used by `pay_and_fetch`: https only, no redirects, bounded time and size,
 //! over clearnet or Tor (ADR-0013).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 
 use crate::flow::{is_bodyless, FetchError, Fetcher, HttpRequest, HttpResponse};
+use crate::merchant_addr::{self, AddressPolicy};
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
@@ -103,12 +104,33 @@ pub struct HttpsFetcher {
 impl HttpsFetcher {
     /// `extra_root_ca`: optional PEM file with an additional trusted root (operator-only, for
     /// private merchants or the demo merchant). Public web PKI roots stay trusted.
-    pub fn new(extra_root_ca: Option<&std::path::Path>) -> anyhow::Result<Self> {
+    /// `addresses`: which domains may resolve to non-public addresses (ADR-0034).
+    pub fn new(
+        extra_root_ca: Option<&std::path::Path>,
+        addresses: AddressPolicy,
+    ) -> anyhow::Result<Self> {
+        Self::with_lookup(extra_root_ca, addresses, merchant_addr::system_lookup())
+    }
+
+    /// Like `new`, with the name lookup given (tests answer with fixed addresses).
+    pub fn with_lookup(
+        extra_root_ca: Option<&std::path::Path>,
+        addresses: AddressPolicy,
+        lookup: merchant_addr::Lookup,
+    ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            // No proxy from the environment: a proxy would be the address connected to and
+            // would resolve the merchant's name itself, outside the address check (ADR-0034).
+            .no_proxy()
+            // The only resolver: every connection's addresses come from it, checked (ADR-0034).
+            .dns_resolver(Arc::new(merchant_addr::CheckedResolver {
+                policy: Arc::new(addresses),
+                lookup,
+            }));
         if let Some(path) = extra_root_ca {
             let pem = std::fs::read(path)?;
             builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
@@ -118,6 +140,18 @@ impl HttpsFetcher {
             client: builder.build()?,
         })
     }
+}
+
+/// Whether a client error was the merchant address policy's refusal.
+fn is_address_refusal(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        if err.is::<merchant_addr::AddressRefused>() {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
 }
 
 #[async_trait]
@@ -132,14 +166,27 @@ impl Fetcher for HttpsFetcher {
             other => return Err(format!("method {other} not supported").into()),
         };
         let body = request_body(req)?;
-        let mut builder = self.client.request(method, &req.url);
+        // An address literal is connected to without the resolver, so it is checked here, by
+        // the same rule (the guard already refuses literals; this keeps the fetcher closed on
+        // its own).
+        let url = reqwest::Url::parse(&req.url).map_err(|_| "invalid URL".to_string())?;
+        if let Some(host) = url.host_str() {
+            AddressPolicy::check_literal(host).map_err(|_| FetchError::AddressRefused)?;
+        }
+        let mut builder = self.client.request(method, url);
         for (k, v) in outgoing_headers(&req.headers)? {
             builder = builder.header(k, v);
         }
         if let Some(body) = body {
             builder = builder.body(body.to_vec());
         }
-        let mut resp = builder.send().await.map_err(|e| e.to_string())?;
+        let mut resp = builder.send().await.map_err(|e| {
+            if is_address_refusal(&e) {
+                FetchError::AddressRefused
+            } else {
+                FetchError::Failed(e.to_string())
+            }
+        })?;
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
@@ -403,6 +450,27 @@ mod tests {
         tokio::task::JoinHandle<()>,
         Captured,
     ) {
+        let (dir, port, task, cap, _) = tls_server_full("127.0.0.1:0", respond).await;
+        (dir, port, task, cap)
+    }
+
+    /// TCP connections a test server accepted, counted before any TLS byte.
+    type Conns = Arc<std::sync::atomic::AtomicUsize>;
+
+    /// Like `tls_server_dyn`, bound to `bind`, also counting every accepted TCP connection. Its
+    /// certificate is valid for `localhost` and `api.example.com`.
+    async fn tls_server_full(
+        bind: &str,
+        respond: Responder,
+    ) -> (
+        tempfile::TempDir,
+        u16,
+        tokio::task::JoinHandle<()>,
+        Captured,
+        Conns,
+    ) {
+        let conns: Conns = Arc::default();
+        let accepted = conns.clone();
         let captured: Captured = Arc::default();
         let cap = captured.clone();
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -417,7 +485,11 @@ mod tests {
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
         let leaf_key = rcgen::KeyPair::generate().unwrap();
-        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let mut leaf_params = rcgen::CertificateParams::new(vec![
+            "localhost".to_string(),
+            "api.example.com".to_string(),
+        ])
+        .unwrap();
         leaf_params.use_authority_key_identifier_extension = true;
         let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
 
@@ -432,10 +504,11 @@ mod tests {
             )
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
                     let req = read_request(&mut tls).await;
                     let response = respond(&req);
@@ -447,7 +520,28 @@ mod tests {
                 }
             }
         });
-        (dir, port, task, captured)
+        (dir, port, task, captured, conns)
+    }
+
+    /// The address policy of the local test merchant: the policy key set for `localhost`,
+    /// the name the local test server's certificate is for (#73: tests set the key, the rule
+    /// is not weakened).
+    fn local_addresses() -> AddressPolicy {
+        AddressPolicy::from_policy(
+            &zenvoy_guard::Policy::from_toml(
+                "network = \"testnet\"\nmax_per_call_zats = 10\ndaily_budget_zats = 100\n\
+                 max_payments_per_minute = 1\nmax_fee_zats = 10\n\
+                 [domains.\"localhost\"]\npay_to = \"utest1a\"\nmax_price_zats = 5\n\
+                 allow_private_addresses = true\n",
+                "testnet",
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A clearnet fetcher trusting the local test CA, with the key set for `localhost`.
+    fn local_fetcher(dir: &tempfile::TempDir) -> HttpsFetcher {
+        HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses()).unwrap()
     }
 
     fn get(url: String) -> HttpRequest {
@@ -465,7 +559,7 @@ mod tests {
             b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let resp = fetcher
             .fetch(&get(format!("https://localhost:{port}/paid")))
             .await
@@ -475,12 +569,35 @@ mod tests {
         task.abort();
     }
 
+    // #73: a name that the system resolver answers with loopback (`localhost`: 127.0.0.1 and,
+    // where configured, ::1) gets no TCP connection when the policy does not allow private
+    // addresses for it. The local listener sees nothing.
+    #[tokio::test]
+    async fn a_name_resolving_to_loopback_gets_no_connection_through_the_system_resolver() {
+        let (dir, port, task, cap, conns) =
+            tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
+        let fetcher =
+            HttpsFetcher::new(Some(&dir.path().join("ca.pem")), AddressPolicy::strict()).unwrap();
+        let err = fetcher
+            .fetch(&get(format!("https://localhost:{port}/x")))
+            .await
+            .unwrap_err();
+        task.abort();
+        assert_eq!(
+            conns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the listener saw a connection"
+        );
+        assert!(cap.lock().unwrap().is_empty(), "the listener saw a request");
+        assert!(matches!(err, FetchError::AddressRefused), "{err}");
+    }
+
     #[tokio::test]
     async fn untrusted_certificates_are_refused_without_the_extra_ca() {
         let (_dir, port, task) =
             tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
-        let fetcher = HttpsFetcher::new(None).unwrap();
+        let fetcher = HttpsFetcher::new(None, local_addresses()).unwrap();
         assert!(fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
@@ -490,7 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_http_is_refused_by_the_client() {
-        let fetcher = HttpsFetcher::new(None).unwrap();
+        let fetcher = HttpsFetcher::new(None, local_addresses()).unwrap();
         assert!(fetcher
             .fetch(&get("http://127.0.0.1:9/".into()))
             .await
@@ -501,7 +618,7 @@ mod tests {
     async fn oversized_bodies_are_refused() {
         // Declares and sends just over 10 MiB.
         let (dir, port, task) = tls_server(oversized_ok()).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let err = fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
@@ -580,7 +697,7 @@ mod tests {
             v
         });
         let (dir, port, task, _cap) = tls_server_dyn(responder).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let err = fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
@@ -722,7 +839,7 @@ mod tests {
     #[tokio::test]
     async fn neither_fetcher_sends_the_fragment() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let req = get(format!("https://localhost:{port}/r?a=1#frag"));
         fetcher.fetch(&req).await.unwrap();
         task.abort();
@@ -745,7 +862,7 @@ mod tests {
     #[tokio::test]
     async fn a_get_or_head_with_a_body_is_refused_by_both_fetchers() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         for method in ["GET", "head"] {
             let mut req = get(format!("https://localhost:{port}/x"));
             req.method = method.into();
@@ -848,7 +965,7 @@ mod tests {
     #[tokio::test]
     async fn clearnet_request_sends_only_allowlisted_headers_and_the_generic_ua() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let mut req = get(format!("https://localhost:{port}/x"));
         req.headers = hdrs(HOSTILE);
         req.headers.extend(hdrs(&[
@@ -884,7 +1001,7 @@ mod tests {
     #[tokio::test]
     async fn hostile_header_values_are_dropped_on_the_wire() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let mut req = get(format!("https://localhost:{port}/x"));
         let oversized = "a".repeat(2049);
         req.headers = vec![
@@ -947,7 +1064,7 @@ mod tests {
     #[tokio::test]
     async fn clearnet_default_headers_match_the_tor_set() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         fetcher
             .fetch(&get(format!("https://localhost:{port}/x")))
             .await
@@ -975,8 +1092,10 @@ mod tests {
     const TXID: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
     const MERCHANT_URL: &str = "https://api.example.com/report";
 
-    /// Sends what the flow asks for to the local test server instead of `api.example.com`
-    /// (the guard rejects URLs with ports), through the real `HttpsFetcher`.
+    /// Sends what the flow asks for to the local test server's port (the guard rejects URLs
+    /// with ports, so the flow's URL has none). The host stays `api.example.com`, which the
+    /// fetcher's resolver answers with the test's addresses, so the address policy judges the
+    /// listed name.
     struct ToLocal {
         inner: HttpsFetcher,
         port: u16,
@@ -988,9 +1107,26 @@ mod tests {
             let mut r = req.clone();
             r.url = r
                 .url
-                .replace("api.example.com", &format!("localhost:{}", self.port));
+                .replace("api.example.com", &format!("api.example.com:{}", self.port));
             self.inner.fetch(&r).await
         }
+    }
+
+    /// A name lookup that answers every name with `answers[i]` on its i-th call (the last
+    /// answer repeats) and counts its calls.
+    fn fixed_lookup(
+        answers: Vec<Vec<std::net::IpAddr>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> merchant_addr::Lookup {
+        Arc::new(move |_host: String| {
+            let i = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answers
+                .get(i)
+                .or(answers.last())
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(answer) })
+        })
     }
 
     struct CountingPayer(Arc<std::sync::atomic::AtomicUsize>);
@@ -1061,33 +1197,145 @@ mod tests {
         usize,
         Captured,
     ) {
+        let r = paid_flow(Scenario {
+            agent_headers,
+            responder,
+            ..Scenario::default()
+        })
+        .await;
+        (r.out, r.payments, r.captured)
+    }
+
+    /// One `pay_and_fetch` through the real flow, guard, ledger and `HttpsFetcher` against the
+    /// local TLS server.
+    struct Scenario {
+        agent_headers: Vec<(String, String)>,
+        responder: Responder,
+        /// Where the test server listens.
+        bind: &'static str,
+        /// `allow_private_addresses = true` on `api.example.com` in the guard's policy, from
+        /// which the fetcher's address policy is built as `run` builds it.
+        allow_private: bool,
+        /// The resolver's answers for `api.example.com`, per call; empty: the server's address.
+        answers: Vec<Vec<std::net::IpAddr>>,
+        /// The paid retry goes through a second fetcher with a strict address policy: the
+        /// name's answer turns private between the two connections of one call.
+        strict_paid_retry: bool,
+    }
+
+    impl Default for Scenario {
+        fn default() -> Self {
+            Self {
+                agent_headers: vec![],
+                responder: merchant_responder(challenge_header()),
+                bind: "127.0.0.1:0",
+                allow_private: true,
+                answers: vec![],
+                strict_paid_retry: false,
+            }
+        }
+    }
+
+    struct Ran {
+        out: Result<crate::flow::FetchOutcome, crate::flow::AgentError>,
+        payments: usize,
+        captured: Captured,
+        /// TCP connections the server accepted.
+        conns: usize,
+        /// Calls of the fetcher's name lookup.
+        lookups: usize,
+        /// Ledger lines before and after the call.
+        ledger_lines: (usize, usize),
+    }
+
+    /// Routes the paid retry (the request carrying the daemon's proof) to `paid`.
+    struct SplitOnProof<F: Fetcher> {
+        unpaid: F,
+        paid: F,
+    }
+
+    #[async_trait]
+    impl<F: Fetcher> Fetcher for SplitOnProof<F> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("payment-signature"))
+            {
+                self.paid.fetch(req).await
+            } else {
+                self.unpaid.fetch(req).await
+            }
+        }
+    }
+
+    async fn paid_flow(sc: Scenario) -> Ran {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         use zenvoy_guard::{Guard, Ledger, LedgerKey, Policy, LEDGER_FILE};
-        let (dir, port, task, cap) = tls_server_dyn(responder).await;
+        let (dir, port, task, cap, conns) = tls_server_full(sc.bind, sc.responder).await;
+        let key = if sc.allow_private {
+            "allow_private_addresses = true\n"
+        } else {
+            ""
+        };
         let policy = Policy::from_toml(
-            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n{key}"),
             "testnet",
         )
         .unwrap();
+        let server_ip: std::net::IpAddr = sc
+            .bind
+            .rsplit_once(':')
+            .unwrap()
+            .0
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse()
+            .unwrap();
+        let answers = if sc.answers.is_empty() {
+            vec![vec![server_ip]]
+        } else {
+            sc.answers
+        };
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let ca = dir.path().join("ca.pem");
+        let fetcher = |addresses: AddressPolicy| ToLocal {
+            inner: HttpsFetcher::with_lookup(
+                Some(&ca),
+                addresses,
+                fixed_lookup(answers.clone(), lookups.clone()),
+            )
+            .unwrap(),
+            port,
+        };
+        let from_policy = AddressPolicy::from_policy(&policy);
+        let fetcher = SplitOnProof {
+            unpaid: fetcher(from_policy.clone()),
+            paid: fetcher(if sc.strict_paid_retry {
+                AddressPolicy::strict()
+            } else {
+                from_policy
+            }),
+        };
         let gdir = tempfile::tempdir().unwrap();
-        let ledger = Ledger::create(
-            &gdir.path().join(LEDGER_FILE),
-            LedgerKey::derive(&[5u8; 64]).unwrap(),
-            1,
-        )
-        .unwrap();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ledger_path = gdir.path().join(LEDGER_FILE);
+        let ledger =
+            Ledger::create(&ledger_path, LedgerKey::derive(&[5u8; 64]).unwrap(), 1).unwrap();
+        let guard = Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            // The chain view at the test clock (ADR-0031).
+            .with_chain_view(1_800_000_000);
+        let count = || {
+            std::fs::read_to_string(&ledger_path)
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let before = count();
+        let calls = Arc::new(AtomicUsize::new(0));
         let flow = crate::flow::Flow {
-            fetcher: ToLocal {
-                inner: HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap(),
-                port,
-            },
+            fetcher,
             payer: CountingPayer(calls.clone()),
-            guard: Arc::new(std::sync::Mutex::new(
-                Guard::new(policy, ledger)
-                    .with_observed_spends(vec![])
-                    // The chain view at the test clock (ADR-0031).
-                    .with_chain_view(1_800_000_000),
-            )),
+            guard: Arc::new(std::sync::Mutex::new(guard)),
             pending: Default::default(),
             gate: Default::default(),
             config: crate::flow::FlowConfig {
@@ -1098,10 +1346,17 @@ mod tests {
             now: || 1_800_000_000,
         };
         let mut req = get(MERCHANT_URL.into());
-        req.headers = agent_headers;
+        req.headers = sc.agent_headers;
         let out = flow.pay_and_fetch(req).await;
         task.abort();
-        (out, calls.load(std::sync::atomic::Ordering::SeqCst), cap)
+        Ran {
+            out,
+            payments: calls.load(SeqCst),
+            captured: cap,
+            conns: conns.load(SeqCst),
+            lookups: lookups.load(SeqCst),
+            ledger_lines: (before, count()),
+        }
     }
 
     /// The parser's limit on a decoded `PAYMENT-REQUIRED` (`zenvoy-x402` `MAX_HEADER_BYTES`).
@@ -1239,6 +1494,239 @@ mod tests {
         assert_eq!(payment_lines(&reqs[1]).len(), 1);
     }
 
+    fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {
+        list.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    // #73: a listed name whose answer is loopback, without the policy key, gets no TCP
+    // connection: the local listener accepts nothing, the agent gets `fetch_failed` with no
+    // txid, nothing is paid and nothing is written to the ledger.
+    #[tokio::test]
+    async fn a_listed_name_resolving_to_loopback_gets_no_connection() {
+        for (bind, answer) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "::1")] {
+            let r = paid_flow(Scenario {
+                bind,
+                allow_private: false,
+                answers: vec![ips(&[answer])],
+                ..Scenario::default()
+            })
+            .await;
+            let err = r.out.unwrap_err();
+            assert_eq!(err.code, "fetch_failed", "{answer}");
+            assert_eq!(err.txid, None, "{answer}");
+            assert_eq!(r.conns, 0, "{answer}: the listener saw a connection");
+            assert!(r.captured.lock().unwrap().is_empty());
+            assert_eq!(r.payments, 0);
+            assert_eq!(r.lookups, 1, "resolved once");
+            assert_eq!(
+                r.ledger_lines.0, r.ledger_lines.1,
+                "{answer}: a ledger line was written"
+            );
+        }
+    }
+
+    // #73: private, link-local, CGNAT, IPv4-mapped and mixed answers are refused whole: one
+    // address outside the policy is enough, whatever its position. The listener is on
+    // 127.0.0.1, the address a client that skipped the check would reach (put first, so a
+    // client trying the answers in order meets it before any public one).
+    #[tokio::test]
+    async fn private_link_local_mapped_and_mixed_answers_are_refused() {
+        for answer in [
+            &["10.0.0.5"][..],
+            &["192.168.1.10"],
+            &["172.16.0.1"],
+            &["100.64.0.1"],
+            &["169.254.169.254"],
+            &["fe80::1"],
+            &["fd00::1"],
+            &["::ffff:127.0.0.1"],
+            &["127.0.0.1", "1.1.1.1"],
+            &["127.0.0.1", "2606:4700::1111"],
+            &["::ffff:127.0.0.1", "1.1.1.1"],
+            &[],
+        ] {
+            let r = paid_flow(Scenario {
+                allow_private: false,
+                answers: vec![ips(answer)],
+                ..Scenario::default()
+            })
+            .await;
+            let err = r.out.unwrap_err();
+            assert_eq!(err.code, "fetch_failed", "{answer:?}");
+            assert_eq!(r.conns, 0, "{answer:?}: the listener saw a connection");
+            assert_eq!(r.payments, 0, "{answer:?}");
+            assert_eq!(r.ledger_lines.0, r.ledger_lines.1, "{answer:?}");
+        }
+        // The fetcher itself names the refusal (the flow maps it to `fetch_failed`).
+        let fetcher = HttpsFetcher::with_lookup(
+            None,
+            AddressPolicy::strict(),
+            fixed_lookup(vec![ips(&["127.0.0.1", "1.1.1.1"])], Arc::default()),
+        )
+        .unwrap();
+        let err = fetcher.fetch(&get(MERCHANT_URL.into())).await.unwrap_err();
+        assert_eq!(err, FetchError::AddressRefused);
+    }
+
+    // #73: an address literal never reaches the resolver; the fetcher refuses a non-public
+    // one itself, before any connection (the guard refuses every literal earlier still).
+    #[tokio::test]
+    async fn a_non_public_address_literal_is_refused_by_the_fetcher() {
+        let (dir, port, task, cap, conns) =
+            tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
+        let fetcher = local_fetcher(&dir);
+        for url in [
+            format!("https://127.0.0.1:{port}/x"),
+            format!("https://[::ffff:127.0.0.1]:{port}/x"),
+            format!("https://[::1]:{port}/x"),
+            format!("https://2130706433:{port}/x"),
+        ] {
+            let err = fetcher.fetch(&get(url.clone())).await.unwrap_err();
+            assert_eq!(err, FetchError::AddressRefused, "{url}");
+        }
+        task.abort();
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(cap.lock().unwrap().is_empty());
+    }
+
+    // #73: the paid retry is a new connection and is checked again. When the name's answer
+    // turns private after the payment, the retry gets no connection and the agent gets
+    // `fetch_failed` with the txid; the ledger holds the payment and nothing about the refusal.
+    #[tokio::test]
+    async fn a_refusal_after_payment_returns_the_txid_and_writes_no_ledger_line() {
+        let r = paid_flow(Scenario {
+            strict_paid_retry: true,
+            ..Scenario::default()
+        })
+        .await;
+        let err = r.out.unwrap_err();
+        assert_eq!(err.code, "fetch_failed");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(r.payments, 1);
+        assert_eq!(r.conns, 1, "only the unpaid request connected");
+        assert_eq!(r.captured.lock().unwrap().len(), 1);
+        assert_eq!(r.lookups, 2, "each connection resolved and checked");
+        // The reservation and its commit; the refusal writes nothing.
+        assert_eq!(r.ledger_lines.1 - r.ledger_lines.0, 2);
+    }
+
+    // #73: with `allow_private_addresses = true` on the domain, the same loopback answer
+    // connects, both requests of the call resolve and are checked, and the payment completes.
+    #[tokio::test]
+    async fn the_policy_key_lets_the_domain_connect_to_a_private_address() {
+        for (bind, answer) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "::1")] {
+            let r = paid_flow(Scenario {
+                bind,
+                answers: vec![ips(&[answer])],
+                ..Scenario::default()
+            })
+            .await;
+            assert_eq!(r.out.unwrap().status, 200, "{answer}");
+            assert_eq!(r.payments, 1);
+            assert_eq!(r.conns, 2);
+            assert_eq!(r.lookups, 2, "the paid retry is resolved and checked too");
+        }
+    }
+
+    // #73 (ZV-73-1): a proxy named in the environment is never used. A proxy would be the
+    // address connected to, and it would resolve the merchant's name outside the address check.
+    // The variable is read when the client is built, so it is set before. While the fetcher
+    // ignores it, the other tests of the process are unaffected by it.
+    #[tokio::test]
+    async fn a_proxy_from_the_environment_is_not_used() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let proxy_conns = Arc::new(AtomicUsize::new(0));
+        let seen = proxy_conns.clone();
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = proxy.accept().await {
+                seen.fetch_add(1, SeqCst);
+                drop(tcp);
+            }
+        });
+        let (dir, port, task, _cap, merchant_conns) =
+            tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::set_var(var, &proxy_url);
+        }
+        let fetcher = HttpsFetcher::with_lookup(
+            Some(&dir.path().join("ca.pem")),
+            local_addresses(),
+            fixed_lookup(vec![ips(&["127.0.0.1"])], Arc::default()),
+        );
+        for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            std::env::remove_var(var);
+        }
+        let resp = fetcher
+            .unwrap()
+            .fetch(&get(format!("https://localhost:{port}/x")))
+            .await;
+        task.abort();
+        proxy_task.abort();
+        assert_eq!(
+            proxy_conns.load(SeqCst),
+            0,
+            "the proxy received a connection"
+        );
+        assert_eq!(resp.unwrap().status, 200);
+        assert_eq!(merchant_conns.load(SeqCst), 1);
+    }
+
+    // #73, I-120: the refusal's log lines carry no host, address, port, path or amount, and
+    // the paid one carries only the txid tag.
+    #[tokio::test]
+    async fn the_address_refusal_logs_no_metadata() {
+        crate::redact::reveal_on_this_thread(false);
+        crate::redact::test_logs::start_logs();
+        let unpaid = paid_flow(Scenario {
+            allow_private: false,
+            answers: vec![ips(&["10.9.8.7", "127.0.0.1"])],
+            ..Scenario::default()
+        })
+        .await;
+        let unpaid_err = unpaid.out.unwrap_err();
+        assert_eq!(unpaid_err.code, "fetch_failed");
+        let paid = paid_flow(Scenario {
+            strict_paid_retry: true,
+            ..Scenario::default()
+        })
+        .await;
+        assert_eq!(paid.out.unwrap_err().txid.as_deref(), Some(TXID));
+        // The zenvoy crates' lines only: dependency lines are capped to warnings and errors in
+        // the daemon whatever `RUST_LOG` says (I-120); this subscriber shows every level.
+        let raw: String = crate::redact::test_logs::thread_logs()
+            .lines()
+            .filter(|l| l.contains(" zenvoy"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            raw.matches("fetch refused: the merchant's address is not publicly routable")
+                .count(),
+            2,
+            "{raw}"
+        );
+        assert!(
+            crate::redact::test_logs::tags_outside_txid(&raw).is_empty(),
+            "{raw}"
+        );
+        let logs = crate::redact::test_logs::without_timestamps_and_tags(&raw);
+        for needle in [
+            "example.com",
+            "10.9.8.7",
+            "127.0.0.1",
+            "::1",
+            "/report",
+            "50000",
+            TXID,
+            &TXID[..16],
+            &PAY_TO[..16],
+        ] {
+            assert!(!logs.contains(needle), "log carries {needle:?}:\n{logs}");
+        }
+    }
+
     #[tokio::test]
     async fn agent_supplied_payment_headers_never_reach_the_wire_only_the_daemons_do() {
         let (out, payments, cap) = paid_flow_against_local_merchant(
@@ -1367,7 +1855,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_daemon_payment_signature_fails_the_request_before_any_traffic() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let mut req = get(format!("https://localhost:{port}/x"));
         req.headers = hdrs(&[("payment-signature", "bad\r\nvalue")]);
         assert!(fetcher.fetch(&req).await.is_err());
@@ -1410,7 +1898,7 @@ mod tests {
     #[tokio::test]
     async fn post_with_content_type_and_body_is_sent_whole() {
         let (dir, port, task, cap) = tls_server_capture(OK).await;
-        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let fetcher = local_fetcher(&dir);
         let mut req = get(format!("https://localhost:{port}/x"));
         req.method = "POST".into();
         req.headers = hdrs(&[

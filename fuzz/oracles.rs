@@ -67,7 +67,8 @@ pub fn memo(data: &[u8]) {
 }
 
 /// Hostile `policy.toml` text. Oracle: an accepted policy keeps the ordering rules (price <=
-/// per-call <= daily budget; every domain key normalized).
+/// per-call <= daily budget; every domain key normalized), and a mainnet policy never lets a
+/// domain reach private addresses (ADR-0034).
 pub fn policy(data: &[u8]) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -77,6 +78,9 @@ pub fn policy(data: &[u8]) {
         if let Ok(p) = Policy::from_toml(text, net) {
             assert_eq!(p.network, net);
             assert!(p.max_per_call_zats >= 1 && p.max_per_call_zats <= p.daily_budget_zats);
+            if net == "mainnet" {
+                assert!(p.private_address_domains().is_empty());
+            }
             for (host, r) in &p.domains {
                 assert_eq!(normalize_host(host).as_deref(), Some(host.as_str()));
                 assert!(r.max_price_zats >= 1 && r.max_price_zats <= p.max_per_call_zats);

@@ -101,6 +101,76 @@ pub const NOT_COMPARED: &[&str] = &[
 /// absence is never the only observation.
 pub const ABSENT_IS_EMPTY: &[&str] = &["EnvironmentFiles"];
 
+/// The opt-in IP filter of the shipped unit (ADR-0034, decision 6). It is off there: the block
+/// is commented, because it breaks a local lightwalletd and local merchants. UNIT-03 accepts
+/// each of these properties empty (absent reads as empty, as for `EnvironmentFiles`; both are
+/// arrays of structs) or holding exactly these prefixes, compared as a set of normalized
+/// prefixes whatever order and address notation `systemctl show` uses (per the systemd v255
+/// source: one line, `address/length` words in set order, host bits masked, the mapped prefix
+/// in dotted form; read 2026-11-20, not yet observed live, #32). Anything
+/// else is FAIL. A test ties these values to the commented block of the shipped unit.
+pub const IP_FILTER: &[(&str, &[&str])] = &[
+    // The systemd-resolved stub, so name lookups keep working where /etc/resolv.conf names it.
+    ("IPAddressAllow", &["127.0.0.53/32"]),
+    (
+        "IPAddressDeny",
+        &[
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+            "::/128",
+            "::1/128",
+            "::ffff:0:0/96",
+            "fc00::/7",
+            "fe80::/10",
+            "ff00::/8",
+        ],
+    ),
+];
+
+/// A prefix list as `systemctl show` or a unit file writes it, as a set of (masked address,
+/// length). `None` if any word is not an address with an optional `/length`.
+pub fn prefix_set(text: &str) -> Option<std::collections::BTreeSet<(std::net::IpAddr, u8)>> {
+    use std::net::IpAddr;
+    text.split_whitespace()
+        .map(|w| {
+            let (addr, len) = match w.split_once('/') {
+                Some((a, l)) => (a.parse::<IpAddr>().ok()?, Some(l.parse::<u8>().ok()?)),
+                None => (w.parse::<IpAddr>().ok()?, None),
+            };
+            Some(match addr {
+                IpAddr::V4(v4) => {
+                    let len = len.unwrap_or(32);
+                    if len > 32 {
+                        return None;
+                    }
+                    let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+                    (IpAddr::V4((u32::from(v4) & mask).into()), len)
+                }
+                IpAddr::V6(v6) => {
+                    let len = len.unwrap_or(128);
+                    if len > 128 {
+                        return None;
+                    }
+                    let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+                    (IpAddr::V6((u128::from(v6) & mask).into()), len)
+                }
+            })
+        })
+        .collect()
+}
+
+/// Whether `value` of an `IP_FILTER` property is accepted: empty, or the opt-in prefixes.
+fn ip_filter_accepted(value: &str, reference: &[&str]) -> bool {
+    value.trim().is_empty() || prefix_set(value) == prefix_set(&reference.join(" "))
+}
+
 /// Command properties other than `ExecStart`: the reference unit sets none.
 pub const COMMANDS: &[&str] = &[
     "ExecCondition",
@@ -140,6 +210,7 @@ pub fn show_args(unit: &str) -> Vec<String> {
         .iter()
         .copied()
         .chain(REFERENCE.iter().map(|(k, _)| *k))
+        .chain(IP_FILTER.iter().map(|(k, _)| *k))
         .chain(COMMANDS.iter().copied())
         .collect();
     vec![
@@ -804,6 +875,17 @@ impl UnitView {
             NOT_COMPARED.join(", "),
         ));
         if let Ok(p) = &self.props {
+            let deny = p.all("IPAddressDeny").concat();
+            f.push((
+                "IP filter (from the unit)".into(),
+                if deny.trim().is_empty() {
+                    "off (opt-in, ADR-0034)".into()
+                } else {
+                    "IPAddressDeny set".into()
+                },
+            ));
+        }
+        if let Ok(p) = &self.props {
             for key in ["FragmentPath", "DropInPaths", "TimeoutStartUSec", "Type"] {
                 if let Ok(v) = p.one(key) {
                     f.push((format!("unit {key}"), v.to_string()));
@@ -1155,6 +1237,23 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
                         .collect::<Vec<_>>()
                         .join(" or ")
                 ),
+            )),
+            Err(e) => findings.push(Finding::not_checked(
+                "property_missing",
+                format!("{e} (systemd {version})"),
+            )),
+        }
+    }
+    for (key, reference) in IP_FILTER {
+        let value = match props.one(key) {
+            Err(_) if props.all(key).is_empty() => Ok(""),
+            v => v,
+        };
+        match value {
+            Ok(v) if ip_filter_accepted(v, reference) => compared += 1,
+            Ok(v) => findings.push(Finding::fail(
+                "property_differs",
+                format!("{key}={v}, reference empty or the opt-in filter of the shipped unit (ADR-0034)"),
             )),
             Err(e) => findings.push(Finding::not_checked(
                 "property_missing",
