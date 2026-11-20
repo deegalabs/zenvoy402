@@ -564,6 +564,134 @@ mod tests {
         assert_eq!(calls, 0);
     }
 
+    // #116: the clearnet reader stops at the limit instead of reading the whole body. The
+    // server declares three times the limit, sends one byte over it and closes: a reader that
+    // stops at the limit says TooLarge; one that reads to the end meets a broken body.
+    #[tokio::test]
+    async fn the_clearnet_reader_stops_at_the_limit() {
+        let responder: Responder = Arc::new(|_: &[u8]| {
+            let mut v = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                3 * MAX_BODY_BYTES
+            )
+            .into_bytes();
+            v.extend(std::iter::repeat_n(b'a', MAX_BODY_BYTES + 1));
+            v
+        });
+        let (dir, port, task, _cap) = tls_server_dyn(responder).await;
+        let fetcher = HttpsFetcher::new(Some(&dir.path().join("ca.pem"))).unwrap();
+        let err = fetcher
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, FetchError::TooLarge, "{err}");
+        task.abort();
+    }
+
+    /// hyper's I/O traits over a tokio stream, for the tests only.
+    struct Io<T>(T);
+
+    impl<T: tokio::io::AsyncRead + Unpin> hyper::rt::Read for Io<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut tmp = [0u8; 16 * 1024];
+            let cap = tmp.len().min(buf.remaining());
+            let mut rb = tokio::io::ReadBuf::new(&mut tmp[..cap]);
+            match std::pin::Pin::new(&mut self.0).poll_read(cx, &mut rb) {
+                std::task::Poll::Ready(Ok(())) => {
+                    buf.put_slice(rb.filled());
+                    std::task::Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl<T: tokio::io::AsyncWrite + Unpin> hyper::rt::Write for Io<T> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// The body of a response a local peer sends over an in-memory stream: `declared` in
+    /// `content-length`, `sent` bytes written, then the stream is left open. The sender is
+    /// returned so the connection outlives the call.
+    async fn incoming(
+        declared: usize,
+        sent: usize,
+    ) -> (
+        hyper::body::Incoming,
+        hyper::client::conn::http1::SendRequest<http_body_util::Empty<hyper::body::Bytes>>,
+    ) {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut head = [0u8; 1024];
+            let _ = server.read(&mut head).await;
+            let _ = server
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\ncontent-length: {declared}\r\n\r\n").as_bytes(),
+                )
+                .await;
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut left = sent;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if server.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                left -= n;
+            }
+            std::future::pending::<()>().await;
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(Io(client))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::builder()
+            .uri("/")
+            .header("host", "merchant.test")
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .unwrap();
+        let body = sender.send_request(req).await.unwrap().into_body();
+        (body, sender)
+    }
+
+    // #116: the Tor body reader, without a Tor circuit. The peer declares three times the
+    // limit, sends one byte over it and stalls: a reader that stops at the limit answers at
+    // once; one that reads on never does. A body of exactly the limit is returned whole.
+    #[tokio::test]
+    async fn the_tor_reader_stops_at_the_limit() {
+        let (body, _keep) = incoming(3 * MAX_BODY_BYTES, MAX_BODY_BYTES + 1).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
+            .await
+            .expect("the reader went on past the limit");
+        assert!(matches!(got, Ok(Capped::TooLarge)));
+        let (body, _keep) = incoming(MAX_BODY_BYTES, MAX_BODY_BYTES).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
+            .await
+            .expect("a body at the limit is read whole");
+        assert!(matches!(got, Ok(Capped::Body(b)) if b.len() == MAX_BODY_BYTES));
+    }
+
     #[test]
     fn tor_requests_are_validated_before_any_traffic() {
         let req = |url: &str, method: &str| HttpRequest {

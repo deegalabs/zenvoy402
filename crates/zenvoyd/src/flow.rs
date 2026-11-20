@@ -2633,6 +2633,49 @@ mod tests {
         );
     }
 
+    /// The fake merchant, except that every request with a proof fails to connect.
+    struct PaidDown(Arc<FakeMerchant>);
+
+    #[async_trait]
+    impl Fetcher for PaidDown {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            if req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE)
+            {
+                self.0.paid_requests.fetch_add(1, Ordering::SeqCst);
+                return Err("connection reset".to_string().into());
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // A paid request that cannot be delivered is `fetch_failed` with the txid, retryable, and
+    // the payment stays pending: the retry reuses it and is not paid again.
+    #[tokio::test]
+    async fn a_failed_paid_fetch_carries_the_txid_and_is_not_paid_again() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = Flow {
+            fetcher: PaidDown(merchant.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: PendingPayments::default(),
+            gate: PaymentGate::default(),
+            config: flow.config,
+            now: flow.now,
+        };
+        for _ in 0..2 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "fetch_failed");
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+            assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "paid once");
+        assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), 2);
+    }
+
     /// A wallet that takes a while to pay, so two calls overlap.
     struct YieldingPayer(AtomicUsize);
 
