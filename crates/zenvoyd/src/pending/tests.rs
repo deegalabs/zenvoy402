@@ -1174,6 +1174,77 @@ fn the_cap_holds_under_concurrent_slot_requests() {
     assert!(s.reserve_slot().is_ok());
 }
 
+// The next two tests are from the security review of #120 (confirmation), as written.
+
+#[test]
+fn the_cap_is_never_exceeded_under_contention() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fx = Fx::new();
+    let s = Arc::new(fx.store().with_cap(3));
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // room for two slots
+    let held = Arc::new(AtomicUsize::new(0));
+    let worst = Arc::new(AtomicUsize::new(0));
+    let n = 8;
+    let start = Arc::new(Barrier::new(n));
+    let handles: Vec<_> = (0..n)
+        .map(|_| {
+            let (s, held, worst, start) = (
+                Arc::clone(&s),
+                Arc::clone(&held),
+                Arc::clone(&worst),
+                Arc::clone(&start),
+            );
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..20_000 {
+                    if let Ok(slot) = s.reserve_slot() {
+                        // Counted after the take and uncounted before the return, so the
+                        // count never exceeds the slots really held.
+                        let now = held.fetch_add(1, Ordering::SeqCst) + 1;
+                        worst.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        held.fetch_sub(1, Ordering::SeqCst);
+                        drop(slot);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let worst = worst.load(Ordering::SeqCst);
+    assert!(worst <= 2, "{worst} slots held at once");
+    assert!(s.reserve_slot().is_ok());
+}
+
+#[test]
+fn the_sealed_blob_opens_under_the_known_answer_seal_key() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, Some(b"proof")).unwrap();
+    let (body, _) = split(&fx.raw());
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(body["entries"][0]["sealed"].as_str().unwrap())
+        .unwrap();
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    // Built from the committed vector, not from the store's own key handling.
+    let cipher =
+        chacha20poly1305::XChaCha20Poly1305::new_from_slice(&hex::decode(KAT_SEAL).unwrap())
+            .unwrap();
+    let plain = cipher
+        .decrypt(
+            chacha20poly1305::XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &ad(&id_of(1), 2, Some(TXID)),
+            },
+        )
+        .expect("the blob does not open under the derived seal key");
+    assert_eq!(plain, layout(KIND_PROOF, b"proof").unwrap().as_slice());
+}
+
 #[test]
 fn an_invalid_new_entry_is_refused_and_returns_its_slot() {
     let fx = Fx::new();
