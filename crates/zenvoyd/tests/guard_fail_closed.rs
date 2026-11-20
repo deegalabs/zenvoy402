@@ -529,30 +529,52 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     assert!(!err.contains("daemon started"), "{err}");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     init(d.path());
-    let open = d.path().join("open");
-    std::fs::create_dir(&open).unwrap();
-    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sock = open.join("socket");
-    let out = zenvoyd(
-        d.path(),
-        &[
-            "unlock-service",
-            "--unit",
-            "zenvoyd-does-not-exist.service",
-            "--unlock-socket",
-            sock.to_str().unwrap(),
-        ],
-        &format!("{PASS}\n"),
-    );
-    assert_refused(&out, "must be a 0700 directory");
-    assert!(
-        !sock.exists(),
-        "no socket may be created in a shared directory"
-    );
+    // The socket directories sit under a 0777 directory of their own, apart from the data
+    // directory, so every case is refused for that ancestor whoever runs the test and wherever
+    // TMPDIR is (#111).
+    let t = tempfile::tempdir().unwrap();
+    let shared = t.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for (name, mode) in [
+        ("open", Some(0o755)),
+        ("private", Some(0o700)),
+        ("absent", None),
+    ] {
+        let dir = shared.join(name);
+        if let Some(mode) = mode {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let sock = dir.join("socket");
+        // Empty stdin: the directory is judged before the passphrase is read, so the refusal
+        // is the directory's, not a failed read.
+        let out = zenvoyd(
+            d.path(),
+            &[
+                "unlock-service",
+                "--unit",
+                "zenvoyd-does-not-exist.service",
+                "--unlock-socket",
+                sock.to_str().unwrap(),
+            ],
+            "",
+        );
+        assert_refused(&out, "refusing to hand over the passphrase");
+        // Refused for a directory above it (at the latest `shared`, whoever runs this).
+        assert_refused(&out, &format!("above {}:", dir.display()));
+        assert!(!stderr(&out).contains("systemctl"), "{}", stderr(&out));
+        assert!(!sock.exists(), "{name}: no socket may be created");
+        assert_eq!(
+            dir.exists(),
+            mode.is_some(),
+            "{name}: no socket directory is created"
+        );
+    }
 }
