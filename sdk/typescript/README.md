@@ -11,9 +11,12 @@ try {
   console.log(r.status, r.body.toString(), r.payment);
 } catch (e) {
   if (e instanceof PolicyDenied) console.log("refused by policy:", e.code); // no money moved
+  else if (e instanceof NotAccepted && e.refusedForGood) console.log("paid, refused for good; ask the operator:", e.txid); // replayed or invalid proof: do not retry
   else if (e instanceof NotAccepted) console.log("paid, retry later:", e.txid); // the daemon reuses the payment while it remembers it
   else throw e;
 }
 ```
+
+Every `ZenvoyError` has `code`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `ownerAction` (the operator has to act first). Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
 
 Tests: `npm test` (or `node --test test/client.test.ts`).

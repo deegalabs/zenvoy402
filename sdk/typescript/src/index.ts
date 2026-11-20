@@ -9,39 +9,101 @@ import { join } from "node:path";
 
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The agent API's error codes (docs/API.md, ADR-0029): code -> [error class, retryable,
+ * owner_action]. The booleans are the fallback for a daemon that predates them; a newer daemon
+ * sends its own. Kept equal to crates/zenvoyd/agent-error-codes.json by the tests.
+ */
+export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
+  invalid_request: ["ZenvoyError", false, false],
+  unsupported_challenge: ["MerchantError", false, false],
+  no_compatible_option: ["MerchantError", false, false],
+  merchant_not_allowed: ["PolicyDenied", false, true],
+  no_challenge: ["check_only", false, false],
+  payee_mismatch: ["PolicyDenied", false, true],
+  price_not_allowed: ["PolicyDenied", false, true],
+  rate_limited: ["PolicyDenied", true, false],
+  budget_exhausted: ["PolicyDenied", true, false],
+  paused: ["PolicyDenied", false, true],
+  payment_failed: ["PaymentFailed", false, true],
+  not_accepted: ["NotAccepted", true, false],
+  fetch_failed: ["MerchantError", true, false],
+  unavailable: ["Unavailable", true, true],
+  busy: ["Unavailable", true, false],
+  too_many_requests: ["Unavailable", true, false],
+};
+
+// Both fixed messages of a not_accepted refused for good say this (daemon #112).
+const REFUSED_FOR_GOOD = "will not accept it";
+
+function fallback(code: string, message: string): [boolean, boolean] {
+  if (code === "not_accepted" && message.includes(REFUSED_FOR_GOOD)) return [false, true];
+  const entry = Object.hasOwn(ERROR_CODES, code) ? ERROR_CODES[code] : undefined;
+  return entry ? [entry[1], entry[2]] : [false, true];
+}
+
+/** What the daemon says the agent may do about an error; either may be absent (older daemon). */
+export interface ErrorContract {
+  retryable?: unknown;
+  owner_action?: unknown;
+}
+
+/**
+ * Base error. `code` is the stable API error code; `txid` is set when money moved or may have
+ * moved. `retryable`: retrying the same request later can succeed with nobody changing anything.
+ * `ownerAction`: the operator has to act (or at least look) before it can succeed. Both come from
+ * the daemon; from an older daemon that omits them, from the code's entry in `ERROR_CODES` (an
+ * unknown code: not retryable, needs the owner). Neither says which policy rule refused.
+ */
 export class ZenvoyError extends Error {
   readonly code: string;
   readonly txid?: string;
-  constructor(code: string, message: string, txid?: string) {
+  readonly retryable: boolean;
+  readonly ownerAction: boolean;
+  constructor(code: string, message: string, txid?: string, contract: ErrorContract = {}) {
     super(`${code}: ${message}`);
     this.name = "ZenvoyError";
     this.code = code;
     this.txid = txid;
+    const [r, o] = fallback(code, message);
+    this.retryable = typeof contract.retryable === "boolean" ? contract.retryable : r;
+    this.ownerAction = typeof contract.owner_action === "boolean" ? contract.owner_action : o;
   }
 }
 /** The operator's spending policy refused the payment. No money moved. */
 export class PolicyDenied extends ZenvoyError {}
-/** Paid, merchant has not accepted yet. Retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart). */
-export class NotAccepted extends ZenvoyError {}
-/** The wallet could not make the payment. No money moved, unless `txid` is set: then the payment may have been sent, and retrying the same request (same method, URL and body bytes) reuses it. */
+/**
+ * Paid (`txid` set), but the merchant has not delivered the content. Two cases:
+ * - not yet (`retryable` true): retry the same request (same method, URL and body bytes) later;
+ *   the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart).
+ * - refused for good (`refusedForGood` true, `retryable` false, `ownerAction` true): the merchant
+ *   refused the proof as replayed or invalid and will not accept it. Do not retry: while the daemon
+ *   remembers the payment a retry gets the same refusal, and after that a retry pays again. Ask the
+ *   operator to reconcile the txid with the merchant.
+ */
+export class NotAccepted extends ZenvoyError {
+  get refusedForGood(): boolean {
+    return !this.retryable;
+  }
+}
+/**
+ * The wallet could not make the payment. No money moved, unless `txid` is set: then the payment
+ * may have been sent, and retrying the same request (same method, URL and body bytes) reuses it.
+ * `retryable` false with no `txid`: the outcome is unknown and a retry may pay again; leave it to
+ * the operator.
+ */
 export class PaymentFailed extends ZenvoyError {}
 /** The merchant was unreachable or its challenge unusable. */
 export class MerchantError extends ZenvoyError {}
 /** zenvoyd is unreachable or its state is unavailable. */
 export class Unavailable extends ZenvoyError {}
 
-const POLICY = new Set(["merchant_not_allowed", "payee_mismatch", "price_not_allowed", "rate_limited", "budget_exhausted", "paused", "internal_limit"]);
-const MERCHANT = new Set(["fetch_failed", "unsupported_challenge", "no_compatible_option"]);
-// zenvoyd refused the connection or request under load (agent API limits); retry later.
-const UNAVAILABLE = new Set(["unavailable", "busy", "too_many_requests"]);
+const CLASSES: Record<string, typeof ZenvoyError> = { ZenvoyError, PolicyDenied, NotAccepted, PaymentFailed, MerchantError, Unavailable };
 
-export function errorFor(code: string, message: string, txid?: string): ZenvoyError {
-  if (POLICY.has(code)) return new PolicyDenied(code, message, txid);
-  if (code === "not_accepted") return new NotAccepted(code, message, txid);
-  if (code === "payment_failed") return new PaymentFailed(code, message, txid);
-  if (MERCHANT.has(code)) return new MerchantError(code, message, txid);
-  if (UNAVAILABLE.has(code)) return new Unavailable(code, message, txid);
-  return new ZenvoyError(code, message, txid);
+export function errorFor(code: string, message: string, txid?: string, contract: ErrorContract = {}): ZenvoyError {
+  const entry = Object.hasOwn(ERROR_CODES, code) ? ERROR_CODES[code] : undefined;
+  const cls = entry && Object.hasOwn(CLASSES, entry[0]) ? CLASSES[entry[0]] : ZenvoyError;
+  return new cls(code, message, txid, contract);
 }
 
 export interface Payment {
@@ -127,7 +189,7 @@ export class Zenvoy {
     const response = await this.send(request);
     if (response.ok === true) return (response.result as Json) ?? {};
     const err = (response.error as Json) ?? {};
-    throw errorFor(String(err.code ?? "unknown"), String(err.message ?? ""), err.txid as string | undefined);
+    throw errorFor(String(err.code ?? "unknown"), String(err.message ?? ""), err.txid as string | undefined, { retryable: err.retryable, owner_action: err.owner_action });
   }
 
   /** Fetch an https URL, paying its x402 challenge if the operator's policy allows it. */

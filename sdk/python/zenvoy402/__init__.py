@@ -14,7 +14,7 @@ import os
 import socket
 import sys
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 __all__ = [
     "Zenvoy",
@@ -26,20 +26,71 @@ __all__ = [
     "PaymentFailed",
     "MerchantError",
     "Unavailable",
+    "ERROR_CODES",
     "default_endpoint",
 ]
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-class ZenvoyError(Exception):
-    """Base error. `code` is the stable API error code; `txid` is set when money moved or may have moved."""
+# The agent API's error codes (docs/API.md, ADR-0029): code -> (exception class, retryable,
+# owner_action). The booleans are the fallback for a daemon that predates them; a newer daemon
+# sends its own. Kept equal to crates/zenvoyd/agent-error-codes.json by the tests.
+ERROR_CODES: Dict[str, Tuple[str, bool, bool]] = {
+    "invalid_request": ("ZenvoyError", False, False),
+    "unsupported_challenge": ("MerchantError", False, False),
+    "no_compatible_option": ("MerchantError", False, False),
+    "merchant_not_allowed": ("PolicyDenied", False, True),
+    "no_challenge": ("check_only", False, False),
+    "payee_mismatch": ("PolicyDenied", False, True),
+    "price_not_allowed": ("PolicyDenied", False, True),
+    "rate_limited": ("PolicyDenied", True, False),
+    "budget_exhausted": ("PolicyDenied", True, False),
+    "paused": ("PolicyDenied", False, True),
+    "payment_failed": ("PaymentFailed", False, True),
+    "not_accepted": ("NotAccepted", True, False),
+    "fetch_failed": ("MerchantError", True, False),
+    "unavailable": ("Unavailable", True, True),
+    "busy": ("Unavailable", True, False),
+    "too_many_requests": ("Unavailable", True, False),
+}
 
-    def __init__(self, code: str, message: str, txid: Optional[str] = None):
+# Both fixed messages of a not_accepted refused for good say this (daemon #112).
+_REFUSED_FOR_GOOD = "will not accept it"
+
+
+class ZenvoyError(Exception):
+    """Base error. `code` is the stable API error code; `txid` is set when money moved or may have moved.
+
+    `retryable`: retrying the same request later can succeed with nobody changing anything.
+    `owner_action`: the operator has to act (or at least look) before it can succeed. Both come
+    from the daemon; from an older daemon that omits them, from the code's entry in
+    `ERROR_CODES` (an unknown code: not retryable, needs the owner). Neither says which policy
+    rule refused: the daemon does not tell the agent.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        txid: Optional[str] = None,
+        retryable: Optional[bool] = None,
+        owner_action: Optional[bool] = None,
+    ):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.txid = txid
+        default_retryable, default_owner = _fallback(code, message)
+        self.retryable = retryable if isinstance(retryable, bool) else default_retryable
+        self.owner_action = owner_action if isinstance(owner_action, bool) else default_owner
+
+
+def _fallback(code: str, message: str) -> Tuple[bool, bool]:
+    if code == "not_accepted" and _REFUSED_FOR_GOOD in message:
+        return (False, True)
+    entry = ERROR_CODES.get(code)
+    return (entry[1], entry[2]) if entry else (False, True)
 
 
 class PolicyDenied(ZenvoyError):
@@ -47,11 +98,27 @@ class PolicyDenied(ZenvoyError):
 
 
 class NotAccepted(ZenvoyError):
-    """Paid, but the merchant has not accepted yet. Retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart)."""
+    """Paid (`txid` set), but the merchant has not delivered the content. Two cases:
+
+    - not yet (`retryable` True): retry the same request (same method, URL and body bytes)
+      later; the daemon reuses the payment while it remembers it (in memory, until its timeout
+      or a restart).
+    - refused for good (`refused_for_good` True, `retryable` False, `owner_action` True): the
+      merchant refused the proof as replayed or invalid and will not accept it. Do not retry:
+      while the daemon remembers the payment a retry gets the same refusal, and after that a
+      retry pays again. Ask the operator to reconcile the txid with the merchant.
+    """
+
+    @property
+    def refused_for_good(self) -> bool:
+        return not self.retryable
 
 
 class PaymentFailed(ZenvoyError):
-    """The wallet could not make the payment. No money moved, unless `txid` is set: then the payment may have been sent, and retrying the same request (same method, URL and body bytes) reuses it."""
+    """The wallet could not make the payment. No money moved, unless `txid` is set: then the payment may have been sent, and retrying the same request (same method, URL and body bytes) reuses it.
+
+    `retryable` False with no `txid`: the outcome is unknown and a retry may pay again; leave it to the operator.
+    """
 
 
 class MerchantError(ZenvoyError):
@@ -62,32 +129,26 @@ class Unavailable(ZenvoyError):
     """zenvoyd is unreachable or its state is unavailable."""
 
 
-_POLICY_CODES = {
-    "merchant_not_allowed",
-    "payee_mismatch",
-    "price_not_allowed",
-    "rate_limited",
-    "budget_exhausted",
-    "paused",
-    "internal_limit",
+_CLASSES = {
+    "ZenvoyError": ZenvoyError,
+    "PolicyDenied": PolicyDenied,
+    "NotAccepted": NotAccepted,
+    "PaymentFailed": PaymentFailed,
+    "MerchantError": MerchantError,
+    "Unavailable": Unavailable,
 }
-_MERCHANT_CODES = {"fetch_failed", "unsupported_challenge", "no_compatible_option"}
-# zenvoyd refused the connection or request under load (agent API limits); retry later.
-_UNAVAILABLE_CODES = {"unavailable", "busy", "too_many_requests"}
 
 
-def _error_for(code: str, message: str, txid: Optional[str]) -> ZenvoyError:
-    if code in _POLICY_CODES:
-        return PolicyDenied(code, message, txid)
-    if code == "not_accepted":
-        return NotAccepted(code, message, txid)
-    if code == "payment_failed":
-        return PaymentFailed(code, message, txid)
-    if code in _MERCHANT_CODES:
-        return MerchantError(code, message, txid)
-    if code in _UNAVAILABLE_CODES:
-        return Unavailable(code, message, txid)
-    return ZenvoyError(code, message, txid)
+def _error_for(
+    code: str,
+    message: str,
+    txid: Optional[str],
+    retryable: Optional[bool] = None,
+    owner_action: Optional[bool] = None,
+) -> ZenvoyError:
+    entry = ERROR_CODES.get(code)
+    cls = _CLASSES.get(entry[0], ZenvoyError) if entry else ZenvoyError
+    return cls(code, message, txid, retryable, owner_action)
 
 
 @dataclass(frozen=True)
@@ -191,7 +252,13 @@ class Zenvoy:
                 raise Unavailable("unavailable", "daemon returned a malformed result")
             return result
         err = response.get("error") or {}
-        raise _error_for(err.get("code", "unknown"), err.get("message", ""), err.get("txid"))
+        raise _error_for(
+            err.get("code", "unknown"),
+            err.get("message", ""),
+            err.get("txid"),
+            err.get("retryable"),
+            err.get("owner_action"),
+        )
 
     def pay_and_fetch(
         self,

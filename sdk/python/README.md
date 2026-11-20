@@ -12,9 +12,14 @@ try:
 except PolicyDenied as e:
     print("refused by policy:", e.code)          # no money moved
 except NotAccepted as e:
-    print("paid, merchant not done yet:", e.txid) # retry later; the daemon reuses the payment while it remembers it
+    if e.refused_for_good:                        # replayed or invalid proof: do not retry
+        print("paid, refused for good; ask the operator to reconcile:", e.txid)
+    else:
+        print("paid, merchant not done yet:", e.txid) # retry later; the daemon reuses the payment while it remembers it
 ```
 
-As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code` on errors. Never give the agent anything else.
+Every error has `code`, `message`, `txid` (when money moved or may have), `retryable` (retrying the same request later can succeed with nobody changing anything) and `owner_action` (the operator has to act first). Against a daemon older than these fields the SDK fills them from `ERROR_CODES`, the copy of [crates/zenvoyd/agent-error-codes.json](../../crates/zenvoyd/agent-error-codes.json) the tests keep in step. They say what to do next, never which policy rule refused.
+
+As an agent tool (any framework): expose one function that calls `pay_and_fetch(url)` and returns `r.text()`; surface `e.code`, `e.retryable` and `e.owner_action` on errors. Never give the agent anything else.
 
 Tests: `python -m unittest discover -s tests`.
