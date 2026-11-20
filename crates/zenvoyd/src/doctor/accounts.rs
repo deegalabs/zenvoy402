@@ -887,14 +887,15 @@ pub enum DoasIdentity<'a> {
     Group(&'a str),
 }
 
-/// A word and whether it can be a keyword (doas treats quoted or escaped words as plain words).
+/// A word and whether it can be a keyword. Only quoting or a backslash-newline inside the word
+/// makes it a plain word; an ordinary escaped character does not (as in doas).
 struct Word {
     text: String,
     keyword: bool,
 }
 
-/// Splits a doas configuration into rules of words, the way doas reads it: `#` comments,
-/// `"..."` quoting, `\` escapes, `{` and `}` as their own words, and a backslash-newline that
+/// Splits a doas configuration into rules of words, the way doas reads it: `#` comments (an
+/// unquoted, unescaped `#` starts one even when it touches a word), `"..."` quoting, `\` escapes, `{` and `}` as their own words, and a backslash-newline that
 /// is dropped (it joins the two halves of a word, and separates nothing between words).
 fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
     let mut rules = Vec::new();
@@ -918,11 +919,17 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                Some('\n') => line += 1,
+                // Dropped; inside a word it makes the word a plain word (doas does the same).
+                Some('\n') => {
+                    line += 1;
+                    if in_tok {
+                        keyword = false;
+                    }
+                }
+                // An ordinary escaped character is just that character: still a keyword.
                 Some(n) => {
                     tok.push(n);
                     in_tok = true;
-                    keyword = false;
                 }
                 None => return Err(format!("line {line}: trailing backslash")),
             },
@@ -945,7 +952,8 @@ fn doas_rules(text: &str) -> Result<Vec<Vec<Word>>, String> {
                     }
                 }
             }
-            '#' if !in_tok => {
+            // An unquoted, unescaped '#' always starts a comment, even touching a word.
+            '#' => {
                 while let Some(&n) = chars.peek() {
                     if n == '\n' {
                         break;

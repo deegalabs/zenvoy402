@@ -321,7 +321,8 @@ fn the_shared_doas_vectors_give_their_verdicts() {
 }
 
 #[test]
-fn quoted_or_escaped_words_are_never_keywords() {
+fn only_quotes_and_continuations_stop_a_word_from_being_a_keyword() {
+    // Quoted: not a keyword (doas reads a quoted "permit" as a plain word).
     assert!(matches!(
         doas_verdict("\"permit\" agent\n", &vector_names),
         DoasVerdict::Unparsed(_)
@@ -330,6 +331,21 @@ fn quoted_or_escaped_words_are_never_keywords() {
     assert!(matches!(
         doas_verdict("permit \"nopass\" agent\n", &vector_names),
         DoasVerdict::None
+    ));
+    // A backslash-newline inside the word also makes it a plain word.
+    assert!(matches!(
+        doas_verdict("permit nop\\\nass agent\n", &vector_names),
+        DoasVerdict::None
+    ));
+    // An ordinary escaped letter changes nothing: still the keyword.
+    assert!(matches!(
+        doas_verdict("permit nop\\ass agent\n", &vector_names),
+        DoasVerdict::Mention(_)
+    ));
+    // An unquoted, unescaped '#' ends the word even when it touches it.
+    assert!(matches!(
+        doas_verdict("permit agent#x\n", &vector_names),
+        DoasVerdict::Mention(_)
     ));
 }
 

@@ -22,3 +22,5 @@ continuation-inside-word.conf	mention
 alias-account.conf	mention
 alias-group.conf	mention
 unresolvable-name.conf	unknown
+comment-touching-identity.conf	mention
+escaped-letter-option.conf	mention
