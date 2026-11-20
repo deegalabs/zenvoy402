@@ -2,7 +2,7 @@
 # about rules (common on cloud images whose host name does not resolve). A not-allowed answer
 # with only these on stderr is NOT CHECKED (reason code sudo_known_warning), never PASS; any
 # other stderr text is FAIL. UNVERIFIED until a live run records it
-# (the doctor-live CI job is not in the tree yet).
+# (the doctor-live CI job exists; its first run is pending).
 sudo: unable to resolve host {host}: Name or service not known
 sudo: unable to resolve host {host}: Temporary failure in name resolution
 sudo: unable to resolve host {host}: No address associated with hostname
