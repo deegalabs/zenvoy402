@@ -16,8 +16,10 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 ```json
 {"id": 1, "method": "<name>", "params": { ... }}
 {"id": 1, "ok": true,  "result": { ... }}
-{"id": 1, "ok": false, "error": {"code": "<code>", "message": "<text>", "txid": "<optional>"}}
+{"id": 1, "ok": false, "error": {"code": "<code>", "message": "<text>", "retryable": false, "owner_action": true, "txid": "<optional>"}}
 ```
+
+Every error carries `retryable` and `owner_action` (see [Error codes](#error-codes)). A client written before they existed ignores them.
 
 ### Limits
 
@@ -79,7 +81,7 @@ Payment broadcast but not yet accepted (e.g. the merchant waits for a confirmati
 ```json
 {"id": 7, "ok": false, "error": {"code": "not_accepted",
   "message": "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it",
-  "txid": "5ed13c9d…a866"}}
+  "retryable": true, "owner_action": false, "txid": "5ed13c9d…a866"}}
 ```
 
 Repeating the same request (same method, URL, payee and body, whatever the merchant's challenge or price looks like this time) reuses that txid and the original proof instead of paying again. A request with another body, even one that differs only in whitespace or letter case, is a new payment decision; no body and an empty body count as the same body. Request headers do not count: the same method, URL, payee and body with other headers reuses the payment. The daemon remembers it in memory for the challenge's `maxTimeoutSeconds` plus its retry window; after that, or after a daemon restart, a retry pays again (within the operator's budgets).
@@ -91,10 +93,10 @@ When the merchant refuses the proof for good (a 402 naming a terminal code of [t
 ```json
 {"id": 7, "ok": false, "error": {"code": "not_accepted",
   "message": "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant",
-  "txid": "5ed13c9d…a866"}}
+  "retryable": false, "owner_action": true, "txid": "5ed13c9d…a866"}}
 ```
 
-The other message, for a proof rejected as malformed or unsupported, reads "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; …" with the same ending. Any other 402, including one with an error the profile does not list, is retried until the deadline as before.
+The other message, for a proof rejected as malformed or unsupported, reads "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; …" with the same ending. Both carry `"retryable": false, "owner_action": true`; a `not_accepted` that is only "not yet" carries `"retryable": true, "owner_action": false`. Both refusal messages contain "will not accept it", which is how the SDKs tell the two cases apart for a daemon that predates the two fields. Any other 402, including one with an error the profile does not list, is retried until the deadline as before.
 
 Before any request, the daemon checks that the host is listed in the operator's allowlist and that payments are not paused; otherwise the call fails with `merchant_not_allowed` or `paused` and nothing is fetched. A host given as an IP address is `invalid_request`.
 
@@ -129,24 +131,43 @@ These six keys are the whole result. SDKs expose `api_version` and `network` as 
 
 ## Error codes
 
-| Code | Meaning | Money moved? |
-|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no |
-| `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no |
-| `no_compatible_option` | No Zcash `exact` option valid for this network | no |
-| `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no |
-| `no_challenge` | `check` only: no merchant challenge with this host, payee and amount was seen in the last ten minutes | no |
-| `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no |
-| `price_not_allowed` | Amount above the operator's caps (or zero) | no |
-| `rate_limited` | Too many payments in the last minute | no |
-| `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling | no |
-| `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no |
-| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe |
-| `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which); `txid` included. Retry later: while the daemon remembers the payment a retry reuses it and is not paid again. After a refusal for good a retry gets the same refusal, and once the daemon has forgotten the payment a retry pays again, within the budgets; reconcile with the merchant instead | **yes** |
-| `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included) | maybe |
-| `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no |
-| `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no |
-| `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no |
+Every error has three fields an agent can act on:
+
+- `code`: one of the codes below. The list is kept in [crates/zenvoyd/agent-error-codes.json](../crates/zenvoyd/agent-error-codes.json), which the daemon's and the SDKs' tests compare their own tables with.
+- `retryable` (boolean): retrying the same request later can succeed with nobody changing anything.
+- `owner_action` (boolean): the operator has to act, or at least look, before the request can succeed. Both may be true: "it may clear by itself; if it persists, the operator has to look".
+
+The two booleans depend only on what the error already shows: the code, its fixed message and whether a `txid` is attached. They never say which cap, budget, pin or allowlist entry refused, or how far over a limit a request was; a policy refusal gets the same pair and the same sentence whichever rule of its code refused ([ADR-0029](adr/0029-agent-api-error-contract.md)). Codes and the meaning of the fields do not change within `api_version` `"1"`; a new code or field may be added, so treat an unknown code as `retryable: false, owner_action: true` (the SDKs do).
+
+| Code | Meaning | Money moved? | `retryable` | `owner_action` |
+|---|---|---|---|---|
+| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method | no | false | false |
+| `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
+| `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
+| `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |
+| `no_challenge` | `check` only: no merchant challenge with this host, payee and amount was seen in the last ten minutes. A `check` result, never an error, so it carries neither field | no | — | — |
+| `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no | false | true |
+| `price_not_allowed` | Amount above the operator's caps (or zero) | no | false | true |
+| `rate_limited` | Too many payments in the last minute | no | true | false |
+| `budget_exhausted` | 24 h budget (global or per merchant) exhausted; each payment counts its price plus the operator's fee ceiling. Room comes back as older payments leave the 24 h window | no | true | false |
+| `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no | false | true |
+| `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe | see below | see below |
+| `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which); `txid` included. While the daemon remembers the payment a retry reuses it and is not paid again. After a refusal for good a retry gets the same refusal, and once the daemon has forgotten the payment a retry pays again, within the budgets; reconcile with the merchant instead | **yes** | true if not yet, false if refused for good | false if not yet, true if refused for good |
+| `fetch_failed` | Merchant unreachable / timeout / body over 10 MiB (if after payment, `txid` included and a retry reuses the payment) | maybe | true | false |
+| `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down | no | true | true |
+| `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no | true | false |
+| `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no | true | false |
+
+`payment_failed` has four cases, each with its own fixed message:
+
+| Case | `txid` | `retryable` | `owner_action` |
+|---|---|---|---|
+| "the wallet could not make the payment": nothing was sent (the cause, a fee above the ceiling included, stays in the log) | no | true | true |
+| "the wallet could not confirm the payment; it may have been sent …": a retry of the same request reuses it | yes | true | false |
+| "the wallet could not confirm the payment": the id is unknown, so a retry is a new payment decision and may pay again | no | false | true |
+| "invalid txid": the proof could not be built, and the same request fails the same way | yes | false | true |
+
+`check` answers with a code from the same list (`{"allowed": false, "code": …}`); it is a result, not an error, and has no `retryable` or `owner_action`.
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 

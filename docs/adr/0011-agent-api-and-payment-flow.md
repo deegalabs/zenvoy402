@@ -3,6 +3,8 @@
 - **Status:** Accepted. ADR-0018 (Proposed) would scope the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
 - **Date:** 2026-11-11
 
+**Amendment 2026-11-20 (ADR-0029, Proposed):** every error also carries `retryable` and `owner_action`, booleans fixed by the code, its fixed message and whether a txid is attached; the codes are listed once in `crates/zenvoyd/agent-error-codes.json`. See [ADR-0029](0029-agent-api-error-contract.md).
+
 ## Context
 
 ADR-0006 chose a local API as the primary interface (no MITM proxy) with the daemon itself performing the HTTPS request. ADR-0003 forbids any agent-reachable path to secrets or policy. Issue #5 required a single owner for the wallet before agents can issue concurrent requests. The sibling-project review (Phase 2.5) asked for two-tier errors and a read-only budget check.

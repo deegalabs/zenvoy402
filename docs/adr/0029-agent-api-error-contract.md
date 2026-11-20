@@ -1,0 +1,48 @@
+# ADR-0029: Agent API error contract: `retryable`, `owner_action` and one shared list of codes
+
+- **Status:** Proposed
+- **Date:** 2026-11-20
+- **Amends:** [ADR-0011](0011-agent-api-and-payment-flow.md) (the "Errors" paragraph: the error object gains two fields)
+- **Related:** [ADR-0010](0010-guard-policy-and-ledger.md) (coarse denial codes), issue #36, issue #113, PR #112 (terminal 402 refusals)
+
+## Context
+
+Issue #36: an agent that gets an error from `pay_and_fetch` cannot tell whether to wait and retry, to change its request, or to stop and involve the operator. `payment_failed` covers both "nothing was sent, try again later" and "the outcome is unknown and a retry may pay again". After PR #112, `not_accepted` covers both "the merchant has not accepted yet, retry and the payment is reused" and "the merchant refused the proof for good (replayed or invalid), do not retry"; only the message tells them apart, and the SDKs and the MCP adapter told the agent to retry in every case (#113). The error codes were also written down three times (daemon, Python SDK, TypeScript SDK) with nothing keeping them equal; the SDKs still listed `internal_limit`, which only the guard's internal-operation path (`authorize_internal`, note splits) returns and the agent API never sends.
+
+The issue also says "policy refusals all carry the same sentence". That part is deliberate: ADR-0010 and ADR-0011 keep the caps, budgets, pins and allowlist out of the agent's reach, and the fixed sentence is one of the ways they do so. The issue's other two items were already done on `main` when this ADR was written: `status` returns `api_version` and `network` (commit e055afe), and the MCP adapter returns paid bodies whole, binary as an embedded resource blob, with tests (`sdk/mcp/server.test.ts`, "long paid text arrives whole", "paid binary arrives byte-identical").
+
+## Decision
+
+1. **Two booleans on every error.** The error object is `{code, message, retryable, owner_action, txid?}`.
+   - `retryable`: retrying the same request later can succeed with nobody changing anything.
+   - `owner_action`: the operator has to act, or at least look, before the request can succeed.
+   Both may be true ("it may clear by itself; if it persists, the operator looks"). The fields are added, nothing is removed or renamed, so `api_version` stays `"1"` and a client that predates them works unchanged.
+2. **The booleans follow from what the agent already sees.** Each code has one default pair (`crates/zenvoyd/src/errors.rs`). Only two codes have other cases, and each case has its own fixed message the agent already receives:
+   - `not_accepted`: not yet, or an error status (true, false); refused for good as replayed or invalid (false, true).
+   - `payment_failed`: not sent (true, true); uncertain with a known txid, which a retry reuses (true, false); uncertain without a txid, so a retry is a new payment decision (false, true); a proof that could not be built from the txid (false, true).
+   The pair is therefore a function of (code, message, txid present). Policy refusals keep one sentence per stage and get the pair of their code, whichever rule of that code refused. The table is in docs/API.md.
+3. **One list of codes.** `crates/zenvoyd/agent-error-codes.json` lists every code, the SDK error class it maps to, every pair the daemon sends for it (with the condition), and a `fallback` pair. Three test suites compare their own table with it: the daemon (`errors::tests`, which also checks that every code the guard can give the agent is listed), Python (`ErrorContractTests`) and TypeScript (`client.test.ts`). The SDKs hold a copy in code (no file to ship or read at run time); a test fails when the copy and the file differ. The file sits under `crates/` rather than `docs/spec/` because the CI path filter (`.github/ci/classify.sh`) runs no test for a change under `docs/`, and a path under `crates/` runs both the Rust and the SDK jobs. `internal_limit` is dropped from the SDKs.
+4. **SDKs.** `ZenvoyError` exposes `retryable` and `owner_action` (`ownerAction` in TypeScript). The daemon's values win. A daemon that predates them, or sends a value that is not a boolean, gets the code's `fallback`; for `not_accepted` the fallback reads the message: both refusal messages contain "will not accept it" and the "not yet" messages do not. An unknown code is treated as not retryable and needing the operator. `NotAccepted` adds `refused_for_good` / `refusedForGood`. The `payment_failed` fallback is the cautious pair (false, true), because an older daemon's message alone does not tell a retry that reuses the payment from one that may pay again.
+5. **MCP adapter.** An error result is the error code and message plus one fixed sentence chosen from the two booleans (retry later; retry and tell the operator if it persists; do not retry, only the operator can change it; change the request), with a txid-specific sentence when money moved: a `not_accepted` refused for good says not to retry and to have the operator reconcile the txid. `structuredContent` is `{error: {code, retryable, ownerAction, txid}}`.
+
+## Alternatives rejected
+
+- **A `reason` or `rule` field naming the refusing rule** (per-call cap, per-resource price, global or per-domain budget). It would tell the agent which limit it hit, the information ADR-0010 keeps in the operator's log; an agent could then probe for the cheaper path around a cap. Rejected.
+- **A `retry_after` in seconds.** For `budget_exhausted` and `rate_limited` it would reveal when the window frees, which is the spend history and the cap. A boolean says "later" without saying when.
+- **Separate codes for the `not_accepted` and `payment_failed` cases** (`refused`, `maybe_sent`). Older SDKs map unknown codes to the base error and would lose the `NotAccepted` class and the txid handling, so this breaks an older SDK; the booleans are additive.
+- **SDKs read the JSON file at run time.** The Python package and the TypeScript source would have to ship and locate it; a copy checked by the tests gives the same single source without that.
+- **Distinguishing `payment_failed` causes further** (insufficient funds, unconfirmed notes, fee above the ceiling). The fee ceiling is operator policy and the funds are the balance, both hidden from the agent. They stay in one case (true, true).
+
+## Security and privacy trade-offs
+
+What the agent learns: nothing it did not already know. The booleans are fixed per (code, message, txid present), all of which it already receives; a test asserts that the policy refusals of a flow carry their code's default pair and one shared sentence (`flow::tests::policy_refusals_carry_only_what_their_code_says`). It still cannot learn a cap, a budget, the remaining room, the pinned payee, the allowlist beyond the host it asked for, the balance, or the wallet's failure cause.
+
+What changes for an attacker: a hijacked agent gets clearer advice on when to stop, which reduces pointless retries; the advice cannot move money, because the guard and the pending-payment rules decide every payment as before. A hostile merchant still cannot reach the booleans: the terminal category comes from the closed code list of PR #112 and the merchant's text is never echoed. A daemon that lies is out of scope (it holds the keys).
+
+Residual: the SDK fallback for `not_accepted` against an older daemon matches a fixed phrase of the daemon's own message; a daemon whose messages change without the fields would fall back to "not yet". The daemon sends the fields, so this concerns only mixed old-daemon/new-SDK setups, and "not yet" is the old behaviour.
+
+## Consequences
+
+- A new code, or a new case of an existing code, needs an entry in `crates/zenvoyd/agent-error-codes.json`, in `errors.rs`, in both SDK tables and in docs/API.md; the tests fail until the four agree.
+- `check` results are unchanged: they carry a code from the same list and no booleans.
+- If a later version needs to remove a code or change what a pair means, that is an `api_version` bump.
