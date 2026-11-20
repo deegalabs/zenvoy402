@@ -50,6 +50,14 @@ const PARAMS: Network = Network::TestNetwork;
 const NONCE_TTL: Duration = Duration::from_secs(600);
 /// Most challenges outstanding at once; a challenge beyond it is answered 503.
 const MAX_ISSUED: usize = 10_000;
+/// Longest request target (path and query) a challenge is issued for; longer ones get 414.
+const MAX_TARGET_BYTES: usize = 2048;
+/// `maxTimeoutSeconds` of every challenge.
+const MAX_TIMEOUT_SECONDS: u64 = 120;
+/// Highest `--min-conf`: waiting that many 25 s blocks after `maxTimeoutSeconds` still ends
+/// before the nonce expires (spec rule S3).
+const MAX_MIN_CONF: u32 = 18;
+const _: () = assert!(MAX_MIN_CONF as u64 * 25 + MAX_TIMEOUT_SECONDS < NONCE_TTL.as_secs());
 
 #[derive(Parser)]
 #[command(about = "DEMO ONLY x402 v2 seller verifying Zcash payments by trial decryption")]
@@ -78,8 +86,8 @@ enum Cmd {
         /// Price per request in zatoshis.
         #[arg(long, default_value_t = 50_000)]
         price: u64,
-        /// Required confirmations (0 = accept from mempool).
-        #[arg(long, default_value_t = 0)]
+        /// Required confirmations (0 = accept from mempool; at most 18, so a nonce outlives them).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_MIN_CONF)))]
         min_conf: u32,
         #[arg(long, default_value = "https://testnet.zec.rocks:443")]
         lightwalletd: String,
@@ -235,19 +243,16 @@ impl NonceState {
 }
 
 /// The nonce check (spec rules V0, V1, V2 and the payee of V3), without network access and
-/// without changing state (V7). Returns the record every later check uses.
+/// without changing state (V7). Returns the record every later check uses. It does not look at
+/// the txid: without a nonce issued for this request, the answer is the same for any txid.
 fn claim(
     st: &NonceState,
     our_pay_to: &str,
     nonce: &str,
-    txid: &str,
     method: &str,
     target: &str,
     now: Instant,
 ) -> Result<Issued, String> {
-    if st.used_txids.contains(txid) {
-        return Err("payment-replayed: txid already used".into());
-    }
     if st.used_nonces.contains(nonce) {
         return Err("payment-replayed: nonce already used".into());
     }
@@ -391,16 +396,20 @@ async fn premium(
             }
             resp
         }
-        Err(reason) => {
-            warn!(%reason, "payment rejected");
-            challenge(
-                &m,
-                Some(&reason),
-                method.as_str(),
-                &target,
-                &m.address,
-                m.price,
-            )
+        Err(refusal) => {
+            warn!(reason = %refusal.reason, "payment rejected");
+            match refusal.still_valid {
+                // The nonce still holds for this request: repeat its challenge, issue nothing.
+                Some(valid) => challenge_response(&m, Some(&refusal.reason), &valid.0, &valid.1),
+                None => challenge(
+                    &m,
+                    Some(&refusal.reason),
+                    method.as_str(),
+                    &target,
+                    &m.address,
+                    m.price,
+                ),
+            }
         }
     }
 }
@@ -430,7 +439,8 @@ async fn pricey(State(m): State<Arc<Merchant>>, method: Method, uri: Uri) -> Res
     )
 }
 
-/// A 402 for the request `method target`, recording what the nonce was issued with.
+/// A 402 for the request `method target` with a new nonce, recording what it was issued with.
+/// A target over `MAX_TARGET_BYTES` gets 414 and a full table 503; neither records anything.
 fn challenge(
     m: &Merchant,
     error: Option<&str>,
@@ -439,6 +449,9 @@ fn challenge(
     pay_to: &str,
     price: u64,
 ) -> Response {
+    if target.len() > MAX_TARGET_BYTES {
+        return (StatusCode::URI_TOO_LONG, "request target too long\n").into_response();
+    }
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     let rec = Issued {
         at: Instant::now(),
@@ -451,18 +464,23 @@ fn challenge(
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .issue(nonce.clone(), rec);
+        .issue(nonce.clone(), rec.clone());
     if let Err(reason) = issued {
         warn!(%reason, "challenge not issued");
         return (StatusCode::SERVICE_UNAVAILABLE, "try again later\n").into_response();
     }
+    challenge_response(m, error, &nonce, &rec)
+}
+
+/// The 402 for a nonce and the record it was issued with.
+fn challenge_response(m: &Merchant, error: Option<&str>, nonce: &str, rec: &Issued) -> Response {
     let body = json!({
         "x402Version": 2,
         "error": error.unwrap_or("PAYMENT-SIGNATURE header is required"),
-        "resource": { "url": format!("https://{}{target}", m.host), "mimeType": "application/json" },
+        "resource": { "url": format!("https://{}{}", m.host, rec.target), "mimeType": "application/json" },
         "accepts": [{
             "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC",
-            "amount": price.to_string(), "payTo": pay_to, "maxTimeoutSeconds": 120,
+            "amount": rec.amount.to_string(), "payTo": rec.pay_to, "maxTimeoutSeconds": MAX_TIMEOUT_SECONDS,
             "extra": { "memoBinding": { "version": 1, "nonce": nonce } }
         }]
     });
@@ -496,28 +514,48 @@ fn parse_proof(sig: &str) -> Result<(String, String), String> {
     Ok((txid, nonce))
 }
 
-async fn verify(m: &Merchant, sig: &str, method: &str, target: &str) -> Result<String, String> {
-    let (txid, nonce) = parse_proof(sig)?;
+/// Why a proof was not accepted. `still_valid` carries the nonce and its record when the nonce
+/// check passed and a later check failed: the nonce is still good for this request.
+struct Refusal {
+    reason: String,
+    still_valid: Option<Box<(String, Issued)>>,
+}
+
+impl Refusal {
+    fn plain(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            still_valid: None,
+        }
+    }
+}
+
+async fn verify(m: &Merchant, sig: &str, method: &str, target: &str) -> Result<String, Refusal> {
+    let (txid, nonce) = parse_proof(sig).map_err(Refusal::plain)?;
     let rec = {
         let st = m.state.lock().unwrap_or_else(|e| e.into_inner());
-        claim(
-            &st,
-            &m.address,
-            &nonce,
-            &txid,
-            method,
-            target,
-            Instant::now(),
-        )?
+        claim(&st, &m.address, &nonce, method, target, Instant::now()).map_err(Refusal::plain)?
     };
+    if let Err(reason) = check_on_chain(m, &rec, &nonce, &txid).await {
+        return Err(Refusal {
+            reason,
+            still_valid: Some(Box::new((nonce, rec))),
+        });
+    }
+    let mut st = m.state.lock().unwrap_or_else(|e| e.into_inner());
+    consume(&mut st, &nonce, &txid).map_err(Refusal::plain)?;
+    Ok(txid)
+}
 
+/// Rules V3 to V5 for the transaction `txid` on testnet (the only network of the demo).
+async fn check_on_chain(m: &Merchant, rec: &Issued, nonce: &str, txid: &str) -> Result<(), String> {
     let mut client = zenvoy_wallet::connect(&m.lightwalletd)
         .await
         .map_err(|e| e.to_string())?;
     let tip = zenvoy_wallet::latest_height(&mut client)
         .await
         .map_err(|e| e.to_string())?;
-    let mut hash = hex::decode(&txid).map_err(|_| "txid not hex")?;
+    let mut hash = hex::decode(txid).map_err(|_| "txid not hex")?;
     hash.reverse();
     let raw = client
         .get_transaction(service::TxFilter {
@@ -559,13 +597,22 @@ async fn verify(m: &Merchant, sig: &str, method: &str, target: &str) -> Result<S
             (o.note().0.recipient(), memo, o.note().0.value().inner())
         })
         .collect();
-    m.check_paid(&rec, &nonce, &outputs)?;
-    let mut st = m.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.used_txids.insert(txid.clone()) || !st.used_nonces.insert(nonce.clone()) {
-        return Err("payment-replayed".into());
+    m.check_paid(rec, nonce, &outputs).map(|_| ())
+}
+
+/// Marks the nonce and the txid as used (rule V6), in the step that decides to serve.
+/// A refusal marks nothing (V7). The demo also uses each txid once, which is stricter than V4.
+fn consume(st: &mut NonceState, nonce: &str, txid: &str) -> Result<(), String> {
+    if st.used_nonces.contains(nonce) {
+        return Err("payment-replayed: nonce already used".into());
     }
-    st.issued.remove(&nonce);
-    Ok(txid)
+    if st.used_txids.contains(txid) {
+        return Err("payment-replayed: txid already used".into());
+    }
+    st.used_nonces.insert(nonce.to_string());
+    st.used_txids.insert(txid.to_string());
+    st.issued.remove(nonce);
+    Ok(())
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<()> {
@@ -647,7 +694,7 @@ mod tests {
 
     fn claim_now(m: &Merchant, nonce: &str, method: &str, target: &str) -> Result<Issued, String> {
         let st = m.state.lock().unwrap();
-        claim(&st, &m.address, nonce, TXID, method, target, Instant::now())
+        claim(&st, &m.address, nonce, method, target, Instant::now())
     }
 
     #[tokio::test]
@@ -665,7 +712,7 @@ mod tests {
             &m.address,
             "https://api.zenvoy-demo.test/pricey/report",
         );
-        let err = verify(&m, &sig, "GET", PREMIUM).await.unwrap_err();
+        let err = verify(&m, &sig, "GET", PREMIUM).await.unwrap_err().reason;
         assert_eq!(err, "nonce was issued for another request");
         // A refused check does not use the nonce up (rule V7).
         assert!(claim_now(&m, &nonce, "GET", "/pricey/report").is_ok());
@@ -777,22 +824,15 @@ mod tests {
         let nonce = nonce_of(&challenge(&m, None, "GET", PREMIUM, &m.address, m.price));
         let mut st = m.state.lock().unwrap();
         let at = st.issued.get(&nonce).unwrap().at;
-        let check = |st: &NonceState, txid: &str, now| {
-            claim(st, &m.address, &nonce, txid, "GET", PREMIUM, now)
-        };
-        assert!(check(&st, TXID, at + NONCE_TTL - Duration::from_secs(1)).is_ok());
+        let check = |st: &NonceState, now| claim(st, &m.address, &nonce, "GET", PREMIUM, now);
+        assert!(check(&st, at + NONCE_TTL - Duration::from_secs(1)).is_ok());
         assert_eq!(
-            check(&st, TXID, at + NONCE_TTL).unwrap_err(),
+            check(&st, at + NONCE_TTL).unwrap_err(),
             "unknown or expired nonce"
         );
-        st.used_txids.insert(TXID.into());
+        consume(&mut st, &nonce, TXID).unwrap();
         assert_eq!(
-            check(&st, TXID, at).unwrap_err(),
-            "payment-replayed: txid already used"
-        );
-        st.used_nonces.insert(nonce.clone());
-        assert_eq!(
-            check(&st, &"ab".repeat(32), at).unwrap_err(),
+            check(&st, at).unwrap_err(),
             "payment-replayed: nonce already used"
         );
     }
@@ -808,7 +848,7 @@ mod tests {
         );
         assert_eq!(parse_proof(&sig).unwrap_err(), "missing memo-binding nonce");
         assert_eq!(
-            verify(&m, &sig, "GET", PREMIUM).await.unwrap_err(),
+            verify(&m, &sig, "GET", PREMIUM).await.unwrap_err().reason,
             "missing memo-binding nonce"
         );
     }
@@ -832,6 +872,137 @@ mod tests {
             ("us", Some("m".to_string()), 1),
         ];
         assert_eq!(paid_for(&huge, &"us", "m"), u64::MAX);
+    }
+
+    fn sig_headers(sig: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("PAYMENT-SIGNATURE", HeaderValue::from_str(sig).unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn a_refused_proof_whose_nonce_still_holds_gets_its_own_challenge_back() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let m = Arc::new(merchant());
+        let uri: Uri = PREMIUM.parse().unwrap();
+        let first = premium(State(m.clone()), Method::GET, uri.clone(), HeaderMap::new()).await;
+        let nonce = nonce_of(&first);
+        let sig = proof(
+            Some(&nonce),
+            "50000",
+            &m.address,
+            "https://api.zenvoy-demo.test/premium/report",
+        );
+        {
+            let mut st = m.state.lock().unwrap();
+            let at = Instant::now();
+            for i in 1..MAX_ISSUED {
+                let rec = Issued {
+                    at,
+                    method: "GET".into(),
+                    target: "/free".into(),
+                    pay_to: m.address.clone(),
+                    amount: 1,
+                };
+                st.issue(format!("filler{i}"), rec).unwrap();
+            }
+            assert_eq!(st.issued.len(), MAX_ISSUED);
+        }
+        // Verification cannot finish (lightwalletd is closed): the answer is a 402 that repeats
+        // the challenge the nonce was issued with, whether or not the table has room.
+        let resp = premium(State(m.clone()), Method::GET, uri, sig_headers(&sig)).await;
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(nonce_of(&resp), nonce);
+        let header = resp.headers().get("PAYMENT-REQUIRED").unwrap();
+        let body: Value =
+            serde_json::from_slice(&STANDARD.decode(header.as_bytes()).unwrap()).unwrap();
+        assert_eq!(body.pointer("/accepts/0/amount"), Some(&json!("50000")));
+        assert_eq!(body.pointer("/accepts/0/payTo"), Some(&json!(m.address)));
+        assert_eq!(m.state.lock().unwrap().issued.len(), MAX_ISSUED);
+    }
+
+    #[test]
+    fn a_target_longer_than_the_limit_creates_no_record() {
+        let m = merchant();
+        let long = format!("/premium/report?{}", "a".repeat(MAX_TARGET_BYTES));
+        let resp = challenge(&m, None, "GET", &long, &m.address, m.price);
+        assert_eq!(resp.status(), StatusCode::URI_TOO_LONG);
+        assert!(resp.headers().get("PAYMENT-REQUIRED").is_none());
+        assert!(m.state.lock().unwrap().issued.is_empty());
+        let at_limit = format!(
+            "/premium/report?{}",
+            "a".repeat(MAX_TARGET_BYTES - "/premium/report?".len())
+        );
+        let resp = challenge(&m, None, "GET", &at_limit, &m.address, m.price);
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(m.state.lock().unwrap().issued.len(), 1);
+    }
+
+    #[test]
+    fn consuming_marks_a_nonce_and_a_txid_once_and_a_refusal_marks_nothing() {
+        let m = merchant();
+        let n: Vec<String> = (0..3)
+            .map(|_| nonce_of(&challenge(&m, None, "GET", PREMIUM, &m.address, m.price)))
+            .collect();
+        let t2 = "ab".repeat(32);
+        let mut st = m.state.lock().unwrap();
+        assert_eq!(consume(&mut st, &n[0], TXID), Ok(()));
+        // The same nonce, or the same txid, is never consumed twice.
+        assert!(consume(&mut st, &n[0], &t2).is_err());
+        assert!(consume(&mut st, &n[1], TXID).is_err());
+        // Those refusals marked neither the other nonce nor the other txid.
+        assert!(claim(&st, &m.address, &n[1], "GET", PREMIUM, Instant::now()).is_ok());
+        assert_eq!(consume(&mut st, &n[2], &t2), Ok(()));
+        // A consumed nonce is refused by the nonce check.
+        assert_eq!(
+            claim(&st, &m.address, &n[0], "GET", PREMIUM, Instant::now()).unwrap_err(),
+            "payment-replayed: nonce already used"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_the_nonce_check_leaves_the_nonce_unused() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let m = merchant();
+        let nonce = nonce_of(&challenge(&m, None, "GET", PREMIUM, &m.address, m.price));
+        let sig = proof(
+            Some(&nonce),
+            "50000",
+            &m.address,
+            "https://api.zenvoy-demo.test/premium/report",
+        );
+        let err = verify(&m, &sig, "GET", PREMIUM).await.unwrap_err().reason;
+        assert!(err.starts_with("lightwalletd"), "{err}");
+        assert!(claim_now(&m, &nonce, "GET", PREMIUM).is_ok());
+        let st = m.state.lock().unwrap();
+        assert!(st.used_nonces.is_empty() && st.used_txids.is_empty());
+    }
+
+    #[test]
+    fn without_a_valid_nonce_the_answer_does_not_depend_on_the_txid() {
+        let m = merchant();
+        m.state.lock().unwrap().used_txids.insert(TXID.into());
+        let seen = claim_now(&m, "never-issued", "GET", PREMIUM).unwrap_err();
+        let other = {
+            let st = m.state.lock().unwrap();
+            claim(
+                &st,
+                &m.address,
+                "never-issued",
+                "GET",
+                PREMIUM,
+                Instant::now(),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(seen, other);
+    }
+
+    #[test]
+    fn min_conf_is_bounded_so_a_nonce_outlives_the_confirmations() {
+        let parse = |n: &str| Cli::try_parse_from(["merchant", "serve", "--min-conf", n]);
+        assert!(parse("18").is_ok());
+        assert!(parse("19").is_err());
     }
 
     #[test]
