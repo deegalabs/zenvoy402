@@ -1,0 +1,4040 @@
+{
+  "meta": {
+    "run_started_utc": "2026-11-20T10:32:42Z",
+    "run_finished_utc": "2026-11-20T10:48:03Z",
+    "n_requested": 20,
+    "max_gap_s": 25,
+    "network": "testnet",
+    "lightwalletd": "https://testnet.zec.rocks:443",
+    "price_zats": 50000,
+    "daily_budget_zats": 2000000,
+    "zenvoyd_sha": "b341b82442252d0edc7020ee90224b2044bee7d2",
+    "tools_sha": "096b3c91103afd2eb13488d17d6f850ba08325f8",
+    "report_sha": "49a65045275d34918464468325739f710f17fdd4",
+    "cipherpay_api_sha": "0f2f1fa28728197a821b566eff0ee0219a98c7e7",
+    "cipherpay_x402_sha": "f9b944af37cd7cdf6288929bcac323fc2390f795",
+    "machine": {
+      "cpu": "AMD Ryzen 7 5700X3D 8-Core Processor, 16 logical CPUs on the host",
+      "docker": "Docker 29.9.3 on Docker Desktop (6.18.40.1-microsoft-standard-WSL2), 16 CPUs and 20974227456 bytes for containers"
+    },
+    "clock": "Docker VM clock for every timestamp: container log lines (zenvoyd, seller, shim, watcher) and docker inspect StartedAt/FinishedAt of the agent containers",
+    "definitions": {
+      "t0": "agent container started (docker inspect StartedAt of the first attempt); the agent CLI sends pay_and_fetch at once",
+      "t1": "zenvoyd log: guard approved; reservation recorded",
+      "t2": "t3 minus broadcast_ms from the zenvoyd service line (prove and sign done, broadcast call starts)",
+      "t3": "zenvoyd service log: payment broadcast (written after lightwalletd accepted the transaction)",
+      "t4": "watcher: first time the txid arrived on GetMempoolStream",
+      "t5": "watcher: first GetLatestBlock poll (1 s) that returned a tip at or above the first block containing the txid",
+      "t6": "seller log: arrival of the facilitator answer with success=true to the middleware settle call for this txid (the facilitator decision, as the seller sees it)",
+      "t7": "zenvoyd log: merchant accepted payment (HTTP 200 received; the agent gets it right after, see agent_exit_ms)"
+    },
+    "does_not_show": [
+      "One machine, one lightwalletd endpoint (testnet.zec.rocks) and one time window on testnet. Mainnet block production, mempool load and propagation differ; nothing here is a mainnet number.",
+      "t4 and t5 are one watcher on one lightwalletd endpoint. When other servers, nodes or a real seller saw the transaction is not measured. The endpoint tip can advance in steps of several blocks (context.block_seen_interval_ms; its minimum is the shortest step seen), so t5 includes that endpoint lag on top of the 1 s poll.",
+      "The shim, which asks GetTransaction for the txid, can learn of the block before the tip poll of the watcher does (compare runs[].shim.first_mined_seen_ms with t5), but the facilitator still counted 0 confirmations until the tip caught up (the gate 2 rule: no confirmation for a block above the tip).",
+      "t6 is not the earliest moment a facilitator could decide: cipherpay-api decides only when the middleware asks (each zenvoyd retry, about every 5 s) and requires 1 confirmation through our shim, so t6 measures this request-driven, 1-confirmation pipeline.",
+      "Accepting a payment at mempool sight (0 confirmations) was not tested. t3 -> t4 shows what a mempool-watching facilitator could see, not that accepting it is safe (double-spend window).",
+      "Runs were sequential, one payment at a time: no concurrent payments and no note contention.",
+      "t0 is the agent container start, so it includes the agent CLI start but no agent-side (LLM) time.",
+      "All timestamps use the Docker VM clock under Docker Desktop on WSL2. Intervals are on one clock; the absolute UTC values may be offset from true time.",
+      "The facilitator trusts our shim for the chain view (the gate 2 caveat): this is not CipherPay hosted infrastructure, and the facilitator does not check that served bytes hash to the txid.",
+      "Clearnet only: zenvoyd ran without --tor. Payment time over Tor (lightwalletd and the merchant through Arti) was not measured.",
+      "Buyer, seller and facilitator were containers on one host, with the facilitator on the loopback of the seller: there is no network distance between zenvoyd and the seller or between the seller and the facilitator. A real seller adds that, and a hosted facilitator has its own chain source and delays; neither is in these numbers.",
+      "zenvoyd broadcast to the same endpoint the watcher reads, so t3 -> t4 is that endpoint showing its own mempool. Propagation to another node or server is not in it.",
+      "Block spacing in this window was a median 8 s by header time (mean about 11 s over 88 gaps), under the 25 s target. The wait for a block at target spacing, or in a slower window, is expected to be longer and was not measured. One window of about 16 minutes does not show how block times vary across hours or days.",
+      "Small sample: n is at most 20, and the p90 of 20 values is the 18th."
+    ]
+  },
+  "summary": {
+    "t0_t1": {
+      "n": 20,
+      "median_ms": 126.0,
+      "p90_ms": 208,
+      "min_ms": 109,
+      "max_ms": 339,
+      "what": "agent call to guard approved (402 fetched, parsed, guard)"
+    },
+    "t1_t2": {
+      "n": 20,
+      "median_ms": 2949.0,
+      "p90_ms": 3517,
+      "min_ms": 2517,
+      "max_ms": 4761,
+      "what": "guard approved to tx built (wallet sync, prove, sign)"
+    },
+    "t2_t3": {
+      "n": 20,
+      "median_ms": 383.0,
+      "p90_ms": 395,
+      "min_ms": 346,
+      "max_ms": 424,
+      "what": "broadcast call (lightwalletd SendTransaction)"
+    },
+    "t0_t3": {
+      "n": 20,
+      "median_ms": 3461.5,
+      "p90_ms": 4032,
+      "min_ms": 3021,
+      "max_ms": 5354,
+      "what": "agent call to broadcast accepted"
+    },
+    "t3_t4": {
+      "n": 20,
+      "median_ms": 1174.0,
+      "p90_ms": 1508,
+      "min_ms": 4,
+      "max_ms": 1951,
+      "what": "broadcast to seen in mempool (watcher)"
+    },
+    "t3_t5": {
+      "n": 20,
+      "median_ms": 20452.5,
+      "p90_ms": 43250,
+      "min_ms": 5677,
+      "max_ms": 89025,
+      "what": "broadcast to first block containing the tx seen (watcher)"
+    },
+    "t3_t6": {
+      "n": 20,
+      "median_ms": 22388.0,
+      "p90_ms": 44328,
+      "min_ms": 6172,
+      "max_ms": 92899,
+      "what": "broadcast to facilitator decision (first settle success)"
+    },
+    "t5_t6": {
+      "n": 20,
+      "median_ms": 2234.5,
+      "p90_ms": 4537,
+      "min_ms": 282,
+      "max_ms": 5293,
+      "what": "block seen to facilitator decision"
+    },
+    "t6_t7": {
+      "n": 20,
+      "median_ms": 1.0,
+      "p90_ms": 3,
+      "min_ms": 0,
+      "max_ms": 7,
+      "what": "facilitator decision to 200 at zenvoyd"
+    },
+    "t3_t7": {
+      "n": 20,
+      "median_ms": 22389.0,
+      "p90_ms": 44329,
+      "min_ms": 6173,
+      "max_ms": 92900,
+      "what": "broadcast to 200 at zenvoyd (what the agent waits after paying)"
+    },
+    "t0_t7": {
+      "n": 20,
+      "median_ms": 25883.5,
+      "p90_ms": 48184,
+      "min_ms": 9651,
+      "max_ms": 96131,
+      "what": "end to end: agent call to 200 at zenvoyd"
+    }
+  },
+  "extra": {
+    "prove_sign_ms": {
+      "n": 20,
+      "median_ms": 1491.5,
+      "p90_ms": 2038,
+      "min_ms": 1390,
+      "max_ms": 2400
+    },
+    "t3_to_shim_first_mined_seen": {
+      "n": 20,
+      "median_ms": 16691.0,
+      "p90_ms": 38470,
+      "min_ms": 5755,
+      "max_ms": 86956
+    }
+  },
+  "context": {
+    "window_utc": [
+      "2026-11-20T10:32:42.000Z",
+      "2026-11-20T10:49:03.000Z"
+    ],
+    "blocks_seen": 89,
+    "height_range": [
+      4642536,
+      4642624
+    ],
+    "block_header_time_interval_s": {
+      "n": 88,
+      "median_s": 8.0,
+      "p90_s": 23,
+      "min_s": 1,
+      "max_s": 81
+    },
+    "block_seen_interval_ms": {
+      "n": 57,
+      "median_ms": 10992,
+      "p90_ms": 31027,
+      "min_ms": 9943,
+      "max_ms": 83007
+    },
+    "distinct_blocks_for_paid_txs": 20,
+    "paid_txs_with_a_block": 20,
+    "tip_went_back_events": 0,
+    "watcher_errors": 0,
+    "mempool_stream_reopens": 119
+  },
+  "runs": [
+    {
+      "run": 1,
+      "gap_before_s": 23,
+      "txid": "81aef9ea34de01fa2465cfab01763edd807a20f98ee7ad28d95898a5f87af512",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:33:05.317100901Z",
+          "finished": "2026-11-20T10:33:36.508541746Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "81aef9ea34de01fa2465cfab01763edd807a20f98ee7ad28d95898a5f87af512"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:e171c275>",
+        "tags_match": true,
+        "prove_sign_ms": 1443,
+        "broadcast_ms": 379,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170785317,
+        "t1": 1795170785447,
+        "t3": 1795170788350,
+        "t2": 1795170787971,
+        "t4": 1795170789473,
+        "t5": 1795170812728,
+        "t6": 1795170816498,
+        "t7": 1795170816500
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:33:05.317Z",
+        "t1": "2026-11-20T10:33:05.447Z",
+        "t3": "2026-11-20T10:33:08.350Z",
+        "t2": "2026-11-20T10:33:07.971Z",
+        "t4": "2026-11-20T10:33:09.473Z",
+        "t5": "2026-11-20T10:33:32.728Z",
+        "t6": "2026-11-20T10:33:36.498Z",
+        "t7": "2026-11-20T10:33:36.500Z"
+      },
+      "agent_exit_ms": 1795170816508,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:33:09.473Z",
+          "t_ms": 1795170789473,
+          "tip": 4642536,
+          "txid": "81aef9ea34de01fa2465cfab01763edd807a20f98ee7ad28d95898a5f87af512"
+        },
+        "block": {
+          "height": 4642540,
+          "hash": "0000097d3603c01d79fec9c09baf6c6c1f70dbe3b66cafdc0008c97d777b1e3b",
+          "block_time": 1795170797,
+          "t_ms": 1795170812728,
+          "t": "2026-11-20T10:33:32.728Z",
+          "fetched_ms": 1795170812912,
+          "tip": 4642541
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:33:09.093Z",
+            "t_ms": 1795170789093,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 736,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:33:14.499Z",
+            "t_ms": 1795170794499,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 401,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:33:19.896Z",
+            "t_ms": 1795170799896,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 393,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:33:25.300Z",
+            "t_ms": 1795170805300,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 400,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:33:30.712Z",
+            "t_ms": 1795170810712,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 409,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:33:36.498Z",
+            "t_ms": 1795170816498,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 782,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:33:36.498Z",
+          "t_ms": 1795170816498,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 782
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795170805299,
+        "mined_height": 4642540,
+        "first_confirmations_1_ms": 1795170816103,
+        "lookups": 6
+      },
+      "seller_200_ms": 1795170816500,
+      "intervals_ms": {
+        "t0_t1": 130,
+        "t1_t2": 2524,
+        "t2_t3": 379,
+        "t0_t3": 3033,
+        "t3_t4": 1123,
+        "t3_t5": 24378,
+        "t3_t6": 28148,
+        "t5_t6": 3770,
+        "t6_t7": 2,
+        "t3_t7": 28150,
+        "t0_t7": 31183
+      }
+    },
+    {
+      "run": 2,
+      "gap_before_s": 14,
+      "txid": "2bd90e05dc250f946bb3b9d539a8f674911160c1b91859f5fdd08bb6b5f923c4",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:33:51.335406386Z",
+          "finished": "2026-11-20T10:34:06.166714353Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "2bd90e05dc250f946bb3b9d539a8f674911160c1b91859f5fdd08bb6b5f923c4"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:903a3cac>",
+        "tags_match": true,
+        "prove_sign_ms": 1531,
+        "broadcast_ms": 384,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170831335,
+        "t1": 1795170831452,
+        "t3": 1795170834466,
+        "t2": 1795170834082,
+        "t4": 1795170835316,
+        "t5": 1795170843763,
+        "t6": 1795170846159,
+        "t7": 1795170846161
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:33:51.335Z",
+        "t1": "2026-11-20T10:33:51.452Z",
+        "t3": "2026-11-20T10:33:54.466Z",
+        "t2": "2026-11-20T10:33:54.082Z",
+        "t4": "2026-11-20T10:33:55.316Z",
+        "t5": "2026-11-20T10:34:03.763Z",
+        "t6": "2026-11-20T10:34:06.159Z",
+        "t7": "2026-11-20T10:34:06.161Z"
+      },
+      "agent_exit_ms": 1795170846166,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:33:55.316Z",
+          "t_ms": 1795170835316,
+          "tip": 4642543,
+          "txid": "2bd90e05dc250f946bb3b9d539a8f674911160c1b91859f5fdd08bb6b5f923c4"
+        },
+        "block": {
+          "height": 4642546,
+          "hash": "000003faba48f0a18ed71e9924f5f249274ffbe1579fae5a7e01bdba341cfdc8",
+          "block_time": 1795170836,
+          "t_ms": 1795170843763,
+          "t": "2026-11-20T10:34:03.763Z",
+          "fetched_ms": 1795170843959,
+          "tip": 4642546
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:33:54.877Z",
+            "t_ms": 1795170834877,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 405,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:34:00.316Z",
+            "t_ms": 1795170840316,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 436,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:34:06.159Z",
+            "t_ms": 1795170846159,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 841,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:34:06.159Z",
+          "t_ms": 1795170846159,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 841
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795170840315,
+        "mined_height": 4642546,
+        "first_confirmations_1_ms": 1795170845743,
+        "lookups": 3
+      },
+      "seller_200_ms": 1795170846161,
+      "intervals_ms": {
+        "t0_t1": 117,
+        "t1_t2": 2630,
+        "t2_t3": 384,
+        "t0_t3": 3131,
+        "t3_t4": 850,
+        "t3_t5": 9297,
+        "t3_t6": 11693,
+        "t5_t6": 2396,
+        "t6_t7": 2,
+        "t3_t7": 11695,
+        "t0_t7": 14826
+      }
+    },
+    {
+      "run": 3,
+      "gap_before_s": 4,
+      "txid": "2a6598ff04a17ef1efcca3e6ab5fffa6e2ec604d52e2c338773666b614737dec",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:34:10.721411561Z",
+          "finished": "2026-11-20T10:34:25.856347411Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "2a6598ff04a17ef1efcca3e6ab5fffa6e2ec604d52e2c338773666b614737dec"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:58b83bb8>",
+        "tags_match": true,
+        "prove_sign_ms": 1390,
+        "broadcast_ms": 388,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170850721,
+        "t1": 1795170850834,
+        "t3": 1795170854212,
+        "t2": 1795170853824,
+        "t4": 1795170855463,
+        "t5": 1795170864725,
+        "t6": 1795170865851,
+        "t7": 1795170865852
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:34:10.721Z",
+        "t1": "2026-11-20T10:34:10.834Z",
+        "t3": "2026-11-20T10:34:14.212Z",
+        "t2": "2026-11-20T10:34:13.824Z",
+        "t4": "2026-11-20T10:34:15.463Z",
+        "t5": "2026-11-20T10:34:24.725Z",
+        "t6": "2026-11-20T10:34:25.851Z",
+        "t7": "2026-11-20T10:34:25.852Z"
+      },
+      "agent_exit_ms": 1795170865856,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:34:15.463Z",
+          "t_ms": 1795170855463,
+          "tip": 4642543,
+          "txid": "2a6598ff04a17ef1efcca3e6ab5fffa6e2ec604d52e2c338773666b614737dec"
+        },
+        "block": {
+          "height": 4642547,
+          "hash": "000002e53766c43d4458b1781e3b85ec609370a4dbdcbb2846df90efb8df6767",
+          "block_time": 1795170860,
+          "t_ms": 1795170864725,
+          "t": "2026-11-20T10:34:24.725Z",
+          "fetched_ms": 1795170864917,
+          "tip": 4642547
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:34:14.671Z",
+            "t_ms": 1795170854671,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 454,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:34:20.090Z",
+            "t_ms": 1795170860090,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 417,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:34:25.851Z",
+            "t_ms": 1795170865851,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 758,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:34:25.851Z",
+          "t_ms": 1795170865851,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 758
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795170865470,
+        "mined_height": 4642547,
+        "first_confirmations_1_ms": 1795170865470,
+        "lookups": 3
+      },
+      "seller_200_ms": 1795170865852,
+      "intervals_ms": {
+        "t0_t1": 113,
+        "t1_t2": 2990,
+        "t2_t3": 388,
+        "t0_t3": 3491,
+        "t3_t4": 1251,
+        "t3_t5": 10513,
+        "t3_t6": 11639,
+        "t5_t6": 1126,
+        "t6_t7": 1,
+        "t3_t7": 11640,
+        "t0_t7": 15131
+      }
+    },
+    {
+      "run": 4,
+      "gap_before_s": 24,
+      "txid": "c41f4f59020dbd45b921b3767f88c254cd2ad6eb747d7d52b01be37441ed4998",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:34:50.648914329Z",
+          "finished": "2026-11-20T10:35:38.839813542Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "c41f4f59020dbd45b921b3767f88c254cd2ad6eb747d7d52b01be37441ed4998"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:170219ec>",
+        "tags_match": true,
+        "prove_sign_ms": 2038,
+        "broadcast_ms": 380,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170890648,
+        "t1": 1795170890856,
+        "t3": 1795170894503,
+        "t2": 1795170894123,
+        "t4": 1795170895611,
+        "t5": 1795170937753,
+        "t6": 1795170938831,
+        "t7": 1795170938832
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:34:50.648Z",
+        "t1": "2026-11-20T10:34:50.856Z",
+        "t3": "2026-11-20T10:34:54.503Z",
+        "t2": "2026-11-20T10:34:54.123Z",
+        "t4": "2026-11-20T10:34:55.611Z",
+        "t5": "2026-11-20T10:35:37.753Z",
+        "t6": "2026-11-20T10:35:38.831Z",
+        "t7": "2026-11-20T10:35:38.832Z"
+      },
+      "agent_exit_ms": 1795170938839,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:34:55.611Z",
+          "t_ms": 1795170895611,
+          "tip": 4642548,
+          "txid": "c41f4f59020dbd45b921b3767f88c254cd2ad6eb747d7d52b01be37441ed4998"
+        },
+        "block": {
+          "height": 4642551,
+          "hash": "000009b0a2abb435e71601a1f5c0d8e83b7e599d8010b517b41b5be04f80e583",
+          "block_time": 1795170922,
+          "t_ms": 1795170937753,
+          "t": "2026-11-20T10:35:37.753Z",
+          "fetched_ms": 1795170938006,
+          "tip": 4642552
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:34:54.897Z",
+            "t_ms": 1795170894897,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 385,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:00.323Z",
+            "t_ms": 1795170900323,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 420,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:05.750Z",
+            "t_ms": 1795170905750,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 423,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:11.189Z",
+            "t_ms": 1795170911189,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 433,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:16.711Z",
+            "t_ms": 1795170916711,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 516,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:22.102Z",
+            "t_ms": 1795170922102,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 384,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:27.568Z",
+            "t_ms": 1795170927568,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 462,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:32.976Z",
+            "t_ms": 1795170932976,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 404,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:38.831Z",
+            "t_ms": 1795170938831,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 852,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:35:38.831Z",
+          "t_ms": 1795170938831,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 852
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795170932973,
+        "mined_height": 4642551,
+        "first_confirmations_1_ms": 1795170938423,
+        "lookups": 9
+      },
+      "seller_200_ms": 1795170938832,
+      "intervals_ms": {
+        "t0_t1": 208,
+        "t1_t2": 3267,
+        "t2_t3": 380,
+        "t0_t3": 3855,
+        "t3_t4": 1108,
+        "t3_t5": 43250,
+        "t3_t6": 44328,
+        "t5_t6": 1078,
+        "t6_t7": 1,
+        "t3_t7": 44329,
+        "t0_t7": 48184
+      }
+    },
+    {
+      "run": 5,
+      "gap_before_s": 2,
+      "txid": "e218d9037451657face89a1a085a3d5da623a28762cdaad3322ca330e837b4b5",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:35:42.160607119Z",
+          "finished": "2026-11-20T10:36:09.708862875Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "e218d9037451657face89a1a085a3d5da623a28762cdaad3322ca330e837b4b5"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:61b47dc6>",
+        "tags_match": true,
+        "prove_sign_ms": 2400,
+        "broadcast_ms": 386,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170942160,
+        "t1": 1795170942499,
+        "t3": 1795170947216,
+        "t2": 1795170946830,
+        "t4": 1795170947840,
+        "t5": 1795170968773,
+        "t6": 1795170969703,
+        "t7": 1795170969704
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:35:42.160Z",
+        "t1": "2026-11-20T10:35:42.499Z",
+        "t3": "2026-11-20T10:35:47.216Z",
+        "t2": "2026-11-20T10:35:46.830Z",
+        "t4": "2026-11-20T10:35:47.840Z",
+        "t5": "2026-11-20T10:36:08.773Z",
+        "t6": "2026-11-20T10:36:09.703Z",
+        "t7": "2026-11-20T10:36:09.704Z"
+      },
+      "agent_exit_ms": 1795170969708,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:35:47.840Z",
+          "t_ms": 1795170947840,
+          "tip": 4642550,
+          "txid": "e218d9037451657face89a1a085a3d5da623a28762cdaad3322ca330e837b4b5"
+        },
+        "block": {
+          "height": 4642554,
+          "hash": "000002862b150d0729df866cfd3f9eec7e545c455c11353cbf139f7ebfc178f9",
+          "block_time": 1795170954,
+          "t_ms": 1795170968773,
+          "t": "2026-11-20T10:36:08.773Z",
+          "fetched_ms": 1795170968963,
+          "tip": 4642554
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:35:47.650Z",
+            "t_ms": 1795170947650,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 423,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:53.068Z",
+            "t_ms": 1795170953068,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 394,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:35:58.439Z",
+            "t_ms": 1795170958439,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 368,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:03.828Z",
+            "t_ms": 1795170963828,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 380,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:09.703Z",
+            "t_ms": 1795170969703,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 873,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:36:09.703Z",
+          "t_ms": 1795170969703,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 873
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795170969229,
+        "mined_height": 4642554,
+        "first_confirmations_1_ms": 1795170969229,
+        "lookups": 5
+      },
+      "seller_200_ms": 1795170969704,
+      "intervals_ms": {
+        "t0_t1": 339,
+        "t1_t2": 4331,
+        "t2_t3": 386,
+        "t0_t3": 5056,
+        "t3_t4": 624,
+        "t3_t5": 21557,
+        "t3_t6": 22487,
+        "t5_t6": 930,
+        "t6_t7": 1,
+        "t3_t7": 22488,
+        "t0_t7": 27544
+      }
+    },
+    {
+      "run": 6,
+      "gap_before_s": 5,
+      "txid": "360e5becf129a02267da2c0efcbf52c41073d51b2bfd43024b9ff974bbad2afc",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:36:15.238498308Z",
+          "finished": "2026-11-20T10:37:02.857323563Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "360e5becf129a02267da2c0efcbf52c41073d51b2bfd43024b9ff974bbad2afc"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:f8203d11>",
+        "tags_match": true,
+        "prove_sign_ms": 1463,
+        "broadcast_ms": 381,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795170975238,
+        "t1": 1795170975348,
+        "t3": 1795170978796,
+        "t2": 1795170978415,
+        "t4": 1795170980005,
+        "t5": 1795171020824,
+        "t6": 1795171022838,
+        "t7": 1795171022843
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:36:15.238Z",
+        "t1": "2026-11-20T10:36:15.348Z",
+        "t3": "2026-11-20T10:36:18.796Z",
+        "t2": "2026-11-20T10:36:18.415Z",
+        "t4": "2026-11-20T10:36:20.005Z",
+        "t5": "2026-11-20T10:37:00.824Z",
+        "t6": "2026-11-20T10:37:02.838Z",
+        "t7": "2026-11-20T10:37:02.843Z"
+      },
+      "agent_exit_ms": 1795171022857,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:36:20.005Z",
+          "t_ms": 1795170980005,
+          "tip": 4642554,
+          "txid": "360e5becf129a02267da2c0efcbf52c41073d51b2bfd43024b9ff974bbad2afc"
+        },
+        "block": {
+          "height": 4642556,
+          "hash": "0000009562c086df7a335b4792a62fea32cefd2d2c2a2ec410ef0a29beed8997",
+          "block_time": 1795170981,
+          "t_ms": 1795171020824,
+          "t": "2026-11-20T10:37:00.824Z",
+          "fetched_ms": 1795171021048,
+          "tip": 4642556
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:36:19.182Z",
+            "t_ms": 1795170979182,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 380,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:24.583Z",
+            "t_ms": 1795170984583,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 398,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:29.976Z",
+            "t_ms": 1795170989976,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 388,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:35.461Z",
+            "t_ms": 1795170995461,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 478,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:40.853Z",
+            "t_ms": 1795171000853,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 386,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:46.251Z",
+            "t_ms": 1795171006251,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 394,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:51.621Z",
+            "t_ms": 1795171011621,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 367,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:36:57.025Z",
+            "t_ms": 1795171017025,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 402,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:02.838Z",
+            "t_ms": 1795171022838,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 811,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:37:02.838Z",
+          "t_ms": 1795171022838,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 811
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171017024,
+        "mined_height": 4642556,
+        "first_confirmations_1_ms": 1795171022418,
+        "lookups": 9
+      },
+      "seller_200_ms": 1795171022840,
+      "intervals_ms": {
+        "t0_t1": 110,
+        "t1_t2": 3067,
+        "t2_t3": 381,
+        "t0_t3": 3558,
+        "t3_t4": 1209,
+        "t3_t5": 42028,
+        "t3_t6": 44042,
+        "t5_t6": 2014,
+        "t6_t7": 5,
+        "t3_t7": 44047,
+        "t0_t7": 47605
+      }
+    },
+    {
+      "run": 7,
+      "gap_before_s": 17,
+      "txid": "5758a492edf65fc61401639a5a8969d3b0be4350deb4b9102a2ca8f11baa48cd",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:37:20.856813006Z",
+          "finished": "2026-11-20T10:37:52.019703551Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "5758a492edf65fc61401639a5a8969d3b0be4350deb4b9102a2ca8f11baa48cd"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:abc9d362>",
+        "tags_match": true,
+        "prove_sign_ms": 1501,
+        "broadcast_ms": 346,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171040856,
+        "t1": 1795171040974,
+        "t3": 1795171044283,
+        "t2": 1795171043937,
+        "t4": 1795171044287,
+        "t5": 1795171071732,
+        "t6": 1795171072014,
+        "t7": 1795171072015
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:37:20.856Z",
+        "t1": "2026-11-20T10:37:20.974Z",
+        "t3": "2026-11-20T10:37:24.283Z",
+        "t2": "2026-11-20T10:37:23.937Z",
+        "t4": "2026-11-20T10:37:24.287Z",
+        "t5": "2026-11-20T10:37:51.732Z",
+        "t6": "2026-11-20T10:37:52.014Z",
+        "t7": "2026-11-20T10:37:52.015Z"
+      },
+      "agent_exit_ms": 1795171072019,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:37:24.287Z",
+          "t_ms": 1795171044287,
+          "tip": 4642556,
+          "txid": "5758a492edf65fc61401639a5a8969d3b0be4350deb4b9102a2ca8f11baa48cd"
+        },
+        "block": {
+          "height": 4642559,
+          "hash": "000008349f55227461e0aebcf00b9c188b499ddced6e9199c97c12047afb6be7",
+          "block_time": 1795171057,
+          "t_ms": 1795171071732,
+          "t": "2026-11-20T10:37:51.732Z",
+          "fetched_ms": 1795171071912,
+          "tip": 4642559
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:37:24.660Z",
+            "t_ms": 1795171044660,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 372,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:30.044Z",
+            "t_ms": 1795171050044,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 382,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:35.452Z",
+            "t_ms": 1795171055452,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 406,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:40.859Z",
+            "t_ms": 1795171060859,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 404,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:46.263Z",
+            "t_ms": 1795171066263,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 401,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:37:52.014Z",
+            "t_ms": 1795171072014,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 749,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:37:52.014Z",
+          "t_ms": 1795171072014,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 749
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171066262,
+        "mined_height": 4642559,
+        "first_confirmations_1_ms": 1795171071633,
+        "lookups": 6
+      },
+      "seller_200_ms": 1795171072015,
+      "intervals_ms": {
+        "t0_t1": 118,
+        "t1_t2": 2963,
+        "t2_t3": 346,
+        "t0_t3": 3427,
+        "t3_t4": 4,
+        "t3_t5": 27449,
+        "t3_t6": 27731,
+        "t5_t6": 282,
+        "t6_t7": 1,
+        "t3_t7": 27732,
+        "t0_t7": 31159
+      }
+    },
+    {
+      "run": 8,
+      "gap_before_s": 0,
+      "txid": "22e578a2df562de42691e306e6feaca51a7b39aec29c096e8692ab0735729968",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:37:52.577145958Z",
+          "finished": "2026-11-20T10:38:02.231794884Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "22e578a2df562de42691e306e6feaca51a7b39aec29c096e8692ab0735729968"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:7ec69619>",
+        "tags_match": true,
+        "prove_sign_ms": 1492,
+        "broadcast_ms": 381,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171072577,
+        "t1": 1795171072715,
+        "t3": 1795171076055,
+        "t2": 1795171075674,
+        "t4": 1795171076468,
+        "t5": 1795171081732,
+        "t6": 1795171082227,
+        "t7": 1795171082228
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:37:52.577Z",
+        "t1": "2026-11-20T10:37:52.715Z",
+        "t3": "2026-11-20T10:37:56.055Z",
+        "t2": "2026-11-20T10:37:55.674Z",
+        "t4": "2026-11-20T10:37:56.468Z",
+        "t5": "2026-11-20T10:38:01.732Z",
+        "t6": "2026-11-20T10:38:02.227Z",
+        "t7": "2026-11-20T10:38:02.228Z"
+      },
+      "agent_exit_ms": 1795171082231,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:37:56.468Z",
+          "t_ms": 1795171076468,
+          "tip": 4642559,
+          "txid": "22e578a2df562de42691e306e6feaca51a7b39aec29c096e8692ab0735729968"
+        },
+        "block": {
+          "height": 4642561,
+          "hash": "00000878195e941eb58f12729e7626fba9a93036d513ac85c6e4b09b7129524f",
+          "block_time": 1795171076,
+          "t_ms": 1795171081732,
+          "t": "2026-11-20T10:38:01.732Z",
+          "fetched_ms": 1795171081916,
+          "tip": 4642561
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:37:56.430Z",
+            "t_ms": 1795171076430,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 369,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:38:02.227Z",
+            "t_ms": 1795171082227,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 795,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:38:02.227Z",
+          "t_ms": 1795171082227,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 795
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171081840,
+        "mined_height": 4642561,
+        "first_confirmations_1_ms": 1795171081840,
+        "lookups": 2
+      },
+      "seller_200_ms": 1795171082228,
+      "intervals_ms": {
+        "t0_t1": 138,
+        "t1_t2": 2959,
+        "t2_t3": 381,
+        "t0_t3": 3478,
+        "t3_t4": 413,
+        "t3_t5": 5677,
+        "t3_t6": 6172,
+        "t5_t6": 495,
+        "t6_t7": 1,
+        "t3_t7": 6173,
+        "t0_t7": 9651
+      }
+    },
+    {
+      "run": 9,
+      "gap_before_s": 21,
+      "txid": "f283dc75004622027f4cac28ef4fc04687c8aeecb497972fcda72b53bb94e0d1",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:38:23.791305491Z",
+          "finished": "2026-11-20T10:38:44.36202112Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "f283dc75004622027f4cac28ef4fc04687c8aeecb497972fcda72b53bb94e0d1"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:7e89fdc1>",
+        "tags_match": true,
+        "prove_sign_ms": 1441,
+        "broadcast_ms": 380,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171103791,
+        "t1": 1795171103924,
+        "t3": 1795171107236,
+        "t2": 1795171106856,
+        "t4": 1795171108588,
+        "t5": 1795171123751,
+        "t6": 1795171124357,
+        "t7": 1795171124358
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:38:23.791Z",
+        "t1": "2026-11-20T10:38:23.924Z",
+        "t3": "2026-11-20T10:38:27.236Z",
+        "t2": "2026-11-20T10:38:26.856Z",
+        "t4": "2026-11-20T10:38:28.588Z",
+        "t5": "2026-11-20T10:38:43.751Z",
+        "t6": "2026-11-20T10:38:44.357Z",
+        "t7": "2026-11-20T10:38:44.358Z"
+      },
+      "agent_exit_ms": 1795171124362,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:38:28.588Z",
+          "t_ms": 1795171108588,
+          "tip": 4642561,
+          "txid": "f283dc75004622027f4cac28ef4fc04687c8aeecb497972fcda72b53bb94e0d1"
+        },
+        "block": {
+          "height": 4642564,
+          "hash": "000005ffd007b9e7b373d9177b7213c083144dc6c1e314fc88ff16ad106a17c1",
+          "block_time": 1795171109,
+          "t_ms": 1795171123751,
+          "t": "2026-11-20T10:38:43.751Z",
+          "fetched_ms": 1795171123935,
+          "tip": 4642564
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:38:27.622Z",
+            "t_ms": 1795171107622,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 380,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:38:33.050Z",
+            "t_ms": 1795171113050,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 426,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:38:38.549Z",
+            "t_ms": 1795171118549,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 497,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:38:44.357Z",
+            "t_ms": 1795171124357,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 805,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:38:44.357Z",
+          "t_ms": 1795171124357,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 805
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171123970,
+        "mined_height": 4642564,
+        "first_confirmations_1_ms": 1795171123970,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171124358,
+      "intervals_ms": {
+        "t0_t1": 133,
+        "t1_t2": 2932,
+        "t2_t3": 380,
+        "t0_t3": 3445,
+        "t3_t4": 1352,
+        "t3_t5": 16515,
+        "t3_t6": 17121,
+        "t5_t6": 606,
+        "t6_t7": 1,
+        "t3_t7": 17122,
+        "t0_t7": 20567
+      }
+    },
+    {
+      "run": 10,
+      "gap_before_s": 24,
+      "txid": "7a2f28d9fcb8940a4333dd9c15e578420759cad02e287fe0dfcffdd59655b801",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:39:08.906633188Z",
+          "finished": "2026-11-20T10:39:29.031183744Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "7a2f28d9fcb8940a4333dd9c15e578420759cad02e287fe0dfcffdd59655b801"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:bd81a747>",
+        "tags_match": true,
+        "prove_sign_ms": 1491,
+        "broadcast_ms": 392,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171148906,
+        "t1": 1795171149028,
+        "t3": 1795171151969,
+        "t2": 1795171151577,
+        "t4": 1795171152841,
+        "t5": 1795171164759,
+        "t6": 1795171169027,
+        "t7": 1795171169027
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:39:08.906Z",
+        "t1": "2026-11-20T10:39:09.028Z",
+        "t3": "2026-11-20T10:39:11.969Z",
+        "t2": "2026-11-20T10:39:11.577Z",
+        "t4": "2026-11-20T10:39:12.841Z",
+        "t5": "2026-11-20T10:39:24.759Z",
+        "t6": "2026-11-20T10:39:29.027Z",
+        "t7": "2026-11-20T10:39:29.027Z"
+      },
+      "agent_exit_ms": 1795171169031,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:39:12.841Z",
+          "t_ms": 1795171152841,
+          "tip": 4642567,
+          "txid": "7a2f28d9fcb8940a4333dd9c15e578420759cad02e287fe0dfcffdd59655b801"
+        },
+        "block": {
+          "height": 4642571,
+          "hash": "00000fdaa09821e569990ff6b0fa312eaf0dfa804aba31579895d152703caa89",
+          "block_time": 1795171153,
+          "t_ms": 1795171164759,
+          "t": "2026-11-20T10:39:24.759Z",
+          "fetched_ms": 1795171164947,
+          "tip": 4642573
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:39:12.354Z",
+            "t_ms": 1795171152354,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 379,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:39:17.725Z",
+            "t_ms": 1795171157725,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 369,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:39:23.131Z",
+            "t_ms": 1795171163131,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 404,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:39:29.027Z",
+            "t_ms": 1795171169027,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 893,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:39:29.027Z",
+          "t_ms": 1795171169027,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 893
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171157724,
+        "mined_height": 4642571,
+        "first_confirmations_1_ms": 1795171168565,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171169027,
+      "intervals_ms": {
+        "t0_t1": 122,
+        "t1_t2": 2549,
+        "t2_t3": 392,
+        "t0_t3": 3063,
+        "t3_t4": 872,
+        "t3_t5": 12790,
+        "t3_t6": 17058,
+        "t5_t6": 4268,
+        "t6_t7": 0,
+        "t3_t7": 17058,
+        "t0_t7": 20121
+      }
+    },
+    {
+      "run": 11,
+      "gap_before_s": 21,
+      "txid": "0dfb9ea4886423be085bd30ddb236fe512ce66f8240b5943e44a4e5098a45bed",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:39:50.564356328Z",
+          "finished": "2026-11-20T10:40:59.384273394Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "0dfb9ea4886423be085bd30ddb236fe512ce66f8240b5943e44a4e5098a45bed"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:0c40f12c>",
+        "tags_match": true,
+        "prove_sign_ms": 1505,
+        "broadcast_ms": 379,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171190564,
+        "t1": 1795171190682,
+        "t3": 1795171193824,
+        "t2": 1795171193445,
+        "t4": 1795171195051,
+        "t5": 1795171256745,
+        "t6": 1795171259371,
+        "t7": 1795171259374
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:39:50.564Z",
+        "t1": "2026-11-20T10:39:50.682Z",
+        "t3": "2026-11-20T10:39:53.824Z",
+        "t2": "2026-11-20T10:39:53.445Z",
+        "t4": "2026-11-20T10:39:55.051Z",
+        "t5": "2026-11-20T10:40:56.745Z",
+        "t6": "2026-11-20T10:40:59.371Z",
+        "t7": "2026-11-20T10:40:59.374Z"
+      },
+      "agent_exit_ms": 1795171259384,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:39:55.051Z",
+          "t_ms": 1795171195051,
+          "tip": 4642573,
+          "txid": "0dfb9ea4886423be085bd30ddb236fe512ce66f8240b5943e44a4e5098a45bed"
+        },
+        "block": {
+          "height": 4642577,
+          "hash": "000004a99164bb0050d9d05abdb1712bc45bd14ffc3f7dc5173fbe3747376255",
+          "block_time": 1795171237,
+          "t_ms": 1795171256745,
+          "t": "2026-11-20T10:40:56.745Z",
+          "fetched_ms": 1795171256931,
+          "tip": 4642579
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:39:54.202Z",
+            "t_ms": 1795171194202,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 372,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:39:59.572Z",
+            "t_ms": 1795171199572,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 368,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:04.974Z",
+            "t_ms": 1795171204974,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 400,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:10.415Z",
+            "t_ms": 1795171210415,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 438,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:15.811Z",
+            "t_ms": 1795171215811,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 393,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:21.183Z",
+            "t_ms": 1795171221183,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 370,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:26.568Z",
+            "t_ms": 1795171226568,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 383,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:32.003Z",
+            "t_ms": 1795171232003,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 433,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:37.373Z",
+            "t_ms": 1795171237373,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 368,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:42.778Z",
+            "t_ms": 1795171242778,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 402,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:48.198Z",
+            "t_ms": 1795171248198,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 418,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:53.578Z",
+            "t_ms": 1795171253578,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 378,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:40:59.371Z",
+            "t_ms": 1795171259371,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 785,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:40:59.371Z",
+          "t_ms": 1795171259371,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 785
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171248197,
+        "mined_height": 4642577,
+        "first_confirmations_1_ms": 1795171258976,
+        "lookups": 13
+      },
+      "seller_200_ms": 1795171259373,
+      "intervals_ms": {
+        "t0_t1": 118,
+        "t1_t2": 2763,
+        "t2_t3": 379,
+        "t0_t3": 3260,
+        "t3_t4": 1227,
+        "t3_t5": 62921,
+        "t3_t6": 65547,
+        "t5_t6": 2626,
+        "t6_t7": 3,
+        "t3_t7": 65550,
+        "t0_t7": 68810
+      }
+    },
+    {
+      "run": 12,
+      "gap_before_s": 10,
+      "txid": "e83f3feb7347518fa423b7d5b156906593908a9323666fbebdc856f5c3b6525b",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:41:10.42401052Z",
+          "finished": "2026-11-20T10:41:32.828869095Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "e83f3feb7347518fa423b7d5b156906593908a9323666fbebdc856f5c3b6525b"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:f1347f84>",
+        "tags_match": true,
+        "prove_sign_ms": 2279,
+        "broadcast_ms": 386,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171270424,
+        "t1": 1795171270631,
+        "t3": 1795171275778,
+        "t2": 1795171275392,
+        "t4": 1795171277423,
+        "t5": 1795171287947,
+        "t6": 1795171292823,
+        "t7": 1795171292824
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:41:10.424Z",
+        "t1": "2026-11-20T10:41:10.631Z",
+        "t3": "2026-11-20T10:41:15.778Z",
+        "t2": "2026-11-20T10:41:15.392Z",
+        "t4": "2026-11-20T10:41:17.423Z",
+        "t5": "2026-11-20T10:41:27.947Z",
+        "t6": "2026-11-20T10:41:32.823Z",
+        "t7": "2026-11-20T10:41:32.824Z"
+      },
+      "agent_exit_ms": 1795171292828,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:41:17.423Z",
+          "t_ms": 1795171277423,
+          "tip": 4642579,
+          "txid": "e83f3feb7347518fa423b7d5b156906593908a9323666fbebdc856f5c3b6525b"
+        },
+        "block": {
+          "height": 4642581,
+          "hash": "000008ddf6636ba2770cd4ca957b210d411ba6c4f72d525c722e191a3eb0a2f0",
+          "block_time": 1795171278,
+          "t_ms": 1795171287947,
+          "t": "2026-11-20T10:41:27.947Z",
+          "fetched_ms": 1795171288132,
+          "tip": 4642581
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:41:16.173Z",
+            "t_ms": 1795171276173,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 373,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:41:21.570Z",
+            "t_ms": 1795171281570,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 392,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:41:26.960Z",
+            "t_ms": 1795171286960,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 386,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:41:32.823Z",
+            "t_ms": 1795171292823,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 860,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:41:32.823Z",
+          "t_ms": 1795171292823,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 860
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171286959,
+        "mined_height": 4642581,
+        "first_confirmations_1_ms": 1795171292359,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171292824,
+      "intervals_ms": {
+        "t0_t1": 207,
+        "t1_t2": 4761,
+        "t2_t3": 386,
+        "t0_t3": 5354,
+        "t3_t4": 1645,
+        "t3_t5": 12169,
+        "t3_t6": 17045,
+        "t5_t6": 4876,
+        "t6_t7": 1,
+        "t3_t7": 17046,
+        "t0_t7": 22400
+      }
+    },
+    {
+      "run": 13,
+      "gap_before_s": 20,
+      "txid": "8fc33ba04924ee56d84b1175edd9d25f9ddd4d10bdacb6fe811768aa2fea8cb0",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:41:54.195386655Z",
+          "finished": "2026-11-20T10:42:20.606114601Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "8fc33ba04924ee56d84b1175edd9d25f9ddd4d10bdacb6fe811768aa2fea8cb0"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:3c467ac6>",
+        "tags_match": true,
+        "prove_sign_ms": 1661,
+        "broadcast_ms": 382,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171314195,
+        "t1": 1795171314526,
+        "t3": 1795171318163,
+        "t2": 1795171317781,
+        "t4": 1795171319662,
+        "t5": 1795171339004,
+        "t6": 1795171340600,
+        "t7": 1795171340601
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:41:54.195Z",
+        "t1": "2026-11-20T10:41:54.526Z",
+        "t3": "2026-11-20T10:41:58.163Z",
+        "t2": "2026-11-20T10:41:57.781Z",
+        "t4": "2026-11-20T10:41:59.662Z",
+        "t5": "2026-11-20T10:42:19.004Z",
+        "t6": "2026-11-20T10:42:20.600Z",
+        "t7": "2026-11-20T10:42:20.601Z"
+      },
+      "agent_exit_ms": 1795171340606,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:41:59.662Z",
+          "t_ms": 1795171319662,
+          "tip": 4642583,
+          "txid": "8fc33ba04924ee56d84b1175edd9d25f9ddd4d10bdacb6fe811768aa2fea8cb0"
+        },
+        "block": {
+          "height": 4642586,
+          "hash": "00000238baa49a4793c026825618d328e42d75d194aad85f83b4bbddd9aadb71",
+          "block_time": 1795171330,
+          "t_ms": 1795171339004,
+          "t": "2026-11-20T10:42:19.004Z",
+          "fetched_ms": 1795171339196,
+          "tip": 4642587
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:41:58.550Z",
+            "t_ms": 1795171318550,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 381,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:03.956Z",
+            "t_ms": 1795171323956,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 403,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:09.373Z",
+            "t_ms": 1795171329373,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 413,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:14.812Z",
+            "t_ms": 1795171334812,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 436,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:20.600Z",
+            "t_ms": 1795171340600,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 786,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:42:20.600Z",
+          "t_ms": 1795171340600,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 786
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171334811,
+        "mined_height": 4642586,
+        "first_confirmations_1_ms": 1795171340222,
+        "lookups": 5
+      },
+      "seller_200_ms": 1795171340601,
+      "intervals_ms": {
+        "t0_t1": 331,
+        "t1_t2": 3255,
+        "t2_t3": 382,
+        "t0_t3": 3968,
+        "t3_t4": 1499,
+        "t3_t5": 20841,
+        "t3_t6": 22437,
+        "t5_t6": 1596,
+        "t6_t7": 1,
+        "t3_t7": 22438,
+        "t0_t7": 26406
+      }
+    },
+    {
+      "run": 14,
+      "gap_before_s": 12,
+      "txid": "acc7e088c4d821aa60b0eb387d69ee03f24aaa97815f0484dd07c65d0dcd847b",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:42:33.172195651Z",
+          "finished": "2026-11-20T10:43:04.485393099Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "acc7e088c4d821aa60b0eb387d69ee03f24aaa97815f0484dd07c65d0dcd847b"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:a59c0661>",
+        "tags_match": true,
+        "prove_sign_ms": 1450,
+        "broadcast_ms": 384,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171353172,
+        "t1": 1795171353327,
+        "t3": 1795171356650,
+        "t2": 1795171356266,
+        "t4": 1795171357864,
+        "t5": 1795171379943,
+        "t6": 1795171384480,
+        "t7": 1795171384481
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:42:33.172Z",
+        "t1": "2026-11-20T10:42:33.327Z",
+        "t3": "2026-11-20T10:42:36.650Z",
+        "t2": "2026-11-20T10:42:36.266Z",
+        "t4": "2026-11-20T10:42:37.864Z",
+        "t5": "2026-11-20T10:42:59.943Z",
+        "t6": "2026-11-20T10:43:04.480Z",
+        "t7": "2026-11-20T10:43:04.481Z"
+      },
+      "agent_exit_ms": 1795171384485,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:42:37.864Z",
+          "t_ms": 1795171357864,
+          "tip": 4642588,
+          "txid": "acc7e088c4d821aa60b0eb387d69ee03f24aaa97815f0484dd07c65d0dcd847b"
+        },
+        "block": {
+          "height": 4642590,
+          "hash": "000005bf0e309720fcb98e083ec12a44dec288a81673f82cd3766e6021387c4a",
+          "block_time": 1795171368,
+          "t_ms": 1795171379943,
+          "t": "2026-11-20T10:42:59.943Z",
+          "fetched_ms": 1795171380127,
+          "tip": 4642590
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:42:37.065Z",
+            "t_ms": 1795171357065,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 409,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:42.477Z",
+            "t_ms": 1795171362477,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 410,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:47.862Z",
+            "t_ms": 1795171367862,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 382,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:53.238Z",
+            "t_ms": 1795171373238,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 374,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:42:58.608Z",
+            "t_ms": 1795171378608,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 367,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:43:04.480Z",
+            "t_ms": 1795171384480,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 869,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:43:04.480Z",
+          "t_ms": 1795171384480,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 869
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171378608,
+        "mined_height": 4642590,
+        "first_confirmations_1_ms": 1795171383993,
+        "lookups": 6
+      },
+      "seller_200_ms": 1795171384481,
+      "intervals_ms": {
+        "t0_t1": 155,
+        "t1_t2": 2939,
+        "t2_t3": 384,
+        "t0_t3": 3478,
+        "t3_t4": 1214,
+        "t3_t5": 23293,
+        "t3_t6": 27830,
+        "t5_t6": 4537,
+        "t6_t7": 1,
+        "t3_t7": 27831,
+        "t0_t7": 31309
+      }
+    },
+    {
+      "run": 15,
+      "gap_before_s": 17,
+      "txid": "66988f74e22ce78c1422ca1826aa82de8a1d52cd02fdf1348eb62115fe2d680e",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:43:22.009657358Z",
+          "finished": "2026-11-20T10:43:43.14941464Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "66988f74e22ce78c1422ca1826aa82de8a1d52cd02fdf1348eb62115fe2d680e"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:8025676f>",
+        "tags_match": true,
+        "prove_sign_ms": 1418,
+        "broadcast_ms": 395,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171402009,
+        "t1": 1795171402129,
+        "t3": 1795171406041,
+        "t2": 1795171405646,
+        "t4": 1795171406072,
+        "t5": 1795171420951,
+        "t6": 1795171423145,
+        "t7": 1795171423146
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:43:22.009Z",
+        "t1": "2026-11-20T10:43:22.129Z",
+        "t3": "2026-11-20T10:43:26.041Z",
+        "t2": "2026-11-20T10:43:25.646Z",
+        "t4": "2026-11-20T10:43:26.072Z",
+        "t5": "2026-11-20T10:43:40.951Z",
+        "t6": "2026-11-20T10:43:43.145Z",
+        "t7": "2026-11-20T10:43:43.146Z"
+      },
+      "agent_exit_ms": 1795171423149,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:43:26.072Z",
+          "t_ms": 1795171406072,
+          "tip": 4642590,
+          "txid": "66988f74e22ce78c1422ca1826aa82de8a1d52cd02fdf1348eb62115fe2d680e"
+        },
+        "block": {
+          "height": 4642593,
+          "hash": "000001b0aa14a86156afa4cf24c1560c0b9b64c61e8808b8d10e044040bb2637",
+          "block_time": 1795171410,
+          "t_ms": 1795171420951,
+          "t": "2026-11-20T10:43:40.951Z",
+          "fetched_ms": 1795171421169,
+          "tip": 4642593
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:43:26.415Z",
+            "t_ms": 1795171406415,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 368,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:43:31.896Z",
+            "t_ms": 1795171411896,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 478,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:43:37.327Z",
+            "t_ms": 1795171417327,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 417,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:43:43.145Z",
+            "t_ms": 1795171423145,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 794,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:43:43.145Z",
+          "t_ms": 1795171423145,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 794
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171417326,
+        "mined_height": 4642593,
+        "first_confirmations_1_ms": 1795171422729,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171423146,
+      "intervals_ms": {
+        "t0_t1": 120,
+        "t1_t2": 3517,
+        "t2_t3": 395,
+        "t0_t3": 4032,
+        "t3_t4": 31,
+        "t3_t5": 14910,
+        "t3_t6": 17104,
+        "t5_t6": 2194,
+        "t6_t7": 1,
+        "t3_t7": 17105,
+        "t0_t7": 21137
+      }
+    },
+    {
+      "run": 16,
+      "gap_before_s": 20,
+      "txid": "f7d97ccd2772b40c8741a84a9c782a75b0b21b24b5ddaf7658f3e92068cdb082",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:44:03.695522774Z",
+          "finished": "2026-11-20T10:45:39.829932241Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "f7d97ccd2772b40c8741a84a9c782a75b0b21b24b5ddaf7658f3e92068cdb082"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:880cb166>",
+        "tags_match": true,
+        "prove_sign_ms": 1501,
+        "broadcast_ms": 401,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171443695,
+        "t1": 1795171443829,
+        "t3": 1795171446926,
+        "t2": 1795171446525,
+        "t4": 1795171448276,
+        "t5": 1795171535951,
+        "t6": 1795171539825,
+        "t7": 1795171539826
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:44:03.695Z",
+        "t1": "2026-11-20T10:44:03.829Z",
+        "t3": "2026-11-20T10:44:06.926Z",
+        "t2": "2026-11-20T10:44:06.525Z",
+        "t4": "2026-11-20T10:44:08.276Z",
+        "t5": "2026-11-20T10:45:35.951Z",
+        "t6": "2026-11-20T10:45:39.825Z",
+        "t7": "2026-11-20T10:45:39.826Z"
+      },
+      "agent_exit_ms": 1795171539829,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:44:08.276Z",
+          "t_ms": 1795171448276,
+          "tip": 4642593,
+          "txid": "f7d97ccd2772b40c8741a84a9c782a75b0b21b24b5ddaf7658f3e92068cdb082"
+        },
+        "block": {
+          "height": 4642596,
+          "hash": "0000036eefab841008ec56cb7028d2dc05c2ff03192a418eb97c6ea7dd47e294",
+          "block_time": 1795171463,
+          "t_ms": 1795171535951,
+          "t": "2026-11-20T10:45:35.951Z",
+          "fetched_ms": 1795171536137,
+          "tip": 4642596
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:44:07.346Z",
+            "t_ms": 1795171447346,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 414,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:12.732Z",
+            "t_ms": 1795171452732,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 384,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:18.105Z",
+            "t_ms": 1795171458105,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 371,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:23.520Z",
+            "t_ms": 1795171463520,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 411,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:28.945Z",
+            "t_ms": 1795171468945,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 423,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:34.370Z",
+            "t_ms": 1795171474370,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 423,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:39.775Z",
+            "t_ms": 1795171479775,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 402,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:45.207Z",
+            "t_ms": 1795171485207,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 430,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:50.634Z",
+            "t_ms": 1795171490634,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 425,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:44:56.087Z",
+            "t_ms": 1795171496087,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 451,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:01.495Z",
+            "t_ms": 1795171501495,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 404,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:06.882Z",
+            "t_ms": 1795171506882,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 385,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:12.291Z",
+            "t_ms": 1795171512291,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 406,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:17.704Z",
+            "t_ms": 1795171517704,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 410,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:23.079Z",
+            "t_ms": 1795171523079,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 372,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:28.460Z",
+            "t_ms": 1795171528460,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 378,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:33.883Z",
+            "t_ms": 1795171533883,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 420,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:39.825Z",
+            "t_ms": 1795171539825,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 938,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:45:39.825Z",
+          "t_ms": 1795171539825,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 938
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171533882,
+        "mined_height": 4642596,
+        "first_confirmations_1_ms": 1795171539384,
+        "lookups": 18
+      },
+      "seller_200_ms": 1795171539825,
+      "intervals_ms": {
+        "t0_t1": 134,
+        "t1_t2": 2696,
+        "t2_t3": 401,
+        "t0_t3": 3231,
+        "t3_t4": 1350,
+        "t3_t5": 89025,
+        "t3_t6": 92899,
+        "t5_t6": 3874,
+        "t6_t7": 1,
+        "t3_t7": 92900,
+        "t0_t7": 96131
+      }
+    },
+    {
+      "run": 17,
+      "gap_before_s": 0,
+      "txid": "a1bac58fd6d0600f6072ac3bc7bb4457cb8a023e05670bc3ada9a611f0e145c2",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:45:40.474364649Z",
+          "finished": "2026-11-20T10:46:22.248499103Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "a1bac58fd6d0600f6072ac3bc7bb4457cb8a023e05670bc3ada9a611f0e145c2"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:5fb80e31>",
+        "tags_match": true,
+        "prove_sign_ms": 1427,
+        "broadcast_ms": 383,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171540474,
+        "t1": 1795171540619,
+        "t3": 1795171543568,
+        "t2": 1795171543185,
+        "t4": 1795171544707,
+        "t5": 1795171576944,
+        "t6": 1795171582237,
+        "t7": 1795171582244
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:45:40.474Z",
+        "t1": "2026-11-20T10:45:40.619Z",
+        "t3": "2026-11-20T10:45:43.568Z",
+        "t2": "2026-11-20T10:45:43.185Z",
+        "t4": "2026-11-20T10:45:44.707Z",
+        "t5": "2026-11-20T10:46:16.944Z",
+        "t6": "2026-11-20T10:46:22.237Z",
+        "t7": "2026-11-20T10:46:22.244Z"
+      },
+      "agent_exit_ms": 1795171582248,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:45:44.707Z",
+          "t_ms": 1795171544707,
+          "tip": 4642595,
+          "txid": "a1bac58fd6d0600f6072ac3bc7bb4457cb8a023e05670bc3ada9a611f0e145c2"
+        },
+        "block": {
+          "height": 4642597,
+          "hash": "000007a9544719e5d96e5b40d4520d24e4c039b530a90f0db0110af09a3d749d",
+          "block_time": 1795171544,
+          "t_ms": 1795171576944,
+          "t": "2026-11-20T10:46:16.944Z",
+          "fetched_ms": 1795171577129,
+          "tip": 4642597
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:45:43.944Z",
+            "t_ms": 1795171543944,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 365,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:49.333Z",
+            "t_ms": 1795171549333,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 386,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:45:54.741Z",
+            "t_ms": 1795171554741,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 406,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:00.142Z",
+            "t_ms": 1795171560142,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 398,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:05.520Z",
+            "t_ms": 1795171565520,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 375,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:10.973Z",
+            "t_ms": 1795171570973,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 450,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:16.357Z",
+            "t_ms": 1795171576357,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 381,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:22.237Z",
+            "t_ms": 1795171582237,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 878,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:46:22.237Z",
+          "t_ms": 1795171582237,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 878
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171570972,
+        "mined_height": 4642597,
+        "first_confirmations_1_ms": 1795171581750,
+        "lookups": 8
+      },
+      "seller_200_ms": 1795171582238,
+      "intervals_ms": {
+        "t0_t1": 145,
+        "t1_t2": 2566,
+        "t2_t3": 383,
+        "t0_t3": 3094,
+        "t3_t4": 1139,
+        "t3_t5": 33376,
+        "t3_t6": 38669,
+        "t5_t6": 5293,
+        "t6_t7": 7,
+        "t3_t7": 38676,
+        "t0_t7": 41770
+      }
+    },
+    {
+      "run": 18,
+      "gap_before_s": 22,
+      "txid": "dd69527ef57c6c5bed6f7d77dcd53e068ea0b648e946bf06e9417a11242e822a",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:46:44.863466691Z",
+          "finished": "2026-11-20T10:47:10.228644346Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "dd69527ef57c6c5bed6f7d77dcd53e068ea0b648e946bf06e9417a11242e822a"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:c59e689a>",
+        "tags_match": true,
+        "prove_sign_ms": 1459,
+        "broadcast_ms": 383,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171604863,
+        "t1": 1795171604984,
+        "t3": 1795171607884,
+        "t2": 1795171607501,
+        "t4": 1795171609392,
+        "t5": 1795171627948,
+        "t6": 1795171630223,
+        "t7": 1795171630224
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:46:44.863Z",
+        "t1": "2026-11-20T10:46:44.984Z",
+        "t3": "2026-11-20T10:46:47.884Z",
+        "t2": "2026-11-20T10:46:47.501Z",
+        "t4": "2026-11-20T10:46:49.392Z",
+        "t5": "2026-11-20T10:47:07.948Z",
+        "t6": "2026-11-20T10:47:10.223Z",
+        "t7": "2026-11-20T10:47:10.224Z"
+      },
+      "agent_exit_ms": 1795171630228,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:46:49.392Z",
+          "t_ms": 1795171609392,
+          "tip": 4642600,
+          "txid": "dd69527ef57c6c5bed6f7d77dcd53e068ea0b648e946bf06e9417a11242e822a"
+        },
+        "block": {
+          "height": 4642603,
+          "hash": "00000de8dfb20577dc2e230f6f591d2447d462d0ee25a869155ff7d6f3e6c558",
+          "block_time": 1795171611,
+          "t_ms": 1795171627948,
+          "t": "2026-11-20T10:47:07.948Z",
+          "fetched_ms": 1795171628161,
+          "tip": 4642603
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:46:48.256Z",
+            "t_ms": 1795171608256,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 366,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:53.721Z",
+            "t_ms": 1795171613721,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 463,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:46:59.093Z",
+            "t_ms": 1795171619093,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 370,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:04.471Z",
+            "t_ms": 1795171624471,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 376,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:10.223Z",
+            "t_ms": 1795171630223,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 748,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:47:10.223Z",
+          "t_ms": 1795171630223,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 748
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171624470,
+        "mined_height": 4642603,
+        "first_confirmations_1_ms": 1795171629846,
+        "lookups": 5
+      },
+      "seller_200_ms": 1795171630224,
+      "intervals_ms": {
+        "t0_t1": 121,
+        "t1_t2": 2517,
+        "t2_t3": 383,
+        "t0_t3": 3021,
+        "t3_t4": 1508,
+        "t3_t5": 20064,
+        "t3_t6": 22339,
+        "t5_t6": 2275,
+        "t6_t7": 1,
+        "t3_t7": 22340,
+        "t0_t7": 25361
+      }
+    },
+    {
+      "run": 19,
+      "gap_before_s": 8,
+      "txid": "55ab89ecc66ecdb53d987e9447de86e1b8064c9f36e9a47632a4b48b440b7b19",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:47:18.793537608Z",
+          "finished": "2026-11-20T10:47:39.654455037Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "55ab89ecc66ecdb53d987e9447de86e1b8064c9f36e9a47632a4b48b440b7b19"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:d19c4b7a>",
+        "tags_match": true,
+        "prove_sign_ms": 1651,
+        "broadcast_ms": 377,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171638793,
+        "t1": 1795171638902,
+        "t3": 1795171642538,
+        "t2": 1795171642161,
+        "t4": 1795171643567,
+        "t5": 1795171658945,
+        "t6": 1795171659650,
+        "t7": 1795171659650
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:47:18.793Z",
+        "t1": "2026-11-20T10:47:18.902Z",
+        "t3": "2026-11-20T10:47:22.538Z",
+        "t2": "2026-11-20T10:47:22.161Z",
+        "t4": "2026-11-20T10:47:23.567Z",
+        "t5": "2026-11-20T10:47:38.945Z",
+        "t6": "2026-11-20T10:47:39.650Z",
+        "t7": "2026-11-20T10:47:39.650Z"
+      },
+      "agent_exit_ms": 1795171659654,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:47:23.567Z",
+          "t_ms": 1795171643567,
+          "tip": 4642606,
+          "txid": "55ab89ecc66ecdb53d987e9447de86e1b8064c9f36e9a47632a4b48b440b7b19"
+        },
+        "block": {
+          "height": 4642611,
+          "hash": "00000b12f20d023009bf7e15d685fb917fcb862fe74656c78e5e41ddd305e907",
+          "block_time": 1795171646,
+          "t_ms": 1795171658945,
+          "t": "2026-11-20T10:47:38.945Z",
+          "fetched_ms": 1795171659181,
+          "tip": 4642611
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:47:22.946Z",
+            "t_ms": 1795171642946,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 403,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:28.327Z",
+            "t_ms": 1795171648327,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 376,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:33.751Z",
+            "t_ms": 1795171653751,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 422,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:39.650Z",
+            "t_ms": 1795171659650,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 889,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:47:39.650Z",
+          "t_ms": 1795171659650,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 889
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171659181,
+        "mined_height": 4642611,
+        "first_confirmations_1_ms": 1795171659181,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171659650,
+      "intervals_ms": {
+        "t0_t1": 109,
+        "t1_t2": 3259,
+        "t2_t3": 377,
+        "t0_t3": 3745,
+        "t3_t4": 1029,
+        "t3_t5": 16407,
+        "t3_t6": 17112,
+        "t5_t6": 705,
+        "t6_t7": 0,
+        "t3_t7": 17112,
+        "t0_t7": 20857
+      }
+    },
+    {
+      "run": 20,
+      "gap_before_s": 2,
+      "txid": "8cf303600cd25616ff642159e944e4035ca035db069ca923a542577c65e08c04",
+      "status": 200,
+      "settlement_success": true,
+      "agent_attempts": [
+        {
+          "started": "2026-11-20T10:47:42.60375106Z",
+          "finished": "2026-11-20T10:48:02.772363221Z",
+          "exit": 0,
+          "ok": true,
+          "error_code": null,
+          "txid": "8cf303600cd25616ff642159e944e4035ca035db069ca923a542577c65e08c04"
+        }
+      ],
+      "zenvoyd": {
+        "txid_tag": "<redacted:1cdd697f>",
+        "tags_match": true,
+        "prove_sign_ms": 1468,
+        "broadcast_ms": 424,
+        "broadcasts_in_window": 1,
+        "reuse_lines_in_window": 0
+      },
+      "timestamps_ms": {
+        "t0": 1795171662603,
+        "t1": 1795171662721,
+        "t3": 1795171665718,
+        "t2": 1795171665294,
+        "t4": 1795171667669,
+        "t5": 1795171678951,
+        "t6": 1795171682768,
+        "t7": 1795171682768
+      },
+      "timestamps_utc": {
+        "t0": "2026-11-20T10:47:42.603Z",
+        "t1": "2026-11-20T10:47:42.721Z",
+        "t3": "2026-11-20T10:47:45.718Z",
+        "t2": "2026-11-20T10:47:45.294Z",
+        "t4": "2026-11-20T10:47:47.669Z",
+        "t5": "2026-11-20T10:47:58.951Z",
+        "t6": "2026-11-20T10:48:02.768Z",
+        "t7": "2026-11-20T10:48:02.768Z"
+      },
+      "agent_exit_ms": 1795171682772,
+      "watcher": {
+        "mempool_first_seen": {
+          "bytes": 9166,
+          "event": "mempool",
+          "t": "2026-11-20T10:47:47.669Z",
+          "t_ms": 1795171667669,
+          "tip": 4642611,
+          "txid": "8cf303600cd25616ff642159e944e4035ca035db069ca923a542577c65e08c04"
+        },
+        "block": {
+          "height": 4642613,
+          "hash": "00000dde52b2e3c9e8529a5cba8fd8d4aa31cdaa3f41110f93af75131eb4cc25",
+          "block_time": 1795171665,
+          "t_ms": 1795171678951,
+          "t": "2026-11-20T10:47:58.951Z",
+          "fetched_ms": 1795171679137,
+          "tip": 4642616
+        }
+      },
+      "facilitator": {
+        "answers": [
+          {
+            "t": "2026-11-20T10:47:46.151Z",
+            "t_ms": 1795171666151,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 427,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:51.531Z",
+            "t_ms": 1795171671531,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 378,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:47:56.920Z",
+            "t_ms": 1795171676920,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": false,
+            "ms": 385,
+            "errorReason": "payment_not_confirmed",
+            "invalidReason": null
+          },
+          {
+            "t": "2026-11-20T10:48:02.768Z",
+            "t_ms": 1795171682768,
+            "path": "/api/x402/v2/settle",
+            "http": 200,
+            "success": true,
+            "ms": 844,
+            "errorReason": null,
+            "invalidReason": null
+          }
+        ],
+        "first_success": {
+          "t": "2026-11-20T10:48:02.768Z",
+          "t_ms": 1795171682768,
+          "path": "/api/x402/v2/settle",
+          "http": 200,
+          "ms": 844
+        }
+      },
+      "shim": {
+        "first_mined_seen_ms": 1795171671531,
+        "mined_height": 4642613,
+        "first_confirmations_1_ms": 1795171682309,
+        "lookups": 4
+      },
+      "seller_200_ms": 1795171682768,
+      "intervals_ms": {
+        "t0_t1": 118,
+        "t1_t2": 2573,
+        "t2_t3": 424,
+        "t0_t3": 3115,
+        "t3_t4": 1951,
+        "t3_t5": 13233,
+        "t3_t6": 17050,
+        "t5_t6": 3817,
+        "t6_t7": 0,
+        "t3_t7": 17050,
+        "t0_t7": 20165
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "height": 4642536,
+      "hash": "00000e1aa19c7173250a519d38b201f2b1e3b46b5705017a26d6576394e55298",
+      "block_time": 1795170750,
+      "t_ms": 1795170771724,
+      "fetched_ms": 1795170771906,
+      "tx_count": 1
+    },
+    {
+      "height": 4642537,
+      "hash": "000004ddcd69aec335c17596085dd905a5a2d34efd6a4cbe6d7ccfcd8a2389e0",
+      "block_time": 1795170766,
+      "t_ms": 1795170792735,
+      "fetched_ms": 1795170792918,
+      "tx_count": 1
+    },
+    {
+      "height": 4642538,
+      "hash": "0000019d81fb0c8db95155548da751faedbb8bff010121646bdb9665f4079760",
+      "block_time": 1795170782,
+      "t_ms": 1795170792735,
+      "fetched_ms": 1795170792918,
+      "tx_count": 1
+    },
+    {
+      "height": 4642539,
+      "hash": "00000388e66911a68c8b18efed751dfa0f78b20cc3bd7e7bdb4fb998daa84d86",
+      "block_time": 1795170787,
+      "t_ms": 1795170802728,
+      "fetched_ms": 1795170802942,
+      "tx_count": 1
+    },
+    {
+      "height": 4642540,
+      "hash": "0000097d3603c01d79fec9c09baf6c6c1f70dbe3b66cafdc0008c97d777b1e3b",
+      "block_time": 1795170797,
+      "t_ms": 1795170812728,
+      "fetched_ms": 1795170812912,
+      "tx_count": 2
+    },
+    {
+      "height": 4642541,
+      "hash": "000006d1edcc8e51b1bac8617321d6f9dee9e071d7046e9b7172eb01330a38d9",
+      "block_time": 1795170802,
+      "t_ms": 1795170812728,
+      "fetched_ms": 1795170812912,
+      "tx_count": 1
+    },
+    {
+      "height": 4642542,
+      "hash": "000008494685fb4da0c24cf3f5eaefffa44266493ede723090d4e472fbec9059",
+      "block_time": 1795170808,
+      "t_ms": 1795170833731,
+      "fetched_ms": 1795170833915,
+      "tx_count": 1
+    },
+    {
+      "height": 4642543,
+      "hash": "00000742e8db2e81aab4d6cbee37744362721fb4c47b8e63de531421867b75f3",
+      "block_time": 1795170824,
+      "t_ms": 1795170833731,
+      "fetched_ms": 1795170833915,
+      "tx_count": 1
+    },
+    {
+      "height": 4642544,
+      "hash": "00000b5cfa732c0a946f8167a552f40b65c4e0912078a4ab4abe26f0a5c49116",
+      "block_time": 1795170828,
+      "t_ms": 1795170843763,
+      "fetched_ms": 1795170843959,
+      "tx_count": 1
+    },
+    {
+      "height": 4642545,
+      "hash": "00000622841bb99bbc01a2bb82766180dc6415eefe725cb782b4a59480df281b",
+      "block_time": 1795170832,
+      "t_ms": 1795170843763,
+      "fetched_ms": 1795170843959,
+      "tx_count": 1
+    },
+    {
+      "height": 4642546,
+      "hash": "000003faba48f0a18ed71e9924f5f249274ffbe1579fae5a7e01bdba341cfdc8",
+      "block_time": 1795170836,
+      "t_ms": 1795170843763,
+      "fetched_ms": 1795170843959,
+      "tx_count": 2
+    },
+    {
+      "height": 4642547,
+      "hash": "000002e53766c43d4458b1781e3b85ec609370a4dbdcbb2846df90efb8df6767",
+      "block_time": 1795170860,
+      "t_ms": 1795170864725,
+      "fetched_ms": 1795170864917,
+      "tx_count": 2
+    },
+    {
+      "height": 4642548,
+      "hash": "000005f3989b3fad996cce7f19dc8d4d3ce31f4d2934f213a901716332a2e2bb",
+      "block_time": 1795170861,
+      "t_ms": 1795170885726,
+      "fetched_ms": 1795170885910,
+      "tx_count": 1
+    },
+    {
+      "height": 4642549,
+      "hash": "000013e81091d0bb09d26971f38ebd15a1cd0bc7a36a9bfedb174bb54ab80340",
+      "block_time": 1795170881,
+      "t_ms": 1795170895731,
+      "fetched_ms": 1795170895932,
+      "tx_count": 1
+    },
+    {
+      "height": 4642550,
+      "hash": "00000e02c4da2b22fa652af94df103b487f809416153c01be1cae1aa14e4ce26",
+      "block_time": 1795170887,
+      "t_ms": 1795170906726,
+      "fetched_ms": 1795170906913,
+      "tx_count": 2
+    },
+    {
+      "height": 4642551,
+      "hash": "000009b0a2abb435e71601a1f5c0d8e83b7e599d8010b517b41b5be04f80e583",
+      "block_time": 1795170922,
+      "t_ms": 1795170937753,
+      "fetched_ms": 1795170938006,
+      "tx_count": 2
+    },
+    {
+      "height": 4642552,
+      "hash": "00000aa3ad37c667a21b45a1850a9e9ff12cd93b04f804c463b89431e6b13c2b",
+      "block_time": 1795170929,
+      "t_ms": 1795170937753,
+      "fetched_ms": 1795170938006,
+      "tx_count": 1
+    },
+    {
+      "height": 4642553,
+      "hash": "000002e9de5cea4889a3722924ec7ea75513a3ef5cf2132297f1c3a9f8f1e85b",
+      "block_time": 1795170935,
+      "t_ms": 1795170957747,
+      "fetched_ms": 1795170957929,
+      "tx_count": 1
+    },
+    {
+      "height": 4642554,
+      "hash": "000002862b150d0729df866cfd3f9eec7e545c455c11353cbf139f7ebfc178f9",
+      "block_time": 1795170954,
+      "t_ms": 1795170968773,
+      "fetched_ms": 1795170968963,
+      "tx_count": 2
+    },
+    {
+      "height": 4642555,
+      "hash": "00000ac67528ed8d2b913f4d905465f5251c5e8ec34fc49d043eb0a8207c260b",
+      "block_time": 1795170965,
+      "t_ms": 1795170978737,
+      "fetched_ms": 1795170978937,
+      "tx_count": 1
+    },
+    {
+      "height": 4642556,
+      "hash": "0000009562c086df7a335b4792a62fea32cefd2d2c2a2ec410ef0a29beed8997",
+      "block_time": 1795170981,
+      "t_ms": 1795171020824,
+      "fetched_ms": 1795171021048,
+      "tx_count": 2
+    },
+    {
+      "height": 4642557,
+      "hash": "000005b2b7aaa35c19123fdf50bf0ef386f86e96e032c595639ff3cd96f09a80",
+      "block_time": 1795171034,
+      "t_ms": 1795171040731,
+      "fetched_ms": 1795171040912,
+      "tx_count": 1
+    },
+    {
+      "height": 4642558,
+      "hash": "000008622f5ec323244786bc825f6ba901ad5c52829c9e73e7d399061aa9e091",
+      "block_time": 1795171039,
+      "t_ms": 1795171061732,
+      "fetched_ms": 1795171061915,
+      "tx_count": 1
+    },
+    {
+      "height": 4642559,
+      "hash": "000008349f55227461e0aebcf00b9c188b499ddced6e9199c97c12047afb6be7",
+      "block_time": 1795171057,
+      "t_ms": 1795171071732,
+      "fetched_ms": 1795171071912,
+      "tx_count": 2
+    },
+    {
+      "height": 4642560,
+      "hash": "00000b6c0fba96f3d293bff8e565bee057dd54347ac5d3841c8576efce556908",
+      "block_time": 1795171061,
+      "t_ms": 1795171081732,
+      "fetched_ms": 1795171081916,
+      "tx_count": 1
+    },
+    {
+      "height": 4642561,
+      "hash": "00000878195e941eb58f12729e7626fba9a93036d513ac85c6e4b09b7129524f",
+      "block_time": 1795171076,
+      "t_ms": 1795171081732,
+      "fetched_ms": 1795171081916,
+      "tx_count": 2
+    },
+    {
+      "height": 4642562,
+      "hash": "0000030e44c45ece1bfae7855fdd2b08c80df5ab7dd8fcdd3116553d0e5cc420",
+      "block_time": 1795171078,
+      "t_ms": 1795171102734,
+      "fetched_ms": 1795171102923,
+      "tx_count": 1
+    },
+    {
+      "height": 4642563,
+      "hash": "000004f0c75a8dd87c876d8bf397a2d5b03187e2bf823e8e839dcd66db4ca559",
+      "block_time": 1795171097,
+      "t_ms": 1795171113731,
+      "fetched_ms": 1795171113914,
+      "tx_count": 1
+    },
+    {
+      "height": 4642564,
+      "hash": "000005ffd007b9e7b373d9177b7213c083144dc6c1e314fc88ff16ad106a17c1",
+      "block_time": 1795171109,
+      "t_ms": 1795171123751,
+      "fetched_ms": 1795171123935,
+      "tx_count": 2
+    },
+    {
+      "height": 4642565,
+      "hash": "00000aecdbc740e3b47354299fb0e42afb93904488830bd1ceeac2a8799894af",
+      "block_time": 1795171119,
+      "t_ms": 1795171133732,
+      "fetched_ms": 1795171133914,
+      "tx_count": 1
+    },
+    {
+      "height": 4642566,
+      "hash": "000000021bd1f41fcbf0e77c4fb8a8fd4bf7f94a6a589d4dfd0c0ab27023af1a",
+      "block_time": 1795171125,
+      "t_ms": 1795171133732,
+      "fetched_ms": 1795171133914,
+      "tx_count": 1
+    },
+    {
+      "height": 4642567,
+      "hash": "000008319f21f554fc90f5c43e0effdbabf17d23e64d78a880913581bab51455",
+      "block_time": 1795171130,
+      "t_ms": 1795171143774,
+      "fetched_ms": 1795171143954,
+      "tx_count": 1
+    },
+    {
+      "height": 4642568,
+      "hash": "0000060f93a2f926afa0b4e55ac274ad076c0904a0ce7d2e6cbac6d768494cfd",
+      "block_time": 1795171139,
+      "t_ms": 1795171153775,
+      "fetched_ms": 1795171153969,
+      "tx_count": 1
+    },
+    {
+      "height": 4642569,
+      "hash": "00000e503b57fe2eed43306ce1d0335a7e70cb5fb83d32d4783a3b03d3f44652",
+      "block_time": 1795171144,
+      "t_ms": 1795171153775,
+      "fetched_ms": 1795171153969,
+      "tx_count": 1
+    },
+    {
+      "height": 4642570,
+      "hash": "00000c15c02cabb71658031f3e3ab1f5c9d107400925f998f1516f3e5ffb1164",
+      "block_time": 1795171145,
+      "t_ms": 1795171153775,
+      "fetched_ms": 1795171153969,
+      "tx_count": 1
+    },
+    {
+      "height": 4642571,
+      "hash": "00000fdaa09821e569990ff6b0fa312eaf0dfa804aba31579895d152703caa89",
+      "block_time": 1795171153,
+      "t_ms": 1795171164759,
+      "fetched_ms": 1795171164947,
+      "tx_count": 2
+    },
+    {
+      "height": 4642572,
+      "hash": "00000b1548cff8dc6f738fd9129ee444c3909c3ce3e1aa37f6e5291e78c6a6e9",
+      "block_time": 1795171154,
+      "t_ms": 1795171164759,
+      "fetched_ms": 1795171164947,
+      "tx_count": 1
+    },
+    {
+      "height": 4642573,
+      "hash": "000004219760f2460cf008401691fa2d98b5db88a21eba250ab38d6341f56879",
+      "block_time": 1795171159,
+      "t_ms": 1795171164759,
+      "fetched_ms": 1795171164947,
+      "tx_count": 1
+    },
+    {
+      "height": 4642574,
+      "hash": "0000074ef41ae07b2e5a7351bc94aafeae4c632a8073b904ac0a4165b0435b25",
+      "block_time": 1795171162,
+      "t_ms": 1795171174732,
+      "fetched_ms": 1795171174915,
+      "tx_count": 1
+    },
+    {
+      "height": 4642575,
+      "hash": "00000ff051219d995dc6312d1e8825016943ca7eaeb3a0178ff0618f5959370e",
+      "block_time": 1795171163,
+      "t_ms": 1795171226732,
+      "fetched_ms": 1795171226916,
+      "tx_count": 2
+    },
+    {
+      "height": 4642576,
+      "hash": "00000ce3a05cbf0e30c33c1e000a1ac0bdac7d8c788e793881307677f319f41d",
+      "block_time": 1795171218,
+      "t_ms": 1795171246731,
+      "fetched_ms": 1795171246914,
+      "tx_count": 1
+    },
+    {
+      "height": 4642577,
+      "hash": "000004a99164bb0050d9d05abdb1712bc45bd14ffc3f7dc5173fbe3747376255",
+      "block_time": 1795171237,
+      "t_ms": 1795171256745,
+      "fetched_ms": 1795171256931,
+      "tx_count": 2
+    },
+    {
+      "height": 4642578,
+      "hash": "0000057e812482c12117051e92073ce90c8b4aa87a2c6f18da2731c547f21698",
+      "block_time": 1795171245,
+      "t_ms": 1795171256745,
+      "fetched_ms": 1795171256931,
+      "tx_count": 1
+    },
+    {
+      "height": 4642579,
+      "hash": "0000050b14ad09afaf280fed6aa0f438cb0188922afb738ebafaa598cb1189bd",
+      "block_time": 1795171247,
+      "t_ms": 1795171256745,
+      "fetched_ms": 1795171256931,
+      "tx_count": 1
+    },
+    {
+      "height": 4642580,
+      "hash": "00000201f5420e89e30c5909875226d21119422919aa4d84f17ae13ea21e95bd",
+      "block_time": 1795171270,
+      "t_ms": 1795171277951,
+      "fetched_ms": 1795171278139,
+      "tx_count": 1
+    },
+    {
+      "height": 4642581,
+      "hash": "000008ddf6636ba2770cd4ca957b210d411ba6c4f72d525c722e191a3eb0a2f0",
+      "block_time": 1795171278,
+      "t_ms": 1795171287947,
+      "fetched_ms": 1795171288132,
+      "tx_count": 2
+    },
+    {
+      "height": 4642582,
+      "hash": "0000026573606580fe1d6548ccc1d1f1eddc95387644be1918171caf45695280",
+      "block_time": 1795171284,
+      "t_ms": 1795171308949,
+      "fetched_ms": 1795171309132,
+      "tx_count": 1
+    },
+    {
+      "height": 4642583,
+      "hash": "0000021adf90d16495252f197c4d8574154ef54dcd2669f76f93ebd9afce6175",
+      "block_time": 1795171301,
+      "t_ms": 1795171308949,
+      "fetched_ms": 1795171309132,
+      "tx_count": 2
+    },
+    {
+      "height": 4642584,
+      "hash": "00000606363fa394eb90746ff79d94c834cb5ff3c5be01687c9ae0251902805f",
+      "block_time": 1795171303,
+      "t_ms": 1795171318944,
+      "fetched_ms": 1795171319161,
+      "tx_count": 1
+    },
+    {
+      "height": 4642585,
+      "hash": "000000185442f9b89695e886f4dec0faf77737ef7e8972c783e5d12dd41bcf7c",
+      "block_time": 1795171314,
+      "t_ms": 1795171339004,
+      "fetched_ms": 1795171339196,
+      "tx_count": 1
+    },
+    {
+      "height": 4642586,
+      "hash": "00000238baa49a4793c026825618d328e42d75d194aad85f83b4bbddd9aadb71",
+      "block_time": 1795171330,
+      "t_ms": 1795171339004,
+      "fetched_ms": 1795171339196,
+      "tx_count": 2
+    },
+    {
+      "height": 4642587,
+      "hash": "00000921788dc01ed40466165c259efbb75a7c62e143cbf8b81aca6eac992847",
+      "block_time": 1795171332,
+      "t_ms": 1795171339004,
+      "fetched_ms": 1795171339196,
+      "tx_count": 1
+    },
+    {
+      "height": 4642588,
+      "hash": "0000043726df88612004732e0972123ce0ba9bbe522bfc842927d36c545e344b",
+      "block_time": 1795171333,
+      "t_ms": 1795171348947,
+      "fetched_ms": 1795171349135,
+      "tx_count": 2
+    },
+    {
+      "height": 4642589,
+      "hash": "000012c904853c4de7dda77161aa529ee0a1b4b61475f51b4039453a8ab9a3b1",
+      "block_time": 1795171343,
+      "t_ms": 1795171359944,
+      "fetched_ms": 1795171360129,
+      "tx_count": 1
+    },
+    {
+      "height": 4642590,
+      "hash": "000005bf0e309720fcb98e083ec12a44dec288a81673f82cd3766e6021387c4a",
+      "block_time": 1795171368,
+      "t_ms": 1795171379943,
+      "fetched_ms": 1795171380127,
+      "tx_count": 2
+    },
+    {
+      "height": 4642591,
+      "hash": "000005047e95385fd5e79550804d622833b1e6a19432956fb5a66b4828822553",
+      "block_time": 1795171376,
+      "t_ms": 1795171400950,
+      "fetched_ms": 1795171401143,
+      "tx_count": 1
+    },
+    {
+      "height": 4642592,
+      "hash": "000008d32593191238e4d736bb39f1cfc1d2f4e5dec09d372bc14d57fbba27f5",
+      "block_time": 1795171397,
+      "t_ms": 1795171420951,
+      "fetched_ms": 1795171421169,
+      "tx_count": 1
+    },
+    {
+      "height": 4642593,
+      "hash": "000001b0aa14a86156afa4cf24c1560c0b9b64c61e8808b8d10e044040bb2637",
+      "block_time": 1795171410,
+      "t_ms": 1795171420951,
+      "fetched_ms": 1795171421169,
+      "tx_count": 2
+    },
+    {
+      "height": 4642594,
+      "hash": "0000081ffce0a89636eba6e96b982aa1c0010ca9e5e61aeb147010d79a0ac95f",
+      "block_time": 1795171437,
+      "t_ms": 1795171452944,
+      "fetched_ms": 1795171453128,
+      "tx_count": 1
+    },
+    {
+      "height": 4642595,
+      "hash": "0000073c5e9ba2ea83185f5acb6c9653f07de5a8efe8747ba7eb2682cd29b84b",
+      "block_time": 1795171444,
+      "t_ms": 1795171452944,
+      "fetched_ms": 1795171453128,
+      "tx_count": 1
+    },
+    {
+      "height": 4642596,
+      "hash": "0000036eefab841008ec56cb7028d2dc05c2ff03192a418eb97c6ea7dd47e294",
+      "block_time": 1795171463,
+      "t_ms": 1795171535951,
+      "fetched_ms": 1795171536137,
+      "tx_count": 3
+    },
+    {
+      "height": 4642597,
+      "hash": "000007a9544719e5d96e5b40d4520d24e4c039b530a90f0db0110af09a3d749d",
+      "block_time": 1795171544,
+      "t_ms": 1795171576944,
+      "fetched_ms": 1795171577129,
+      "tx_count": 2
+    },
+    {
+      "height": 4642598,
+      "hash": "000001388deecc017c6e6eb154bb49f6ef5f8cd29c396bd199c43042fb4252e8",
+      "block_time": 1795171567,
+      "t_ms": 1795171586945,
+      "fetched_ms": 1795171587128,
+      "tx_count": 1
+    },
+    {
+      "height": 4642599,
+      "hash": "00000c9bcc3c70c7ffe872fff9ac561002106aef767c5f0ebd5c4a47116b710d",
+      "block_time": 1795171582,
+      "t_ms": 1795171596955,
+      "fetched_ms": 1795171597250,
+      "tx_count": 1
+    },
+    {
+      "height": 4642600,
+      "hash": "000001c0abb3ca385d6594f38c89d123f617a3cdb4bcfc7afcfe7ae1e42678a6",
+      "block_time": 1795171592,
+      "t_ms": 1795171607947,
+      "fetched_ms": 1795171608139,
+      "tx_count": 1
+    },
+    {
+      "height": 4642601,
+      "hash": "000004a8a08aa790e93180149ea47b8ea4105518a218098f9400c15fd943c28c",
+      "block_time": 1795171602,
+      "t_ms": 1795171617948,
+      "fetched_ms": 1795171618142,
+      "tx_count": 1
+    },
+    {
+      "height": 4642602,
+      "hash": "00000591f5e9369ee5290e4d727ae0a7b451877dda24cd5d801fafee2a5e3128",
+      "block_time": 1795171607,
+      "t_ms": 1795171617948,
+      "fetched_ms": 1795171618142,
+      "tx_count": 1
+    },
+    {
+      "height": 4642603,
+      "hash": "00000de8dfb20577dc2e230f6f591d2447d462d0ee25a869155ff7d6f3e6c558",
+      "block_time": 1795171611,
+      "t_ms": 1795171627948,
+      "fetched_ms": 1795171628161,
+      "tx_count": 2
+    },
+    {
+      "height": 4642604,
+      "hash": "00000561675c8e4a330b1d9b69ecd75211e7c845a8ef7a990cd610718d7abece",
+      "block_time": 1795171620,
+      "t_ms": 1795171638070,
+      "fetched_ms": 1795171638313,
+      "tx_count": 1
+    },
+    {
+      "height": 4642605,
+      "hash": "000008fec29f3976b9834cb80b6cfff5114f942ab2e51224e9ab52bf66d70ad5",
+      "block_time": 1795171625,
+      "t_ms": 1795171638070,
+      "fetched_ms": 1795171638313,
+      "tx_count": 2
+    },
+    {
+      "height": 4642606,
+      "hash": "00000993428a52fd4840882672a2fe7f385e937851388bb4fc5e4b4f42257d12",
+      "block_time": 1795171632,
+      "t_ms": 1795171638070,
+      "fetched_ms": 1795171638313,
+      "tx_count": 1
+    },
+    {
+      "height": 4642607,
+      "hash": "00000a9340ac0b19ba0a45a0c90770962c5f0a6ebb7b447630b69d121d034174",
+      "block_time": 1795171635,
+      "t_ms": 1795171648946,
+      "fetched_ms": 1795171649130,
+      "tx_count": 1
+    },
+    {
+      "height": 4642608,
+      "hash": "00000e051831c28f492c4237e13c35f7407cca3a252d0b333cef3dbcebd4e594",
+      "block_time": 1795171641,
+      "t_ms": 1795171648946,
+      "fetched_ms": 1795171649130,
+      "tx_count": 1
+    },
+    {
+      "height": 4642609,
+      "hash": "000005c81113d483e27e22786ae3cb65d15899b0795e97368a25dd43bd4cdf0a",
+      "block_time": 1795171642,
+      "t_ms": 1795171648946,
+      "fetched_ms": 1795171649130,
+      "tx_count": 1
+    },
+    {
+      "height": 4642610,
+      "hash": "000010b42f16d49791963fcea1f6d9d81a5cb250c55bee33afec7c96b7da6cd5",
+      "block_time": 1795171643,
+      "t_ms": 1795171648946,
+      "fetched_ms": 1795171649130,
+      "tx_count": 1
+    },
+    {
+      "height": 4642611,
+      "hash": "00000b12f20d023009bf7e15d685fb917fcb862fe74656c78e5e41ddd305e907",
+      "block_time": 1795171646,
+      "t_ms": 1795171658945,
+      "fetched_ms": 1795171659181,
+      "tx_count": 2
+    },
+    {
+      "height": 4642612,
+      "hash": "00000ab55450c26d21dec0408cd5af71a3e15a1e152625fa13cb69692d2b8000",
+      "block_time": 1795171655,
+      "t_ms": 1795171668953,
+      "fetched_ms": 1795171669135,
+      "tx_count": 1
+    },
+    {
+      "height": 4642613,
+      "hash": "00000dde52b2e3c9e8529a5cba8fd8d4aa31cdaa3f41110f93af75131eb4cc25",
+      "block_time": 1795171665,
+      "t_ms": 1795171678951,
+      "fetched_ms": 1795171679137,
+      "tx_count": 2
+    },
+    {
+      "height": 4642614,
+      "hash": "00000a45d2762aaa914671996001f410935a82271cc0046da47a3f2fb018b7a1",
+      "block_time": 1795171667,
+      "t_ms": 1795171678951,
+      "fetched_ms": 1795171679137,
+      "tx_count": 1
+    },
+    {
+      "height": 4642615,
+      "hash": "00000cfd20b8954b903b329916ebeff4dcce645915d20764c437361a003d28a5",
+      "block_time": 1795171670,
+      "t_ms": 1795171678951,
+      "fetched_ms": 1795171679137,
+      "tx_count": 1
+    },
+    {
+      "height": 4642616,
+      "hash": "000006f62f6f5692895939ad2ff84eb77450b20a93c080ee8f6c7cf68222ab59",
+      "block_time": 1795171671,
+      "t_ms": 1795171678951,
+      "fetched_ms": 1795171679137,
+      "tx_count": 1
+    },
+    {
+      "height": 4642617,
+      "hash": "00000789fb113cfd82ddfc84168cfed9cc0c91227b18c0d7a9f58cb7aec6123b",
+      "block_time": 1795171673,
+      "t_ms": 1795171689950,
+      "fetched_ms": 1795171690135,
+      "tx_count": 1
+    },
+    {
+      "height": 4642618,
+      "hash": "00000c4b78811bd35395ce9fd1b1d275c8b5b2aafbaab0a11cbd7a626aea51ba",
+      "block_time": 1795171681,
+      "t_ms": 1795171699958,
+      "fetched_ms": 1795171700141,
+      "tx_count": 1
+    },
+    {
+      "height": 4642619,
+      "hash": "0000037de6de5e054c34ebeab8033fb1631833a4f3e2ba0b35656b638d7194a3",
+      "block_time": 1795171691,
+      "t_ms": 1795171709951,
+      "fetched_ms": 1795171710133,
+      "tx_count": 1
+    },
+    {
+      "height": 4642620,
+      "hash": "00000d6b9ab49bd952fe943d52aad8355527cddd1e88f25897274d542600e318",
+      "block_time": 1795171698,
+      "t_ms": 1795171709951,
+      "fetched_ms": 1795171710133,
+      "tx_count": 1
+    },
+    {
+      "height": 4642621,
+      "hash": "00000f057967860d695e99dc4b1c77a2ac27a5e567739a37d7d60ae60366dbd8",
+      "block_time": 1795171700,
+      "t_ms": 1795171720951,
+      "fetched_ms": 1795171721139,
+      "tx_count": 1
+    },
+    {
+      "height": 4642622,
+      "hash": "00000d37930e46e66912eb1c95ac239b531c4b9bbb22cd86f9ca28fce6fd2f2b",
+      "block_time": 1795171714,
+      "t_ms": 1795171720951,
+      "fetched_ms": 1795171721139,
+      "tx_count": 1
+    },
+    {
+      "height": 4642623,
+      "hash": "00000440038b0842fa6c7527f67b147b956717d6d77683e3a76f8d5ef5ad10c9",
+      "block_time": 1795171716,
+      "t_ms": 1795171740888,
+      "fetched_ms": 1795171741069,
+      "tx_count": 1
+    },
+    {
+      "height": 4642624,
+      "hash": "00000e2029201ccb1b51c7816b684cf0a84289bc44c832c8c2da07f9224b01bb",
+      "block_time": 1795171733,
+      "t_ms": 1795171740888,
+      "fetched_ms": 1795171741069,
+      "tx_count": 1
+    }
+  ]
+}

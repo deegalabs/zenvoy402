@@ -1,7 +1,8 @@
 // DEMO ONLY (gate 2). An Express wrapper around CipherPay's own x402 middleware
 // (@cipherpay/x402, built from git at a pinned commit into /opt/x402). The challenge, the call
 // to the facilitator and the decision to serve come from CipherPay's code; this file only picks
-// the settings and the routes. Never imported by product code.
+// the settings and the routes, and logs when each facilitator answer arrived (a pass-through
+// wrapper around fetch). Never imported by product code.
 //
 // Routes (all on https://seller.gate2.test, port 443):
 //   /premium/report  50,000 zats to the merchant's address (the paid run)
@@ -29,6 +30,41 @@ const common = {
   network: 'zcash:testnet',
   facilitatorUrl: 'http://127.0.0.1:3080',
   maxTimeoutSeconds: 600,
+};
+
+// One line per facilitator answer to the middleware's settle/verify calls, for the payment time
+// baseline (run.sh latency): when the answer arrived (UTC ms), how long the call took, the path,
+// the txid it was about, the HTTP status, the decision (settle: success, verify: isValid) and the
+// facilitator's reason string (first 120 characters). Request headers (the API key) and request
+// bodies are not logged; the request and the response pass through unchanged.
+const FACILITATOR_PATHS = ['/api/x402/v2/settle', '/api/x402/v2/verify', '/api/x402/verify'];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url;
+  let path = '';
+  try { path = new URL(url).pathname; } catch { /* not a URL we log */ }
+  if (!FACILITATOR_PATHS.includes(path)) return realFetch(input, init);
+  let txid = null;
+  try {
+    const b = JSON.parse(typeof init?.body === 'string' ? init.body : '');
+    txid = b?.paymentPayload?.payload?.txid ?? b?.txid ?? null;
+  } catch { /* body not JSON: txid stays null */ }
+  const sent = Date.now();
+  const response = await realFetch(input, init);
+  const answered = Date.now();
+  const line = { t: new Date(answered).toISOString(), t_ms: answered, event: 'facilitator', path, txid, http: response.status, ms: answered - sent };
+  response.clone().text()
+    .then((s) => {
+      let v = {};
+      try { v = JSON.parse(s); } catch { /* not JSON */ }
+      if (typeof v.success === 'boolean') line.success = v.success;
+      if (typeof v.isValid === 'boolean') line.success = v.isValid;
+      if (typeof v.valid === 'boolean') line.success = v.valid;
+      for (const k of ['errorReason', 'invalidReason', 'reason']) if (typeof v[k] === 'string') line[k] = v[k].slice(0, 120);
+    })
+    .catch(() => { line.read_error = true; })
+    .finally(() => console.log(JSON.stringify(line)));
+  return response;
 };
 
 const app = express();

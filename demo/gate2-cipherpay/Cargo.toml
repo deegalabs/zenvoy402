@@ -1,6 +1,6 @@
 [package]
 name = "zenvoy-gate2-shim"
-description = "DEMO ONLY: read-only explorer shim over lightwalletd for the gate 2 run against a self-hosted CipherPay facilitator. Never imported by product crates."
+description = "DEMO ONLY: read-only explorer shim over lightwalletd for the gate 2 run against a self-hosted CipherPay facilitator, and a mempool/block watcher for the payment time baseline. Never imported by product crates."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,17 @@ publish.workspace = true
 name = "zenvoy-gate2-shim"
 path = "src/main.rs"
 
+# DEMO ONLY: mempool and block watcher for the end-to-end payment time baseline (run.sh latency).
+[[bin]]
+name = "zenvoy-gate2-watch"
+path = "src/watch.rs"
+
 [dependencies]
 zenvoy-demo-merchant = { path = "../merchant" }
 zenvoy-wallet.workspace = true
+zcash_client_backend.workspace = true
+zcash_primitives.workspace = true
+zcash_protocol.workspace = true
 tokio.workspace = true
 rustls.workspace = true
 anyhow.workspace = true
