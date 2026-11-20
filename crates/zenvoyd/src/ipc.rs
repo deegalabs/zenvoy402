@@ -148,8 +148,9 @@ fn log_status_unavailable(detail: &str) {
 pub const API_VERSION: &str = "1";
 
 /// Optional behaviours of the agent API this daemon offers. A client asks for one only when it is
-/// listed here: a daemon that predates a feature ignores its request field (an older daemon
-/// handles a `dry_run` call as a real payment, #79). Adding a feature adds a name.
+/// listed here. A daemon from #79 on refuses a request field it does not read (`wire.rs`); the
+/// list matters against builds from before #79, never released, which ignore an unknown field
+/// and so handle a `dry_run` call as a real payment. Adding a feature adds a name.
 pub const FEATURES: &[&str] = &["dry_run"];
 
 /// Network spelling used across the agent API, policy.toml and the CLI (not CAIP-2).

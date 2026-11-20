@@ -21,6 +21,17 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 
 Every error carries `retryable` and `owner_action` (see [Error codes](#error-codes)). A client written before they existed ignores them.
 
+### What a request line may contain
+
+The daemon reads a request line strictly and refuses, with `invalid_request` and before anything is sent or paid, what it does not read:
+
+- The top level may carry only `id`, `method` and `params`. Any other key: "unknown field in request".
+- `pay_and_fetch` reads only `url`, `method`, `headers`, `body_base64` and `dry_run` in `params`; `status` reads no parameter (a `params` object with any key is refused). Any other parameter: "unknown parameter".
+- A key may appear only once in any object of the line, at any depth: the top level, `params`, `headers` (a header name given twice with the same spelling) and objects inside arrays. A repeated key: "repeated key in request". To send two values for one header, join them in one value, separated by `, `. Header names that differ only in letter case are different keys to the parser.
+- An unknown `method`: "unknown method".
+
+This is how the dry_run flag is parsed strictly on every route: a field a daemon does not read is refused, never ignored. The bundled SDKs and the MCP adapter apply the same rule to their own options and arguments before they send anything, and the agent CLI refuses a `--header` name given twice (compared without case).
+
 ### Limits
 
 The daemon protects itself from a misbehaving client. The limits are fixed in the daemon; no method reads or changes them.
@@ -136,13 +147,13 @@ A daemon built before this option (issue #79) ignores `dry_run` and handles the 
 
 | Field | Meaning |
 |---|---|
-| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. SDKs treat it as absent on a daemon that predates it. |
+| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. A request field added later is refused by a daemon that does not read it ("unknown parameter"), not ignored; only builds from before issue #79, never released, ignore an unknown field. SDKs treat `api_version` as absent on a daemon that predates it. |
 | `network` | `"testnet"` or `"mainnet"`, the spelling used by `policy.toml` and the CLI (not the CAIP-2 `zcash:testnet` of the x402 wire format). Absent on a daemon that predates it. |
 | `paused` | Operator kill switch engaged. |
 | `synced` | Wallet has scanned up to the chain tip. |
 | `chain_tip` | Chain tip height known to the daemon. |
 | `spendable_notes` | See below. |
-| `features` | Optional behaviours this daemon offers, a list of strings: `["dry_run"]` today. A client uses an optional request field only when its feature is listed, because a daemon that predates a field ignores it. Absent on a daemon that predates it (read as none). |
+| `features` | Optional behaviours this daemon offers, a list of strings: `["dry_run"]` today. A client uses an optional request field only when its feature is listed. A daemon from issue #79 on refuses a field it does not read; the list matters against builds from before issue #79 (never released), which ignore an unknown field, so they would handle a `dry_run` call as a real payment. Absent on a daemon that predates it (read as none). |
 
 These seven keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
 
@@ -150,7 +161,7 @@ These seven keys are the whole result. SDKs expose `api_version` and `network` a
 
 ## Versioning
 
-`api_version` changes only when a field or method is removed or changes meaning. One removal was made without a bump: the `check` method (and its `no_challenge` result code) was removed and `dry_run` added to `pay_and_fetch` (issue #79, 2026-11-20) before any release of zenvoy402 existed, so no released client or daemon used them, and `api_version` stays `"1"`. A request with `"method": "check"` now gets `invalid_request` ("unknown method"). From the first release on, a removal bumps the version.
+`api_version` changes only when a field or method is removed or changes meaning. One removal was made without a bump: the `check` method (and its `no_challenge` result code) was removed and `dry_run` added to `pay_and_fetch` (issue #79, 2026-11-20) before any release of zenvoy402 existed, so no released client or daemon used them, and `api_version` stays `"1"`. A request with `"method": "check"` now gets `invalid_request` ("unknown method"). From the first release on, a removal bumps the version. A field added in a later version and sent to an older daemon from issue #79 on is refused as "unknown parameter", not ignored, so a client learns that the daemon does not read it before anything happens; check `features` first to avoid the refusal.
 
 ## Error codes
 
@@ -164,7 +175,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Code | Meaning | Money moved? | `retryable` | `owner_action` |
 |---|---|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD`. The SDKs also raise it themselves for a dry run asked of a daemon whose `status` does not list the `dry_run` feature: nothing was sent, and the pair is `false`, `true` (the daemon never sends that pair) | no | false | false (true for the SDK's dry-run refusal) |
+| `invalid_request` | Malformed request (including "unknown field in request", "unknown parameter" and "repeated key in request", see [What a request line may contain](#what-a-request-line-may-contain)), non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD`. The SDKs also raise it themselves for a dry run asked of a daemon whose `status` does not list the `dry_run` feature: nothing was sent, and the pair is `false`, `true` (the daemon never sends that pair) | no | false | false (true for the SDK's dry-run refusal) |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |
