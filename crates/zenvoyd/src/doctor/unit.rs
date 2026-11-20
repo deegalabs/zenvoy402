@@ -883,6 +883,32 @@ pub fn assignments(text: &str, key: &str) -> Vec<String> {
     out
 }
 
+/// Keys of assignments in a unit file that start with `Exec` and are neither `ExecStart` nor in
+/// `COMMANDS`. `systemctl show` is asked only for the properties the doctor knows, so a command
+/// setting it does not know (another systemd version's, or any other) is found here, whatever
+/// the version. Like `assignments`, a continuation line can only add to this list.
+pub fn unknown_exec_keys(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let Some((key, _)) = t.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_end();
+        if key.starts_with("Exec")
+            && key != "ExecStart"
+            && !COMMANDS.contains(&key)
+            && !out.iter().any(|k| k == key)
+        {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
 fn nc(def: &'static super::CheckDef, why: &Why) -> Check {
     Check::new(def).not_checked(why.0, why.1.clone())
 }
@@ -1072,29 +1098,65 @@ pub fn unit01_root(sys: &dyn Sys, view: &UnitView) -> (Vec<Finding>, super::as_a
     (findings, Ok(targets))
 }
 
-/// The drop-in directory names systemd reads for `unit` (systemd.unit(5)): `<unit>.d`, the
-/// template's `<prefix>@.<type>.d`, each prefix of the name cut after a dash (`foo-.service.d`),
-/// and the per-type `service.d`.
+/// The drop-in directory names systemd reads for `unit`: systemd.unit(5), section
+/// "Description", the paragraphs on drop-in directories (`<unit>.d`, the template's
+/// `<prefix>@.<type>.d`, the names cut after each dash, `foo-.service.d`, and the per-type
+/// `service.d`). The order and the details follow systemd's `unit_file_expand_dropin_names`
+/// (src/shared/dropin.c, the same in v255 and on main, read 2026-11-20): the name; for an
+/// instance, its template, expanded the same way; then the prefix (the part before `@`) cut
+/// after its last dash (a trailing dash is cut once first, a leading dash ends the chain), with
+/// the instance kept, expanded the same way. The instance's own dashes are never cut. Names that
+/// come from the unit's aliases are not derived.
 pub fn dropin_dirs(unit: &str) -> Vec<String> {
-    let Some((stem, kind)) = unit.rsplit_once('.') else {
+    let Some((_, kind)) = unit.rsplit_once('.') else {
         return Vec::new();
     };
-    let mut out = vec![format!("{unit}.d")];
-    let base = match stem.split_once('@') {
-        Some((prefix, _)) => {
-            out.push(format!("{prefix}@.{kind}.d"));
-            prefix
-        }
-        None => stem,
-    };
-    for (i, c) in base.char_indices() {
-        if c == '-' {
-            out.push(format!("{}.{kind}.d", &base[..=i]));
+    let mut names = Vec::new();
+    expand_dropin_names(unit, &mut names);
+    names.push(kind.to_string());
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let d = format!("{n}.d");
+        if !out.contains(&d) {
+            out.push(d);
         }
     }
-    out.push(format!("{kind}.d"));
-    out.dedup();
     out
+}
+
+fn expand_dropin_names(name: &str, out: &mut Vec<String>) {
+    out.push(name.to_string());
+    let Some((stem, kind)) = name.rsplit_once('.') else {
+        return;
+    };
+    let (prefix, instance) = match stem.split_once('@') {
+        Some((p, i)) => (p, Some(i).filter(|i| !i.is_empty())),
+        None => (stem, None),
+    };
+    if instance.is_some() {
+        expand_dropin_names(&format!("{prefix}@.{kind}"), out);
+    }
+    let mut cut = prefix.to_string();
+    let mut chopped = false;
+    loop {
+        let Some(n) = cut.rfind('-') else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if n + 1 != cut.len() || chopped {
+            cut.truncate(n + 1);
+            break;
+        }
+        cut.truncate(n);
+        chopped = true;
+    }
+    let built = match instance {
+        Some(i) => format!("{cut}@{i}.{kind}"),
+        None => format!("{cut}.{kind}"),
+    };
+    expand_dropin_names(&built, out);
 }
 
 /// UNIT-02: systemd has no pending reload for the unit.
@@ -1252,6 +1314,17 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
                         "environment_file",
                         format!(
                             "{} sets EnvironmentFile= (the reference reads no environment file)",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            for (path, text) in files {
+                for key in unknown_exec_keys(text) {
+                    findings.push(Finding::fail(
+                        "unknown_exec_setting",
+                        format!(
+                            "{} sets {key}=, an Exec setting the doctor does not know (the reference sets only ExecStart)",
                             path.display()
                         ),
                     ));

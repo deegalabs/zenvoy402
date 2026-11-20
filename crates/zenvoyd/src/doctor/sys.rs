@@ -269,18 +269,34 @@ mod linux {
             if before.kind != Kind::Dir {
                 return Err(SysError::Failed("not a directory".into()));
             }
-            // Listed through a handle opened without following a link and only as a
-            // directory, which must be the directory `lstat` saw (ADR-0028).
-            let fd = rustix::fs::open(
-                path,
-                OFlags::RDONLY
-                    | OFlags::DIRECTORY
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| map_err(&std::io::Error::from(e)))?;
+            // Listed through a handle reached one level at a time from `/`: each component is
+            // opened relative to the handle of the one before, only as a directory and without
+            // following a link, so no link at any level is followed and no level can be swapped
+            // between the check and the listing. The last handle must be the directory `lstat`
+            // saw (ADR-0028).
+            let flags = OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC;
+            let io = |e: rustix::io::Errno| map_err(&std::io::Error::from(e));
+            if !path.is_absolute() {
+                return Err(SysError::Failed("not an absolute path".into()));
+            }
+            let mut fd = rustix::fs::open("/", flags, Mode::empty()).map_err(io)?;
+            for c in path.components() {
+                match c {
+                    std::path::Component::RootDir => {}
+                    std::path::Component::Normal(name) => {
+                        fd = rustix::fs::openat(&fd, name, flags, Mode::empty()).map_err(io)?;
+                    }
+                    _ => {
+                        return Err(SysError::Failed(
+                            "the path has a '.' or '..' component".into(),
+                        ))
+                    }
+                }
+            }
             let st = rustix::fs::fstat(&fd).map_err(|e| map_err(&std::io::Error::from(e)))?;
             if st.st_dev != before.dev || st.st_ino != before.ino {
                 return Err(SysError::Changed);
@@ -523,6 +539,29 @@ mod linux {
             std::os::unix::fs::symlink(&d, &dl).unwrap();
             assert!(LinuxSys.read_dir(&dl, 8).is_err());
             assert_eq!(LinuxSys.read_dir(&d, 0), Err(SysError::TooLarge));
+        }
+
+        #[test]
+        fn read_dir_follows_no_link_at_any_level() {
+            // real/sub listed through link/sub: the link is not the last component, and it is
+            // refused all the same; the real path is listed.
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("real").join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("x"), b"").unwrap();
+            assert_eq!(
+                LinuxSys.read_dir(&sub, 8).unwrap(),
+                vec![std::ffi::OsString::from("x")]
+            );
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+            let through = dir.path().join("link").join("sub");
+            assert_eq!(LinuxSys.lstat(&through).unwrap().kind, Kind::Dir);
+            assert!(LinuxSys.read_dir(&through, 8).is_err());
+            // A relative path or one with `..` is not listed either.
+            assert!(LinuxSys.read_dir(Path::new("relative/dir"), 8).is_err());
+            assert!(LinuxSys
+                .read_dir(&dir.path().join("real").join("..").join("real"), 8)
+                .is_err());
         }
 
         #[test]

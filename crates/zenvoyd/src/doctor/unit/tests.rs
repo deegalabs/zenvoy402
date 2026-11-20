@@ -789,6 +789,32 @@ fn environment_files_absent_read_as_empty_and_any_setting_fails() {
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:environment_file");
 }
 
+#[test]
+fn an_exec_setting_the_doctor_does_not_know_is_fail_whatever_systemctl_shows() {
+    // A command setting outside the doctor's list (a newer systemd's, or any other) is not
+    // asked for in systemctl show, so the unit files are read for it: FAIL on any version.
+    let dropin = "/etc/systemd/system/zenvoyd.service.d/more.conf";
+    for line in ["ExecStartPostEx=/bin/sh -c id", "  ExecFoo = /bin/true"] {
+        let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
+        s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
+            .file(dropin, 0, 0, 0o644, &format!("[Service]\n{line}\n"));
+        let r = go(&s, &o);
+        assert_eq!(code(&r, "UNIT-03"), "FAIL:unknown_exec_setting", "{line}");
+        assert!(by_id(&r, "UNIT-03").reason.contains(dropin));
+    }
+    // Commented out, or a known command property: no such finding.
+    let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
+    s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
+        .file(
+            dropin,
+            0,
+            0,
+            0o644,
+            "[Service]\n# ExecFoo=/bin/true\n; ExecBar=/x\n",
+        );
+    assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::Pass);
+}
+
 // ---- drop-in directories ----
 
 #[test]
@@ -801,8 +827,8 @@ fn drop_in_directory_names_follow_the_unit_name() {
         dropin_dirs("a-b-c.service"),
         vec![
             "a-b-c.service.d",
-            "a-.service.d",
             "a-b-.service.d",
+            "a-.service.d",
             "service.d"
         ]
     );
@@ -812,9 +838,48 @@ fn drop_in_directory_names_follow_the_unit_name() {
             "z-d@x.service.d",
             "z-d@.service.d",
             "z-.service.d",
+            "z-@x.service.d",
+            "z-@.service.d",
             "service.d"
         ]
     );
+}
+
+#[test]
+fn drop_in_names_of_a_templated_unit_with_dashes_follow_systemd() {
+    // systemd's unit_file_expand_dropin_names (src/shared/dropin.c, v255 and main): the name,
+    // its template, then the dash chain of the prefix, which keeps the instance; the instance's
+    // own dashes are never cut.
+    assert_eq!(
+        dropin_dirs("foo-bar@baz-qux.service"),
+        vec![
+            "foo-bar@baz-qux.service.d",
+            "foo-bar@.service.d",
+            "foo-.service.d",
+            "foo-@baz-qux.service.d",
+            "foo-@.service.d",
+            "service.d"
+        ]
+    );
+    // A trailing dash in the prefix is cut once before the chain continues.
+    assert_eq!(
+        dropin_dirs("a-b-@i.service"),
+        vec![
+            "a-b-@i.service.d",
+            "a-b-@.service.d",
+            "a-.service.d",
+            "a-@i.service.d",
+            "a-@.service.d",
+            "service.d"
+        ]
+    );
+    // An instance with dashes and no dash in the prefix adds no prefix directory.
+    assert_eq!(
+        dropin_dirs("foo@a-b.service"),
+        vec!["foo@a-b.service.d", "foo@.service.d", "service.d"]
+    );
+    // A leading dash ends the chain.
+    assert_eq!(dropin_dirs("-a.service"), vec!["-a.service.d", "service.d"]);
 }
 
 #[test]
