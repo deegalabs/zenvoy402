@@ -612,7 +612,16 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .check(&intent, (self.now)());
-        info!(host = %Meta(clip(&target.host)), zats = %Meta(option.amount_zats), allowed = decision.is_ok(), "dry run: guard verdict returned, nothing paid");
+        match &decision {
+            Ok(()) => {
+                info!(host = %Meta(clip(&target.host)), zats = %Meta(option.amount_zats), "dry run: the guard would allow this payment; nothing paid")
+            }
+            // The same detail a real refusal logs ("guard denied payment"), so the operator sees
+            // a refused dry run (a payee swap included) although nothing reaches the ledger.
+            Err(d) => {
+                warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(&target.host)), "dry run: the guard would deny this payment; nothing paid")
+            }
+        }
         Ok(DryRunOutcome {
             response: outcome(first, None),
             verdict: Some(Verdict {
@@ -1731,6 +1740,51 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
+    /// #79, ZV-79-6: for the same challenge and state, a dry run's verdict is the real call's
+    /// decision: allowed when the real call pays, else the code of the real call's error. Covers
+    /// the payee pin, the price cap, the rate limit and the daily budget.
+    #[tokio::test]
+    async fn a_dry_run_verdict_equals_the_real_decision_for_the_same_challenge() {
+        async fn same(flow: &Flow<Arc<FakeMerchant>, Arc<FakePayer>>) -> Option<&'static str> {
+            let dry = flow.dry_run(get(URL)).await.unwrap().verdict.unwrap();
+            let real = flow.pay_and_fetch(get(URL)).await;
+            assert_eq!(dry.allowed, real.is_ok(), "{real:?}");
+            assert_eq!(dry.code, real.as_ref().err().map(|e| e.code), "{real:?}");
+            assert_eq!(dry.amount_zats, 50_000);
+            dry.code
+        }
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (_d, _m, _p, flow) = setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        assert_eq!(same(&flow).await, Some("payee_mismatch"));
+        let (_d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 40_000);
+        assert_eq!(same(&flow).await, Some("price_not_allowed"));
+        // The fixture allows 10 payments a minute and a budget for more: the 11th is rate-limited.
+        let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        for _ in 0..10 {
+            assert_eq!(same(&flow).await, None);
+        }
+        assert_eq!(same(&flow).await, Some("rate_limited"));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 10);
+        // A daily budget for one payment (price plus the fee ceiling): the second is refused.
+        let (d, _m, _p, mut flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let policy = Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 60000\ndaily_budget_zats = 70000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap();
+        let ledger = Ledger::create(
+            &d.path().join("budget-ledger.jsonl"),
+            LedgerKey::derive(&[6u8; 64]).unwrap(),
+            1,
+        )
+        .unwrap();
+        flow.guard = Arc::new(Mutex::new(
+            Guard::new(policy, ledger).with_observed_spends(vec![]),
+        ));
+        assert_eq!(same(&flow).await, None);
+        assert_eq!(same(&flow).await, Some("budget_exhausted"));
+    }
+
     #[tokio::test]
     async fn a_dry_run_of_a_free_resource_answers_like_pay_and_fetch() {
         struct Plain;
@@ -2393,6 +2447,30 @@ mod tests {
     use crate::redact::test_logs::{
         start_logs, tags_outside_txid, thread_logs, without_timestamps_and_tags,
     };
+
+    // #79, ZV-79-3: a refused dry run leaves the operator a warn line with the same denial
+    // detail a real refusal logs ("guard denied payment"), and still no ledger line.
+    #[tokio::test]
+    async fn a_refused_dry_run_logs_the_denial_detail_at_warn() {
+        start_logs();
+        crate::redact::reveal_on_this_thread(true);
+        let attacker = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let (d, _m, _p, flow) = setup(challenge(attacker, "50000", json!({})), 1, false, 60_000);
+        let before = ledger_text(d.path());
+        let out = flow.dry_run(get(URL)).await.unwrap();
+        assert_eq!(out.verdict.unwrap().code, Some("payee_mismatch"));
+        let detail = zenvoy_guard::Denial::PayToMismatch {
+            host: "api.example.com".into(),
+        }
+        .to_string();
+        let text = thread_logs();
+        let line = text
+            .lines()
+            .find(|l| l.contains("dry run") && l.contains("WARN"))
+            .unwrap_or_else(|| panic!("no warn line for the refused dry run: {text}"));
+        assert!(line.contains(&clip(&detail).to_string()), "{line}");
+        assert_eq!(ledger_text(d.path()), before, "still no ledger line");
+    }
 
     // #21/ADR-0017: agent-, merchant- and wallet-supplied text reaches the log clipped and
     // escaped on the shared spend path too (it moved there from Flow::pay).
