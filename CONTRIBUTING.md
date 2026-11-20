@@ -17,33 +17,37 @@ Everything in the repository is English: code, comments, docs, commit messages, 
 
 - Branch names: `<type>/<slug>` (e.g. `feat/kill-switch`).
 - Every PR fills in the checklist in [.github/pull_request_template.md](.github/pull_request_template.md).
-- CI must be green (the `ci-ok` check: fmt, clippy `-D warnings`, tests, cargo-deny, SDKs, Docker). Pull requests run on Linux only; macOS and Windows run after the merge to `main`, weekly and on tags. A red macOS or Windows run on `main` is fixed before the next merge. See [CI](#ci).
+- CI must be green (the `ci-ok` check: fmt, clippy `-D warnings`, tests, cargo-deny, SDKs, Docker). Pull requests run on Linux only; macOS and Windows run after the merge to `main`, weekly and on tags. A red macOS or Windows run on `main` is fixed before the next merge; nothing enforces this, so check the latest `main` run before merging. See [CI](#ci).
 
 ## CI
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) is shaped by cost (issue #42). The organization's included Actions minutes ran out in November 2026; macOS minutes bill at 10x and Windows at 2x.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) is shaped by cost (issue #42). In November 2026 GitHub stopped starting jobs with the annotation "recent account payments have failed or your spending limit needs to be increased"; the organization had used its included Actions usage for the month.
 
 - **Pull requests**: Linux only (test, lint, deny, SDK, Docker). A new push cancels the PR's previous run.
-- **Push to `main`, `v*` tags, Mondays 03:23 UTC, manual dispatch**: adds `test (macos-latest)`, `test (windows-latest)` and `sdk (windows-latest)`. To test a PR on macOS or Windows before merging, run the workflow by hand on its branch (Actions, CI, "Run workflow").
-- **Path filter** (`changes` job): a change that touches only `*.md`, `docs/`, `results/`, `LICENSE-*`, `.claude/` or `spikes/` skips every Rust job; a change limited to `sdk/` runs only the SDK job. Anything unclassified runs everything.
-- **Required check**: `ci-ok` always reports and fails if any job failed or was cancelled. Branch protection on `main` is off (2026-11-19: `GET repos/deegalabs/zenvoy402/branches/main/protection` returns 404); if it is turned on, require `ci-ok` only.
-- **Caches**: `Swatinem/rust-cache`, keyed on `rust-toolchain.toml`, the rustc version, `Cargo.lock` and the OS, saved from `main` only and restored by PRs. No npm or pip cache: the SDKs have no dependencies. The release workflow has no cache on purpose (two independent builds).
+- **Push to `main` that touches code, `v*` tags, Mondays 03:23 UTC, manual dispatch**: adds `test (macos-latest)`, `test (windows-latest)` and `sdk (windows-latest)`. Runs off pull requests are never cancelled or replaced while pending, so each push to `main` is classified against its own parent push and tested. To test a PR on macOS or Windows before merging, run the workflow by hand on its branch (Actions, CI, "Run workflow").
+- **Path filter** (`changes` job, [.github/ci/classify.sh](.github/ci/classify.sh), tested by [.github/ci/test-classify.sh](.github/ci/test-classify.sh) on every run): a change that touches only top-level `*.md` and `LICENSE-*` files, `docs/`, `results/`, `.claude/` or `spikes/` skips every Rust job; a change limited to `sdk/` (plus those docs) runs only the SDK job. Markdown anywhere else (`crates/`, `fuzz/`, `.github/`) and anything unclassified runs everything. Renames count under both paths (`git diff --no-renames`), so moving code into `docs/` or `spikes/` still runs the Rust jobs.
+- **Required check**: `ci-ok` always reports. It fails when a job failed, was cancelled, or was skipped although `changes` said it had to run. Branch protection on `main` is off (2026-11-19: `GET repos/deegalabs/zenvoy402/branches/main/protection` returns 404); if it is turned on, require `ci-ok` only. Known gap: a docs-only push right after a red `main` run is green, because it is compared with the red push, not with the last green one. Read the run history, not only the latest run.
+- **Caches**: `Swatinem/rust-cache`, keyed on `rust-toolchain.toml`, the rustc version, `Cargo.lock` and the OS, saved from `main` only (`save-if`, also in the nightly slow test) and restored by PRs. No npm or pip cache: the SDKs have no dependencies. The release workflow has no cache on purpose (two independent builds).
 - **Actions** are pinned by full commit SHA with the tag as a comment. Bump them deliberately, in their own commit.
-- **New jobs** (e.g. a fuzz job) take `needs: changes`, run only when `needs.changes.outputs.full == 'true'` (main, weekly, tags, manual) unless they are cheap, and join `ci-ok.needs`.
+- **New-job rule** (the same text is in the header of ci.yml): every job other than `changes` and `ci-ok` has `needs: changes`, a job-level `if:` on `needs.changes.outputs`, and an entry in `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90) uses `if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, so it runs on `main`, weekly, tags and manual runs only. [.github/ci/check-workflows.sh](.github/ci/check-workflows.sh) runs in `changes` and fails the run when a job lacks `needs: changes`, the `if:` or its `ci-ok.needs` entry, or when any action in any workflow is not pinned by SHA.
 
-Billed minutes per run, measured from six successful runs on 2026-11-18 (three pull requests, three pushes to `main`: 44353995643, 44358208781, 44361190499, 44361389867, 44367099771, 44370474731). Each job's duration (`completedAt - startedAt` from `gh run view <id> --json jobs`) is rounded up to the whole minute, as GitHub bills it, and averaged. "Weighted" applies the 10x macOS and 2x Windows multipliers.
+### Cost
 
-| Run | Before (raw / weighted) | After, cold cache (raw / weighted) |
+Measured from six successful runs on 2026-11-18 (three pull requests, three pushes to `main`: 44353995643, 44358208781, 44361190499, 44361389867, 44367099771, 44370474731). Each job's duration (`completedAt - startedAt` from `gh run view <id> --json jobs`) is rounded up to the whole minute and averaged. Assumptions: per-job rounding up is GitHub's long-standing rule but is not stated on the billing page read on 2026-11-19 (UNVERIFIED); "weighted" uses the 2x Windows and 10x macOS minute multipliers GitHub used to publish, which the current page no longer names. The dollar column uses the per-minute rates on GitHub's Actions billing page (docs.github.com, "GitHub Actions billing", read 2026-11-19): Linux 2-core $0.006, Windows 2-core $0.010, macOS $0.062, which is 1 : 1.67 : 10.3.
+
+| Run | Before (raw min / weighted / USD) | After, uncached (raw min / weighted / USD) |
 |---|---|---|
-| Pull request touching code | 53.3 / 109.5 | 31.2 / 31.2 |
-| Pull request touching only docs | 53.3 / 109.5 | 2 / 2 |
-| Push to `main` touching code | 53.3 / 109.5 | 55.3 / 111.5 |
-| Push to `main` touching only docs | 53.3 / 109.5 | 2 / 2 |
-| Weekly schedule | none | 55.3 / 111.5 |
+| Pull request touching code | 53.3 / 109.5 / $0.625 | 31.2 / 31.2 / $0.187 |
+| Pull request touching only docs | 53.3 / 109.5 / $0.625 | 2 / 2 / $0.012 |
+| Push to `main` touching code | 53.3 / 109.5 / $0.625 | 55.3 / 111.5 / $0.637 |
+| Push to `main` touching only docs | 53.3 / 109.5 / $0.625 | 2 / 2 / $0.012 |
+| Weekly schedule | none | 55.3 / 111.5 / $0.637 |
 
-Per job before (billed minutes per run): Linux test 11.0, Docker 11.8, lint 3.8, deny 1.5, SDK 1.0; Windows test 19.2 (x2), Windows SDK 1.0 (x2); macOS test 4.0 (x10). After adds the `changes` and `ci-ok` jobs, one billed minute each. The "after" figures use the measured uncached job times; how much the Rust cache cuts test, lint and the Windows and macOS tests is not measured yet. The Docker job builds the image without a layer cache and is the largest Linux job.
+Per job before (billed minutes per run): Linux test 11.0, Docker 11.8, lint 3.8, deny 1.5, SDK 1.0; Windows test 19.2, Windows SDK 1.0; macOS test 4.0. "After" adds the `changes` and `ci-ok` jobs, one billed minute each, and uses the measured uncached job times; how much the Rust cache cuts test, lint and the Windows and macOS tests is not measured yet. The Docker job builds the image without a layer cache and is the largest Linux job.
 
-At November's pace (60 PR runs and 48 `main` runs from 1 to 19 November), pushes to `main` are now the largest cost: 48 x 111.5 weighted minutes against 60 x 31.2 for the PRs. If that is still too much, change one line in the `changes` job so pushes to `main` run Linux only and macOS and Windows run weekly, on tags and by hand: a code push to `main` then costs 31.2 weighted minutes.
+Total over the 9 days with CI runs in November before this change (2026-11-11 to 2026-11-19 UTC: 57 PR runs, 48 pushes to `main`), counting every run as touching code, so an upper bound: before $65.6 (11,498 weighted minutes), after $41.2 (7,129), a cut of 37% (38% weighted). Docs-only changes and cache hits lower the "after" figure further. Pushes to `main` are 74% of what remains. Not in these figures: the two daily jobs (slow tests about 5 min, advisories about 2 min, Linux) and release runs (16 min, Linux).
+
+If that is still too much, change one line in the `changes` job (`full=true` for push events) so pushes to `main` run Linux only and macOS and Windows run weekly, on tags and by hand. Over the same 9 days that gives about $20.4 including one weekly run, a cut of about 69%, at the price of catching a macOS or Windows break up to a week later.
 
 ## Decisions and follow-ups
 
