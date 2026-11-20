@@ -34,6 +34,7 @@ use crate::{
     flow::{parse_url, AgentError, Flow, HttpRequest},
     http::MerchantFetcher,
     service::WalletHandle,
+    wire::{self, Call},
 };
 
 pub const SOCKET_FILE: &str = "zenvoyd.sock";
@@ -102,62 +103,31 @@ pub fn endpoint(dir: &Path, network_name: &str, explicit: Option<&str>) -> PathB
 
 impl Api {
     pub async fn handle(&self, line: &str) -> Value {
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => {
-                return error_response(
-                    Value::Null,
-                    &AgentError::coarse("invalid_request", "request is not valid JSON"),
-                )
+        let req = match wire::parse_request(line) {
+            Ok(r) => r,
+            Err(rej) => {
+                return error_response(rej.id, &AgentError::coarse("invalid_request", rej.message))
             }
         };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let result = match req.get("method").and_then(Value::as_str) {
-            Some("pay_and_fetch") => self.pay_and_fetch(&params).await,
-            Some("check") => self.check(&params),
-            Some("status") => self.status().await,
-            _ => Err(AgentError::coarse("invalid_request", "unknown method")),
+        let result = match req.call {
+            Call::PayAndFetch(p) => self.pay_and_fetch(p).await,
+            Call::Check(p) => self.check(&p),
+            Call::Status => self.status().await,
         };
         match result {
-            Ok(v) => json!({ "id": id, "ok": true, "result": v }),
-            Err(e) => error_response(id, &e),
+            Ok(v) => json!({ "id": req.id, "ok": true, "result": v }),
+            Err(e) => error_response(req.id, &e),
         }
     }
 
-    async fn pay_and_fetch(&self, p: &Value) -> Result<Value, AgentError> {
-        let url = p
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AgentError::coarse("invalid_request", "missing url"))?;
-        let method = p
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("GET")
-            .to_string();
-        let mut headers = Vec::new();
-        if let Some(map) = p.get("headers").and_then(Value::as_object) {
-            for (k, v) in map {
-                let v = v.as_str().ok_or_else(|| {
-                    AgentError::coarse("invalid_request", "header values must be strings")
-                })?;
-                headers.push((k.clone(), v.to_string()));
-            }
-        }
-        let body =
-            match p.get("body_base64").and_then(Value::as_str) {
-                Some(b) => Some(STANDARD.decode(b).map_err(|_| {
-                    AgentError::coarse("invalid_request", "body_base64 is not base64")
-                })?),
-                None => None,
-            };
+    async fn pay_and_fetch(&self, p: wire::PayAndFetch) -> Result<Value, AgentError> {
         let out = self
             .flow
             .pay_and_fetch(HttpRequest {
-                url: url.to_string(),
-                method,
-                headers,
-                body,
+                url: p.url,
+                method: p.method,
+                headers: p.headers,
+                body: p.body,
             })
             .await?;
         Ok(json!({
@@ -171,26 +141,14 @@ impl Api {
     }
 
     /// Dry run for a payment a merchant has just asked for (a `402` seen by this daemon).
-    fn check(&self, p: &Value) -> Result<Value, AgentError> {
-        let url = p
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AgentError::coarse("invalid_request", "missing url"))?;
-        let pay_to = p
-            .get("pay_to")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AgentError::coarse("invalid_request", "missing pay_to"))?;
-        let amount = p
-            .get("amount_zats")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| AgentError::coarse("invalid_request", "missing amount_zats"))?;
-        let target = parse_url(url).map_err(|m| AgentError::coarse("invalid_request", m))?;
+    fn check(&self, p: &wire::Check) -> Result<Value, AgentError> {
+        let target = parse_url(&p.url).map_err(|m| AgentError::coarse("invalid_request", m))?;
         let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         Ok(check_verdict(
             &guard,
             &target,
-            pay_to,
-            amount,
+            &p.pay_to,
+            p.amount_zats,
             crate::unix_now(),
         ))
     }
@@ -202,11 +160,17 @@ impl Api {
             .unwrap_or_else(|e| e.into_inner())
             .is_paused();
         let s = self.wallet.status().await.map_err(|detail| {
-            warn!(detail = %detail, "status unavailable");
+            log_status_unavailable(&detail);
             AgentError::coarse("unavailable", "wallet status unavailable")
         })?;
         Ok(status_json(paused, self.flow.config.network, &s))
     }
+}
+
+/// The wallet could not report its status. The text can carry wallet values, so it is payment
+/// metadata.
+fn log_status_unavailable(detail: &str) {
+    warn!(detail = %crate::redact::Meta(detail), "status unavailable");
 }
 
 /// Version of the agent API. It changes only when a field or method is removed or changes
@@ -640,6 +604,22 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// ZV-B5R-10, #88: the status failure line carries the fixed marker, not the wallet's text.
+    #[test]
+    fn the_status_unavailable_line_carries_no_wallet_values() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        log_status_unavailable("InsufficientFunds { available: 7654321 }");
+        let logs = thread_logs();
+        assert!(logs.contains("status unavailable"), "{logs}");
+        assert!(logs.contains("detail=<redacted>"), "{logs}");
+        assert!(
+            !logs.contains("7654321") && !logs.contains("Insufficient"),
+            "{logs}"
+        );
+    }
+
     use super::*;
 
     const PAY_TO: &str = "utest1merchant";

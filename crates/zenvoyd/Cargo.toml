@@ -16,6 +16,8 @@ async-trait.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 serde_json = "1"
 base64 = "0.22"
+# The request-body digest in the pending-payment key. Already in the tree through zenvoy-guard.
+sha2 = "0.10"
 secrecy.workspace = true
 tokio.workspace = true
 rustls.workspace = true
@@ -34,13 +36,20 @@ http-body-util = "0.1"
 # `thread` and `fs`: the doctor's probe child (per-thread credential calls, access checks and a
 # no-follow open; ADR-0028). They add no crate either.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process", "thread", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs"] }
 
 [dev-dependencies]
 zenvoy-wallet = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# Only for the corpus replay test (fuzz/oracles.rs compares the guard's host with the HTTP client's).
+# Already in the tree through reqwest.
+url = "2"
+
+# Test-only: a pseudo-terminal to exercise the terminal checks (backup refusal, echo off).
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "event"] }
 
 [lints]
 workspace = true

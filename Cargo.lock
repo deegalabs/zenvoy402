@@ -8206,7 +8206,9 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
+ "tonic",
  "tracing",
  "tracing-subscriber",
  "zcash_client_backend",
@@ -8216,6 +8218,24 @@ dependencies = [
  "zenvoy-wallet",
  "zeroize",
  "zip32",
+]
+
+[[package]]
+name = "zenvoy-gate2-shim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "hex",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zenvoy-demo-merchant",
+ "zenvoy-wallet",
 ]
 
 [[package]]
@@ -8231,6 +8251,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
+ "url",
  "zeroize",
 ]
 
@@ -8260,6 +8281,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "zcash_address",
  "zcash_client_backend",
  "zcash_client_sqlite",
@@ -8301,11 +8323,13 @@ dependencies = [
  "rustls",
  "secrecy 0.8.0",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zcash_client_backend",
  "zenvoy-guard",
  "zenvoy-keystore",

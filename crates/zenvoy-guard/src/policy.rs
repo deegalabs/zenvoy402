@@ -145,7 +145,10 @@ impl Policy {
         for (host, rule) in &self.domains {
             if normalize_host(host).as_deref() != Some(host.as_str()) {
                 return invalid(format!(
-                    "domain key {host:?} must be a lowercase ASCII host name"
+                    "domain key {host:?} must be a lowercase ASCII host name that the HTTP \
+                     client's URL parser reads unchanged: a label starting with `xn--` must be \
+                     valid punycode, and a last label that is all digits or a `0x` number makes \
+                     the name an address, which is refused (ADR-0025)"
                 ));
             }
             if rule.pay_to.trim().is_empty() || rule.pay_to.trim() != rule.pay_to {
@@ -193,7 +196,8 @@ impl Policy {
 }
 
 /// Normalizes a host for policy lookup: ASCII only (punycode required for IDNs, which
-/// blocks homograph look-alikes), lowercased, single trailing dot removed, no ports/paths.
+/// blocks homograph look-alikes), lowercased, single trailing dot removed, no ports/paths,
+/// and read as the same host by the `url` crate the HTTP client uses.
 pub fn normalize_host(host: &str) -> Option<String> {
     let h = host.strip_suffix('.').unwrap_or(host);
     if h.is_empty() || h.len() > 253 || !h.is_ascii() {
@@ -206,7 +210,18 @@ pub fn normalize_host(host: &str) -> Option<String> {
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     });
-    valid.then(|| h.to_ascii_lowercase())
+    if !valid {
+        return None;
+    }
+    let name = h.to_ascii_lowercase();
+    // The HTTP client (reqwest) parses the URL with the `url` crate. The guard must decide on
+    // the host the client connects to, so a name `url` refuses (e.g. an `xn--` label that is
+    // not valid punycode) or reads differently (e.g. `127.1` as an address) is refused here,
+    // for policy keys and for requests alike (#41).
+    match url::Url::parse(&format!("https://{name}/")) {
+        Ok(u) if u.host_str() == Some(name.as_str()) => Some(name),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +312,25 @@ daily_budget_zats = 200000
         assert_eq!(normalize_host("evil.com/x"), None);
         assert_eq!(normalize_host("-bad.com"), None);
         assert_eq!(normalize_host(""), None);
+    }
+
+    /// The guard and the HTTP client (`url`, as reqwest uses it) must read the same host from
+    /// every host the guard accepts: a label the client refuses is refused here too (#41).
+    #[test]
+    fn a_host_the_http_client_refuses_or_reads_differently_is_refused() {
+        // `xn--` followed by something that is not valid punycode (found by the url_host fuzzer).
+        assert_eq!(normalize_host("xn--ttp--8a0m"), None);
+        assert_eq!(normalize_host("xn--ttp--8a0m.example.com."), None);
+        assert_eq!(normalize_host("api.xn--"), None);
+        // Numeric forms the client reads as an address.
+        assert_eq!(normalize_host("127.1"), None);
+        assert_eq!(normalize_host("0x7f.1"), None);
+        let toml = "network = \"testnet\"\nmax_per_call_zats = 10\ndaily_budget_zats = 100\n\
+             max_payments_per_minute = 1\nmax_fee_zats = 10\n\
+             [domains.\"xn--ttp--8a0m.example.com\"]\npay_to = \"utest1a\"\nmax_price_zats = 5\n";
+        assert!(Policy::from_toml(toml, "testnet").is_err());
+        // Valid punycode and ordinary names are unchanged.
+        assert!(normalize_host("xn--80ak6aa92e.com").is_some());
     }
 
     #[cfg(unix)]

@@ -2,7 +2,8 @@
 #
 # Start it ONLY with:   sudo zenvoyd --dir /var/lib/zenvoy/testnet unlock-service
 # That command checks the passphrase against the keystore, runs `systemctl start zenvoyd`, and
-# hands the passphrase once over the root-only socket below, which becomes the daemon's stdin.
+# hands the passphrase once over the root-only socket below, which becomes the daemon's stdin,
+# then waits until the unit reports unlocked (READY=1) or failed, and says which.
 # A plain `systemctl start` fails (the socket does not exist): no passphrase, no daemon.
 # The passphrase never appears in Environment=, the command line, a credential or any file.
 #
@@ -16,7 +17,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# Type=notify (ADR-0027): the unit stays "activating" until the daemon sends READY=1 after the
+# keystore unlocked, the guard opened and the wallet was reconciled (before any network step), so `unlock-service` can report "unlocked" or "stopped
+# during unlock" (for example an OOM kill at a memory limit below the scrypt need).
+# TimeoutStartSec bounds that: unlock at the maximum work factor (21) took 5.3 s on a Ryzen 7
+# 5700X3D (ADR-0008); 120 s leaves room for slower hosts. NotifyAccess=main is the default.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=120
 User=zenvoy
 # Primary group zenvoy-agents gives the 0660 agent socket its group. UMask=0077 keeps every
 # other file the daemon creates (data dir, ledger, wallet DB, Tor state) closed to that group.
@@ -38,6 +46,19 @@ UMask=0077
 
 # No core dumps, which could contain the seed or spending keys.
 LimitCORE=0
+
+# Resource limits (ADR-0024). The peak is the unlock, not the proving key: scrypt needs 2^(N+10)
+# bytes for work factor N and unlock accepts N up to 21 (2 GiB), so ADR-0008 requires a limit above
+# about 2.5 GiB. Measured in the container image (same binary): 521 MiB at unlock with a factor-19
+# keystore, 1,033 MiB with factor 20, freed right after; 57 MiB once the proving key is built; 65 to
+# 81 MiB at rest and after a flood of the agent API (results/20261119T2030Z-agent-api-flood.md). The
+# rest of the 3 GiB is headroom for ADR-0017's merchant-body bound and for proving (unmeasured). No
+# swap: a swapped page could carry the seed to disk. A kill at the limit (at unlock it gives no
+# message; `systemctl status` shows oom-kill) stops the daemon, and Restart=no means a human unlocks
+# it again.
+MemoryMax=3G
+MemorySwapMax=0
+TasksMax=256
 
 # Filesystem
 ProtectSystem=strict

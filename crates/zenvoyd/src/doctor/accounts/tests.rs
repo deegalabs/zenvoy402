@@ -594,6 +594,96 @@ fn acct07_covers_the_other_rule_locations_and_sudoers_includes() {
 }
 
 #[test]
+fn acct07_include_lines_outside_the_plain_form_are_not_checked() {
+    let mut wrong = Vec::new();
+    for text in [
+        // Lines the doctor takes as include lines but that are not in the plain form.
+        "@include\"/opt/rules\"\n",
+        "@includedir\"/opt/rules.d\"\n",
+        "@include /etc/sudoers.d/.. # local\n",
+        "@include \"/etc/sudoers.d/..\" \"x\"\n",
+        "@include \"/etc/sudoers.d/x\\\n/../../opt/rules\"\n",
+        "Defaults env_reset \\\n@include /etc/sudoers.d/x\n",
+        "@include /etc/sudoers.d/%h\n",
+        "@include=x\n",
+        "@include#x\n",
+        "@include(x\n",
+        "@include!x\n",
+        "@include\\\t\n/opt/rules\n",
+        "!!@include /opt/rules\n",
+        "# note \\\n!!@include /opt/rules\n",
+    ] {
+        let (mut s, o) = reference();
+        s.file(
+            "/etc/sudoers",
+            0,
+            0,
+            0o440,
+            &format!("root ALL=(ALL) ALL\n{text}"),
+        );
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-07");
+        if c.status != Status::NotChecked {
+            wrong.push(format!("{text:?} gave {:?}", c.status));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn acct07_reads_include_lines_in_drop_in_files_too() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/sudoers.d/50-ops",
+        0,
+        0,
+        0o440,
+        "%ops ALL=(ALL) ALL\n@include /opt/rules\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/sudoers.d/50-ops",
+        0,
+        0,
+        0o440,
+        "%ops ALL=(ALL) ALL\n@include /etc/sudoers.d/51-more\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::Pass);
+}
+
+#[test]
+fn acct07_a_drop_in_too_large_to_read_is_not_checked() {
+    let (mut s, o) = reference();
+    let big = "# x\n".repeat(4 * 1024 * 1024 / 4 + 1);
+    s.file("/etc/sudoers.d/50-big", 0, 0, 0o440, &big);
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::NotChecked);
+}
+
+#[test]
+fn acct07_a_link_inside_a_rule_directory_is_not_checked() {
+    let (mut s, o) = reference();
+    s.dir("/opt", 0, 0, 0o755)
+        .dir("/opt/rules", 0, 0, 0o755)
+        .file("/opt/rules/x", 0, 0, 0o440, "@include /tmp/x\n")
+        .link("/etc/sudoers.d/rules", 0, "/opt/rules");
+    assert_eq!(
+        st(&go(&s, &o), "ACCT-07"),
+        Status::NotChecked,
+        "link to a directory"
+    );
+    let (mut s, o) = reference();
+    s.dir("/opt", 0, 0, 0o755)
+        .file("/opt/x", 0, 0, 0o440, "@include /tmp/x\n")
+        .link("/etc/sudoers.d/x", 0, "/opt/x");
+    assert_eq!(
+        st(&go(&s, &o), "ACCT-07"),
+        Status::NotChecked,
+        "link to a file"
+    );
+}
+
+#[test]
 fn polkit_mentions_match_quoted_names_and_unix_identities_only() {
     let names = vec!["agent".to_string()];
     assert!(polkit_mentions("subject.user == \"agent\"", &names).is_some());
