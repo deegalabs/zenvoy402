@@ -541,6 +541,44 @@ impl Wallet {
         Ok(out)
     }
 
+    /// The wallet's chain view (ADR-0031): the header time (unix seconds) of the highest block
+    /// its sync has scanned, as lightwalletd served it, or `None` when it has scanned none. The
+    /// sync stores every block it scans (`blocks`), so this moves only when the sync does.
+    pub fn chain_time(&self) -> Result<Option<u64>, WalletError> {
+        use rusqlite::OptionalExtension;
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_err)?;
+        let time: Option<i64> = conn
+            .query_row(
+                "SELECT time FROM blocks ORDER BY height DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        // A negative time is not a time: no chain view (the guard then refuses, fail closed).
+        Ok(time.and_then(|t| u64::try_from(t).ok()))
+    }
+
+    /// Test fixture (feature `test-support`): records a block at `height` with header time
+    /// `time` as the sync would after scanning it (the chain view's source).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_scanned_block(&self, height: u32, time: u64) -> Result<(), WalletError> {
+        let conn = rusqlite::Connection::open(&self.path).map_err(db_err)?;
+        conn.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                sapling_output_count, orchard_action_count, ironwood_action_count)
+             VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![height, height.to_le_bytes().repeat(8), time as i64],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn status(&self, min_note_value: Zatoshis) -> Result<WalletStatus, WalletError> {
         let summary = self
             .db
@@ -1048,6 +1086,28 @@ mod tests {
                 p.display()
             );
         }
+    }
+
+    /// ADR-0031: the chain view is the time of the highest scanned block, `None` before any.
+    #[test]
+    fn the_chain_view_is_the_time_of_the_highest_scanned_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(w.chain_time().unwrap(), None);
+        let conn = rusqlite::Connection::open(db_path(dir.path())).unwrap();
+        // Out of order, and with a time that does not grow with the height: the height decides.
+        for (height, time) in [(4_600_002u32, 1_800_000_100i64), (4_600_001, 1_800_000_200)] {
+            conn.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                    orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                    sapling_output_count, orchard_action_count,
+                                    ironwood_action_count)
+                 VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+                rusqlite::params![height, [height as u8; 32].to_vec(), time],
+            )
+            .unwrap();
+        }
+        assert_eq!(w.chain_time().unwrap(), Some(1_800_000_100));
     }
 
     #[test]
