@@ -11,7 +11,9 @@
 # Stages, in order (each is resumable; `all` runs setup to report):
 #   preflight build keys facilitator register addrcheck seller wallet daemon fund pay negatives
 #   deadline evidence report cleanup
-# `cleanup` removes only gate2-* containers, networks, volumes and images, then the state dir.
+# `cleanup` removes only gate2-* containers, networks, volumes and images, then the state dir
+# (passphrase, API key, merchant keys): copy $GATE2_STATE/report.txt out first, or set
+# GATE2_KEEP_STATE=1 to keep the directory.
 # Nothing here deletes a funded wallet on failure: there is no cleanup trap.
 #
 # Outward traffic: GitHub (two pinned git fetches) and package registries during `build`,
@@ -103,6 +105,17 @@ probe() { # probe <cmd...>: a throwaway container on the internal network (facil
 
 field() { jq -r "$1 // empty" 2>/dev/null; }
 
+absent() { # absent <label> <secret file> <text>: PASS only if the text was produced and lacks the secret
+  local label=$1 secret=$2 text=$3 rc
+  [ -s "$secret" ] || die "$label: secret file missing, nothing checked"
+  grep -qF -f "$secret" <<<"$text" && rc=0 || rc=$?
+  case "$rc" in
+    0) die "$label: secret found" ;;
+    1) pass "$label" ;;
+    *) die "$label: grep failed (exit $rc), nothing checked" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------------------------
 
 stage_preflight() {
@@ -181,7 +194,8 @@ stage_keys() {
     # Copied one by one. mnemonic.txt never leaves the volume; merchant.ufvk goes only to the
     # facilitator registration, never to the seller.
     for f in address.txt ca.pem cert.pem key.pem merchant.ufvk; do
-      (umask 077; d run --rm --network none -v gate2-merchant:/work:ro "$BUSYBOX" cat "/work/m/$f" > "$M/$f")
+      # --log-driver none: this helper prints key material (key.pem, merchant.ufvk) to stdout.
+      (umask 077; d run --rm --log-driver none --network none -v gate2-merchant:/work:ro "$BUSYBOX" cat "/work/m/$f" > "$M/$f")
     done
     printf '%s\n' "$ROGUE" > "$M/rogue-address.txt"
   fi
@@ -278,7 +292,7 @@ stage_seller() {
     d volume create gate2-seller-files >/dev/null
     # Exactly these five files, owned by the seller's uid (node, 1000), read-only.
     tar -C "$M" --owner=1000 --group=1000 --mode=0400 -cf - address.txt rogue-address.txt api-key cert.pem key.pem \
-      | d run --rm -i --network none -v gate2-seller-files:/s "$BUSYBOX" sh -c 'tar -xf - -C /s && chown 1000:1000 /s && chmod 0500 /s'
+      | d run --rm -i --log-driver none --network none -v gate2-seller-files:/s "$BUSYBOX" sh -c 'tar -xf - -C /s && chown 1000:1000 /s && chmod 0500 /s'
   fi
   d run --rm --network none -v gate2-seller-files:/s:ro "$BUSYBOX" ls -ln /s
   if ! exists container gate2-seller; then
@@ -354,8 +368,11 @@ stage_daemon() {
   pass "agent container (uid 10001:10500, no network) reaches the daemon over the socket volume"
   [ "$(d inspect gate2-zenvoyd --format '{{.HostConfig.ReadonlyRootfs}}')" = true ] && pass "zenvoyd: read-only root filesystem" || die "rootfs writable"
   d inspect gate2-zenvoyd --format '{{json .HostConfig.CapDrop}}' | grep -q ALL && pass "zenvoyd: all capabilities dropped" || die "capabilities"
-  d inspect gate2-zenvoyd --format '{{json .Config.Env}} {{json .Args}}' | grep -qF -f "$PASSFILE" && die "passphrase in env/args" || pass "zenvoyd: passphrase not in container env or args"
-  d logs gate2-zenvoyd 2>&1 | grep -qF -f "$PASSFILE" && die "passphrase in logs" || pass "zenvoyd: passphrase not in container logs"
+  local envargs logs
+  envargs=$(d inspect gate2-zenvoyd --format '{{json .Config.Env}} {{json .Args}}') || die "docker inspect failed; nothing checked"
+  absent "zenvoyd: passphrase not in container env or args" "$PASSFILE" "$envargs"
+  logs=$(d logs gate2-zenvoyd 2>&1) || die "docker logs failed; nothing checked"
+  absent "zenvoyd: passphrase not in container logs" "$PASSFILE" "$logs"
   done_stage daemon
 }
 
@@ -434,7 +451,10 @@ stage_negatives() {
   out=$(agent rogue fetch "https://$HOST/rogue/report" 2>&1 || true); echo "$out"
   [ "$(field .error.code <<<"$out")" = payee_mismatch ] && [ -z "$(field .error.txid <<<"$out")" ] \
     && pass "payee_mismatch, no txid" || die "rogue payee not refused as expected"
-  d logs gate2-seller 2>&1 | grep '"/rogue/report"' | grep -q '"proof":true' \
+  local slog
+  slog=$(d logs gate2-seller 2>&1) || die "docker logs failed; nothing checked"
+  grep -q 'gate 2 seller listening' <<<"$slog" || die "seller log is empty or unreadable; nothing checked"
+  grep '"/rogue/report"' <<<"$slog" | grep -q '"proof":true' \
     && die "a payment proof reached /rogue/report" || pass "no payment proof ever reached /rogue/report (seller log)"
   say "T3: /pricey/report asks 500,000 zats (cap 60,000; expect price_not_allowed)"
   out=$(agent pricey fetch "https://$HOST/pricey/report" 2>&1 || true); echo "$out"
@@ -501,14 +521,20 @@ stage_evidence() {
 
 stage_report() {
   say "assemble the transcript and scan it for secrets"
-  local out="$S/report.txt"
+  local out="$S/report.txt" bad=0 i=0 rc f
+  [ -s "$PASSFILE" ] && [ -s "$M/api-key" ] || die "secret files missing; nothing to scan against"
   cp "$T" "$out"
-  local bad=0
-  grep -qF -f "$PASSFILE" "$out" && { echo "FOUND: the passphrase"; bad=1; }
-  grep -qF -f "$M/api-key" "$out" && { echo "FOUND: the API key"; bad=1; }
-  local i=0  # findings are reported by number, so this output never contains the patterns
+  [ -s "$out" ] || die "transcript copy is empty"
+  # Note: this stage's own PASS line is printed after the copy, so it is not in report.txt.
+  for f in "$PASSFILE" "$M/api-key"; do
+    grep -qF -f "$f" "$out" && rc=0 || rc=$?
+    case "$rc" in 0) echo "FOUND: a secret from $(basename "$f")"; bad=1 ;; 1) ;; *) die "grep failed (exit $rc)" ;; esac
+  done
+  # Findings are reported by number, so this output never contains the patterns.
   for p in cpay_sk_ cpay_dash_ whsec_ uviewtest 'PRIVATE KEY'; do
-    i=$((i + 1)); grep -qF "$p" "$out" && { echo "FOUND: secret pattern #$i"; bad=1; }
+    i=$((i + 1))
+    grep -qF "$p" "$out" && rc=0 || rc=$?
+    case "$rc" in 0) echo "FOUND: secret pattern #$i"; bad=1 ;; 1) ;; *) die "grep failed (exit $rc)" ;; esac
   done
   [ "$bad" = 0 ] && pass "transcript has no passphrase, API key, dashboard token, webhook secret, viewing key or private key" \
     || die "secrets scan failed; transcript not usable"
@@ -523,7 +549,13 @@ stage_cleanup() {
   for c in $(d network ls --format '{{.Name}}' | grep -E '^gate2-' || true); do d network rm "$c" >/dev/null && note "removed network $c"; done
   for c in $(d volume ls --format '{{.Name}}' | grep -E '^gate2-' || true); do d volume rm "$c" >/dev/null && note "removed volume $c"; done
   for c in $(d images --format '{{.Repository}}:{{.Tag}}' | grep -E '^gate2-' || true); do d rmi "$c" >/dev/null && note "removed image $c"; done
-  note "state dir $S is removed by the caller after copying the transcript (rm -rf \"\$GATE2_STATE\")"
+  if [ "${GATE2_KEEP_STATE:-0}" = 1 ]; then
+    note "state dir $S kept (GATE2_KEEP_STATE=1); it holds the passphrase and keys: rm -rf it when done"
+  elif [ -e "$S/stage.preflight" ] && [ -e "$S/passphrase" ]; then
+    rm -rf "$S" && note "removed state dir $S (passphrase, API key, merchant keys, transcript copy)"
+  else
+    note "state dir $S does not look like a gate 2 state dir; not removed"
+  fi
 }
 
 STAGES="preflight build keys facilitator register addrcheck seller wallet daemon fund pay negatives deadline evidence report cleanup"
@@ -536,7 +568,11 @@ run_stage() { # each stage runs in its own bash process, so `set -e` holds insid
   GATE2_STATE=$S DOCKER=$DOCKER ZENVOYD_SHA=$ZENVOYD_SHA TOOLS_SHA=$TOOLS_SHA bash "$0" __stage "$s" 2>&1 | tee -a "$T"
   rc=${PIPESTATUS[0]}
   set -e
-  printf '    (stage %s: %s s, exit %s)\n' "$s" "$(( $(date +%s) - t0 ))" "$rc" | tee -a "$T"
+  if [ -d "$S" ]; then
+    printf '    (stage %s: %s s, exit %s)\n' "$s" "$(( $(date +%s) - t0 ))" "$rc" | tee -a "$T"
+  else
+    printf '    (stage %s: %s s, exit %s)\n' "$s" "$(( $(date +%s) - t0 ))" "$rc"
+  fi
   return "$rc"
 }
 
