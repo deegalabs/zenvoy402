@@ -74,18 +74,19 @@ pub(crate) const LIMITS: Limits = Limits {
     io_timeout: Duration::from_secs(30),
 };
 
-/// Longest answer line the bundled agent clients read: 96 MiB (`zenvoyd agent`, and
+/// Longest answer line the bundled agent clients read: 64 MiB (`zenvoyd agent`, and
 /// `MAX_RESPONSE_BYTES` in the Python and TypeScript SDKs). A `pay_and_fetch` answer carries the
 /// merchant's body as base64 on one line, so this follows the largest response limit an
 /// operator can set (#122, ADR-0017 amendment); checked at compile time below.
-pub const MAX_ANSWER_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
-/// What an answer line holds besides the body's base64, bounded: the echoed `id` (it came in a
-/// request line of at most 1 MiB, and is written back no longer than it was read), the
-/// merchant's `content-type` (inside the response head, which hyper's HTTP/1 client caps at its
-/// default read buffer of 408 KiB, both fetchers; JSON escaping at most doubles it) and the
-/// fixed fields (status, payment, verdict: under 1 KiB). 4 MiB covers the sum with room.
-const ANSWER_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+/// What an answer line holds besides the body's base64, bounded: the echoed `id` (`wire.rs`
+/// accepts only null, an integer, or a string of at most `wire::MAX_ID_BYTES`, 256 bytes, which
+/// JSON escaping makes at most 6 times longer), the merchant's `content-type` (inside the
+/// response head, which hyper's HTTP/1 client caps at its default read buffer of 408 KiB on both
+/// fetchers; JSON escaping at most doubles it, since the value is visible ASCII) and the fixed
+/// fields (status, payment, verdict: under 1 KiB). Together under 1 MiB; 2 MiB leaves room.
+const ANSWER_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Length of the standard (padded) base64 of `n` bytes.
 const fn base64_len(n: usize) -> usize {
@@ -93,9 +94,34 @@ const fn base64_len(n: usize) -> usize {
 }
 
 // The answer for a body at the largest settable limit fits the clients' line limit:
-// 89,478,488 bytes of base64 for 64 MiB, plus the envelope, under 96 MiB (100,663,296).
+// 44,739,244 bytes of base64 for 32 MiB, plus the envelope, under 64 MiB (67,108,864).
 const _: () = assert!(
     base64_len(ResponseLimit::MAX_BYTES as usize) + ANSWER_ENVELOPE_BYTES <= MAX_ANSWER_BYTES
+);
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The memory limit of the bundled deployments (ADR-0024): `MemoryMax=` in
+/// deploy/systemd/zenvoyd.service and the daemon's `mem_limit` in deploy/docker/compose.yaml.
+/// A test and deploy/docker/lint.sh check that the unit says the same.
+pub const DEPLOYMENT_MEMORY_BYTES: u64 = 3 * GIB;
+
+/// Memory kept for everything but agent answers (wallet, proving, Arti, sync; ADR-0024).
+const MEMORY_RESERVE_BYTES: u64 = GIB;
+
+/// Peak bytes one connection holds per body byte while it answers: the body, its base64 and
+/// the copy `serde_json`'s `json!` makes of it, 11/3 (measured by the #122 security review,
+/// 2026-11-21; the answer line it then holds until the agent reads it is 8/3).
+const ANSWER_PEAK_PER_BODY_BYTE: (u64, u64) = (11, 3);
+
+// Every connection answering a body at the largest settable limit at once, plus the reserve,
+// fits the bundled memory limit: 16 x 11/3 x 32 MiB = 1,877 MiB, + 1,024 MiB = 2,901 MiB of
+// 3,072 MiB.
+const _: () = assert!(
+    LIMITS.max_connections as u64 * ResponseLimit::MAX_BYTES * ANSWER_PEAK_PER_BODY_BYTE.0
+        / ANSWER_PEAK_PER_BODY_BYTE.1
+        + MEMORY_RESERVE_BYTES
+        <= DEPLOYMENT_MEMORY_BYTES
 );
 
 /// Minimum gap between two log lines about refused or closed agent connections; the lines
@@ -1516,8 +1542,8 @@ mod tests {
         }
     }
 
-    // #122: the answer for a body at the largest response limit an operator can set (64 MiB,
-    // 85.3 MiB of base64 on one line) is written by the daemon's connection loop and read whole
+    // #122: the answer for a body at the largest response limit an operator can set (32 MiB,
+    // 42.7 MiB of base64 on one line) is written by the daemon's connection loop and read whole
     // by the agent client, over the Unix socket. With the client's line limit below the line,
     // the call is a lost answer instead.
     #[cfg(unix)]
@@ -1594,6 +1620,29 @@ mod tests {
         .unwrap_err();
         assert!(format!("{e:#}").contains("exceeds"), "{e:#}");
         server.abort();
+    }
+
+    // #122, ZV-122-1: the memory limit the compile-time check uses is the one the bundled
+    // systemd unit sets (lint.sh checks that the Compose daemon limit equals the unit's).
+    #[test]
+    fn the_memory_bound_is_the_bundled_unit_limit() {
+        let unit = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd/zenvoyd.service"),
+        )
+        .unwrap();
+        let max: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("MemoryMax="))
+            .collect();
+        assert_eq!(max.len(), 1, "{max:?}");
+        let (n, unit_suffix) = max[0].split_at(max[0].len() - 1);
+        let mult = match unit_suffix {
+            "K" => 1024,
+            "M" => 1024 * 1024,
+            "G" => GIB,
+            other => panic!("MemoryMax suffix {other}"),
+        };
+        assert_eq!(n.parse::<u64>().unwrap() * mult, DEPLOYMENT_MEMORY_BYTES);
     }
 
     /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).

@@ -284,31 +284,39 @@ async function earlyClose(answer: Json | string | null, readBytes: number, trans
   }
 }
 
-// #122: the same 96 MiB as the daemon's `ipc::MAX_ANSWER_BYTES`, derived from its largest
-// response limit (64 MiB of body is 89,478,488 bytes of base64).
+// #122: the same 64 MiB as the daemon's `ipc::MAX_ANSWER_BYTES`, derived from its largest
+// response limit (32 MiB of body is 44,739,244 bytes of base64).
+const LINE_LIMIT = 64 * 1024 * 1024;
 test("the answer line limit is the daemon's (#122)", () => {
   const rust = readFileSync(new URL("../../../crates/zenvoyd/src/ipc.rs", import.meta.url), "utf8");
-  assert.match(rust, /pub const MAX_ANSWER_BYTES: usize = 96 \* 1024 \* 1024;/);
+  assert.match(rust, /pub const MAX_ANSWER_BYTES: usize = 64 \* 1024 \* 1024;/);
   const src = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-  assert.match(src, /const MAX_RESPONSE_BYTES = 96 \* 1024 \* 1024;/);
+  assert.match(src, /const MAX_RESPONSE_BYTES = 64 \* 1024 \* 1024;/);
 });
 
-// #122: with the operator's largest response limit (64 MiB) the answer carries 85.3 MiB of
-// base64 on one line, which the client reads whole, in one pass (no copy per chunk).
-test("an answer with a body at the daemon's largest limit is returned whole (#122)", { skip: process.platform === "win32" }, async () => {
-  const body = Buffer.alloc(64 * 1024 * 1024, 0xa5);
-  const answer = Buffer.from(JSON.stringify({ id: 1, ok: true, result: {
-    status: 200,
-    content_type: `text/plain; x="${"\\".repeat(200 * 1024)}"`,
-    body_base64: body.toString("base64"),
-    payment: { txid: "ab".repeat(32), amount_zats: 50000, settlement_success: true },
-  } }) + "\n");
+// A stub daemon that answers the first bytes of a request with `answer` and keeps the
+// connection open.
+async function answering(answer: Buffer): Promise<{ endpoint: string; close: () => void }> {
   const endpoint = join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
   const server = createServer((conn) => {
     conn.on("error", () => {});
     conn.once("data", () => conn.write(answer));
   });
   await new Promise<void>((r) => server.listen(endpoint, r));
+  return { endpoint, close: () => server.close() };
+}
+
+// #122: with the operator's largest response limit (32 MiB) the answer carries 42.7 MiB of
+// base64 on one line, which the client reads whole, in one pass (no copy per chunk).
+test("an answer with a body at the daemon's largest limit is returned whole (#122)", { skip: process.platform === "win32" }, async () => {
+  const body = Buffer.alloc(32 * 1024 * 1024, 0xa5);
+  const answer = Buffer.from(JSON.stringify({ id: 1, ok: true, result: {
+    status: 200,
+    content_type: `text/plain; x="${"\\".repeat(200 * 1024)}"`,
+    body_base64: body.toString("base64"),
+    payment: { txid: "ab".repeat(32), amount_zats: 50000, settlement_success: true },
+  } }) + "\n");
+  const { endpoint, close } = await answering(answer);
   try {
     const started = Date.now();
     const r = await new Zenvoy(endpoint, socketTransport(endpoint, 60_000)).payAndFetch("https://x/");
@@ -317,7 +325,29 @@ test("an answer with a body at the daemon's largest limit is returned whole (#12
     assert.equal(r.payment?.txid, "ab".repeat(32));
     assert.ok(Date.now() - started < 30_000, `took ${Date.now() - started} ms`);
   } finally {
-    server.close();
+    close();
+  }
+});
+
+// #122, ZV-122-5: a peer that sends more than the line limit without a newline gets no more
+// read. A status call says why; a pay_and_fetch is the lost-answer case. Red without the check:
+// the client reads on until its timeout.
+test("the client stops reading an answer over its line limit (#122)", { skip: process.platform === "win32" }, async () => {
+  const over = Buffer.alloc(LINE_LIMIT + 1024 * 1024, 0x61);
+  for (const method of ["status", "pay_and_fetch"]) {
+    const { endpoint, close } = await answering(over);
+    try {
+      const z = new Zenvoy(endpoint, socketTransport(endpoint, 30_000));
+      const e = await raisedFrom(() => (method === "status" ? z.status() : z.payAndFetch("https://x/")));
+      assert.ok(e instanceof Unavailable, `${method}: ${e.message}`);
+      if (method === "status") assert.match(e.message, /response too large/);
+      else {
+        assert.equal(e.message, `unavailable: ${LOST_ANSWER_MESSAGE}`);
+        assert.deepEqual([e.retryable, e.ownerAction], [false, true]);
+      }
+    } finally {
+      close();
+    }
   }
 });
 

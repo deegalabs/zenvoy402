@@ -7,9 +7,9 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// Longest answer line read from zenvoyd: the daemon's `ipc::MAX_ANSWER_BYTES` (96 MiB), which fits
-// the base64 of a body at the largest response limit an operator can set (64 MiB, #122).
-const MAX_RESPONSE_BYTES = 96 * 1024 * 1024;
+// Longest answer line read from zenvoyd: the daemon's `ipc::MAX_ANSWER_BYTES` (64 MiB), which fits
+// the base64 of a body at the largest response limit an operator can set (32 MiB, #122).
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 /**
  * The agent API's error codes (docs/API.md, ADR-0029): code -> [error class, retryable,
@@ -206,7 +206,7 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
       const payload = Buffer.from(JSON.stringify(request) + "\n", "utf8");
       const conn = createConnection({ path: endpoint });
       // The answer's chunks so far, joined once its newline arrives: copying the line on every
-      // chunk would be quadratic in its length (an answer can be 85 MiB of base64, #122).
+      // chunk would be quadratic in its length (an answer can be 43 MiB of base64, #122).
       const chunks: Buffer[] = [];
       let received = 0;
       let done = false;
