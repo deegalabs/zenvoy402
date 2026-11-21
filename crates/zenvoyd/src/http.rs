@@ -10,18 +10,19 @@ use crate::merchant_addr::{self, AddressPolicy};
 
 /// The most a merchant response body may hold, set by the operator with `zenvoyd run
 /// --max-response-bytes` (#122) and never by the agent: the agent API has no command that reads
-/// or changes it. Bounded on both sides so a setting cannot disable the limit: below 64 KiB a
-/// typical paid answer would not fit, above 64 MiB the answer line no longer fits the agent
-/// clients' line limit with room to spare (`ipc::MAX_ANSWER_BYTES`), and 16 connections each
-/// holding a few copies of the body would exceed the deployments' memory limit by far.
+/// or changes it (the value is not confidential, only out of the agent's reach). Bounded on
+/// both sides so a setting cannot disable the limit: below 64 KiB a typical paid answer would
+/// not fit; the 32 MiB maximum keeps 16 connections, each holding its answer, inside the bundled
+/// memory limit with margin (`ipc::DEPLOYMENT_MEMORY_BYTES`, checked at compile time) and the
+/// answer line inside the agent clients' line limit (`ipc::MAX_ANSWER_BYTES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseLimit(usize);
 
 impl ResponseLimit {
     /// The smallest accepted setting: 64 KiB.
     pub const MIN_BYTES: u64 = 64 * 1024;
-    /// The largest accepted setting: 64 MiB.
-    pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    /// The largest accepted setting: 32 MiB.
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
     /// The default: 10 MiB, the fixed limit before #122.
     pub const DEFAULT_BYTES: u64 = 10 * 1024 * 1024;
     /// The default limit.
@@ -49,8 +50,35 @@ impl Default for ResponseLimit {
 }
 
 /// The parser of `zenvoyd run --max-response-bytes`: whole bytes within the limit's bounds.
-pub fn response_limit_parser() -> clap::builder::RangedU64ValueParser<u64> {
+fn response_limit_parser() -> clap::builder::RangedU64ValueParser<u64> {
     clap::value_parser!(u64).range(ResponseLimit::MIN_BYTES..=ResponseLimit::MAX_BYTES)
+}
+
+/// `zenvoyd run --max-response-bytes`, flattened into the `run` command. The merchant fetcher is
+/// built from it ([`ResponseLimitArg::fetcher`]), so the value parsed is the value the fetchers
+/// use, with no hand-off in between that a test would not see (#122).
+#[derive(clap::Args, Debug, Clone, Copy)]
+pub struct ResponseLimitArg {
+    /// Largest merchant response body delivered to the agent, in bytes: 65536 (64 KiB) to
+    /// 33554432 (32 MiB), default 10485760 (10 MiB). A larger answer is `response_too_large`.
+    /// Operator setting only; the largest value fits the bundled 3 GiB memory limit with margin
+    /// for 16 agent connections (#122).
+    #[arg(long, default_value_t = ResponseLimit::DEFAULT_BYTES, value_parser = response_limit_parser())]
+    pub max_response_bytes: u64,
+}
+
+impl ResponseLimitArg {
+    /// The limit, checked again (the parser already bounds it): no path builds an unbounded one.
+    pub fn limit(&self) -> anyhow::Result<ResponseLimit> {
+        ResponseLimit::new(self.max_response_bytes).ok_or_else(|| {
+            anyhow::anyhow!("--max-response-bytes must be 65536 (64 KiB) to 33554432 (32 MiB)")
+        })
+    }
+
+    /// The merchant fetcher over `transport`, with this limit.
+    pub fn fetcher(&self, transport: MerchantTransport) -> anyhow::Result<MerchantFetcher> {
+        Ok(MerchantFetcher::new(transport, self.limit()?))
+    }
 }
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
 /// is dropped. A merchant API needs these; the rest identifies or fingerprints the agent's stack
@@ -195,25 +223,17 @@ fn plan_request(req: &HttpRequest) -> Result<PlannedRequest<'_>, String> {
 
 pub struct HttpsFetcher {
     client: reqwest::Client,
-    limit: ResponseLimit,
 }
 
 impl HttpsFetcher {
     /// `extra_root_ca`: optional PEM file with an additional trusted root (operator-only, for
     /// private merchants or the demo merchant). Public web PKI roots stay trusted.
     /// `addresses`: which domains may resolve to non-public addresses (ADR-0034).
-    /// `limit`: the largest response body delivered (operator setting, #122).
     pub fn new(
         extra_root_ca: Option<&std::path::Path>,
         addresses: AddressPolicy,
-        limit: ResponseLimit,
     ) -> anyhow::Result<Self> {
-        Self::with_lookup(
-            extra_root_ca,
-            addresses,
-            merchant_addr::system_lookup(),
-            limit,
-        )
+        Self::with_lookup(extra_root_ca, addresses, merchant_addr::system_lookup())
     }
 
     /// Like `new`, with the name lookup given (tests answer with fixed addresses).
@@ -221,7 +241,6 @@ impl HttpsFetcher {
         extra_root_ca: Option<&std::path::Path>,
         addresses: AddressPolicy,
         lookup: merchant_addr::Lookup,
-        limit: ResponseLimit,
     ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
@@ -243,7 +262,6 @@ impl HttpsFetcher {
         }
         Ok(Self {
             client: builder.build()?,
-            limit,
         })
     }
 }
@@ -260,9 +278,24 @@ fn is_address_refusal(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// A fetcher that reads at most `limit` bytes of a response body. Only [`MerchantFetcher`] calls
+/// it, with its one limit, for both transports.
 #[async_trait]
-impl Fetcher for HttpsFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+trait LimitedFetcher: Send + Sync {
+    async fn fetch_limited(
+        &self,
+        req: &HttpRequest,
+        limit: ResponseLimit,
+    ) -> Result<HttpResponse, FetchError>;
+}
+
+#[async_trait]
+impl LimitedFetcher for HttpsFetcher {
+    async fn fetch_limited(
+        &self,
+        req: &HttpRequest,
+        limit: ResponseLimit,
+    ) -> Result<HttpResponse, FetchError> {
         let plan = plan_request(req)?;
         // An address literal is connected to without the resolver, so it is checked here, by
         // the same rule (the guard already refuses literals; this keeps the fetcher closed on
@@ -297,7 +330,7 @@ impl Fetcher for HttpsFetcher {
             .collect();
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > self.limit.bytes() {
+            if body.len() + chunk.len() > limit.bytes() {
                 return Err(FetchError::TooLarge);
             }
             body.extend_from_slice(&chunk);
@@ -324,19 +357,33 @@ fn apply_headers(
     b
 }
 
-/// The merchant-side fetcher selected at startup: clearnet HTTPS or Tor (ADR-0013).
-pub enum MerchantFetcher {
+/// The merchant transport selected at startup: clearnet HTTPS or Tor (ADR-0013).
+pub enum MerchantTransport {
     Direct(HttpsFetcher),
     Tor(TorFetcher),
+}
+
+/// The merchant-side fetcher: a transport and the operator's response limit (#122). The limit
+/// is held here once and handed to whichever transport fetches, by one call.
+pub struct MerchantFetcher {
+    transport: MerchantTransport,
+    limit: ResponseLimit,
+}
+
+impl MerchantFetcher {
+    pub fn new(transport: MerchantTransport, limit: ResponseLimit) -> Self {
+        Self { transport, limit }
+    }
 }
 
 #[async_trait]
 impl Fetcher for MerchantFetcher {
     async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
-        match self {
-            MerchantFetcher::Direct(f) => f.fetch(req).await,
-            MerchantFetcher::Tor(f) => f.fetch(req).await,
-        }
+        let transport: &dyn LimitedFetcher = match &self.transport {
+            MerchantTransport::Direct(f) => f,
+            MerchantTransport::Tor(f) => f,
+        };
+        transport.fetch_limited(req, self.limit).await
     }
 }
 
@@ -456,22 +503,24 @@ async fn read_capped(
 pub struct TorFetcher {
     tor: zcash_client_backend::tor::Client,
     circuits: CircuitMap<zcash_client_backend::tor::Client>,
-    limit: ResponseLimit,
 }
 
 impl TorFetcher {
-    pub fn new(tor: zcash_client_backend::tor::Client, limit: ResponseLimit) -> Self {
+    pub fn new(tor: zcash_client_backend::tor::Client) -> Self {
         Self {
             tor,
             circuits: CircuitMap::new(MAX_CIRCUIT_HOSTS),
-            limit,
         }
     }
 }
 
 #[async_trait]
-impl Fetcher for TorFetcher {
-    async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+impl LimitedFetcher for TorFetcher {
+    async fn fetch_limited(
+        &self,
+        req: &HttpRequest,
+        limit: ResponseLimit,
+    ) -> Result<HttpResponse, FetchError> {
         let TorPlan {
             uri,
             host,
@@ -480,7 +529,6 @@ impl Fetcher for TorFetcher {
         } = plan_tor_request(req)?;
         let (set_headers, body) = tor_request_parts(planned);
         let client = self.circuits.get(&host, || self.tor.isolated_client());
-        let limit = self.limit;
         let read = move |b| read_capped(b, limit);
         let resp = match method {
             TorMethod::Get => client.http_get(uri, set_headers, read, 0, |_| None).await,
@@ -675,13 +723,23 @@ mod tests {
     }
 
     /// A clearnet fetcher trusting the local test CA, with the key set for `localhost`.
-    fn local_fetcher(dir: &tempfile::TempDir) -> HttpsFetcher {
+    fn local_fetcher(dir: &tempfile::TempDir) -> MerchantFetcher {
         local_fetcher_with(dir, ResponseLimit::DEFAULT)
     }
 
     /// `local_fetcher` with the response limit given.
-    fn local_fetcher_with(dir: &tempfile::TempDir, limit: ResponseLimit) -> HttpsFetcher {
-        HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses(), limit).unwrap()
+    fn local_fetcher_with(dir: &tempfile::TempDir, limit: ResponseLimit) -> MerchantFetcher {
+        MerchantFetcher::new(
+            MerchantTransport::Direct(
+                HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses()).unwrap(),
+            ),
+            limit,
+        )
+    }
+
+    /// The clearnet transport as the daemon uses it, with the default limit.
+    fn direct(f: HttpsFetcher) -> MerchantFetcher {
+        MerchantFetcher::new(MerchantTransport::Direct(f), ResponseLimit::DEFAULT)
     }
 
     fn get(url: String) -> HttpRequest {
@@ -716,12 +774,9 @@ mod tests {
     async fn a_name_resolving_to_loopback_gets_no_connection_through_the_system_resolver() {
         let (dir, port, task, cap, conns) =
             tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
-        let fetcher = HttpsFetcher::new(
-            Some(&dir.path().join("ca.pem")),
-            AddressPolicy::strict(),
-            ResponseLimit::DEFAULT,
-        )
-        .unwrap();
+        let fetcher = direct(
+            HttpsFetcher::new(Some(&dir.path().join("ca.pem")), AddressPolicy::strict()).unwrap(),
+        );
         let err = fetcher
             .fetch(&get(format!("https://localhost:{port}/x")))
             .await
@@ -741,7 +796,7 @@ mod tests {
         let (_dir, port, task) =
             tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
-        let fetcher = HttpsFetcher::new(None, local_addresses(), ResponseLimit::DEFAULT).unwrap();
+        let fetcher = direct(HttpsFetcher::new(None, local_addresses()).unwrap());
         assert!(fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
@@ -751,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_http_is_refused_by_the_client() {
-        let fetcher = HttpsFetcher::new(None, local_addresses(), ResponseLimit::DEFAULT).unwrap();
+        let fetcher = direct(HttpsFetcher::new(None, local_addresses()).unwrap());
         assert!(fetcher
             .fetch(&get("http://127.0.0.1:9/".into()))
             .await
@@ -825,6 +880,7 @@ mod tests {
         let (out, calls, _cap) = paid_flow_with_responder(vec![], responder).await;
         let err = out.unwrap_err();
         assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.message, crate::flow::TOO_LARGE_UNPAID);
         assert_eq!(err.txid, None);
         assert!(!err.contract.retryable && err.contract.owner_action);
         assert_eq!(calls, 0);
@@ -972,13 +1028,21 @@ mod tests {
         v
     }
 
-    // #122: the operator's setting takes 64 KiB to 64 MiB and defaults to the 10 MiB of before;
+    // #122: the operator's setting takes 64 KiB to 32 MiB and defaults to the 10 MiB of before;
     // nothing outside the bounds becomes a limit (fail closed, no "unlimited").
     #[test]
     fn the_response_limit_is_bounded_and_defaults_to_10_mib() {
         const KIB: u64 = 1024;
         const MIB: u64 = 1024 * 1024;
-        for bad in [0, 63 * KIB, 64 * KIB - 1, 64 * MIB + 1, 65 * MIB, u64::MAX] {
+        for bad in [
+            0,
+            63 * KIB,
+            64 * KIB - 1,
+            32 * MIB + 1,
+            33 * MIB,
+            64 * MIB,
+            u64::MAX,
+        ] {
             assert_eq!(ResponseLimit::new(bad), None, "{bad} was accepted");
         }
         assert_eq!(
@@ -986,8 +1050,8 @@ mod tests {
             Some(65_536)
         );
         assert_eq!(
-            ResponseLimit::new(64 * MIB).map(ResponseLimit::bytes),
-            Some(67_108_864)
+            ResponseLimit::new(32 * MIB).map(ResponseLimit::bytes),
+            Some(33_554_432)
         );
         assert_eq!(ResponseLimit::DEFAULT.bytes(), 10 * 1024 * 1024);
         assert_eq!(ResponseLimit::default(), ResponseLimit::DEFAULT);
@@ -1017,6 +1081,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.body.len(), n);
+        task.abort();
+    }
+
+    /// The `run` flag on its own, flattened as `zenvoyd run` flattens it.
+    #[derive(clap::Parser)]
+    struct RunFlag {
+        #[command(flatten)]
+        arg: ResponseLimitArg,
+    }
+
+    // #122, ZV-122-3: the value parsed from `--max-response-bytes` is the value the merchant
+    // fetcher applies. `run` builds its fetcher with `ResponseLimitArg::fetcher` and nothing
+    // else; the fetcher hands its one limit to either transport by one call, so the clearnet
+    // request here exercises the line the Tor path takes too. Red when `fetcher` builds with the
+    // default: the over-limit body is delivered.
+    #[tokio::test]
+    async fn the_run_flag_is_the_limit_the_merchant_fetcher_applies() {
+        use clap::Parser;
+        let n = ResponseLimit::MIN_BYTES as usize;
+        let over: Responder = Arc::new(move |_: &[u8]| ok_of(n + 1));
+        let (dir, port, task, _cap) = tls_server_dyn(over).await;
+        let url = format!("https://localhost:{port}/");
+        let transport = || {
+            MerchantTransport::Direct(
+                HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses()).unwrap(),
+            )
+        };
+        let small = RunFlag::try_parse_from(["run", "--max-response-bytes", &n.to_string()])
+            .unwrap()
+            .arg
+            .fetcher(transport())
+            .unwrap();
+        assert_eq!(
+            small.fetch(&get(url.clone())).await.unwrap_err(),
+            FetchError::TooLarge
+        );
+        let default = RunFlag::try_parse_from(["run"])
+            .unwrap()
+            .arg
+            .fetcher(transport())
+            .unwrap();
+        assert_eq!(default.fetch(&get(url)).await.unwrap().body.len(), n + 1);
+        // Outside the bounds no fetcher is built, even when the parser is bypassed.
+        let unparsed = ResponseLimitArg {
+            max_response_bytes: ResponseLimit::MAX_BYTES + 1,
+        };
+        assert!(unparsed.fetcher(transport()).is_err());
         task.abort();
     }
 
@@ -1385,7 +1496,7 @@ mod tests {
     /// fetcher's resolver answers with the test's addresses, so the address policy judges the
     /// listed name.
     struct ToLocal {
-        inner: HttpsFetcher,
+        inner: MerchantFetcher,
         port: u16,
     }
 
@@ -1590,13 +1701,17 @@ mod tests {
         let lookups = Arc::new(AtomicUsize::new(0));
         let ca = dir.path().join("ca.pem");
         let fetcher = |addresses: AddressPolicy| ToLocal {
-            inner: HttpsFetcher::with_lookup(
-                Some(&ca),
-                addresses,
-                fixed_lookup(answers.clone(), lookups.clone()),
+            inner: MerchantFetcher::new(
+                MerchantTransport::Direct(
+                    HttpsFetcher::with_lookup(
+                        Some(&ca),
+                        addresses,
+                        fixed_lookup(answers.clone(), lookups.clone()),
+                    )
+                    .unwrap(),
+                ),
                 sc.limit,
-            )
-            .unwrap(),
+            ),
             port,
         };
         let from_policy = AddressPolicy::from_policy(&policy);
@@ -1850,13 +1965,14 @@ mod tests {
             assert_eq!(r.ledger_lines.0, r.ledger_lines.1, "{answer:?}");
         }
         // The fetcher itself names the refusal (the flow maps it to `fetch_failed`).
-        let fetcher = HttpsFetcher::with_lookup(
-            None,
-            AddressPolicy::strict(),
-            fixed_lookup(vec![ips(&["127.0.0.1", "1.1.1.1"])], Arc::default()),
-            ResponseLimit::DEFAULT,
-        )
-        .unwrap();
+        let fetcher = direct(
+            HttpsFetcher::with_lookup(
+                None,
+                AddressPolicy::strict(),
+                fixed_lookup(vec![ips(&["127.0.0.1", "1.1.1.1"])], Arc::default()),
+            )
+            .unwrap(),
+        );
         let err = fetcher.fetch(&get(MERCHANT_URL.into())).await.unwrap_err();
         assert_eq!(err, FetchError::AddressRefused);
     }
@@ -1948,13 +2064,11 @@ mod tests {
             Some(&dir.path().join("ca.pem")),
             local_addresses(),
             fixed_lookup(vec![ips(&["127.0.0.1"])], Arc::default()),
-            ResponseLimit::DEFAULT,
         );
         for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
             std::env::remove_var(var);
         }
-        let resp = fetcher
-            .unwrap()
+        let resp = direct(fetcher.unwrap())
             .fetch(&get(format!("https://localhost:{port}/x")))
             .await;
         task.abort();

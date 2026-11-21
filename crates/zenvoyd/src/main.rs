@@ -123,12 +123,8 @@ enum Cmd {
         /// exiting. Unsettled reservations are reconciled at the next start (issue #22).
         #[arg(long, default_value_t = 30)]
         shutdown_wait: u64,
-        /// Largest merchant response body delivered to the agent, in bytes: 65536 (64 KiB) to
-        /// 67108864 (64 MiB), default 10485760 (10 MiB). A larger answer is `response_too_large`.
-        /// Operator setting only; each of the 16 agent connections can hold a few copies of a
-        /// body this size, so raise the deployment's memory limit with it (#122).
-        #[arg(long, default_value_t = http::ResponseLimit::DEFAULT_BYTES, value_parser = http::response_limit_parser())]
-        max_response_bytes: u64,
+        #[command(flatten)]
+        response_limit: http::ResponseLimitArg,
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
@@ -389,7 +385,7 @@ async fn run(cli: Cli) -> Result<()> {
             extra_root_ca,
             socket_mode,
             shutdown_wait,
-            max_response_bytes,
+            response_limit,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
@@ -397,10 +393,8 @@ async fn run(cli: Cli) -> Result<()> {
             for w in doctor::warnings::startup_warnings(&doctor::warnings::gather(socket_mode)) {
                 warn!("{w}");
             }
-            // Bounded at parse time already; checked again so no path builds an unbounded one.
-            let response_limit = http::ResponseLimit::new(max_response_bytes).ok_or_else(|| {
-                anyhow!("--max-response-bytes must be 65536 (64 KiB) to 67108864 (64 MiB)")
-            })?;
+            // Bounded at parse time already; checked again before anything else starts.
+            let max_response_bytes = response_limit.limit()?.bytes();
             if cli.tor && extra_root_ca.is_some() {
                 bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
             }
@@ -433,7 +427,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(w.create_account(&mut client, &seed).await?)
             })
             .await?;
-            info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, max_response_bytes = response_limit.bytes(), "daemon started");
+            info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, max_response_bytes, "daemon started");
             match warm.await {
                 Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
                 Err(e) => {
@@ -463,26 +457,20 @@ async fn run(cli: Cli) -> Result<()> {
             let guard_for_shutdown = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
-                    fetcher: match &transport {
-                        Transport::Tor(tor) => http::MerchantFetcher::Tor(http::TorFetcher::new(
-                            tor.clone(),
-                            response_limit,
-                        )),
+                    fetcher: response_limit.fetcher(match &transport {
+                        Transport::Tor(tor) => {
+                            http::MerchantTransport::Tor(http::TorFetcher::new(tor.clone()))
+                        }
                         // Which listed domains may resolve to non-public addresses, from
                         // the policy the guard loaded and the ledger recorded (ADR-0034).
-                        Transport::Direct => {
-                            http::MerchantFetcher::Direct(http::HttpsFetcher::new(
-                                extra_root_ca.as_deref(),
-                                {
-                                    let g = guard
-                                        .lock()
-                                        .map_err(|_| anyhow!("guard state poisoned"))?;
-                                    merchant_addr::AddressPolicy::from_policy(g.policy())
-                                },
-                                response_limit,
-                            )?)
-                        }
-                    },
+                        Transport::Direct => http::MerchantTransport::Direct(
+                            http::HttpsFetcher::new(extra_root_ca.as_deref(), {
+                                let g =
+                                    guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                                merchant_addr::AddressPolicy::from_policy(g.policy())
+                            })?,
+                        ),
+                    })?,
                     payer: handle.clone(),
                     guard: guard.clone(),
                     pending: flow::PendingPayments::default(),
@@ -1680,24 +1668,24 @@ mod tests {
         assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
     }
 
-    /// #122: `run --max-response-bytes` takes 64 KiB to 64 MiB, whole bytes, and defaults to
+    /// #122: `run --max-response-bytes` takes 64 KiB to 32 MiB, whole bytes, and defaults to
     /// the 10 MiB of before.
     #[test]
     fn the_response_limit_flag_is_bounded_at_parse_time_and_defaults_to_10_mib() {
         let limit_of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
-            Ok(Cmd::Run {
-                max_response_bytes, ..
-            }) => Some(max_response_bytes),
+            Ok(Cmd::Run { response_limit, .. }) => Some(response_limit.max_response_bytes),
             Ok(_) => panic!("not the run command"),
             Err(_) => None,
         };
-        // 63 KiB, one byte under 64 KiB, one byte over 64 MiB, 65 MiB, beyond u64, not a number.
+        // 63 KiB, one byte under 64 KiB, one byte over 32 MiB, 33 MiB, 64 MiB, beyond u64, not
+        // a number.
         for bad in [
             "0",
             "64512",
             "65535",
-            "67108865",
-            "68157440",
+            "33554433",
+            "34603008",
+            "67108864",
             "18446744073709551616",
             "-1",
             "10MiB",
@@ -1708,7 +1696,7 @@ mod tests {
                 "--max-response-bytes {bad} was accepted"
             );
         }
-        for good in [65_536_u64, 1_000_000, 67_108_864] {
+        for good in [65_536_u64, 1_000_000, 33_554_432] {
             let arg = good.to_string();
             assert_eq!(
                 limit_of(&["zenvoyd", "run", "--max-response-bytes", &arg]),
