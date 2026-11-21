@@ -35,7 +35,9 @@ __all__ = [
     "default_endpoint",
 ]
 
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# Longest answer line read from zenvoyd: the daemon's `ipc::MAX_ANSWER_BYTES` (96 MiB), which
+# fits the base64 of a body at the largest response limit an operator can set (64 MiB, #122).
+MAX_RESPONSE_BYTES = 96 * 1024 * 1024
 
 # How long to wait for zenvoyd's answer (#118): 1200 s, above the worst case of a paid call
 # under `--tor` with the daemon's defaults (derived in docs/API.md, "How long a call can take").

@@ -32,7 +32,7 @@ use zenvoy_x402::ZcashNetwork;
 
 use crate::{
     flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
-    http::MerchantFetcher,
+    http::{MerchantFetcher, ResponseLimit},
     service::WalletHandle,
     wire::{self, Call},
 };
@@ -74,6 +74,30 @@ pub(crate) const LIMITS: Limits = Limits {
     io_timeout: Duration::from_secs(30),
 };
 
+/// Longest answer line the bundled agent clients read: 96 MiB (`zenvoyd agent`, and
+/// `MAX_RESPONSE_BYTES` in the Python and TypeScript SDKs). A `pay_and_fetch` answer carries the
+/// merchant's body as base64 on one line, so this follows the largest response limit an
+/// operator can set (#122, ADR-0017 amendment); checked at compile time below.
+pub const MAX_ANSWER_BYTES: usize = 96 * 1024 * 1024;
+
+/// What an answer line holds besides the body's base64, bounded: the echoed `id` (it came in a
+/// request line of at most 1 MiB, and is written back no longer than it was read), the
+/// merchant's `content-type` (inside the response head, which hyper's HTTP/1 client caps at its
+/// default read buffer of 408 KiB, both fetchers; JSON escaping at most doubles it) and the
+/// fixed fields (status, payment, verdict: under 1 KiB). 4 MiB covers the sum with room.
+const ANSWER_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Length of the standard (padded) base64 of `n` bytes.
+const fn base64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+// The answer for a body at the largest settable limit fits the clients' line limit:
+// 89,478,488 bytes of base64 for 64 MiB, plus the envelope, under 96 MiB (100,663,296).
+const _: () = assert!(
+    base64_len(ResponseLimit::MAX_BYTES as usize) + ANSWER_ENVELOPE_BYTES <= MAX_ANSWER_BYTES
+);
+
 /// Minimum gap between two log lines about refused or closed agent connections; the lines
 /// in between are counted and reported with the next one, so a flood cannot flood the log.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -114,7 +138,7 @@ impl Api {
             Call::Status => self.status().await,
         };
         match result {
-            Ok(v) => json!({ "id": req.id, "ok": true, "result": v }),
+            Ok(v) => ok_response(req.id, v),
             Err(e) => error_response(req.id, &e),
         }
     }
@@ -240,6 +264,10 @@ fn dry_run_json(out: &DryRunOutcome) -> Value {
     v
 }
 
+fn ok_response(id: Value, result: Value) -> Value {
+    json!({ "id": id, "ok": true, "result": result })
+}
+
 fn error_response(id: Value, e: &AgentError) -> Value {
     let mut err = json!({
         "code": e.code,
@@ -273,7 +301,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             None => (available, None),
         };
         if buf.len() + chunk.len() > max {
-            return Err(anyhow!("request exceeds {max} bytes"));
+            return Err(anyhow!("line exceeds {max} bytes"));
         }
         buf.extend_from_slice(chunk);
         let consumed = done.unwrap_or(available.len());
@@ -656,13 +684,15 @@ async fn exchange<S: AsyncRead + AsyncWrite>(
         Ok(Err(e)) => Some(e.to_string()),
         Err(_) => return Err(lost("timed out sending the request to zenvoyd".into())),
     };
-    let mut line = String::new();
-    match timeout_at(deadline, rd.read_line(&mut line)).await {
-        Ok(Ok(_)) if line.trim().is_empty() => Err(lost(match write_error {
-            Some(e) => format!("zenvoyd closed the connection: {e}"),
-            None => "zenvoyd closed the connection without answering".into(),
-        })),
-        Ok(Ok(_)) => serde_json::from_str::<Value>(&line)
+    // Bounded: an answer line longer than any the daemon sends is not read on (#122).
+    match timeout_at(deadline, read_bounded_line(&mut rd, MAX_ANSWER_BYTES)).await {
+        Ok(Ok(line)) if line.as_deref().is_none_or(|l| l.trim().is_empty()) => {
+            Err(lost(match write_error {
+                Some(e) => format!("zenvoyd closed the connection: {e}"),
+                None => "zenvoyd closed the connection without answering".into(),
+            }))
+        }
+        Ok(Ok(line)) => serde_json::from_str::<Value>(line.as_deref().unwrap_or_default())
             .ok()
             .filter(Value::is_object)
             .ok_or_else(|| lost("invalid response from zenvoyd".into())),
@@ -1458,6 +1488,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #122: answers a `pay_and_fetch` with a paid 200 whose body is `body_len` bytes, through
+    /// the daemon's own answer serialization (`outcome_json`, `ok_response`); the id is echoed.
+    struct BigAnswer {
+        body_len: usize,
+    }
+
+    impl Handler for BigAnswer {
+        fn handle_line(&self, line: &str) -> impl Future<Output = Value> + Send {
+            let id = serde_json::from_str::<Value>(line)
+                .map(|v| v["id"].clone())
+                .unwrap_or(Value::Null);
+            let out = FetchOutcome {
+                status: 200,
+                // A long content type of characters JSON escapes, so the envelope is not tiny.
+                content_type: Some(format!("text/plain; x=\"{}\"", "\\".repeat(200 * 1024))),
+                body: vec![0xA5; self.body_len],
+                payment: Some(crate::flow::PaymentInfo {
+                    txid: "ab".repeat(32),
+                    amount_zats: 50_000,
+                    settlement_success: Some(true),
+                }),
+            };
+            std::future::ready(ok_response(id, outcome_json(&out)))
+        }
+    }
+
+    // #122: the answer for a body at the largest response limit an operator can set (64 MiB,
+    // 85.3 MiB of base64 on one line) is written by the daemon's connection loop and read whole
+    // by the agent client, over the Unix socket. With the client's line limit below the line,
+    // the call is a lost answer instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_with_a_body_at_the_largest_response_limit_reaches_the_agent_client() {
+        let body_len = ResponseLimit::MAX_BYTES as usize;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = bind_unix(&path, 0o600).unwrap();
+        let limits = Limits {
+            io_timeout: Duration::from_secs(60),
+            ..test_limits()
+        };
+        let server = tokio::spawn(accept_unix(
+            listener,
+            Gate::new(Arc::new(BigAnswer { body_len }), limits),
+        ));
+        let req =
+            json!({"id": "call-1", "method": "pay_and_fetch", "params": {"url": "https://x/"}});
+        let resp = timeout(
+            Duration::from_secs(120),
+            request(&path, &req, Duration::from_secs(100)),
+        )
+        .await
+        .expect("no answer within 120 s")
+        .unwrap();
+        server.abort();
+        assert_eq!(resp["id"], "call-1");
+        assert_eq!(resp["ok"], true);
+        let b64 = resp["result"]["body_base64"].as_str().unwrap();
+        assert_eq!(b64.len(), base64_len(body_len));
+        let body = STANDARD.decode(b64).unwrap();
+        assert_eq!(body.len(), body_len);
+        assert!(body.iter().all(|b| *b == 0xA5));
+        assert_eq!(resp["result"]["payment"]["txid"], "ab".repeat(32));
+    }
+
+    // #122: the agent client stops reading an answer line at its limit instead of buffering
+    // whatever a peer sends; red before the bound (the client read on and timed out).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_stops_reading_an_answer_over_its_line_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut rd = BufReader::new(conn);
+            let mut line = String::new();
+            rd.read_line(&mut line).await.unwrap();
+            let mut conn = rd.into_inner();
+            let chunk = vec![b'a'; 1024 * 1024];
+            let mut sent = 0;
+            while sent <= MAX_ANSWER_BYTES {
+                if conn.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                sent += chunk.len();
+            }
+            std::future::pending::<()>().await;
+        });
+        // A status call, so the client's own reason is in the error (a pay_and_fetch maps
+        // every read failure to the lost answer, tested above).
+        let e = timeout(
+            Duration::from_secs(60),
+            request(
+                &path,
+                &json!({"id": 1, "method": "status"}),
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("the client did not give up within 60 s")
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("exceeds"), "{e:#}");
+        server.abort();
     }
 
     /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).

@@ -284,6 +284,43 @@ async function earlyClose(answer: Json | string | null, readBytes: number, trans
   }
 }
 
+// #122: the same 96 MiB as the daemon's `ipc::MAX_ANSWER_BYTES`, derived from its largest
+// response limit (64 MiB of body is 89,478,488 bytes of base64).
+test("the answer line limit is the daemon's (#122)", () => {
+  const rust = readFileSync(new URL("../../../crates/zenvoyd/src/ipc.rs", import.meta.url), "utf8");
+  assert.match(rust, /pub const MAX_ANSWER_BYTES: usize = 96 \* 1024 \* 1024;/);
+  const src = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+  assert.match(src, /const MAX_RESPONSE_BYTES = 96 \* 1024 \* 1024;/);
+});
+
+// #122: with the operator's largest response limit (64 MiB) the answer carries 85.3 MiB of
+// base64 on one line, which the client reads whole, in one pass (no copy per chunk).
+test("an answer with a body at the daemon's largest limit is returned whole (#122)", { skip: process.platform === "win32" }, async () => {
+  const body = Buffer.alloc(64 * 1024 * 1024, 0xa5);
+  const answer = Buffer.from(JSON.stringify({ id: 1, ok: true, result: {
+    status: 200,
+    content_type: `text/plain; x="${"\\".repeat(200 * 1024)}"`,
+    body_base64: body.toString("base64"),
+    payment: { txid: "ab".repeat(32), amount_zats: 50000, settlement_success: true },
+  } }) + "\n");
+  const endpoint = join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    conn.once("data", () => conn.write(answer));
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    const started = Date.now();
+    const r = await new Zenvoy(endpoint, socketTransport(endpoint, 60_000)).payAndFetch("https://x/");
+    assert.equal(r.body.length, body.length);
+    assert.ok(r.body.equals(body));
+    assert.equal(r.payment?.txid, "ab".repeat(32));
+    assert.ok(Date.now() - started < 30_000, `took ${Date.now() - started} ms`);
+  } finally {
+    server.close();
+  }
+});
+
 test("an answer sent before the request was read is returned, not called lost (#118)", async () => {
   const tooLarge = { id: null, ok: false, error: { code: "invalid_request", message: "request too large or not UTF-8", retryable: false, owner_action: false } };
   const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };

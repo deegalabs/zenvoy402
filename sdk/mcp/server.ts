@@ -52,9 +52,9 @@ function textResult(text: string, isError = false): Json {
 
 // ---- pay_and_fetch result -------------------------------------------------------------------
 //
-// The daemon already caps bodies at 10 MiB, so the adapter has no ceiling of its own: whatever
-// zenvoyd paid for is handed to the client in full (issue #36). The result has two parts that are
-// never mixed:
+// The daemon already caps bodies (the operator's --max-response-bytes: 10 MiB by default, at
+// most 64 MiB, #122), so the adapter has no ceiling of its own: whatever zenvoyd paid for is
+// handed to the client in full (issue #36). The result has two parts that are never mixed:
 //   content[0]          adapter metadata (text, fixed format; merchant strings only via JSON.stringify)
 //   content[1]          the merchant's body, verbatim: text, image, or an embedded resource blob
 //   structuredContent   the same metadata as data
