@@ -5,6 +5,8 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used)]
 
+mod support;
+
 use std::{
     io::Write,
     path::Path,
@@ -59,7 +61,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 #[test]
 fn init_never_reveals_mnemonic() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     let out = run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[]);
     assert!(
         out.status.success(),
@@ -100,7 +102,7 @@ fn init_never_reveals_mnemonic() {
 
 #[test]
 fn passphrase_is_not_read_from_environment() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     // Empty stdin + passphrase-looking env vars: init must fail rather than pick them up.
     let out = run_init(
         dir.path(),
@@ -120,7 +122,7 @@ fn passphrase_is_not_read_from_environment() {
 
 #[test]
 fn backup_refuses_non_terminal_stdout() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
         .status
         .success());
@@ -150,7 +152,7 @@ fn backup_refuses_non_terminal_stdout() {
 
 #[test]
 fn mismatched_passphrases_create_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     let out = run_init(dir.path(), &format!("{PASS}\n{PASS}x\n"), &[]);
     assert!(!out.status.success());
     assert!(!dir.path().join(KEYSTORE_FILE).exists());
@@ -160,7 +162,7 @@ fn mismatched_passphrases_create_nothing() {
 #[test]
 fn data_dir_and_keystore_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     let data = dir.path().join("data");
     assert!(run_init(&data, &format!("{PASS}\n{PASS}\n"), &[])
         .status
@@ -202,7 +204,7 @@ fn pty() -> (std::fs::File, std::fs::File) {
 #[cfg(unix)]
 #[test]
 fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
         .status
         .success());
@@ -245,7 +247,7 @@ fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
 /// tests pin the switch per thread; this one proves the process starts with it off.)
 #[test]
 fn the_binary_starts_with_payment_detail_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
         .status
         .success());
@@ -324,7 +326,7 @@ fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
         .status
         .success());
@@ -439,7 +441,7 @@ fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
 /// connecting); with it off no line carries it.
 #[test]
 fn the_binary_caps_dependency_lines_while_payment_detail_is_off() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     assert!(run_init(dir.path(), &format!("{PASS}\n{PASS}\n"), &[])
         .status
         .success());

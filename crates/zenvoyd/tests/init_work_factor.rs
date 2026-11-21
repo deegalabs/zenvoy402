@@ -3,6 +3,8 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod support;
+
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -12,7 +14,7 @@ const PASS: &str = "integration test passphrase";
 
 #[test]
 fn init_reports_the_work_factor_written_to_the_keystore() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::data_tempdir();
     let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
         .args(["--dir", dir.path().to_str().unwrap(), "init"])
         .stdin(Stdio::piped())

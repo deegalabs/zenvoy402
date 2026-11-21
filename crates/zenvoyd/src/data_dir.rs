@@ -63,7 +63,12 @@ pub fn prepare(dir: &Path, me: u32, root_view: Option<&dyn Sys>) -> io::Result<(
     } else {
         as_user(dir, me)?
     };
-    let fd = pin(dir, &seen).map_err(|e| refuse(&format!("{}: {e}", dir.display())))?;
+    finish(dir, &seen)
+}
+
+/// Pins the judged directory and sets its mode 0700 through the pin.
+fn finish(dir: &Path, seen: &Meta) -> io::Result<()> {
+    let fd = pin(dir, seen).map_err(|e| refuse(&format!("{}: {e}", dir.display())))?;
     std::fs::File::from(fd).set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
@@ -172,6 +177,19 @@ mod tests {
 
     fn my_uid() -> u32 {
         rustix::process::geteuid().as_raw()
+    }
+
+    /// `prepare`'s path for a user other than root, run as `me` whatever uid runs the tests
+    /// (as root, `prepare` itself would take the root path, ZV-136-2).
+    fn prepare_as_user(dir: &Path, me: u32) -> io::Result<()> {
+        let seen = as_user(dir, me)?;
+        finish(dir, &seen)
+    }
+
+    /// The owner of `p` on disk: the user the user-path tests act as.
+    fn owner(p: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p).unwrap().uid()
     }
 
     /// A view in which `dir` and every directory above it are root's, mode 0755.
@@ -294,7 +312,7 @@ mod tests {
         let link = t.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        let m = msg(prepare(&link, my_uid(), None).unwrap_err());
+        let m = msg(prepare_as_user(&link, owner(t.path())).unwrap_err());
         assert!(m.contains("is a symlink; name the directory itself"), "{m}");
         assert!(m.contains("ADR-0021"), "{m}");
 
@@ -314,16 +332,16 @@ mod tests {
     fn a_user_gets_a_fresh_directory_0700_and_an_own_directory_set_to_0700() {
         let t = tempfile::tempdir().unwrap();
         let fresh = t.path().join("a").join("testnet");
-        prepare(&fresh, my_uid(), None).unwrap();
+        prepare_as_user(&fresh, owner(t.path())).unwrap();
         assert_eq!(mode(&fresh), 0o700);
         let own = t.path().join("own");
         std::fs::create_dir(&own).unwrap();
         std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
-        prepare(&own, my_uid(), None).unwrap();
+        prepare_as_user(&own, owner(t.path())).unwrap();
         assert_eq!(mode(&own), 0o700);
         let file = t.path().join("file");
         std::fs::write(&file, b"").unwrap();
-        let m = msg(prepare(&file, my_uid(), None).unwrap_err());
+        let m = msg(prepare_as_user(&file, owner(t.path())).unwrap_err());
         assert!(m.contains("is not a directory"), "{m}");
     }
 
@@ -334,7 +352,7 @@ mod tests {
         let d = t.path().join("d");
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let m = msg(prepare(&d, my_uid() + 1, None).unwrap_err());
+        let m = msg(prepare_as_user(&d, owner(&d).wrapping_add(1)).unwrap_err());
         assert!(m.contains("is owned by another user"), "{m}");
         assert_eq!(mode(&d), 0o755);
     }
