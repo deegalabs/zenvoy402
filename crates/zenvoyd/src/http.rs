@@ -49,7 +49,9 @@ fn header_value_ok(v: &str, max: usize) -> bool {
 /// headers (exactly one of each, more than one is an error; an invalid value is an error, never a silent
 /// drop, because paying and then presenting no proof is the failure to avoid); the agent's
 /// allowlisted headers (the first valid occurrence of each name is sent, a bad value drops only
-/// that occurrence); `accept: */*` when the agent gave none. Nothing else reaches the merchant.
+/// that occurrence); `accept: */*` when the agent gave none. Nothing else reaches the merchant
+/// from the agent; `plan_request` adds the framing (`content-length`) and the HTTP stack the
+/// `host` of the URL.
 fn outgoing_headers(headers: &[(String, String)]) -> Result<Vec<(&'static str, String)>, String> {
     let mut out: Vec<(&'static str, String)> = vec![("user-agent", USER_AGENT.to_string())];
     for name in DAEMON_OWNED_HEADERS {
@@ -351,11 +353,21 @@ fn plan_tor_request(req: &HttpRequest) -> Result<TorPlan<'_>, String> {
     })
 }
 
-/// The body the Tor path hands hyper for a POST: the planned bytes, empty when there are none.
-fn tor_post_body(planned: &PlannedRequest<'_>) -> http_body_util::Full<hyper::body::Bytes> {
-    http_body_util::Full::new(hyper::body::Bytes::copy_from_slice(
+/// What the Tor path hands the Tor client besides the URL: the step that puts the planned
+/// headers on the request, and the body of a POST (the planned bytes, empty when there are
+/// none). `TorFetcher::fetch` takes both from here and adds nothing, and so does the wire test,
+/// so the test encodes what the fetcher sends (#123).
+fn tor_request_parts(
+    planned: PlannedRequest<'_>,
+) -> (
+    impl Fn(hyper::http::request::Builder) -> hyper::http::request::Builder,
+    http_body_util::Full<hyper::body::Bytes>,
+) {
+    let body = http_body_util::Full::new(hyper::body::Bytes::copy_from_slice(
         planned.body.unwrap_or_default(),
-    ))
+    ));
+    let headers = planned.headers;
+    (move |b| apply_headers(b, &headers), body)
 }
 
 /// A response body read over Tor: whole, or over `MAX_BODY_BYTES` (reading stopped there).
@@ -409,9 +421,7 @@ impl Fetcher for TorFetcher {
             method,
             planned,
         } = plan_tor_request(req)?;
-        let body = tor_post_body(&planned);
-        let headers = planned.headers;
-        let set_headers = move |b: hyper::http::request::Builder| apply_headers(b, &headers);
+        let (set_headers, body) = tor_request_parts(planned);
         let client = self.circuits.get(&host, || self.tor.isolated_client());
         let resp = match method {
             TorMethod::Get => {
@@ -983,12 +993,19 @@ mod tests {
 
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
-    /// What the Tor path would put on the request: the same two steps `TorFetcher::fetch` runs.
+    /// What the Tor path puts on a GET with these agent headers: the plan and the parts
+    /// `TorFetcher::fetch` uses.
     fn tor_request_builder(
         b: hyper::http::request::Builder,
         headers: &[(String, String)],
     ) -> hyper::http::request::Builder {
-        apply_headers(b, &outgoing_headers(headers).unwrap())
+        let req = HttpRequest {
+            url: "https://a.example/".into(),
+            method: "GET".into(),
+            headers: headers.to_vec(),
+            body: None,
+        };
+        tor_request_parts(plan_tor_request(&req).unwrap().planned).0(b)
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -2000,52 +2017,77 @@ mod tests {
     /// The body shapes of the #123 matrix: absent, empty, small.
     const BODIES: &[Option<&[u8]>] = &[None, Some(b""), Some(b"{\"q\":1}")];
 
+    /// Framing and routing headers an agent may try to set: none of them reaches the wire.
+    const AGENT_FRAMING: &[(&str, &str)] = &[
+        ("Content-Length", "999"),
+        ("content-length", "1"),
+        ("Transfer-Encoding", "chunked"),
+        ("Host", "evil.example"),
+    ];
+
     fn with_body(url: String, method: &str, body: Option<&[u8]>) -> HttpRequest {
         HttpRequest {
             url,
             method: method.into(),
-            headers: vec![],
+            headers: hdrs(AGENT_FRAMING),
             body: body.map(<[u8]>::to_vec),
         }
     }
 
-    /// The request head hyper writes for what the Tor path sends (`TorFetcher::fetch` without
-    /// the circuit: the same plan, the same body type, hyper's http1 encoder over a local pipe).
+    /// The framing and routing lines of a raw request, in order: every `content-length`,
+    /// `transfer-encoding` and `host`.
+    fn framing(raw: &[u8]) -> Vec<String> {
+        lines(raw)
+            .into_iter()
+            .filter(|l| {
+                ["content-length:", "transfer-encoding:", "host:"]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+            })
+            .collect()
+    }
+
+    /// The request hyper writes for what the Tor path sends, without the circuit: the parts
+    /// `TorFetcher::fetch` hands the Tor client (`tor_request_parts`), put together as
+    /// `zcash_client_backend` 0.25.0 puts them together (`tor/http.rs`, `make_http_request`:
+    /// the caller's headers, the method, the whole URL, the body, then `host` set from the
+    /// URL), through hyper's http1 encoder over a local pipe.
     async fn tor_wire(req: &HttpRequest) -> Vec<u8> {
         let TorPlan {
             uri,
-            host,
             method,
             planned,
+            ..
         } = plan_tor_request(req).unwrap();
+        let (set_headers, body) = tor_request_parts(planned);
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(Io(client))
             .await
             .unwrap();
         tokio::spawn(conn);
-        let b = apply_headers(hyper::Request::builder(), &planned.headers)
-            .uri(uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"))
-            .header("host", host);
-        let send = match method {
-            TorMethod::Get => tokio::spawn(
-                sender.send_request(
-                    b.method("GET")
-                        .body(http_body_util::Either::Left(http_body_util::Empty::<
-                            hyper::body::Bytes,
-                        >::new(
-                        )))
-                        .unwrap(),
-                ),
-            ),
-            TorMethod::Post => tokio::spawn(
-                sender.send_request(
-                    b.method("POST")
-                        .body(http_body_util::Either::Right(tor_post_body(&planned)))
-                        .unwrap(),
-                ),
-            ),
+        let host = uri.authority().unwrap().as_str().to_string();
+        let b = set_headers(hyper::Request::builder()).uri(uri);
+        let mut request = match method {
+            TorMethod::Get => b
+                .method("GET")
+                .body(http_body_util::Either::Left(http_body_util::Empty::<
+                    hyper::body::Bytes,
+                >::new()))
+                .unwrap(),
+            TorMethod::Post => b
+                .method("POST")
+                .body(http_body_util::Either::Right(body))
+                .unwrap(),
         };
-        let raw = read_request(&mut server).await;
+        request.headers_mut().insert(
+            hyper::header::HOST,
+            hyper::header::HeaderValue::from_str(&host).unwrap(),
+        );
+        let send = tokio::spawn(sender.send_request(request));
+        // A body shorter than its `content-length` would be waited for without end.
+        let raw = tokio::time::timeout(Duration::from_secs(5), read_request(&mut server))
+            .await
+            .expect("the Tor request was not written whole");
         send.abort();
         raw
     }
@@ -2074,12 +2116,25 @@ mod tests {
                 let req = with_body(format!("https://localhost:{port}/x"), method, *body);
                 fetcher.fetch(&req).await.unwrap();
                 let clear = last(&cap);
-                let len = lines(&clear)
+                // Exactly these lines, whatever the agent sent: one computed `content-length`
+                // (none on GET and HEAD), no `transfer-encoding`, the `host` of the URL.
+                let mut want: Vec<String> = (!is_bodyless(method))
+                    .then(|| format!("content-length: {}", body.unwrap_or_default().len()))
                     .into_iter()
-                    .find_map(|l| l.strip_prefix("content-length: ").map(str::to_string));
-                let want =
-                    (!is_bodyless(method)).then(|| body.unwrap_or_default().len().to_string());
-                assert_eq!(len, want, "{method} {body:?}: {:?}", lines(&clear));
+                    .collect();
+                want.push(format!("host: localhost:{port}"));
+                want.sort();
+                let sorted_framing = |raw: &[u8]| {
+                    let mut f = framing(raw);
+                    f.sort();
+                    f
+                };
+                assert_eq!(
+                    sorted_framing(&clear),
+                    want,
+                    "{method} {body:?}: {:?}",
+                    lines(&clear)
+                );
                 if matches!(method, "GET" | "POST") {
                     let tor = tor_wire(&req).await;
                     assert_eq!(
@@ -2089,13 +2144,14 @@ mod tests {
                         lines(&clear),
                         lines(&tor)
                     );
-                    let framing = |raw: &[u8]| {
-                        lines(raw)
-                            .into_iter()
-                            .filter(|l| l.starts_with("content-length:"))
-                            .collect::<Vec<_>>()
-                    };
-                    assert_eq!(framing(&clear), framing(&tor), "{method} {body:?}");
+                    assert_eq!(
+                        sorted_framing(&tor),
+                        want,
+                        "{method} {body:?}: {:?}",
+                        lines(&tor)
+                    );
+                    let sent = |raw: &[u8]| raw.ends_with(body.unwrap_or_default());
+                    assert!(sent(&clear) && sent(&tor), "{method} {body:?}: body bytes");
                 }
             }
         }
@@ -2142,6 +2198,14 @@ mod tests {
                     vec![want.as_str()]
                 };
                 assert_eq!(len, want, "{method} {body:?}");
+                assert!(
+                    !clear
+                        .headers
+                        .iter()
+                        .any(|(k, _)| matches!(*k, "transfer-encoding" | "host")),
+                    "{method} {body:?}: {:?}",
+                    clear.headers
+                );
                 assert_eq!(
                     clear.body,
                     body.filter(|b| !b.is_empty()),
