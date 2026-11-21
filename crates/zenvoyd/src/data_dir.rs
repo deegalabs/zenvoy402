@@ -54,7 +54,9 @@ pub fn prepare(dir: &Path, me: u32, root_view: Option<&dyn Sys>) -> io::Result<(
     let seen = if me == 0 {
         let Some(sys) = root_view else {
             return Err(refuse(
-                "operator commands run as root only on Linux; run them as the data directory's owner",
+                "operator commands run as root only on Linux; run them as a user other than root \
+                 that owns the data directory (for a directory root owns, give it to that user \
+                 first, or pass --dir with a new directory that user creates)",
             ));
         };
         as_root(sys, dir)?
@@ -85,22 +87,18 @@ fn as_user(dir: &Path, me: u32) -> io::Result<Meta> {
     Ok(m)
 }
 
-/// Root: the data directory must be root's and pass `unlock-service`'s rule; a missing one is
-/// created only under root-controlled directories.
+/// Root: the data directory must be root's and pass `unlock-service`'s rule; its missing levels
+/// are created, one at a time from the top, only under root-controlled directories.
 fn as_root(sys: &dyn Sys, dir: &Path) -> io::Result<Meta> {
-    // The owner first, for the usual mistake (root over the service user's directory).
-    if let Ok(m) = sys.lstat(dir) {
-        if m.kind == Kind::Dir {
-            check_dir_owner(dir, m.uid, 0)?;
-        }
+    match sys.lstat(dir) {
+        // The owner first, for the usual mistake (root over the service user's directory).
+        Ok(m) if m.kind == Kind::Dir => check_dir_owner(dir, m.uid, 0)?,
+        // Every missing level, from the top, each judged before it is created (ZV-136-1). A
+        // relative path is left to the rule, which refuses it.
+        Err(SysError::NotFound) if dir.is_absolute() => create_as_root(sys, dir)?,
+        _ => {}
     }
-    let verdict = match unlock_data_dir(sys, dir) {
-        DataDir::Missing => {
-            create_as_root(sys, dir)?;
-            unlock_data_dir(sys, dir)
-        }
-        v => v,
-    };
+    let verdict = unlock_data_dir(sys, dir);
     let DataDir::Trusted(m) = verdict else {
         return Err(refuse(&verdict.describe(dir)));
     };
@@ -190,6 +188,99 @@ mod tests {
 
     fn msg(e: io::Error) -> String {
         e.to_string()
+    }
+
+    /// A root view that sees the real disk under `real` (so it shows what `prepare` creates),
+    /// with every node there reported as root's; everything else comes from `fake`.
+    struct RealUnder {
+        fake: FakeSys,
+        real: PathBuf,
+    }
+
+    impl Sys for RealUnder {
+        fn euid(&self) -> u32 {
+            0
+        }
+        fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
+            if !path.starts_with(&self.real) {
+                return self.fake.lstat(path);
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(m) => Ok(Meta {
+                    uid: 0,
+                    gid: 0,
+                    ..meta_of(&m)
+                }),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(SysError::NotFound),
+                Err(e) => Err(SysError::Failed(e.to_string())),
+            }
+        }
+        fn stat(&self, path: &Path) -> Result<Meta, SysError> {
+            self.fake.stat(path)
+        }
+        fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
+            if path.starts_with(&self.real) {
+                return std::fs::read_link(path).map_err(|e| SysError::Failed(e.to_string()));
+            }
+            self.fake.read_link(path)
+        }
+        fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
+            self.fake.read_file(path, max)
+        }
+        fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<std::ffi::OsString>, SysError> {
+            self.fake.read_dir(path, max)
+        }
+        fn run(
+            &self,
+            program: &Path,
+            args: &[&str],
+            max: usize,
+            timeout: std::time::Duration,
+        ) -> Result<crate::doctor::sys::Output, SysError> {
+            self.fake.run(program, args, max, timeout)
+        }
+        fn operator_env(&self, var: crate::doctor::sys::OperatorVar) -> Option<String> {
+            self.fake.operator_env(var)
+        }
+        fn probe_as(
+            &self,
+            target: &crate::doctor::probe::Target,
+            probes: &[crate::doctor::probe::Probe],
+        ) -> Result<Vec<crate::doctor::probe::Answer>, String> {
+            self.fake.probe_as(target, probes)
+        }
+    }
+
+    /// The parent of `real` and everything above it root's, mode 0755, in the fake part; the
+    /// disk from `real` down.
+    fn real_under(real: &Path) -> RealUnder {
+        let mut fake = root_chain(real.parent().unwrap());
+        fake.dir(real.parent().unwrap().to_str().unwrap(), 0, 0, 0o755);
+        RealUnder {
+            fake,
+            real: real.to_path_buf(),
+        }
+    }
+
+    /// ZV-136-1: root on a fresh account, `--dir` defaulting to `$HOME/.zenvoy/<network>` with
+    /// both levels missing under root-controlled directories: `prepare` creates both, 0700,
+    /// each judged before it is created. (The real disk is the test user's, so the pin, which
+    /// compares the real owner, refuses at the end; root would pass it.)
+    #[test]
+    fn root_prepare_creates_every_missing_level_under_root_controlled_directories() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let top = t.path().join(".zenvoy");
+        let dir = top.join("testnet");
+        let view = real_under(t.path());
+        let r = prepare(&dir, 0, Some(&view));
+        assert!(dir.exists(), "not created: {r:?}");
+        assert_eq!(mode(&top), 0o700, "{r:?}");
+        assert_eq!(mode(&dir), 0o700, "{r:?}");
+        if my_uid() != 0 {
+            let m = msg(r.unwrap_err());
+            assert!(m.contains("changed between the check and the open"), "{m}");
+        }
     }
 
     /// The decisive case (#136): a `--dir` that is a link to a 0755 directory is refused; the
