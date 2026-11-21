@@ -788,7 +788,23 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
 #[test]
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
+    // The data directory must pass unlock-service's own rule first (#127), or the refusal
+    // below would be the data directory's and the socket check would go untested (ZV-127-2).
+    let d = match scratch_data_dir() {
+        Ok(d) => d,
+        Err(why) if std::env::var_os("CI").is_some() => panic!(
+            "no scratch directory here passes unlock-service's data-directory rule, so the \
+             socket check cannot be reached: {why}; give CARGO_TARGET_TMPDIR, TMPDIR or HOME \
+             a chain owned by root or the test user with no group or other write"
+        ),
+        Err(why) => {
+            eprintln!(
+                "SKIPPED (not proven here): no scratch directory passes unlock-service's \
+                 data-directory rule ({why}); with CI set this fails"
+            );
+            return;
+        }
+    };
     init(d.path());
     // The socket directories sit under a 0777 directory of their own, apart from the data
     // directory, so every case is refused for that ancestor whoever runs the test and wherever
@@ -830,6 +846,105 @@ fn unlock_service_refuses_a_shared_socket_directory() {
             dir.exists(),
             mode.is_some(),
             "{name}: no socket directory is created"
+        );
+    }
+}
+
+/// A 0700 data directory whose chain passes unlock-service's data-directory rule, under the
+/// first of Cargo's per-target scratch directory, TMPDIR and HOME that gives one; else why none
+/// did.
+#[cfg(target_os = "linux")]
+fn scratch_data_dir() -> Result<tempfile::TempDir, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bases = [
+        Some(std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        Some(std::env::temp_dir()),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    ];
+    let mut why = Vec::new();
+    for base in bases.into_iter().flatten() {
+        let Ok(d) = tempfile::tempdir_in(&base) else {
+            why.push(format!("{}: cannot create a directory", base.display()));
+            continue;
+        };
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        match untrusted_step_above(d.path()) {
+            None => return Ok(d),
+            Some(w) => why.push(w),
+        }
+    }
+    Err(why.join("; "))
+}
+
+/// Why `dir`'s ancestors would fail unlock-service's data-directory rule (a step not owned by
+/// root or `dir`'s owner, or writable by group or other), if they would.
+#[cfg(target_os = "linux")]
+fn untrusted_step_above(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::symlink_metadata(dir).unwrap().uid();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    dir.ancestors().skip(1).find_map(|a| {
+        let m = std::fs::symlink_metadata(a).unwrap();
+        (![0, owner].contains(&m.uid()) || m.mode() & 0o022 != 0).then(|| {
+            format!(
+                "{}: uid {}, mode {:o}",
+                a.display(),
+                m.uid(),
+                m.mode() & 0o7777
+            )
+        })
+    })
+}
+
+/// `unlock-service` judges the data directory before it creates or touches anything in it or
+/// anywhere else, and before the passphrase is read (#127): a link
+/// is refused; a missing directory is refused and not created; nothing is created or changed.
+#[cfg(target_os = "linux")]
+#[test]
+fn unlock_service_judges_the_data_directory_before_touching_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Where the steps above are not trusted, that is the reason given; the rest holds anyway.
+    let chain_ok = untrusted_step_above(t.path()).is_none();
+    let target = t.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let missing = t.path().join("absent").join("testnet");
+    let sock_dir = t.path().join("unlock");
+    for (dir, words) in [(&link, "is a symlink"), (&missing, "does not exist")] {
+        // Empty stdin: the refusal must be the data directory's, not a failed read.
+        let out = zenvoyd(
+            dir,
+            &[
+                "unlock-service",
+                "--unit",
+                "zenvoyd-does-not-exist.service",
+                "--unlock-socket",
+                sock_dir.join("socket").to_str().unwrap(),
+            ],
+            "",
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "{words}: unlock-service changes nothing");
+        assert!(
+            !t.path().join("absent").exists(),
+            "{words}: nothing is created"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "{words}: no socket directory is created"
+        );
+        assert_refused(&out, "refusing to unlock the service: data directory");
+        if chain_ok {
+            assert_refused(&out, words);
+        }
+        assert_refused(&out, "ADR-0014");
+        assert!(
+            !stderr(&out).contains("empty passphrase"),
+            "{}",
+            stderr(&out)
         );
     }
 }

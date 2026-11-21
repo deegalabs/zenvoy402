@@ -74,7 +74,7 @@ Inputs an attacker controls:
    - `http::TorFetcher` (GET/POST only, a per-host isolated circuit map).
    - `Transport::connect` must never fall back to clearnet under `--tor`.
 8. **Deployment.**
-   - `deploy/systemd/zenvoyd.service` and `zenvoyd unlock-service`: socket directory checks, a single accept, timeout.
+   - `deploy/systemd/zenvoyd.service` and `zenvoyd unlock-service`: data directory and socket directory checks, a single accept, timeout.
    - `deploy/docker/*`.
 
 ## 5. Evidence already collected
@@ -105,6 +105,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 - **Merchant trust:** a merchant can take the payment and refuse to serve. x402 has no escrow. The memo nonce binds a payment to one challenge; it does not force delivery.
 - **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste, humantime via Arti): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18, #66.
 - **Single account; no seed-restore flow** yet. When one is added, it must not ask for an exact birthday (ADR-0015).
+- `unlock-service` checks the data directory before it creates or opens anything and before the passphrase prompt (`doctor::trust::unlock_data_dir`, the doctor's FILE-01 and FILE-02 rule with the directory's owner as the service account): an existing directory, not a link, with no group or other bits, every directory above it owned by root or that owner with no group or other write. It never creates the data directory or changes its mode, and reads the keystore through a handle of the checked directory, without following a link (ADR-0014, amendment 2026-11-21; I-180). Residual: the keystore file's owner and mode are left to the doctor's FILE-03.
 - `unlock-service` checks the unlock socket's directory before the passphrase prompt, with the same trust walk as the doctor's SOCK-04 (`doctor::trust::unlock_dir`): the directory is owned by root with no group or other bits, and every directory above it, walked as consumed, is owned by root with no group or other write. It then holds the directory open (no link followed, matched against what was checked) and binds a root-owned 0600 socket through that handle (mode set on the descriptor before the bind) (ADR-0014, amendment 2026-11-20; I-176). The passphrase is written only to a peer whose `SO_PEERCRED` uid is 0 (systemd). Residual: any root process that connects first gets it; root is out of scope (ADR-0003).
 
 ## 7. Reproducing
