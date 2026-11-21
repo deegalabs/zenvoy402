@@ -1593,6 +1593,35 @@ mod agent_cli_tests {
 mod tests {
     use super::*;
 
+    /// ZV-127-3: the passphrase is checked against the keystore of the pinned data directory,
+    /// whatever its path names afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unlock_service_reads_the_keystore_through_the_pinned_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let elsewhere = t.path().join("elsewhere");
+        for d in [&a, &elsewhere] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pass_a = Passphrase::new("pinned keystore passphrase".into());
+        let pass_b = Passphrase::new("other keystore passphrase".into());
+        zenvoy_keystore::create(&a.join(KEYSTORE_FILE), &pass_a).unwrap();
+        zenvoy_keystore::create(&elsewhere.join(KEYSTORE_FILE), &pass_b).unwrap();
+        let view = unlock_socket::tests::real_trusted_view(&a);
+        let data = unlock_socket::prepare_data_dir(&view, &a).unwrap();
+        // After the check, the path names another directory with another keystore.
+        std::fs::rename(&a, t.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &a).unwrap();
+        check_keystore(&data, &pass_a).unwrap();
+        assert!(
+            check_keystore(&data, &pass_b).is_err(),
+            "the keystore at the path's new target was read"
+        );
+    }
+
     #[test]
     fn unlock_service_timeouts_are_bounded_at_parse_time() {
         for flag in ["--timeout", "--ready-timeout"] {

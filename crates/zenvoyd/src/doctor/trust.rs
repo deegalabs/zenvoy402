@@ -608,7 +608,7 @@ pub(crate) mod tests {
             // The reference deployment: the service account owns the parent and the directory.
             ("var/lib/z:d:998:700;var/lib/z/t:d:998:700", "/var/lib/z/t", "trusted"),
             ("var/lib/z:d:0:755;var/lib/z/t:d:0:700", "/var/lib/z/t", "trusted"),
-            ("var/lib/z:d:998:700;var/lib/z/t:l:998:777:@etc;etc:d:0:755", "/var/lib/z/t", "symlink"),
+            ("var/lib/z:d:998:700;var/lib/z/t:l:998:777:@srv/other;srv:d:0:755;srv/other:d:0:755", "/var/lib/z/t", "symlink"),
             ("var/lib/z:d:998:700", "/var/lib/z/t", "missing"),
             ("var/lib/z:d:998:700;var/lib/z/t:f:998:600", "/var/lib/z/t", "not_dir"),
             ("var/lib/z:d:998:700;var/lib/z/t:d:998:750", "/var/lib/z/t", "bad_mode"),
@@ -659,6 +659,106 @@ pub(crate) mod tests {
             name(&unlock_data_dir(&sys, Path::new("/var/lib/z/t"))),
             "not_checked"
         );
+    }
+
+    /// A view whose `lstat` of `path` answers from `first` on the first call and from
+    /// `second` afterwards; every other observation comes from `first`.
+    struct Changes {
+        first: FakeSys,
+        second: FakeSys,
+        path: PathBuf,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Sys for Changes {
+        fn euid(&self) -> u32 {
+            self.first.euid()
+        }
+        fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
+            if path != self.path {
+                return self.first.lstat(path);
+            }
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 1 {
+                self.first.lstat(path)
+            } else {
+                self.second.lstat(path)
+            }
+        }
+        fn stat(&self, path: &Path) -> Result<Meta, SysError> {
+            self.first.stat(path)
+        }
+        fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
+            self.first.read_link(path)
+        }
+        fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
+            self.first.read_file(path, max)
+        }
+        fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
+            self.first.read_dir(path, max)
+        }
+        fn run(
+            &self,
+            program: &Path,
+            args: &[&str],
+            max: usize,
+            timeout: std::time::Duration,
+        ) -> Result<crate::doctor::sys::Output, SysError> {
+            self.first.run(program, args, max, timeout)
+        }
+        fn operator_env(&self, var: crate::doctor::sys::OperatorVar) -> Option<String> {
+            self.first.operator_env(var)
+        }
+        fn probe_as(
+            &self,
+            target: &crate::doctor::probe::Target,
+            probes: &[crate::doctor::probe::Probe],
+        ) -> Result<Vec<crate::doctor::probe::Answer>, String> {
+            self.first.probe_as(target, probes)
+        }
+    }
+
+    /// The directory the second pass sees must be the one the first pass judged (#127).
+    #[test]
+    fn the_unlock_data_dir_rule_refuses_a_directory_that_changed_between_its_passes() {
+        let base = "var:d:0:755;var/lib:d:0:755;var/lib/z:d:998:700";
+        let tree = || fake_tree(&format!("{base};var/lib/z/t:d:998:700"));
+        let t = PathBuf::from("/var/lib/z/t");
+        let view = |second| Changes {
+            first: tree(),
+            second,
+            path: t.clone(),
+            calls: Default::default(),
+        };
+        assert!(matches!(
+            unlock_data_dir(&view(tree()), &t),
+            DataDir::Trusted(_)
+        ));
+        let m = tree().lstat(&t).unwrap();
+        let mut other_inode = tree();
+        other_inode.identity("/var/lib/z/t", m.dev, m.ino + 1_000);
+        let mut other_dev = tree();
+        other_dev.identity("/var/lib/z/t", m.dev + 1, m.ino);
+        let mut other_owner = tree();
+        other_owner.dir("/var/lib/z/t", 0, 0, 0o700);
+        other_owner.identity("/var/lib/z/t", m.dev, m.ino);
+        let mut a_link = tree();
+        a_link.link("/var/lib/z/t", 998, "/srv/other");
+        a_link.identity("/var/lib/z/t", m.dev, m.ino);
+        for (what, second) in [
+            ("another inode", other_inode),
+            ("another device", other_dev),
+            ("another owner", other_owner),
+            ("a link", a_link),
+        ] {
+            let view = view(second);
+            let got = unlock_data_dir(&view, &t);
+            assert!(
+                matches!(&got, DataDir::NotChecked(s) if s.contains("changed while it was judged")),
+                "{what}: {got:?}"
+            );
+            assert_eq!(view.calls.get(), 2, "{what}: both passes looked");
+        }
     }
 
     #[test]

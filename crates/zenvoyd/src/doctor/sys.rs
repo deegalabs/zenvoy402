@@ -661,6 +661,21 @@ mod fake {
             self
         }
 
+        /// Sets the device and inode of an existing node (to describe a real file).
+        pub fn identity(&mut self, path: &str, dev: u64, ino: u64) -> &mut Self {
+            if let Some(node) = self.nodes.get_mut(Path::new(path)) {
+                match node {
+                    FakeNode::File { meta, .. }
+                    | FakeNode::Dir { meta }
+                    | FakeNode::Link { meta, .. } => {
+                        meta.dev = dev;
+                        meta.ino = ino;
+                    }
+                }
+            }
+            self
+        }
+
         /// A FIFO or device node: `lstat` shows `Kind::Other`; it cannot be read.
         pub fn special(&mut self, path: &str, uid: u32, gid: u32, mode: u32) -> &mut Self {
             let meta = self.meta(Kind::Other, uid, gid, mode);

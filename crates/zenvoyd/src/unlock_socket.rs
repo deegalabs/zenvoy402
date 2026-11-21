@@ -315,7 +315,7 @@ impl Drop for Bound {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::doctor::sys::{FakeSys, Kind};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -604,6 +604,41 @@ mod tests {
         let absent = t.path().join("absent");
         assert!(prepare_data_dir(&crate::doctor::sys::LinuxSys, &absent).is_err());
         assert!(!absent.exists(), "a missing data directory is not created");
+    }
+
+    /// A view in which `dir` and every directory above it are root's, mode 0755, and `dir`
+    /// carries its real device and inode, so the pin can match it.
+    pub(crate) fn real_trusted_view(dir: &Path) -> FakeSys {
+        let mut s = trusted_view(dir);
+        let m = seen(dir);
+        s.dir(dir.to_str().unwrap(), m.uid, m.gid, 0o700);
+        s.identity(dir.to_str().unwrap(), m.dev, m.ino);
+        s
+    }
+
+    /// ZV-127-3: the handle must be the directory the rule judged; a view that judges a real
+    /// directory as trusted but names another device and inode is refused.
+    #[test]
+    fn prepare_data_dir_refuses_a_handle_that_is_not_the_judged_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_data_dir(&real_trusted_view(&a), &a).unwrap();
+        let mut view = real_trusted_view(&a);
+        let m = seen(&a);
+        view.identity(a.to_str().unwrap(), m.dev, m.ino + 1);
+        let msg = format!("{:#}", prepare_data_dir(&view, &a).unwrap_err());
+        assert!(
+            msg.contains("refusing to unlock the service: data directory"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("changed between the check and the open"),
+            "{msg}"
+        );
+        view.identity(a.to_str().unwrap(), m.dev + 1, m.ino);
+        assert!(prepare_data_dir(&view, &a).is_err(), "another device");
     }
 
     #[test]
