@@ -310,6 +310,8 @@ async fn run(cli: Cli) -> Result<()> {
     // that has none, which is exactly the isolated deployment).
     let dir = match (&cli.cmd, &cli.socket) {
         (Cmd::Agent { .. }, Some(_)) => PathBuf::new(),
+        // Judged in its own branch, never created or changed (#127).
+        (Cmd::UnlockService { .. }, _) => data_dir_path(&cli)?,
         _ => data_dir(&cli)?,
     };
     let server = cli
@@ -733,11 +735,14 @@ async fn run(cli: Cli) -> Result<()> {
             timeout,
             ready_timeout,
         } => {
-            // Judge and pin the socket's directory before the passphrase is typed (#111).
+            // Judge and pin the data directory before anything is created or opened, then the
+            // socket's directory, both before the passphrase is typed (#127, #111).
+            let data = prepare_data_dir(&dir)?;
             let pinned = prepare_unlock_socket(&unlock_socket)?;
             let pass = read_passphrase("Keystore passphrase: ")?;
-            // Catch typos before starting anything: the passphrase must open this keystore.
-            drop(zenvoy_keystore::unlock(&keystore, &pass)?);
+            // Catch typos before starting anything: the passphrase must open this keystore,
+            // read through the pinned data directory.
+            check_keystore(&data, &pass)?;
             unlock_service(&pass, &unit, pinned, Duration::from_secs(timeout))?;
             drop(pass);
             println!("passphrase handed to {unit}; waiting for it to unlock");
@@ -911,8 +916,10 @@ fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
     }
 }
 
-fn data_dir(cli: &Cli) -> Result<PathBuf> {
-    let dir = match &cli.dir {
+/// The data directory's path, from `--dir` or the default under `$HOME`; nothing is checked,
+/// created or changed.
+fn data_dir_path(cli: &Cli) -> Result<PathBuf> {
+    Ok(match &cli.dir {
         Some(d) => d.clone(),
         None => {
             let home = std::env::var_os("HOME")
@@ -924,11 +931,15 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
             };
             PathBuf::from(home).join(".zenvoy").join(net)
         }
-    };
-    // `unlock-service` runs as root over the service user's directory by design (ADR-0014).
-    let owner_must_match = !matches!(cli.cmd, Cmd::UnlockService { .. });
-    create_private_dir(&dir, owner_must_match)
-        .with_context(|| format!("creating data dir {}", dir.display()))?;
+    })
+}
+
+/// The data directory, created (0700) when absent; it must be the caller's. Not used by
+/// `unlock-service`, which runs as root over the service user's directory and only judges it
+/// (`prepare_data_dir`, ADR-0014).
+fn data_dir(cli: &Cli) -> Result<PathBuf> {
+    let dir = data_dir_path(cli)?;
+    create_private_dir(&dir).with_context(|| format!("creating data dir {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -949,21 +960,43 @@ fn check_dir_owner(dir: &Path, dir_uid: u32, my_uid: u32) -> std::io::Result<()>
     ))
 }
 
-fn create_private_dir(dir: &std::path::Path, owner_must_match: bool) -> std::io::Result<()> {
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if owner_must_match {
-            let uid = std::fs::metadata(dir)?.uid();
-            let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
-            check_dir_owner(dir, uid, me)?;
-        }
+        let uid = std::fs::metadata(dir)?.uid();
+        let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
+        check_dir_owner(dir, uid, me)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
-    let _ = owner_must_match;
     Ok(())
+}
+
+/// Judges and pins the data directory for `unlock-service` before anything is created or
+/// opened (`unlock_socket::prepare_data_dir`, issue #127).
+#[cfg(target_os = "linux")]
+fn prepare_data_dir(dir: &Path) -> Result<unlock_socket::PinnedDataDir> {
+    unlock_socket::prepare_data_dir(&doctor::sys::LinuxSys, dir)
+}
+
+/// The passphrase must open the keystore, read through the pinned data directory without
+/// following a link.
+#[cfg(target_os = "linux")]
+fn check_keystore(data: &unlock_socket::PinnedDataDir, pass: &Passphrase) -> Result<()> {
+    let file = data.open_file(KEYSTORE_FILE)?;
+    drop(zenvoy_keystore::unlock(&file.path(), pass)?);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_keystore(data: &std::convert::Infallible, _: &Passphrase) -> Result<()> {
+    match *data {}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_data_dir(_: &Path) -> Result<std::convert::Infallible> {
+    bail!("unlock-service is only available on Linux with systemd")
 }
 
 /// Judges the unlock socket's directory with the doctor's SOCK-04 rule and pins it

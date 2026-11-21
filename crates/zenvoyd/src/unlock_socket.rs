@@ -9,6 +9,12 @@
 //! with mode 0600 set on its descriptor before the bind (the process umask is never changed),
 //! must then be a root-owned socket, and the passphrase goes only to a peer whose kernel
 //! credentials (`SO_PEERCRED`) show root.
+//!
+//! The data directory is judged first, before anything is created or opened anywhere
+//! ([`unlock_data_dir`]: a directory, not a link, with no group or other bits, every directory
+//! above it owned by root or the directory's owner with no group or other write), and pinned
+//! the same way. `unlock-service` never creates it or changes its mode, and reads the keystore
+//! through the pinned handle, opened without following a link (issue #127).
 
 use std::{
     ffi::OsString,
@@ -21,7 +27,7 @@ use rustix::fs::{FileType, Mode, OFlags};
 
 use crate::doctor::{
     sys::{Meta, Sys},
-    trust::{unlock_dir, unlock_socket, UnlockDir},
+    trust::{unlock_data_dir, unlock_dir, unlock_socket, DataDir, UnlockDir},
 };
 
 /// What an operator has to fix, after the reason.
@@ -32,6 +38,84 @@ const FIX: &str = "the unlock socket's directory must be owned by root with no g
 
 fn refuse(why: &str) -> anyhow::Error {
     anyhow!("refusing to hand over the passphrase: {why}; {FIX}")
+}
+
+/// What an operator has to fix about the data directory, after the reason.
+const DATA_FIX: &str = "the data directory must exist and be a directory, not a link, with no \
+                        group or other bits, and every directory above it owned by root or the \
+                        data directory's owner with no group or other write; unlock-service \
+                        never creates or changes it: create it with `zenvoyd init` as the \
+                        service user and pass its absolute path with --dir (ADR-0014)";
+
+fn refuse_data_dir(why: &str) -> anyhow::Error {
+    anyhow!("refusing to unlock the service: data directory {why}; {DATA_FIX}")
+}
+
+/// The data directory, judged and held open.
+#[derive(Debug)]
+pub struct PinnedDataDir {
+    fd: rustix::fd::OwnedFd,
+    shown: PathBuf,
+}
+
+/// Judges the data directory `dir` with [`unlock_data_dir`] and pins it. Creates, opens and
+/// changes nothing before the verdict; refuses anything but a trusted directory.
+pub fn prepare_data_dir(sys: &dyn Sys, dir: &Path) -> Result<PinnedDataDir> {
+    let verdict = unlock_data_dir(sys, dir);
+    let DataDir::Trusted(seen) = verdict else {
+        return Err(refuse_data_dir(&verdict.describe(dir)));
+    };
+    let fd = pin(dir, &seen).map_err(|e| refuse_data_dir(&format!("{}: {e}", dir.display())))?;
+    Ok(PinnedDataDir {
+        fd,
+        shown: dir.to_path_buf(),
+    })
+}
+
+impl PinnedDataDir {
+    /// Opens `name` in the pinned directory without following a link, without blocking and
+    /// without taking a terminal; it must be a regular file.
+    pub fn open_file(&self, name: &str) -> Result<OpenFile> {
+        let shown = self.shown.join(name);
+        let fd = rustix::fs::openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            rustix::io::Errno::NOENT => anyhow!(
+                "no keystore found at {}; run `zenvoyd init` as the service user first",
+                shown.display()
+            ),
+            rustix::io::Errno::LOOP => {
+                refuse_data_dir(&format!("{} is a symlink", shown.display()))
+            }
+            e => anyhow!("opening {}: {e}", shown.display()),
+        })?;
+        let st = rustix::fs::fstat(&fd).with_context(|| format!("checking {}", shown.display()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(refuse_data_dir(&format!(
+                "{} is not a regular file",
+                shown.display()
+            )));
+        }
+        Ok(OpenFile { fd })
+    }
+}
+
+/// A regular file opened in a pinned directory.
+#[derive(Debug)]
+pub struct OpenFile {
+    fd: rustix::fd::OwnedFd,
+}
+
+impl OpenFile {
+    /// The opened file as a path (`/proc/self/fd/<n>`): opening it reopens this inode, never
+    /// a name in the directory.
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))
+    }
 }
 
 /// The unlock socket's directory, judged and held open.
@@ -480,6 +564,94 @@ mod tests {
             }
             assert_eq!(umask(), before, "round {round}: the umask changed");
         }
+    }
+
+    /// A view in which `dir` and every directory above it are root's, mode 0755.
+    fn trusted_view(dir: &Path) -> FakeSys {
+        let mut s = FakeSys::default();
+        s.dir("/", 0, 0, 0o755);
+        let mut cur = PathBuf::from("/");
+        for c in dir.components().skip(1) {
+            cur.push(c);
+            s.dir(cur.to_str().unwrap(), 0, 0, 0o755);
+        }
+        s
+    }
+
+    #[test]
+    fn prepare_data_dir_refuses_a_link_and_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut view = trusted_view(t.path());
+        view.link(link.to_str().unwrap(), 0, target.to_str().unwrap());
+        let msg = format!("{:#}", prepare_data_dir(&view, &link).unwrap_err());
+        assert!(
+            msg.contains("refusing to unlock the service: data directory"),
+            "{msg}"
+        );
+        assert!(msg.contains("is a symlink"), "{msg}");
+        let msg = format!(
+            "{:#}",
+            prepare_data_dir(&crate::doctor::sys::LinuxSys, &link).unwrap_err()
+        );
+        assert!(msg.contains("refusing to unlock the service"), "{msg}");
+        let mode = std::fs::metadata(&target).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "unlock-service changes nothing");
+        let absent = t.path().join("absent");
+        assert!(prepare_data_dir(&crate::doctor::sys::LinuxSys, &absent).is_err());
+        assert!(!absent.exists(), "a missing data directory is not created");
+    }
+
+    #[test]
+    fn the_keystore_is_opened_through_the_pin_and_never_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(a.join("keystore.age"), b"first").unwrap();
+        let pinned = PinnedDataDir {
+            fd: pin(&a, &seen(&a)).unwrap(),
+            shown: a.clone(),
+        };
+        // The judged directory moves away and a link to another directory takes its name.
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("keystore.age"), b"other").unwrap();
+        std::fs::rename(&a, t.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &a).unwrap();
+        let f = pinned.open_file("keystore.age").unwrap();
+        assert_eq!(std::fs::read(f.path()).unwrap(), b"first");
+
+        let moved = t.path().join("moved");
+        std::fs::remove_file(moved.join("keystore.age")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("keystore.age"), moved.join("keystore.age"))
+            .unwrap();
+        let msg = format!("{:#}", pinned.open_file("keystore.age").unwrap_err());
+        assert!(msg.contains("is a symlink"), "{msg}");
+        std::fs::remove_file(moved.join("keystore.age")).unwrap();
+        let msg = format!("{:#}", pinned.open_file("keystore.age").unwrap_err());
+        assert!(msg.contains("no keystore found"), "{msg}");
+        std::fs::create_dir(moved.join("keystore.age")).unwrap();
+        let msg = format!("{:#}", pinned.open_file("keystore.age").unwrap_err());
+        assert!(msg.contains("not a regular file"), "{msg}");
+        std::fs::remove_dir(moved.join("keystore.age")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            moved.join("keystore.age"),
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let msg = format!("{:#}", pinned.open_file("keystore.age").unwrap_err());
+        assert!(
+            msg.contains("not a regular file"),
+            "a FIFO neither blocks nor passes: {msg}"
+        );
     }
 
     #[test]
