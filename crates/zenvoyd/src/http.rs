@@ -8,7 +8,50 @@ use async_trait::async_trait;
 use crate::flow::{is_bodyless, FetchError, Fetcher, HttpRequest, HttpResponse};
 use crate::merchant_addr::{self, AddressPolicy};
 
-const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// The most a merchant response body may hold, set by the operator with `zenvoyd run
+/// --max-response-bytes` (#122) and never by the agent: the agent API has no command that reads
+/// or changes it. Bounded on both sides so a setting cannot disable the limit: below 64 KiB a
+/// typical paid answer would not fit, above 64 MiB the answer line no longer fits the agent
+/// clients' line limit with room to spare (`ipc::MAX_ANSWER_BYTES`), and 16 connections each
+/// holding a few copies of the body would exceed the deployments' memory limit by far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseLimit(usize);
+
+impl ResponseLimit {
+    /// The smallest accepted setting: 64 KiB.
+    pub const MIN_BYTES: u64 = 64 * 1024;
+    /// The largest accepted setting: 64 MiB.
+    pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    /// The default: 10 MiB, the fixed limit before #122.
+    pub const DEFAULT_BYTES: u64 = 10 * 1024 * 1024;
+    /// The default limit.
+    pub const DEFAULT: ResponseLimit = ResponseLimit(Self::DEFAULT_BYTES as usize);
+
+    /// The limit of `bytes`, or `None` outside `MIN_BYTES..=MAX_BYTES` (fail closed: no
+    /// setting means "unlimited").
+    pub fn new(bytes: u64) -> Option<Self> {
+        if !(Self::MIN_BYTES..=Self::MAX_BYTES).contains(&bytes) {
+            return None;
+        }
+        usize::try_from(bytes).ok().map(ResponseLimit)
+    }
+
+    /// The limit in bytes: a body of exactly this size is delivered, one byte more is not.
+    pub fn bytes(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for ResponseLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The parser of `zenvoyd run --max-response-bytes`: whole bytes within the limit's bounds.
+pub fn response_limit_parser() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(ResponseLimit::MIN_BYTES..=ResponseLimit::MAX_BYTES)
+}
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
 /// is dropped. A merchant API needs these; the rest identifies or fingerprints the agent's stack
 /// (ADR-0013 amendment, 2026-11-13). The agent's `user-agent`, `cookie`, `referer`, `origin`, `from`, `via`,
@@ -152,17 +195,25 @@ fn plan_request(req: &HttpRequest) -> Result<PlannedRequest<'_>, String> {
 
 pub struct HttpsFetcher {
     client: reqwest::Client,
+    limit: ResponseLimit,
 }
 
 impl HttpsFetcher {
     /// `extra_root_ca`: optional PEM file with an additional trusted root (operator-only, for
     /// private merchants or the demo merchant). Public web PKI roots stay trusted.
     /// `addresses`: which domains may resolve to non-public addresses (ADR-0034).
+    /// `limit`: the largest response body delivered (operator setting, #122).
     pub fn new(
         extra_root_ca: Option<&std::path::Path>,
         addresses: AddressPolicy,
+        limit: ResponseLimit,
     ) -> anyhow::Result<Self> {
-        Self::with_lookup(extra_root_ca, addresses, merchant_addr::system_lookup())
+        Self::with_lookup(
+            extra_root_ca,
+            addresses,
+            merchant_addr::system_lookup(),
+            limit,
+        )
     }
 
     /// Like `new`, with the name lookup given (tests answer with fixed addresses).
@@ -170,6 +221,7 @@ impl HttpsFetcher {
         extra_root_ca: Option<&std::path::Path>,
         addresses: AddressPolicy,
         lookup: merchant_addr::Lookup,
+        limit: ResponseLimit,
     ) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
@@ -191,6 +243,7 @@ impl HttpsFetcher {
         }
         Ok(Self {
             client: builder.build()?,
+            limit,
         })
     }
 }
@@ -244,7 +297,7 @@ impl Fetcher for HttpsFetcher {
             .collect();
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > MAX_BODY_BYTES {
+            if body.len() + chunk.len() > self.limit.bytes() {
                 return Err(FetchError::TooLarge);
             }
             body.extend_from_slice(&chunk);
@@ -370,7 +423,7 @@ fn tor_request_parts(
     (move |b| apply_headers(b, &headers), body)
 }
 
-/// A response body read over Tor: whole, or over `MAX_BODY_BYTES` (reading stopped there).
+/// A response body read over Tor: whole, or over the limit (reading stopped there).
 /// A value rather than an error, so the flow can tell it from a failure (#116).
 #[derive(Debug, PartialEq, Eq)]
 enum Capped {
@@ -378,16 +431,17 @@ enum Capped {
     TooLarge,
 }
 
-/// Reads a response body, stopping at `MAX_BODY_BYTES`.
+/// Reads a response body, stopping once it would hold more than `limit` bytes.
 async fn read_capped(
     mut body: hyper::body::Incoming,
+    limit: ResponseLimit,
 ) -> Result<Capped, zcash_client_backend::tor::Error> {
     use http_body_util::BodyExt;
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(std::io::Error::other)?;
         if let Some(data) = frame.data_ref() {
-            if out.len() + data.len() > MAX_BODY_BYTES {
+            if out.len() + data.len() > limit.bytes() {
                 return Ok(Capped::TooLarge);
             }
             out.extend_from_slice(data);
@@ -396,18 +450,21 @@ async fn read_capped(
     Ok(Capped::Body(out))
 }
 
-/// Fetches merchant URLs over Tor: https only, GET/POST only, no redirects, no retries, 10 MiB
-/// cap, Arti timeouts (30 s connect, 60 s headers, 60 s body). Never falls back to clearnet.
+/// Fetches merchant URLs over Tor: https only, GET/POST only, no redirects, no retries, the
+/// operator's response limit (#122), Arti timeouts (30 s connect, 60 s headers, 60 s body).
+/// Never falls back to clearnet.
 pub struct TorFetcher {
     tor: zcash_client_backend::tor::Client,
     circuits: CircuitMap<zcash_client_backend::tor::Client>,
+    limit: ResponseLimit,
 }
 
 impl TorFetcher {
-    pub fn new(tor: zcash_client_backend::tor::Client) -> Self {
+    pub fn new(tor: zcash_client_backend::tor::Client, limit: ResponseLimit) -> Self {
         Self {
             tor,
             circuits: CircuitMap::new(MAX_CIRCUIT_HOSTS),
+            limit,
         }
     }
 }
@@ -423,15 +480,13 @@ impl Fetcher for TorFetcher {
         } = plan_tor_request(req)?;
         let (set_headers, body) = tor_request_parts(planned);
         let client = self.circuits.get(&host, || self.tor.isolated_client());
+        let limit = self.limit;
+        let read = move |b| read_capped(b, limit);
         let resp = match method {
-            TorMethod::Get => {
-                client
-                    .http_get(uri, set_headers, read_capped, 0, |_| None)
-                    .await
-            }
+            TorMethod::Get => client.http_get(uri, set_headers, read, 0, |_| None).await,
             TorMethod::Post => {
                 client
-                    .http_post(uri, set_headers, body, read_capped, 0, |_| None)
+                    .http_post(uri, set_headers, body, read, 0, |_| None)
                     .await
             }
         }
@@ -463,6 +518,9 @@ mod tests {
     use crate::flow::Payer;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The default limit, which the tests written before #122 were written against.
+    const MAX_BODY_BYTES: usize = ResponseLimit::DEFAULT_BYTES as usize;
 
     /// Local TLS server (test CA) that answers every request with `response`.
     async fn tls_server(
@@ -618,7 +676,12 @@ mod tests {
 
     /// A clearnet fetcher trusting the local test CA, with the key set for `localhost`.
     fn local_fetcher(dir: &tempfile::TempDir) -> HttpsFetcher {
-        HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses()).unwrap()
+        local_fetcher_with(dir, ResponseLimit::DEFAULT)
+    }
+
+    /// `local_fetcher` with the response limit given.
+    fn local_fetcher_with(dir: &tempfile::TempDir, limit: ResponseLimit) -> HttpsFetcher {
+        HttpsFetcher::new(Some(&dir.path().join("ca.pem")), local_addresses(), limit).unwrap()
     }
 
     fn get(url: String) -> HttpRequest {
@@ -653,8 +716,12 @@ mod tests {
     async fn a_name_resolving_to_loopback_gets_no_connection_through_the_system_resolver() {
         let (dir, port, task, cap, conns) =
             tls_server_full("127.0.0.1:0", Arc::new(|_| OK.to_vec())).await;
-        let fetcher =
-            HttpsFetcher::new(Some(&dir.path().join("ca.pem")), AddressPolicy::strict()).unwrap();
+        let fetcher = HttpsFetcher::new(
+            Some(&dir.path().join("ca.pem")),
+            AddressPolicy::strict(),
+            ResponseLimit::DEFAULT,
+        )
+        .unwrap();
         let err = fetcher
             .fetch(&get(format!("https://localhost:{port}/x")))
             .await
@@ -674,7 +741,7 @@ mod tests {
         let (_dir, port, task) =
             tls_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
-        let fetcher = HttpsFetcher::new(None, local_addresses()).unwrap();
+        let fetcher = HttpsFetcher::new(None, local_addresses(), ResponseLimit::DEFAULT).unwrap();
         assert!(fetcher
             .fetch(&get(format!("https://localhost:{port}/")))
             .await
@@ -684,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_http_is_refused_by_the_client() {
-        let fetcher = HttpsFetcher::new(None, local_addresses()).unwrap();
+        let fetcher = HttpsFetcher::new(None, local_addresses(), ResponseLimit::DEFAULT).unwrap();
         assert!(fetcher
             .fetch(&get("http://127.0.0.1:9/".into()))
             .await
@@ -737,7 +804,11 @@ mod tests {
         assert_eq!(err.txid.as_deref(), Some(TXID));
         assert!(!err.contract.retryable, "a retry meets the same limit");
         assert!(err.contract.owner_action);
-        assert!(err.message.contains("10 MiB"), "{}", err.message);
+        assert!(
+            err.message.contains("response size limit"),
+            "{}",
+            err.message
+        );
         assert!(
             !err.message.contains("could not be reached"),
             "{}",
@@ -876,15 +947,144 @@ mod tests {
     #[tokio::test]
     async fn the_tor_reader_stops_at_the_limit() {
         let (body, _keep) = incoming(3 * MAX_BODY_BYTES, MAX_BODY_BYTES + 1).await;
-        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
-            .await
-            .expect("the reader went on past the limit");
+        let got = tokio::time::timeout(
+            Duration::from_secs(20),
+            read_capped(body, ResponseLimit::DEFAULT),
+        )
+        .await
+        .expect("the reader went on past the limit");
         assert!(matches!(got, Ok(Capped::TooLarge)));
         let (body, _keep) = incoming(MAX_BODY_BYTES, MAX_BODY_BYTES).await;
-        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body))
+        let got = tokio::time::timeout(
+            Duration::from_secs(20),
+            read_capped(body, ResponseLimit::DEFAULT),
+        )
+        .await
+        .expect("a body at the limit is read whole");
+        assert!(matches!(got, Ok(Capped::Body(b)) if b.len() == MAX_BODY_BYTES));
+    }
+
+    /// #122: a 200 that declares and sends `n` bytes.
+    fn ok_of(n: usize) -> Vec<u8> {
+        let mut v = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+            .into_bytes();
+        v.extend(std::iter::repeat_n(b'a', n));
+        v
+    }
+
+    // #122: the operator's setting takes 64 KiB to 64 MiB and defaults to the 10 MiB of before;
+    // nothing outside the bounds becomes a limit (fail closed, no "unlimited").
+    #[test]
+    fn the_response_limit_is_bounded_and_defaults_to_10_mib() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+        for bad in [0, 63 * KIB, 64 * KIB - 1, 64 * MIB + 1, 65 * MIB, u64::MAX] {
+            assert_eq!(ResponseLimit::new(bad), None, "{bad} was accepted");
+        }
+        assert_eq!(
+            ResponseLimit::new(64 * KIB).map(ResponseLimit::bytes),
+            Some(65_536)
+        );
+        assert_eq!(
+            ResponseLimit::new(64 * MIB).map(ResponseLimit::bytes),
+            Some(67_108_864)
+        );
+        assert_eq!(ResponseLimit::DEFAULT.bytes(), 10 * 1024 * 1024);
+        assert_eq!(ResponseLimit::default(), ResponseLimit::DEFAULT);
+    }
+
+    // #122: the clearnet fetcher delivers a body of exactly the configured limit and refuses one
+    // byte more, where the default limit would have delivered it.
+    #[tokio::test]
+    async fn the_clearnet_fetcher_honours_a_configured_limit() {
+        let limit = ResponseLimit::new(ResponseLimit::MIN_BYTES).unwrap();
+        let n = limit.bytes();
+        let over: Responder = Arc::new(move |_: &[u8]| ok_of(n + 1));
+        let (dir, port, task, _cap) = tls_server_dyn(over).await;
+        let url = format!("https://localhost:{port}/");
+        let err = local_fetcher_with(&dir, limit)
+            .fetch(&get(url.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err, FetchError::TooLarge, "{err}");
+        let resp = local_fetcher(&dir).fetch(&get(url)).await.unwrap();
+        assert_eq!(resp.body.len(), n + 1, "the default limit delivers it");
+        task.abort();
+        let at: Responder = Arc::new(move |_: &[u8]| ok_of(n));
+        let (dir, port, task, _cap) = tls_server_dyn(at).await;
+        let resp = local_fetcher_with(&dir, limit)
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+        assert_eq!(resp.body.len(), n);
+        task.abort();
+    }
+
+    // #122: the Tor body reader honours the configured limit: one byte over it is TooLarge (and
+    // the reader stops there, the peer stalls after it), exactly the limit is read whole.
+    #[tokio::test]
+    async fn the_tor_reader_honours_a_configured_limit() {
+        let limit = ResponseLimit::new(ResponseLimit::MIN_BYTES).unwrap();
+        let n = limit.bytes();
+        let (body, _keep) = incoming(3 * n, n + 1).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body, limit))
+            .await
+            .expect("the reader went on past the limit");
+        assert!(matches!(got, Ok(Capped::TooLarge)), "{got:?}");
+        let (body, _keep) = incoming(n, n).await;
+        let got = tokio::time::timeout(Duration::from_secs(20), read_capped(body, limit))
             .await
             .expect("a body at the limit is read whole");
-        assert!(matches!(got, Ok(Capped::Body(b)) if b.len() == MAX_BODY_BYTES));
+        assert!(matches!(got, Ok(Capped::Body(b)) if b.len() == n));
+    }
+
+    // #122: over a configured limit the agent's error is the one of the default limit: the same
+    // code, pair, txid and fixed message, which names no size (the agent learns no setting).
+    #[tokio::test]
+    async fn an_answer_over_a_configured_limit_gets_the_unchanged_error() {
+        let limit = ResponseLimit::new(ResponseLimit::MIN_BYTES).unwrap();
+        let n = limit.bytes();
+        let ch = challenge_header();
+        let responder: Responder = Arc::new(move |req: &[u8]| {
+            let text = String::from_utf8_lossy(req).to_ascii_lowercase();
+            if text.contains("\r\npayment-signature:") {
+                ok_of(n + 1)
+            } else {
+                format!("HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {ch}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+            }
+        });
+        let small = paid_flow(Scenario {
+            responder,
+            limit,
+            ..Scenario::default()
+        })
+        .await;
+        let err = small.out.unwrap_err();
+        let default = paid_flow_with_responder(vec![], Arc::new(|req: &[u8]| {
+            let text = String::from_utf8_lossy(req).to_ascii_lowercase();
+            if text.contains("\r\npayment-signature:") {
+                oversized_ok().to_vec()
+            } else {
+                format!("HTTP/1.1 402 Payment Required\r\nPAYMENT-REQUIRED: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", challenge_header()).into_bytes()
+            }
+        }))
+        .await
+        .0
+        .unwrap_err();
+        assert_eq!(err.code, "response_too_large");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(
+            (err.contract.retryable, err.contract.owner_action),
+            (false, true)
+        );
+        assert_eq!(small.payments, 1);
+        assert_eq!(err.message, default.message);
+        assert_eq!(err.message, crate::flow::TOO_LARGE_PAID);
+        assert!(
+            !err.message.contains("MiB") && !err.message.contains("KiB"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -1309,6 +1509,8 @@ mod tests {
         /// The paid retry goes through a second fetcher with a strict address policy: the
         /// name's answer turns private between the two connections of one call.
         strict_paid_retry: bool,
+        /// The fetchers' response limit (#122).
+        limit: ResponseLimit,
     }
 
     impl Default for Scenario {
@@ -1320,6 +1522,7 @@ mod tests {
                 allow_private: true,
                 answers: vec![],
                 strict_paid_retry: false,
+                limit: ResponseLimit::DEFAULT,
             }
         }
     }
@@ -1391,6 +1594,7 @@ mod tests {
                 Some(&ca),
                 addresses,
                 fixed_lookup(answers.clone(), lookups.clone()),
+                sc.limit,
             )
             .unwrap(),
             port,
@@ -1650,6 +1854,7 @@ mod tests {
             None,
             AddressPolicy::strict(),
             fixed_lookup(vec![ips(&["127.0.0.1", "1.1.1.1"])], Arc::default()),
+            ResponseLimit::DEFAULT,
         )
         .unwrap();
         let err = fetcher.fetch(&get(MERCHANT_URL.into())).await.unwrap_err();
@@ -1743,6 +1948,7 @@ mod tests {
             Some(&dir.path().join("ca.pem")),
             local_addresses(),
             fixed_lookup(vec![ips(&["127.0.0.1"])], Arc::default()),
+            ResponseLimit::DEFAULT,
         );
         for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
             std::env::remove_var(var);
