@@ -126,11 +126,11 @@ enum Cmd {
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
-        /// Seconds to wait for the daemon's answer, 1 to 3600 (default 1200, above a paid call's
+        /// Seconds to wait for the daemon's answer, 1 to 7200 (default 1200, above a paid call's
         /// worst case under `--tor` with the daemon's defaults, docs/API.md; raise it when
         /// `--max-wait` is raised). Exit code 3: a `fetch` whose answer was lost (a payment may
         /// have been made); 2: the daemon answered with an error; 1: anything else.
-        #[arg(long, default_value_t = ipc::DEFAULT_AGENT_TIMEOUT.as_secs(), value_parser = timeout_secs())]
+        #[arg(long, default_value_t = ipc::DEFAULT_AGENT_TIMEOUT.as_secs(), value_parser = timeout_secs_up_to(AGENT_TIMEOUT_MAX_SECS))]
         timeout: u64,
         #[command(subcommand)]
         cmd: AgentCmd,
@@ -187,12 +187,12 @@ enum Cmd {
         #[arg(long, default_value = doctor::UNLOCK_SOCKET)]
         unlock_socket: PathBuf,
         /// Seconds to wait for systemd to connect (1 to 3600).
-        #[arg(long, default_value_t = 90, value_parser = timeout_secs())]
+        #[arg(long, default_value_t = 90, value_parser = timeout_secs_up_to(UNLOCK_TIMEOUT_MAX_SECS))]
         timeout: u64,
         /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
         /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown;
         /// 1 to 3600).
-        #[arg(long, default_value_t = 180, value_parser = timeout_secs())]
+        #[arg(long, default_value_t = 180, value_parser = timeout_secs_up_to(UNLOCK_TIMEOUT_MAX_SECS))]
         ready_timeout: u64,
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
@@ -239,10 +239,18 @@ enum LedgerCmd {
     },
 }
 
-/// The bound of every `--timeout`-style flag: whole seconds from 1 to 3600, so a deadline
+/// The upper bound of `unlock-service --timeout` and `--ready-timeout`, in seconds.
+const UNLOCK_TIMEOUT_MAX_SECS: u64 = 3600;
+
+/// The upper bound of `agent --timeout`, in seconds: above a paid call's worst-case floor when a
+/// challenge asks for the x402 profile's largest `maxTimeoutSeconds` (3600 s, 4357 s in all,
+/// docs/API.md "How long a call can take"), so a raised `--max-wait` stays reachable (#132).
+const AGENT_TIMEOUT_MAX_SECS: u64 = 7200;
+
+/// The parser of every `--timeout`-style flag: whole seconds from 1 to `max`, so a deadline
 /// computed from it cannot overflow the clock (ZV-118-3).
-fn timeout_secs() -> clap::builder::RangedU64ValueParser<u64> {
-    clap::value_parser!(u64).range(1..=3600)
+fn timeout_secs_up_to(max: u64) -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(1..=max)
 }
 
 /// `zenvoyd agent`'s exit code for a `pay_and_fetch` whose answer was lost (ADR-0029): not 1,
@@ -1623,12 +1631,14 @@ mod tests {
         }
     }
 
-    /// ZV-118-3: `agent --timeout` takes the same bound as `unlock-service --timeout`, so the
-    /// deadline computed from it cannot overflow (it panicked at 18446744073709551615).
+    /// ZV-118-3: `agent --timeout` is bounded at parse time, so the deadline computed from it
+    /// cannot overflow (it panicked at 18446744073709551615).
     /// ZV-118-8: the flag reaches the command, and the default is the SDKs' 1200 s.
+    /// #132: its bound is 7200 s, above a paid call's worst-case floor with the x402 profile's
+    /// largest `maxTimeoutSeconds` (3600 s, 4357 s in all, docs/API.md).
     #[test]
     fn the_agent_timeout_is_bounded_at_parse_time_and_defaults_to_1200_s() {
-        for bad in ["0", "3601", "9223372036854775807", "18446744073709551615"] {
+        for bad in ["0", "7201", "9223372036854775807", "18446744073709551615"] {
             assert!(
                 Cli::try_parse_from(["zenvoyd", "agent", "--timeout", bad, "status"]).is_err(),
                 "--timeout {bad} was accepted"
@@ -1645,6 +1655,10 @@ mod tests {
         assert_eq!(
             timeout_of(&["zenvoyd", "agent", "--timeout", "3600", "status"]),
             3600
+        );
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "7200", "status"]),
+            7200
         );
         assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
     }
