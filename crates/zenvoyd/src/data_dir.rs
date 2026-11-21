@@ -371,6 +371,25 @@ mod tests {
         assert!(m.contains("only on Linux"), "{m}");
     }
 
+    /// ZV-136-3: the handle must be the directory the view judged. A view that calls a real
+    /// 0755 directory of the test user trusted (root's, 0700, its real device and inode) is
+    /// refused as root, and the directory keeps its mode.
+    #[test]
+    fn root_prepare_refuses_a_handle_that_is_not_what_the_view_judged() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real = std::fs::symlink_metadata(&d).unwrap();
+        let mut view = root_chain(t.path());
+        view.dir(d.to_str().unwrap(), 0, 0, 0o700);
+        view.identity(d.to_str().unwrap(), real.dev(), real.ino());
+        let m = msg(prepare(&d, 0, Some(&view)).unwrap_err());
+        assert!(m.contains("changed between the check and the open"), "{m}");
+        assert_eq!(mode(&d), 0o755, "a refused directory keeps its mode");
+    }
+
     /// Root does not create a missing data directory inside a directory it does not control
     /// (the service user's), nor below a missing or relative path.
     #[test]
