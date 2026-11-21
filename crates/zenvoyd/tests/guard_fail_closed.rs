@@ -788,13 +788,23 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
 #[test]
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
-    // The data directory must pass unlock-service's own rule first (#127), so it lives in
-    // Cargo's per-target scratch directory rather than under a shared TMPDIR.
-    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    if let Some(why) = untrusted_step_above(d.path()) {
-        eprintln!("skipped: the data directory cannot pass unlock-service's rule here ({why})");
-        return;
-    }
+    // The data directory must pass unlock-service's own rule first (#127), or the refusal
+    // below would be the data directory's and the socket check would go untested (ZV-127-2).
+    let d = match scratch_data_dir() {
+        Ok(d) => d,
+        Err(why) if std::env::var_os("CI").is_some() => panic!(
+            "no scratch directory here passes unlock-service's data-directory rule, so the \
+             socket check cannot be reached: {why}; give CARGO_TARGET_TMPDIR, TMPDIR or HOME \
+             a chain owned by root or the test user with no group or other write"
+        ),
+        Err(why) => {
+            eprintln!(
+                "SKIPPED (not proven here): no scratch directory passes unlock-service's \
+                 data-directory rule ({why}); with CI set this fails"
+            );
+            return;
+        }
+    };
     init(d.path());
     // The socket directories sit under a 0777 directory of their own, apart from the data
     // directory, so every case is refused for that ancestor whoever runs the test and wherever
@@ -838,6 +848,32 @@ fn unlock_service_refuses_a_shared_socket_directory() {
             "{name}: no socket directory is created"
         );
     }
+}
+
+/// A 0700 data directory whose chain passes unlock-service's data-directory rule, under the
+/// first of Cargo's per-target scratch directory, TMPDIR and HOME that gives one; else why none
+/// did.
+#[cfg(target_os = "linux")]
+fn scratch_data_dir() -> Result<tempfile::TempDir, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bases = [
+        Some(std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        Some(std::env::temp_dir()),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    ];
+    let mut why = Vec::new();
+    for base in bases.into_iter().flatten() {
+        let Ok(d) = tempfile::tempdir_in(&base) else {
+            why.push(format!("{}: cannot create a directory", base.display()));
+            continue;
+        };
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        match untrusted_step_above(d.path()) {
+            None => return Ok(d),
+            Some(w) => why.push(w),
+        }
+    }
+    Err(why.join("; "))
 }
 
 /// Why `dir`'s ancestors would fail unlock-service's data-directory rule (a step not owned by
