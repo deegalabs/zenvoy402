@@ -491,6 +491,36 @@ fn operator_commands_refuse_a_data_dir_owned_by_another_user() {
     assert_refused(&out, "is owned by another user");
 }
 
+/// Operator commands take the data directory itself, never a link to it (#136): a `--dir` whose
+/// last component is a link is refused, and the directory it points to keeps its mode and
+/// receives nothing.
+#[cfg(unix)]
+#[test]
+fn operator_commands_refuse_a_data_dir_link_and_change_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let target = t.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for (args, stdin) in [
+        (&["status"][..], String::new()),
+        (&["policy-check"][..], String::new()),
+        (&["init"][..], format!("{PASS}\n{PASS}\n")),
+    ] {
+        let out = zenvoyd(&link, args, &stdin);
+        assert_refused(&out, "is a symlink");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "{args:?}: the link's target keeps its mode");
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "{args:?}: nothing is created in the link's target"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_agent_client_and_unlock_service_are_exempt_from_the_owner_check() {
