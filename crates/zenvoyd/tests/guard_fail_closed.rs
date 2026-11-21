@@ -4,6 +4,8 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod support;
+
 use std::{
     io::Write,
     path::Path,
@@ -166,7 +168,7 @@ fn allow(dir: &Path, host: &str, pay_to: &str, max: u64) {
 
 #[test]
 fn default_policy_denies_everything() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
     assert_refused(&out, "not in the allowlist");
@@ -174,7 +176,7 @@ fn default_policy_denies_everything() {
 
 #[test]
 fn payee_swap_is_denied() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(
@@ -188,7 +190,7 @@ fn payee_swap_is_denied() {
 
 #[test]
 fn over_price_and_plain_http_and_userinfo_are_denied() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let over = send(d.path(), "https://api.example.com/data", ADDR, "50001");
@@ -201,7 +203,7 @@ fn over_price_and_plain_http_and_userinfo_are_denied() {
 
 #[test]
 fn approved_payment_without_network_is_released() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
@@ -219,7 +221,7 @@ fn approved_payment_without_network_is_released() {
 // refuses before any network access; a sync lets the same payment through.
 #[test]
 fn send_is_refused_without_a_current_chain_view() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init_unsynced(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
@@ -235,7 +237,7 @@ fn send_is_refused_without_a_current_chain_view() {
 // ADR-0031: `split` reads the chain view from the wallet as stored, like `send`.
 #[test]
 fn split_is_refused_without_a_current_chain_view() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init_unsynced(d.path());
     let split = |dir: &Path| {
         zenvoyd(
@@ -254,7 +256,7 @@ fn split_is_refused_without_a_current_chain_view() {
 
 #[test]
 fn deleted_ledger_fails_closed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
@@ -264,7 +266,7 @@ fn deleted_ledger_fails_closed() {
 
 #[test]
 fn tampered_ledger_fails_closed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     // Writes reserve+release.
@@ -290,8 +292,8 @@ fn tampered_ledger_fails_closed() {
 
 #[test]
 fn forged_ledger_from_another_seed_fails_closed() {
-    let d1 = tempfile::tempdir().unwrap();
-    let d2 = tempfile::tempdir().unwrap();
+    let d1 = support::data_tempdir();
+    let d2 = support::data_tempdir();
     init(d1.path());
     init(d2.path());
     allow(d1.path(), "api.example.com", ADDR, 50_000);
@@ -307,7 +309,7 @@ fn forged_ledger_from_another_seed_fails_closed() {
 
 #[test]
 fn ledger_reset_requires_explicit_flag() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "reset"], &format!("{PASS}\n"));
     assert_refused(&out, "--confirm-budget-reset");
@@ -323,7 +325,7 @@ fn backups(dir: &Path) -> Vec<String> {
 
 #[test]
 fn ledger_reset_refuses_while_the_ledger_is_in_use_and_moves_nothing() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let before = std::fs::read(d.path().join("ledger.jsonl")).unwrap();
     // What a running daemon holds: the exclusive lock on <ledger>.lock.
@@ -348,7 +350,7 @@ fn ledger_reset_refuses_while_the_ledger_is_in_use_and_moves_nothing() {
 
 #[test]
 fn ledger_reset_keeps_an_engaged_kill_switch() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = zenvoyd(
@@ -372,7 +374,7 @@ fn ledger_reset_keeps_an_engaged_kill_switch() {
 /// daemon never reads it, how to remove it in both deployments, and which files must stay.
 #[test]
 fn ledger_reset_names_the_backup_and_how_to_remove_it() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(
         d.path(),
@@ -410,7 +412,7 @@ fn ledger_reset_names_the_backup_and_how_to_remove_it() {
 
 #[test]
 fn ledger_reset_without_a_previous_ledger_says_no_backup_was_made() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
     let out = zenvoyd(
@@ -434,7 +436,7 @@ fn ledger_reset_without_a_previous_ledger_says_no_backup_was_made() {
 
 #[test]
 fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let path = d.path().join("ledger.jsonl");
@@ -458,7 +460,7 @@ fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
 
 #[test]
 fn ledger_repair_refuses_a_tampered_ledger() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let path = d.path().join("ledger.jsonl");
     let text = std::fs::read_to_string(&path)
@@ -474,7 +476,7 @@ fn ledger_repair_refuses_a_tampered_ledger() {
 #[cfg(unix)]
 fn root_dir_is_ours() -> bool {
     use std::os::unix::fs::MetadataExt;
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     std::fs::metadata("/").unwrap().uid() == std::fs::metadata(d.path()).unwrap().uid()
 }
 
@@ -489,6 +491,38 @@ fn operator_commands_refuse_a_data_dir_owned_by_another_user() {
     assert_refused(&out, "is owned by another user");
     let out = zenvoyd(Path::new("/"), &["policy-check"], "");
     assert_refused(&out, "is owned by another user");
+}
+
+/// Operator commands take the data directory itself, never a link to it (#136): a `--dir` whose
+/// last component is a link is refused, and the directory it points to keeps its mode and
+/// receives nothing.
+#[cfg(unix)]
+#[test]
+fn operator_commands_refuse_a_data_dir_link_and_change_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    // As root the link's directory must pass the root rule, or the refusal would be for a
+    // step above it (ZV-136-2).
+    let t = support::data_tempdir();
+    let target = t.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for (args, stdin) in [
+        (&["status"][..], String::new()),
+        (&["policy-check"][..], String::new()),
+        (&["init"][..], format!("{PASS}\n{PASS}\n")),
+    ] {
+        let out = zenvoyd(&link, args, &stdin);
+        assert_refused(&out, "is a symlink");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "{args:?}: the link's target keeps its mode");
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "{args:?}: nothing is created in the link's target"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -544,7 +578,7 @@ fn agent_api_stand_in(sock: &Path, answer: Option<&'static str>) {
 #[cfg(unix)]
 #[test]
 fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     let silent = d.path().join("silent.sock");
     agent_api_stand_in(&silent, None);
     let refusing = d.path().join("refusing.sock");
@@ -614,7 +648,7 @@ fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
 
 #[test]
 fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(
         d.path(),
@@ -641,7 +675,7 @@ fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
 #[test]
 fn group_writable_policy_fails_closed() {
     use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     std::fs::set_permissions(
@@ -655,7 +689,7 @@ fn group_writable_policy_fails_closed() {
 
 #[test]
 fn kill_switch_denies_until_resumed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = zenvoyd(
@@ -680,7 +714,7 @@ fn kill_switch_denies_until_resumed() {
 
 #[test]
 fn policy_edits_between_runs_are_recorded() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
     assert!(out.status.success(), "{}", stderr(&out));
@@ -697,7 +731,7 @@ fn policy_edits_between_runs_are_recorded() {
 
 #[test]
 fn mainnet_requires_explicit_opt_in() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     let out = zenvoyd(
         d.path(),
         &["--network", "mainnet", "init"],
@@ -728,7 +762,7 @@ fn allow_private_addresses_is_refused_on_mainnet_and_shown_on_testnet() {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     write(d.path(), &policy("mainnet"));
     let out = zenvoyd(
         d.path(),
@@ -736,7 +770,7 @@ fn allow_private_addresses_is_refused_on_mainnet_and_shown_on_testnet() {
         "",
     );
     assert_refused(&out, "allow_private_addresses is refused on mainnet");
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     write(d.path(), &policy("testnet"));
     let out = zenvoyd(d.path(), &["policy-check"], "");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -749,7 +783,7 @@ fn allow_private_addresses_is_refused_on_mainnet_and_shown_on_testnet() {
 
 #[test]
 fn tor_refuses_a_private_merchant_ca_before_unlocking() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let ca = d.path().join("ca.pem");
     std::fs::write(&ca, "not used").unwrap();
@@ -773,7 +807,7 @@ fn tor_refuses_a_private_merchant_ca_before_unlocking() {
 
 #[test]
 fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     // A file where Arti's state directory must go: Tor cannot start.
     std::fs::write(d.path().join("tor"), "not a directory").unwrap();
@@ -790,7 +824,7 @@ fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
     // The data directory must pass unlock-service's own rule first (#127), or the refusal
     // below would be the data directory's and the socket check would go untested (ZV-127-2).
-    let d = match scratch_data_dir() {
+    let d = match support::scratch_data_dir() {
         Ok(d) => d,
         Err(why) if std::env::var_os("CI").is_some() => panic!(
             "no scratch directory here passes unlock-service's data-directory rule, so the \
@@ -850,52 +884,6 @@ fn unlock_service_refuses_a_shared_socket_directory() {
     }
 }
 
-/// A 0700 data directory whose chain passes unlock-service's data-directory rule, under the
-/// first of Cargo's per-target scratch directory, TMPDIR and HOME that gives one; else why none
-/// did.
-#[cfg(target_os = "linux")]
-fn scratch_data_dir() -> Result<tempfile::TempDir, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let bases = [
-        Some(std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
-        Some(std::env::temp_dir()),
-        std::env::var_os("HOME").map(std::path::PathBuf::from),
-    ];
-    let mut why = Vec::new();
-    for base in bases.into_iter().flatten() {
-        let Ok(d) = tempfile::tempdir_in(&base) else {
-            why.push(format!("{}: cannot create a directory", base.display()));
-            continue;
-        };
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        match untrusted_step_above(d.path()) {
-            None => return Ok(d),
-            Some(w) => why.push(w),
-        }
-    }
-    Err(why.join("; "))
-}
-
-/// Why `dir`'s ancestors would fail unlock-service's data-directory rule (a step not owned by
-/// root or `dir`'s owner, or writable by group or other), if they would.
-#[cfg(target_os = "linux")]
-fn untrusted_step_above(dir: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let owner = std::fs::symlink_metadata(dir).unwrap().uid();
-    let dir = std::fs::canonicalize(dir).unwrap();
-    dir.ancestors().skip(1).find_map(|a| {
-        let m = std::fs::symlink_metadata(a).unwrap();
-        (![0, owner].contains(&m.uid()) || m.mode() & 0o022 != 0).then(|| {
-            format!(
-                "{}: uid {}, mode {:o}",
-                a.display(),
-                m.uid(),
-                m.mode() & 0o7777
-            )
-        })
-    })
-}
-
 /// `unlock-service` judges the data directory before it creates or touches anything in it or
 /// anywhere else, and before the passphrase is read (#127): a link
 /// is refused; a missing directory is refused and not created; nothing is created or changed.
@@ -905,7 +893,7 @@ fn unlock_service_judges_the_data_directory_before_touching_it() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // Where the steps above are not trusted, that is the reason given; the rest holds anyway.
-    let chain_ok = untrusted_step_above(t.path()).is_none();
+    let chain_ok = support::untrusted_step_above(t.path()).is_none();
     let target = t.path().join("target");
     std::fs::create_dir(&target).unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();

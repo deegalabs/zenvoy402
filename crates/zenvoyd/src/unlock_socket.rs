@@ -25,6 +25,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use rustix::fs::{FileType, Mode, OFlags};
 
+use crate::data_dir::{pin, same_as_seen};
 use crate::doctor::{
     sys::{Meta, Sys},
     trust::{unlock_data_dir, unlock_dir, unlock_socket, DataDir, UnlockDir},
@@ -155,34 +156,6 @@ pub fn prepare(sys: &dyn Sys, socket: &Path) -> Result<PinnedDir> {
         name: name.to_os_string(),
         shown: socket.to_path_buf(),
     })
-}
-
-/// Opens `dir` as a directory without following a link; the handle must show the device,
-/// inode, owner and mode `seen` (its `lstat`).
-fn pin(dir: &Path, seen: &Meta) -> std::io::Result<rustix::fd::OwnedFd> {
-    let fd = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    same_as_seen(&fd, seen)?;
-    Ok(fd)
-}
-
-fn same_as_seen(fd: &rustix::fd::OwnedFd, seen: &Meta) -> std::io::Result<()> {
-    let st = rustix::fs::fstat(fd)?;
-    let same = FileType::from_raw_mode(st.st_mode) == FileType::Directory
-        && st.st_dev == seen.dev
-        && st.st_ino == seen.ino
-        && st.st_uid == seen.uid
-        && st.st_mode & 0o7777 == seen.mode;
-    if same {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
-            "changed between the check and the open",
-        ))
-    }
 }
 
 impl PinnedDir {

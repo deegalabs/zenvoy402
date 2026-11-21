@@ -6,6 +6,8 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::{
     io::Write,
     net::TcpListener,
@@ -113,7 +115,7 @@ fn count_in_memory(pid: u32, needle: &[u8]) -> usize {
 
 #[test]
 fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     let pass = "readiness test passphrase";
     init(d.path(), pass);
     // A wallet database that cannot be opened: the daemon must stop before it says READY.
@@ -139,7 +141,7 @@ fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
 
 #[test]
 fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     // Unique, so a match can only be this run's passphrase.
     let pass = format!(
         "memscan-{}-{}",

@@ -20,6 +20,8 @@ use secrecy::ExposeSecret;
 use tracing::{info, warn};
 use zeroize::Zeroize;
 
+#[cfg(unix)]
+mod data_dir;
 mod doctor;
 mod errors;
 mod flow;
@@ -934,43 +936,29 @@ fn data_dir_path(cli: &Cli) -> Result<PathBuf> {
     })
 }
 
-/// The data directory, created (0700) when absent; it must be the caller's. Not used by
-/// `unlock-service`, which runs as root over the service user's directory and only judges it
-/// (`prepare_data_dir`, ADR-0014).
+/// The data directory, created (0700) when absent; it must be the directory itself (not a
+/// link) and the caller's, and as root it must pass `unlock-service`'s rule (`data_dir::prepare`,
+/// issue #136). Not used by `unlock-service`, which runs as root over the service user's
+/// directory and only judges it (`prepare_data_dir`, ADR-0014).
 fn data_dir(cli: &Cli) -> Result<PathBuf> {
     let dir = data_dir_path(cli)?;
-    create_private_dir(&dir).with_context(|| format!("creating data dir {}", dir.display()))?;
+    create_private_dir(&dir).with_context(|| format!("preparing data dir {}", dir.display()))?;
     Ok(dir)
 }
 
 #[cfg(unix)]
-/// Operator commands act as the data directory's owner: another uid (root included) could read
-/// the keystore it unlocks or rewrite the directory's mode, and would leave files the service
-/// user cannot open. Run them as the service user (`sudo -u zenvoy zenvoyd ...`).
-fn check_dir_owner(dir: &Path, dir_uid: u32, my_uid: u32) -> std::io::Result<()> {
-    if dir_uid == my_uid {
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        format!(
-            "{} is owned by another user (uid {dir_uid}, you are uid {my_uid}); run operator commands as the data directory's owner, e.g. `sudo -u zenvoy zenvoyd ...`",
-            dir.display()
-        ),
-    ))
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
+    #[cfg(target_os = "linux")]
+    let root_view: Option<&dyn doctor::sys::Sys> = Some(&doctor::sys::LinuxSys);
+    #[cfg(not(target_os = "linux"))]
+    let root_view: Option<&dyn doctor::sys::Sys> = None;
+    data_dir::prepare(dir, me, root_view)
 }
 
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let uid = std::fs::metadata(dir)?.uid();
-        let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
-        check_dir_owner(dir, uid, me)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// Judges and pins the data directory for `unlock-service` before anything is created or
@@ -1663,10 +1651,11 @@ mod tests {
 
     #[test]
     fn a_data_dir_owned_by_another_uid_is_refused_with_the_way_out() {
-        let err = check_dir_owner(Path::new("/var/lib/zenvoy/testnet"), 998, 0).unwrap_err();
+        let err =
+            data_dir::check_dir_owner(Path::new("/var/lib/zenvoy/testnet"), 998, 0).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("sudo -u zenvoy"), "{err}");
-        assert!(check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+        assert!(data_dir::check_dir_owner(Path::new("/x"), 998, 998).is_ok());
     }
 }
 

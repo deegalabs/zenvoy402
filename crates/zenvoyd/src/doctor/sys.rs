@@ -130,6 +130,34 @@ pub trait Sys {
     fn probe_as(&self, target: &Target, probes: &[Probe]) -> Result<Vec<Answer>, String>;
 }
 
+/// The parts of a `std::fs::Metadata` the checks use (from `symlink_metadata` it is an
+/// `lstat`).
+#[cfg(unix)]
+pub fn meta_of(m: &std::fs::Metadata) -> Meta {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let ft = m.file_type();
+    let kind = if ft.is_symlink() {
+        Kind::Symlink
+    } else if ft.is_dir() {
+        Kind::Dir
+    } else if ft.is_file() {
+        Kind::File
+    } else if ft.is_socket() {
+        Kind::Socket
+    } else {
+        Kind::Other
+    };
+    Meta {
+        kind,
+        uid: m.uid(),
+        gid: m.gid(),
+        mode: m.mode() & 0o7777,
+        dev: m.dev(),
+        ino: m.ino(),
+        nlink: m.nlink(),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::LinuxSys;
 
@@ -138,14 +166,14 @@ mod linux {
     use std::{
         ffi::OsString,
         io::Read,
-        os::unix::fs::{FileTypeExt, MetadataExt},
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         process::{Command, Stdio},
         sync::mpsc,
         time::{Duration, Instant},
     };
 
-    use super::{Kind, Meta, OperatorVar, Output, Sys, SysError};
+    use super::{meta_of, Kind, Meta, OperatorVar, Output, Sys, SysError};
     use crate::doctor::probe::{self, Answer, Probe, Target};
 
     /// Fixed PATH for subprocesses. Tools are always run by absolute path; this only matters for
@@ -177,30 +205,6 @@ mod linux {
             // A /proc entry whose process exited after it was opened.
             Some(rustix::io::Errno::SRCH) => SysError::NotFound,
             _ => SysError::Failed(format!("{:?}", e.kind())),
-        }
-    }
-
-    fn meta_of(m: &std::fs::Metadata) -> Meta {
-        let ft = m.file_type();
-        let kind = if ft.is_symlink() {
-            Kind::Symlink
-        } else if ft.is_dir() {
-            Kind::Dir
-        } else if ft.is_file() {
-            Kind::File
-        } else if ft.is_socket() {
-            Kind::Socket
-        } else {
-            Kind::Other
-        };
-        Meta {
-            kind,
-            uid: m.uid(),
-            gid: m.gid(),
-            mode: m.mode() & 0o7777,
-            dev: m.dev(),
-            ino: m.ino(),
-            nlink: m.nlink(),
         }
     }
 
