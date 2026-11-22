@@ -67,7 +67,8 @@ pub fn memo(data: &[u8]) {
 }
 
 /// Hostile `policy.toml` text. Oracle: an accepted policy keeps the ordering rules (price <=
-/// per-call <= daily budget; every domain key normalized).
+/// per-call <= daily budget; every domain key normalized), and a mainnet policy never lets a
+/// domain reach private addresses (ADR-0034).
 pub fn policy(data: &[u8]) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -77,6 +78,9 @@ pub fn policy(data: &[u8]) {
         if let Ok(p) = Policy::from_toml(text, net) {
             assert_eq!(p.network, net);
             assert!(p.max_per_call_zats >= 1 && p.max_per_call_zats <= p.daily_budget_zats);
+            if net == "mainnet" {
+                assert!(p.private_address_domains().is_empty());
+            }
             for (host, r) in &p.domains {
                 assert_eq!(normalize_host(host).as_deref(), Some(host.as_str()));
                 assert!(r.max_price_zats >= 1 && r.max_price_zats <= p.max_per_call_zats);
@@ -167,7 +171,6 @@ pub fn ipc(data: &[u8]) {
         Ok(req) => {
             let url = match &req.call {
                 Call::PayAndFetch(p) => Some(&p.url),
-                Call::Check(c) => Some(&c.url),
                 Call::Status => None,
             };
             if let Some(u) = url {
@@ -175,10 +178,38 @@ pub fn ipc(data: &[u8]) {
             }
             let v: serde_json::Value = serde_json::from_str(line).expect("accepted line is JSON");
             assert_eq!(req.id, v.get("id").cloned().unwrap_or_default());
+            // The echoed id is bounded (#122): null, an integer or a string of at most 256 bytes.
+            assert!(match &req.id {
+                serde_json::Value::Null => true,
+                serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+                serde_json::Value::String(t) => t.len() <= crate::wire::MAX_ID_BYTES,
+                _ => false,
+            });
+            // The dry_run flag is parsed strictly: an accepted pay_and_fetch carries only the
+            // parameters it reads, and is a payment only when `dry_run` is absent or false.
+            if let Call::PayAndFetch(p) = &req.call {
+                if let Some(params) = v.get("params").and_then(|x| x.as_object()) {
+                    assert!(params.keys().all(|k| matches!(
+                        k.as_str(),
+                        "url" | "method" | "headers" | "body_base64" | "dry_run"
+                    )));
+                    let flag = params.get("dry_run");
+                    assert_eq!(
+                        p.dry_run,
+                        flag == Some(&serde_json::Value::Bool(true)),
+                        "dry_run read as {} from {flag:?}",
+                        p.dry_run
+                    );
+                    assert!(flag.is_none_or(serde_json::Value::is_boolean));
+                }
+            }
         }
         Err(rej) => {
             if rej.id.is_null() && rej.message == "request is not valid JSON" {
                 assert!(serde_json::from_str::<serde_json::Value>(line).is_err());
+            } else if rej.message == crate::wire::BAD_ID {
+                // An id that may not be echoed is not: the refusal carries null.
+                assert!(rej.id.is_null());
             } else {
                 let v: serde_json::Value =
                     serde_json::from_str(line).expect("a refusal other than bad JSON");

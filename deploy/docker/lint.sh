@@ -74,6 +74,12 @@ esac
 [ -n "$UBYTES" ] && in_range "$UBYTES" && [ "$UBYTES" = "$(j '.services.zenvoyd.mem_limit')" ] \
   && pass "systemd MemoryMax ($UBYTES bytes) is in range and equals the Compose daemon limit" \
   || fail "$UNIT: MemoryMax '$UMAX' missing, outside $NEED..$CEIL, or different from the Compose daemon mem_limit"
+# The daemon's compile-time memory check (16 agent answers at the largest --max-response-bytes plus
+# a reserve, #122) assumes this limit: ipc::DEPLOYMENT_MEMORY_BYTES must equal the unit's MemoryMax.
+DGIB=$(grep -oE 'DEPLOYMENT_MEMORY_BYTES: u64 = [0-9]+ \* GIB;' crates/zenvoyd/src/ipc.rs | grep -oE '= [0-9]+' | grep -oE '[0-9]+' || true)
+[ -n "$DGIB" ] && [ -n "$UBYTES" ] && [ "$(( DGIB * 1073741824 ))" = "$UBYTES" ] \
+  && pass "ipc::DEPLOYMENT_MEMORY_BYTES ($DGIB GiB) equals the unit's MemoryMax" \
+  || fail "crates/zenvoyd/src/ipc.rs: DEPLOYMENT_MEMORY_BYTES '${DGIB:-unreadable}' GiB differs from the unit's MemoryMax '$UMAX'"
 grep -qx 'MemorySwapMax=0' "$UNIT" && grep -qE '^TasksMax=[0-9]+$' "$UNIT" \
   && pass "systemd unit sets MemorySwapMax=0 and TasksMax" || fail "$UNIT: MemorySwapMax=0 or TasksMax missing"
 # The operator service prints mnemonics: it must never be logged (ZV-A14-3, RT2-H4).

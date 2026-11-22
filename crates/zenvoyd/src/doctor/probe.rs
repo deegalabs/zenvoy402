@@ -15,9 +15,12 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
+
+// The child counter is only read by tests and only bumped by the Linux probe child.
+#[cfg(any(test, target_os = "linux"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     accounts::parse_proc_status,
@@ -30,6 +33,7 @@ pub const SUID_DUMPABLE: &str = "/proc/sys/fs/suid_dumpable";
 pub const PRECONDITION_CODE: &str = "precondition_suid_dumpable";
 
 /// Probe children created by this process (the root test reads it).
+#[cfg(any(test, target_os = "linux"))]
 static CHILDREN_STARTED: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]

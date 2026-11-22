@@ -90,4 +90,17 @@ SystemCallFilter=~@privileged @resources
 # lightwalletd, merchants and Tor need IP. The agent socket needs AF_UNIX.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
+# Opt-in IP filter (ADR-0034), off by default. The daemon itself already refuses to connect a
+# merchant name that resolves to an address that is not publicly routable (unless the domain
+# sets allow_private_addresses on testnet); this block makes the kernel refuse the same main
+# ranges for every socket of the unit, lightwalletd and Tor included. It breaks a lightwalletd
+# or a merchant on this host or on a private network, the reference playground (merchant on
+# 127.0.0.1) and name lookups through a resolver on a private address; the allowed address is
+# the systemd-resolved stub. To turn it on, remove the leading '#' of the three lines below
+# (exactly these values: `zenvoyd doctor` UNIT-03 accepts them or nothing), then run
+# `systemctl daemon-reload`. Needs cgroup v2 with BPF.
+#IPAddressAllow=127.0.0.53/32
+#IPAddressDeny=0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4
+#IPAddressDeny=::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 ff00::/8
+
 # No [Install] section on purpose: starting at boot is pointless without a human to unlock.

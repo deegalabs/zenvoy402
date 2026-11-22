@@ -27,12 +27,12 @@ use tokio::{
     time::{timeout, timeout_at, Instant},
 };
 use tracing::{debug, info, warn};
-use zenvoy_guard::{Guard, SpendIntent};
+use zenvoy_guard::Guard;
 use zenvoy_x402::ZcashNetwork;
 
 use crate::{
-    flow::{parse_url, AgentError, Flow, HttpRequest},
-    http::MerchantFetcher,
+    flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
+    http::{MerchantFetcher, ResponseLimit},
     service::WalletHandle,
     wire::{self, Call},
 };
@@ -74,6 +74,56 @@ pub(crate) const LIMITS: Limits = Limits {
     io_timeout: Duration::from_secs(30),
 };
 
+/// Longest answer line the bundled agent clients read: 64 MiB (`zenvoyd agent`, and
+/// `MAX_RESPONSE_BYTES` in the Python and TypeScript SDKs). A `pay_and_fetch` answer carries the
+/// merchant's body as base64 on one line, so this follows the largest response limit an
+/// operator can set (#122, ADR-0017 amendment); checked at compile time below.
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
+
+/// What an answer line holds besides the body's base64, bounded: the echoed `id` (`wire.rs`
+/// accepts only null, an integer, or a string of at most `wire::MAX_ID_BYTES`, 256 bytes, which
+/// JSON escaping makes at most 6 times longer), the merchant's `content-type` (inside the
+/// response head, which hyper's HTTP/1 client caps at its default read buffer of 408 KiB on both
+/// fetchers; JSON escaping at most doubles it, since the value is visible ASCII) and the fixed
+/// fields (status, payment, verdict: under 1 KiB). Together under 1 MiB; 2 MiB leaves room.
+const ANSWER_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Length of the standard (padded) base64 of `n` bytes.
+const fn base64_len(n: usize) -> usize {
+    n.div_ceil(3) * 4
+}
+
+// The answer for a body at the largest settable limit fits the clients' line limit:
+// 44,739,244 bytes of base64 for 32 MiB, plus the envelope, under 64 MiB (67,108,864).
+const _: () = assert!(
+    base64_len(ResponseLimit::MAX_BYTES as usize) + ANSWER_ENVELOPE_BYTES <= MAX_ANSWER_BYTES
+);
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The memory limit of the bundled deployments (ADR-0024): `MemoryMax=` in
+/// deploy/systemd/zenvoyd.service and the daemon's `mem_limit` in deploy/docker/compose.yaml.
+/// A test and deploy/docker/lint.sh check that the unit says the same.
+pub const DEPLOYMENT_MEMORY_BYTES: u64 = 3 * GIB;
+
+/// Memory kept for everything but agent answers (wallet, proving, Arti, sync; ADR-0024).
+const MEMORY_RESERVE_BYTES: u64 = GIB;
+
+/// Peak bytes one connection holds per body byte while it answers: the body, its base64 and
+/// the copy `serde_json`'s `json!` makes of it, 11/3 (measured by the #122 security review,
+/// 2026-11-21; the answer line it then holds until the agent reads it is 8/3).
+const ANSWER_PEAK_PER_BODY_BYTE: (u64, u64) = (11, 3);
+
+// Every connection answering a body at the largest settable limit at once, plus the reserve,
+// fits the bundled memory limit: 16 x 11/3 x 32 MiB = 1,877 MiB, + 1,024 MiB = 2,901 MiB of
+// 3,072 MiB.
+const _: () = assert!(
+    LIMITS.max_connections as u64 * ResponseLimit::MAX_BYTES * ANSWER_PEAK_PER_BODY_BYTE.0
+        / ANSWER_PEAK_PER_BODY_BYTE.1
+        + MEMORY_RESERVE_BYTES
+        <= DEPLOYMENT_MEMORY_BYTES
+);
+
 /// Minimum gap between two log lines about refused or closed agent connections; the lines
 /// in between are counted and reported with the next one, so a flood cannot flood the log.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -111,46 +161,16 @@ impl Api {
         };
         let result = match req.call {
             Call::PayAndFetch(p) => self.pay_and_fetch(p).await,
-            Call::Check(p) => self.check(&p),
             Call::Status => self.status().await,
         };
         match result {
-            Ok(v) => json!({ "id": req.id, "ok": true, "result": v }),
+            Ok(v) => ok_response(req.id, v),
             Err(e) => error_response(req.id, &e),
         }
     }
 
     async fn pay_and_fetch(&self, p: wire::PayAndFetch) -> Result<Value, AgentError> {
-        let out = self
-            .flow
-            .pay_and_fetch(HttpRequest {
-                url: p.url,
-                method: p.method,
-                headers: p.headers,
-                body: p.body,
-            })
-            .await?;
-        Ok(json!({
-            "status": out.status,
-            "content_type": out.content_type,
-            "body_base64": STANDARD.encode(&out.body),
-            "payment": out.payment.map(|p| json!({
-                "txid": p.txid, "amount_zats": p.amount_zats, "settlement_success": p.settlement_success,
-            })),
-        }))
-    }
-
-    /// Dry run for a payment a merchant has just asked for (a `402` seen by this daemon).
-    fn check(&self, p: &wire::Check) -> Result<Value, AgentError> {
-        let target = parse_url(&p.url).map_err(|m| AgentError::coarse("invalid_request", m))?;
-        let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(check_verdict(
-            &guard,
-            &target,
-            &p.pay_to,
-            p.amount_zats,
-            crate::unix_now(),
-        ))
+        call_pay_and_fetch(&self.flow, p).await
     }
 
     async fn status(&self) -> Result<Value, AgentError> {
@@ -177,6 +197,12 @@ fn log_status_unavailable(detail: &str) {
 /// meaning; adding a field or method does not bump it. Defined here and nowhere else.
 pub const API_VERSION: &str = "1";
 
+/// Optional behaviours of the agent API this daemon offers. A client asks for one only when it is
+/// listed here. A daemon from #79 on refuses a request field it does not read (`wire.rs`); the
+/// list matters against builds from before #79, never released, which ignore an unknown field
+/// and so handle a `dry_run` call as a real payment. Adding a feature adds a name.
+pub const FEATURES: &[&str] = &["dry_run"];
+
 /// Network spelling used across the agent API, policy.toml and the CLI (not CAIP-2).
 fn network_name(n: ZcashNetwork) -> &'static str {
     match n {
@@ -195,6 +221,7 @@ fn status_json(paused: bool, network: ZcashNetwork, s: &zenvoy_wallet::WalletSta
         "synced": s.fully_scanned >= s.chain_tip,
         "chain_tip": s.chain_tip,
         "spendable_notes": s.ironwood_spendable_notes,
+        "features": FEATURES,
     })
 }
 
@@ -215,27 +242,56 @@ impl AgentError {
     }
 }
 
-/// The answer to `check`: the verdict a payment would get, but only for a payee and a price a
-/// merchant has just asked for; `no_challenge` for anything else, alike for every host.
-fn check_verdict(
-    guard: &Guard,
-    target: &crate::flow::UrlTarget,
-    pay_to: &str,
-    amount: u64,
-    now: u64,
-) -> Value {
-    let intent = SpendIntent {
-        https: target.https,
-        host: &target.host,
-        resource: &target.resource,
-        pay_to,
-        amount_zats: amount,
+/// One parsed `pay_and_fetch` call, routed: a dry run goes to [`Flow::dry_run`], which never
+/// pays; every other call to [`Flow::pay_and_fetch`]. Generic so the routing is tested with the
+/// flow's fakes (#79).
+pub(crate) async fn call_pay_and_fetch<F: Fetcher, P: Payer>(
+    flow: &Flow<F, P>,
+    p: wire::PayAndFetch,
+) -> Result<Value, AgentError> {
+    let req = HttpRequest {
+        url: p.url,
+        method: p.method,
+        headers: p.headers,
+        body: p.body,
     };
-    match guard.check_challenge(&intent, now) {
-        Some(Ok(())) => json!({ "allowed": true }),
-        Some(Err(d)) => json!({ "allowed": false, "code": d.code() }),
-        None => json!({ "allowed": false, "code": "no_challenge" }),
+    if p.dry_run {
+        let out = flow.dry_run(req).await?;
+        return Ok(dry_run_json(&out));
     }
+    let out = flow.pay_and_fetch(req).await?;
+    Ok(outcome_json(&out))
+}
+
+/// The result of a `pay_and_fetch`.
+fn outcome_json(out: &FetchOutcome) -> Value {
+    json!({
+        "status": out.status,
+        "content_type": out.content_type,
+        "body_base64": STANDARD.encode(&out.body),
+        "payment": out.payment.as_ref().map(|p| json!({
+            "txid": p.txid, "amount_zats": p.amount_zats, "settlement_success": p.settlement_success,
+        })),
+    })
+}
+
+/// The result of a dry run (#79): the merchant's answer as `pay_and_fetch` returns it and, when
+/// it was a 402 with a compatible Zcash option, `verdict`: `allowed`, the coarse `code` when
+/// not allowed, and the merchant's `amount_zats`. Without a challenge there is no `verdict`.
+fn dry_run_json(out: &DryRunOutcome) -> Value {
+    let mut v = outcome_json(&out.response);
+    if let Some(verdict) = &out.verdict {
+        let mut answer = json!({ "allowed": verdict.allowed, "amount_zats": verdict.amount_zats });
+        if let Some(code) = verdict.code {
+            answer["code"] = json!(code);
+        }
+        v["verdict"] = answer;
+    }
+    v
+}
+
+fn ok_response(id: Value, result: Value) -> Value {
+    json!({ "id": id, "ok": true, "result": result })
 }
 
 fn error_response(id: Value, e: &AgentError) -> Value {
@@ -271,7 +327,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             None => (available, None),
         };
         if buf.len() + chunk.len() > max {
-            return Err(anyhow!("request exceeds {max} bytes"));
+            return Err(anyhow!("line exceeds {max} bytes"));
         }
         buf.extend_from_slice(chunk);
         let consumed = done.unwrap_or(available.len());
@@ -575,8 +631,33 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
     }
 }
 
-/// Client side (used by `zenvoyd agent …`): sends one request, returns the response.
-pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
+/// How long `zenvoyd agent` waits for the daemon's answer by default: 1200 s, the SDKs' default,
+/// above the worst case of a paid call under `--tor` with the daemon's defaults (derived in
+/// docs/API.md, "How long a call can take"; #118).
+pub const DEFAULT_AGENT_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// The SDKs' fixed message for a `pay_and_fetch` whose request reached zenvoyd but whose answer
+/// was lost (ADR-0029): the daemon may have paid, so it is not "retry later".
+pub const LOST_ANSWER_MESSAGE: &str = "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
+
+/// The error [`request`] returns for a `pay_and_fetch` whose request reached zenvoyd but whose
+/// answer was lost: the daemon may have paid. Its text is [`LOST_ANSWER_MESSAGE`];
+/// `zenvoyd agent` exits with its own code for it (3), so a script does not take it for a
+/// daemon that is not running.
+#[derive(Debug)]
+pub struct LostAnswer;
+
+impl std::fmt::Display for LostAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(LOST_ANSWER_MESSAGE)
+    }
+}
+
+impl std::error::Error for LostAnswer {}
+
+/// Client side (used by `zenvoyd agent …`): sends one request, returns the response, waiting
+/// at most `limit` in total.
+pub async fn request(endpoint: &Path, req: &Value, limit: Duration) -> Result<Value> {
     #[cfg(unix)]
     let stream = tokio::net::UnixStream::connect(endpoint)
         .await
@@ -595,12 +676,55 @@ pub async fn request(endpoint: &Path, req: &Value) -> Result<Value> {
                 endpoint.display()
             )
         })?;
+    exchange(stream, req, limit).await
+}
+
+/// One request and its answer over a connected stream. An answer the daemon sent before it
+/// read the whole request (`busy`, `invalid_request` for an oversized line) is returned even
+/// when the write fails; only a `pay_and_fetch` with no answer after the write started is a
+/// lost answer (#118).
+async fn exchange<S: AsyncRead + AsyncWrite>(
+    stream: S,
+    req: &Value,
+    limit: Duration,
+) -> Result<Value> {
+    // Nothing is written yet, so a limit too large for the clock is a plain error.
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .ok_or_else(|| anyhow!("timeout of {} s is too large", limit.as_secs()))?;
+    let lost = |detail: String| {
+        if req.get("method").and_then(Value::as_str) == Some("pay_and_fetch") {
+            anyhow::Error::new(LostAnswer)
+        } else {
+            anyhow!("{detail}")
+        }
+    };
     let (rd, mut wr) = tokio::io::split(stream);
-    wr.write_all(format!("{req}\n").as_bytes()).await?;
     let mut rd = BufReader::new(rd);
-    let mut line = String::new();
-    rd.read_line(&mut line).await?;
-    Ok(serde_json::from_str(&line)?)
+    // The request may reach the daemon from the first byte written: the client cannot tell how
+    // much of a failed or timed-out write the daemon read, so a write cut short with no
+    // answer is a lost answer (tested).
+    let write_error = match timeout_at(deadline, wr.write_all(format!("{req}\n").as_bytes())).await
+    {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => return Err(lost("timed out sending the request to zenvoyd".into())),
+    };
+    // Bounded: an answer line longer than any the daemon sends is not read on (#122).
+    match timeout_at(deadline, read_bounded_line(&mut rd, MAX_ANSWER_BYTES)).await {
+        Ok(Ok(line)) if line.as_deref().is_none_or(|l| l.trim().is_empty()) => {
+            Err(lost(match write_error {
+                Some(e) => format!("zenvoyd closed the connection: {e}"),
+                None => "zenvoyd closed the connection without answering".into(),
+            }))
+        }
+        Ok(Ok(line)) => serde_json::from_str::<Value>(line.as_deref().unwrap_or_default())
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| lost("invalid response from zenvoyd".into())),
+        Ok(Err(e)) => Err(lost(format!("reading zenvoyd's answer: {e}"))),
+        Err(_) => Err(lost("timed out waiting for zenvoyd".into())),
+    }
 }
 
 #[cfg(test)]
@@ -623,61 +747,56 @@ mod tests {
 
     use super::*;
 
-    const PAY_TO: &str = "utest1merchant";
-
-    fn guard_with_cap(dir: &Path, cap: u64) -> Guard {
-        let policy = zenvoy_guard::Policy::from_toml(
-            &format!("network = \"testnet\"\nmax_per_call_zats = 1000000\ndaily_budget_zats = 5000000\nmax_payments_per_minute = 10\nmax_fee_zats = 10000\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = {cap}\n"),
-            "testnet",
-        )
-        .unwrap();
-        let ledger = zenvoy_guard::Ledger::create(
-            &dir.join(zenvoy_guard::LEDGER_FILE),
-            zenvoy_guard::LedgerKey::derive(&[5u8; 64]).unwrap(),
-            1,
-        )
-        .unwrap();
-        Guard::new(policy, ledger).with_observed_spends(vec![])
-    }
-
-    /// Bisects the largest amount `check` allows for a pinned payee (what the agent can learn
-    /// without any challenge). `None` when the answers never change with the amount.
-    fn bisect_cap(guard: &Guard) -> Option<u64> {
-        let target = parse_url("https://api.example.com/x").unwrap();
-        let allowed = |amount: u64| {
-            check_verdict(guard, &target, PAY_TO, amount, 1_800_000_000)["allowed"] == true
+    #[test]
+    fn a_dry_run_result_carries_the_verdict_only_for_a_challenge() {
+        let response = FetchOutcome {
+            status: 402,
+            content_type: None,
+            body: vec![],
+            payment: None,
         };
-        if !allowed(1) || allowed(1_000_000) {
-            return None;
-        }
-        let (mut lo, mut hi) = (1u64, 1_000_000u64);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if allowed(mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(lo)
-    }
-
-    #[test]
-    fn check_does_not_reveal_the_price_cap_without_a_challenge() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = guard_with_cap(dir.path(), 54_321);
-        assert_eq!(bisect_cap(&guard), None);
-    }
-
-    #[test]
-    fn check_answers_alike_for_unlisted_hosts_and_unseen_amounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = guard_with_cap(dir.path(), 54_321);
-        let unlisted = parse_url("https://nobody.example.net/x").unwrap();
-        let listed = parse_url("https://api.example.com/x").unwrap();
-        let a = check_verdict(&guard, &unlisted, PAY_TO, 5, 1_800_000_000);
-        let b = check_verdict(&guard, &listed, "utest1elsewhere", 9_999_999, 1_800_000_000);
-        assert_eq!(a, b);
+        let allowed = dry_run_json(&DryRunOutcome {
+            response: response.clone(),
+            verdict: Some(crate::flow::Verdict {
+                allowed: true,
+                code: None,
+                amount_zats: 50_000,
+            }),
+        });
+        assert_eq!(
+            allowed["verdict"],
+            json!({ "allowed": true, "amount_zats": 50_000 })
+        );
+        assert_eq!(
+            (&allowed["status"], &allowed["payment"]),
+            (&json!(402), &Value::Null)
+        );
+        let refused = dry_run_json(&DryRunOutcome {
+            response: response.clone(),
+            verdict: Some(crate::flow::Verdict {
+                allowed: false,
+                code: Some("payee_mismatch"),
+                amount_zats: 50_000,
+            }),
+        });
+        assert_eq!(
+            refused["verdict"],
+            json!({ "allowed": false, "code": "payee_mismatch", "amount_zats": 50_000 })
+        );
+        let free = FetchOutcome {
+            status: 200,
+            ..response
+        };
+        let dry = dry_run_json(&DryRunOutcome {
+            response: free.clone(),
+            verdict: None,
+        });
+        assert_eq!(
+            dry,
+            outcome_json(&free),
+            "a free resource: the pay_and_fetch answer"
+        );
+        assert!(dry.get("verdict").is_none());
     }
 
     #[test]
@@ -694,6 +813,9 @@ mod tests {
             ironwood_spendable_notes: 1,
         };
         let v = status_json(false, ZcashNetwork::Testnet, &s);
+        // #79: clients ask for a dry run only when the daemon lists it; an older daemon would
+        // ignore the flag and pay.
+        assert_eq!(v["features"], json!(["dry_run"]));
         assert_eq!(v["spendable_notes"], 1);
         assert_eq!(v["synced"], true);
         assert_eq!(v["paused"], false);
@@ -724,6 +846,7 @@ mod tests {
             [
                 "api_version",
                 "chain_tip",
+                "features",
                 "network",
                 "paused",
                 "spendable_notes",
@@ -1239,7 +1362,7 @@ mod tests {
     async fn request_within(path: &Path) -> Value {
         timeout(
             Duration::from_secs(5),
-            request(path, &json!({"method": "status"})),
+            request(path, &json!({"method": "status"}), DEFAULT_AGENT_TIMEOUT),
         )
         .await
         .expect("no answer within 5 s")
@@ -1283,6 +1406,293 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(served);
+        server.abort();
+    }
+
+    /// #118: a daemon that reads at most `read_bytes` of the request, writes `answer` (or
+    /// nothing) and closes with the rest unread, as zenvoyd does for an oversized request
+    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+    #[cfg(unix)]
+    async fn early_close(answer: Option<Value>, read_bytes: usize, method: &str) -> Result<Value> {
+        early_close_raw(answer.map(|a| format!("{a}\n")), read_bytes, method).await
+    }
+
+    /// [`early_close`] with the answer's exact bytes, which need not be a whole line.
+    #[cfg(unix)]
+    async fn early_close_raw(
+        answer: Option<String>,
+        read_bytes: usize,
+        method: &str,
+    ) -> Result<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut got = 0;
+            while got < read_bytes {
+                let n = tokio::io::AsyncReadExt::read(&mut conn, &mut buf)
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            if let Some(a) = answer {
+                conn.write_all(a.as_bytes()).await.unwrap();
+            }
+        });
+        let body = STANDARD.encode(vec![0u8; 4 * 1024 * 1024]);
+        let req = json!({"id": 1, "method": method, "params": {"url": "https://x/", "method": "POST", "body_base64": body}});
+        let out = timeout(
+            Duration::from_secs(20),
+            request(&path, &req, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the client did not give up within 20 s");
+        server.await.unwrap();
+        out
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_returns_an_answer_sent_before_the_request_was_read() {
+        for (code, read_bytes) in [("invalid_request", 1024 * 1024), ("busy", 0)] {
+            let answer = error_response(Value::Null, &AgentError::coarse(code, "refused"));
+            let resp = early_close(Some(answer), read_bytes, "pay_and_fetch")
+                .await
+                .unwrap_or_else(|e| panic!("{code}: {e:#}"));
+            assert_eq!(resp["error"]["code"], code);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_calls_a_cut_short_pay_and_fetch_a_lost_answer() {
+        // The written mark is set before the write: a write the daemon cut short with no
+        // answer may have reached it. A status call says only that the daemon did not answer.
+        for read_bytes in [0, 64 * 1024] {
+            let e = early_close(None, read_bytes, "pay_and_fetch")
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{e:#}").contains("a payment may have been made"),
+                "{e:#}"
+            );
+            let e = early_close(None, read_bytes, "status").await.unwrap_err();
+            assert!(
+                !format!("{e:#}").contains("a payment may have been made"),
+                "{e:#}"
+            );
+        }
+    }
+
+    /// ZV-118-4: a partial or garbled answer after a write the daemon cut short may follow a
+    /// request it read: a lost answer for `pay_and_fetch`, never the refusal it resembles.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_calls_a_partial_or_garbled_answer_after_a_failed_write_lost() {
+        let busy = format!(
+            "{}",
+            error_response(Value::Null, &AgentError::coarse("busy", "refused"))
+        );
+        let half = busy[..busy.len() / 2].to_string();
+        for answer in [half, "not json\n".into(), "[]\n".into(), "null\n".into()] {
+            for read_bytes in [0, 64 * 1024] {
+                let e = early_close_raw(Some(answer.clone()), read_bytes, "pay_and_fetch")
+                    .await
+                    .unwrap_err();
+                assert!(
+                    e.is::<LostAnswer>(),
+                    "{answer:?} after {read_bytes} bytes: {e:#}"
+                );
+                assert!(
+                    format!("{e:#}").contains("a payment may have been made"),
+                    "{e:#}"
+                );
+            }
+        }
+    }
+
+    /// #122: answers a `pay_and_fetch` with a paid 200 whose body is `body_len` bytes, through
+    /// the daemon's own answer serialization (`outcome_json`, `ok_response`); the id is echoed.
+    /// Unix only, like the one test that uses it.
+    #[cfg(unix)]
+    struct BigAnswer {
+        body_len: usize,
+    }
+
+    #[cfg(unix)]
+    impl Handler for BigAnswer {
+        fn handle_line(&self, line: &str) -> impl Future<Output = Value> + Send {
+            let id = serde_json::from_str::<Value>(line)
+                .map(|v| v["id"].clone())
+                .unwrap_or(Value::Null);
+            let out = FetchOutcome {
+                status: 200,
+                // A long content type of characters JSON escapes, so the envelope is not tiny.
+                content_type: Some(format!("text/plain; x=\"{}\"", "\\".repeat(200 * 1024))),
+                body: vec![0xA5; self.body_len],
+                payment: Some(crate::flow::PaymentInfo {
+                    txid: "ab".repeat(32),
+                    amount_zats: 50_000,
+                    settlement_success: Some(true),
+                }),
+            };
+            std::future::ready(ok_response(id, outcome_json(&out)))
+        }
+    }
+
+    // #122: the answer for a body at the largest response limit an operator can set (32 MiB,
+    // 42.7 MiB of base64 on one line) is written by the daemon's connection loop and read whole
+    // by the agent client, over the Unix socket. With the client's line limit below the line,
+    // the call is a lost answer instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_with_a_body_at_the_largest_response_limit_reaches_the_agent_client() {
+        let body_len = ResponseLimit::MAX_BYTES as usize;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = bind_unix(&path, 0o600).unwrap();
+        let limits = Limits {
+            io_timeout: Duration::from_secs(60),
+            ..test_limits()
+        };
+        let server = tokio::spawn(accept_unix(
+            listener,
+            Gate::new(Arc::new(BigAnswer { body_len }), limits),
+        ));
+        let req =
+            json!({"id": "call-1", "method": "pay_and_fetch", "params": {"url": "https://x/"}});
+        let resp = timeout(
+            Duration::from_secs(120),
+            request(&path, &req, Duration::from_secs(100)),
+        )
+        .await
+        .expect("no answer within 120 s")
+        .unwrap();
+        server.abort();
+        assert_eq!(resp["id"], "call-1");
+        assert_eq!(resp["ok"], true);
+        let b64 = resp["result"]["body_base64"].as_str().unwrap();
+        assert_eq!(b64.len(), base64_len(body_len));
+        let body = STANDARD.decode(b64).unwrap();
+        assert_eq!(body.len(), body_len);
+        assert!(body.iter().all(|b| *b == 0xA5));
+        assert_eq!(resp["result"]["payment"]["txid"], "ab".repeat(32));
+    }
+
+    // #122: the agent client stops reading an answer line at its limit instead of buffering
+    // whatever a peer sends; red before the bound (the client read on and timed out).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_stops_reading_an_answer_over_its_line_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let mut rd = BufReader::new(conn);
+            let mut line = String::new();
+            rd.read_line(&mut line).await.unwrap();
+            let mut conn = rd.into_inner();
+            let chunk = vec![b'a'; 1024 * 1024];
+            let mut sent = 0;
+            while sent <= MAX_ANSWER_BYTES {
+                if conn.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                sent += chunk.len();
+            }
+            std::future::pending::<()>().await;
+        });
+        // A status call, so the client's own reason is in the error (a pay_and_fetch maps
+        // every read failure to the lost answer, tested above).
+        let e = timeout(
+            Duration::from_secs(60),
+            request(
+                &path,
+                &json!({"id": 1, "method": "status"}),
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("the client did not give up within 60 s")
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("exceeds"), "{e:#}");
+        server.abort();
+    }
+
+    // #122, ZV-122-1: the memory limit the compile-time check uses is the one the bundled
+    // systemd unit sets (lint.sh checks that the Compose daemon limit equals the unit's).
+    #[test]
+    fn the_memory_bound_is_the_bundled_unit_limit() {
+        let unit = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd/zenvoyd.service"),
+        )
+        .unwrap();
+        let max: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("MemoryMax="))
+            .collect();
+        assert_eq!(max.len(), 1, "{max:?}");
+        let (n, unit_suffix) = max[0].split_at(max[0].len() - 1);
+        let mult = match unit_suffix {
+            "K" => 1024,
+            "M" => 1024 * 1024,
+            "G" => GIB,
+            other => panic!("MemoryMax suffix {other}"),
+        };
+        assert_eq!(n.parse::<u64>().unwrap() * mult, DEPLOYMENT_MEMORY_BYTES);
+    }
+
+    /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).
+    #[test]
+    fn the_agent_client_waits_1200_s_by_default() {
+        assert_eq!(DEFAULT_AGENT_TIMEOUT, Duration::from_secs(1200));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_agent_client_gives_up_after_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOCKET_FILE);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            // Reads the request and never answers, keeping the connection open.
+            let mut held = Vec::new();
+            loop {
+                let (conn, _) = listener.accept().await.unwrap();
+                let mut rd = BufReader::new(conn);
+                let mut line = String::new();
+                rd.read_line(&mut line).await.unwrap();
+                held.push(rd);
+            }
+        });
+        for (method, lost) in [("pay_and_fetch", true), ("status", false)] {
+            let started = Instant::now();
+            // The outer limit turns a missing client timeout into a failure, not a hung job.
+            let e = timeout(
+                Duration::from_secs(5),
+                request(
+                    &path,
+                    &json!({"id": 1, "method": method}),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .expect("the client did not give up within 5 s")
+            .unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(
+                format!("{e:#}").contains("a payment may have been made"),
+                lost,
+                "{e:#}"
+            );
+            assert_eq!(e.is::<LostAnswer>(), lost, "{e:#}");
+        }
         server.abort();
     }
 }

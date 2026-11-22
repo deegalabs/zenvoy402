@@ -1,8 +1,9 @@
 //! Property tests for the guard's stateful rules (ADR-0010, ADR-0019; #41). Public API only.
 //!
 //! A random sequence of operations (evaluate, commit, release, internal authorize / release,
-//! pause / resume, time passing) is applied to a real guard on a real ledger file, and after
-//! every step the guard is compared with an independent model:
+//! pause / resume, time passing, the clock jumping ahead of the wallet's chain view and the
+//! chain view catching up) is applied to a real guard on a real ledger file, and after every
+//! step the guard is compared with an independent model:
 //!
 //! - the 24 h usage equals the model's sum of open or committed `price + fee ceiling` (and of
 //!   internal fee ceilings), in total and per host, and never exceeds the configured budgets
@@ -12,6 +13,9 @@
 //! - denials written to the ledger stay under the per-minute cap, and no unlisted host name
 //!   is ever written (the agent's text does not grow the ledger);
 //! - the HMAC chain verifies after any sequence, and a reopened ledger gives the same usage;
+//! - the clock floor (ADR-0031): nothing is approved while the clock is more than the tolerance
+//!   ahead of the chain view, and a clock ahead of the chain view drops at most the spends of
+//!   one tolerance slice out of the 24 h usage the chain view supports;
 //! - the payee pin: a host spelled with other case or a trailing dot is the same pinned host,
 //!   any other spelling (port, userinfo, whitespace, path) is refused, and no `pay_to` other
 //!   than the pinned one is ever approved.
@@ -24,7 +28,8 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use zenvoy_guard::{
-    Denial, Event, Guard, Ledger, LedgerKey, Policy, Reservation, SpendIntent, LEDGER_FILE,
+    Denial, Event, Guard, Ledger, LedgerKey, Policy, Reservation, SpendIntent,
+    CLOCK_TOLERANCE_SECS as TOL, LEDGER_FILE,
 };
 
 const T0: u64 = 1_800_000_000;
@@ -85,7 +90,9 @@ fn new_guard(rate: u32) -> (tempfile::TempDir, Guard) {
     let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key(), T0).unwrap();
     (
         dir,
-        Guard::new(policy(rate), ledger).with_observed_spends(vec![]),
+        Guard::new(policy(rate), ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(T0),
     )
 }
 
@@ -105,6 +112,10 @@ enum Op {
     Pause,
     Resume,
     Wait(u64),
+    /// The clock jumps this many seconds ahead; the chain does not move.
+    Skew(u64),
+    /// The wallet's sync brings the chain view up to the clock.
+    CatchUp,
 }
 
 fn dt() -> impl Strategy<Value = u64> {
@@ -137,6 +148,12 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Pause),
         2 => Just(Op::Resume),
         2 => dt().prop_map(Op::Wait),
+        1 => prop_oneof![
+            3 => 0u64..=TOL,
+            2 => (TOL + 1)..(26 * 3_600),
+        ]
+        .prop_map(Op::Skew),
+        1 => Just(Op::CatchUp),
     ]
 }
 
@@ -158,7 +175,10 @@ struct Open {
 struct Run {
     _dir: tempfile::TempDir,
     g: Guard,
+    /// The wall clock passed to the guard.
     now: u64,
+    /// The wallet's chain view: moves with real time, never with a clock jump.
+    chain: u64,
     held: Vec<Held>,
     open: Vec<Open>,
     internal_open: Vec<u64>,
@@ -173,6 +193,7 @@ impl Run {
             _dir: dir,
             g,
             now: T0,
+            chain: T0,
             held: vec![],
             open: vec![],
             internal_open: vec![],
@@ -181,8 +202,25 @@ impl Run {
         }
     }
 
+    /// Real time passes: the clock and the chain view move together.
+    fn advance(&mut self, t: u64) {
+        self.now += t;
+        self.chain += t;
+        self.g.set_chain_view(Some(self.chain));
+    }
+
+    /// The time the model counts the 24 h window at: the clock, never more than the tolerance
+    /// beyond the chain view (both only move forward here, so the ledger never holds it back).
+    fn eff(&self) -> u64 {
+        self.now.min(self.chain + TOL)
+    }
+
     fn model_usage(&self) -> (u64, [u64; 3]) {
-        let start = self.now.saturating_sub(DAY);
+        self.model_usage_at(self.eff())
+    }
+
+    fn model_usage_at(&self, at: u64) -> (u64, [u64; 3]) {
+        let start = at.saturating_sub(DAY);
         let mut total = 0;
         let mut per = [0u64; 3];
         for h in self.held.iter().filter(|h| !h.released && h.ts > start) {
@@ -213,12 +251,28 @@ impl Run {
             "domain budget exceeded: {}",
             per[0]
         );
+        // ADR-0031: whatever the clock says, the guard counts at least what the chain view
+        // supports, less the spends of one tolerance slice (dated in the tolerance after the
+        // chain view's window start).
+        let (at_chain, _) = self.model_usage_at(self.chain);
+        let slice_start = self.chain.saturating_sub(DAY);
+        let slice: u64 = self
+            .held
+            .iter()
+            .filter(|h| !h.released && h.ts > slice_start && h.ts <= slice_start + TOL)
+            .map(|h| h.outflow)
+            .sum();
+        assert!(
+            u.total + slice >= at_chain,
+            "a clock ahead dropped more than one tolerance slice: {} + {slice} < {at_chain}",
+            u.total
+        );
     }
 
     fn apply(&mut self, op: &Op, rate: u32) {
         match op {
             Op::Eval(t, h, wrong, amount) => {
-                self.now += t;
+                self.advance(*t);
                 let host = if *h < 3 {
                     HOSTS[*h]
                 } else {
@@ -243,6 +297,10 @@ impl Run {
                         assert!(*h < 3 && !*wrong && *amount >= 1, "approved {op:?}");
                         assert!(*amount <= PRICE_CAPS[*h], "price above the cap: {op:?}");
                         assert!(!self.paused, "approved while paused");
+                        assert!(
+                            self.now <= self.chain + TOL,
+                            "approved with the clock ahead"
+                        );
                         assert_eq!(r.amount_zats(), *amount);
                         assert_eq!(r.fee_ceiling_zats(), FEE);
                         let after = self.g.usage(self.now);
@@ -292,7 +350,7 @@ impl Run {
                 self.g.release(o.r, "test", self.now).unwrap();
                 self.held[o.idx].released = true;
                 let after = self.g.usage(self.now);
-                if held.ts > self.now.saturating_sub(DAY) {
+                if held.ts > self.eff().saturating_sub(DAY) {
                     // Exactly what the reservation held comes back: the total, and the host's.
                     assert_eq!(before.total - after.total, held.outflow, "release restores");
                 } else {
@@ -300,15 +358,19 @@ impl Run {
                 }
             }
             Op::Internal(t, fee) => {
-                self.now += t;
+                self.advance(*t);
                 let before = self.g.usage(self.now).total;
                 match self.g.authorize_internal("split", *fee, self.now) {
                     Ok(id) => {
                         assert!(*fee >= 1 && *fee <= FEE && !self.paused);
+                        assert!(
+                            self.now <= self.chain + TOL,
+                            "approved with the clock ahead"
+                        );
                         assert_eq!(self.g.usage(self.now).total, before + fee);
                         self.held.push(Held {
                             id,
-                            ts: self.now,
+                            ts: self.eff(),
                             host: None,
                             outflow: *fee,
                             released: false,
@@ -355,7 +417,28 @@ impl Run {
                 self.g.resume(self.now).unwrap();
                 self.paused = false;
             }
-            Op::Wait(t) => self.now += t,
+            Op::Wait(t) => self.advance(*t),
+            Op::Skew(j) => {
+                self.now += j;
+                if self.now > self.chain + TOL && !self.paused {
+                    // A valid payment is refused as `unavailable` while the clock is ahead.
+                    let intent = SpendIntent {
+                        https: true,
+                        host: HOSTS[2],
+                        resource: "/r",
+                        pay_to: PAYEES[2],
+                        amount_zats: 1,
+                    };
+                    let before = self.g.usage(self.now);
+                    let refused = self.g.evaluate(&intent, self.now);
+                    assert_eq!(refused, Err(Denial::ClockAhead));
+                    assert_eq!(self.g.usage(self.now), before);
+                }
+            }
+            Op::CatchUp => {
+                self.chain = self.chain.max(self.now);
+                self.g.set_chain_view(Some(self.chain));
+            }
         }
         self.check();
     }
@@ -398,7 +481,7 @@ proptest! {
             run.apply(o, rate);
         }
         let usage = run.g.usage(run.now);
-        let Run { _dir, g, now, .. } = run;
+        let Run { _dir, g, now, chain, .. } = run;
         drop(g);
         let ledger = Ledger::open(&_dir.path().join(LEDGER_FILE), key()).unwrap();
         let events = ledger.events().to_vec();
@@ -413,7 +496,9 @@ proptest! {
         // Timestamps never run backwards.
         let ts: Vec<u64> = events.iter().map(Event::ts).collect();
         prop_assert!(ts.windows(2).all(|w| w[0] <= w[1]));
-        let reopened = Guard::new(policy(rate), ledger).with_observed_spends(vec![]);
+        let reopened = Guard::new(policy(rate), ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(chain);
         prop_assert_eq!(reopened.usage(now), usage);
     }
 }
@@ -431,7 +516,8 @@ fn flood_guard() -> (tempfile::TempDir, Guard) {
     let dir = tempfile::tempdir().unwrap();
     let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key(), T0).unwrap();
     let g = Guard::new(Policy::from_toml(&toml, "testnet").unwrap(), ledger)
-        .with_observed_spends(vec![]);
+        .with_observed_spends(vec![])
+        .with_chain_view(T0);
     (dir, g)
 }
 
