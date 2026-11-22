@@ -419,6 +419,10 @@ enum Rule {
     Choice,
     /// Only these values: anything else is FAIL.
     Fixed(&'static [&'static str]),
+    /// The operator's choice within the bounds `zenvoyd run` itself parses it with (inclusive,
+    /// judged by the daemon's parser, `crate::u64_within`): a value the daemon refuses at start
+    /// is FAIL, any other is printed as a fact (#141).
+    Within((u64, u64)),
     /// Never in the unit: FAIL.
     Forbidden,
 }
@@ -456,11 +460,32 @@ const ARGS: &[ArgDef] = &[
     arg("--allow-mainnet", false, false, Rule::Choice),
     arg("--tor", false, false, Rule::Choice),
     arg("--socket-mode", true, true, Rule::Fixed(&["660", "0660"])),
-    arg("--interval", true, true, Rule::Choice),
+    arg(
+        "--interval",
+        true,
+        true,
+        Rule::Within(crate::SYNC_INTERVAL_BOUNDS),
+    ),
     arg("--target-notes", true, true, Rule::Choice),
     arg("--min-note-zats", true, true, Rule::Choice),
-    arg("--max-wait", true, true, Rule::Choice),
-    arg("--shutdown-wait", true, true, Rule::Choice),
+    arg(
+        "--max-wait",
+        true,
+        true,
+        Rule::Within(crate::MAX_WAIT_BOUNDS),
+    ),
+    arg(
+        "--shutdown-wait",
+        true,
+        true,
+        Rule::Within(crate::SHUTDOWN_WAIT_BOUNDS),
+    ),
+    arg(
+        "--max-response-bytes",
+        true,
+        true,
+        Rule::Within(crate::http::ResponseLimit::BOUNDS),
+    ),
     arg("--extra-root-ca", true, true, Rule::Choice),
     arg("--once", false, true, Rule::Forbidden),
 ];
@@ -583,6 +608,23 @@ pub fn parse_args(argv: &[String]) -> ExecArgs {
                         allowed.join(" or ")
                     ),
                 ));
+            }
+            Rule::Within(bounds) => {
+                let parsed = clap::builder::TypedValueParser::parse_ref(
+                    &crate::u64_within(bounds),
+                    &clap::Command::new("zenvoyd"),
+                    None,
+                    std::ffi::OsStr::new(&value),
+                );
+                if parsed.is_err() {
+                    out.findings.push(Finding::fail(
+                        "argument_out_of_range",
+                        format!(
+                            "ExecStart {name} {value} is not a whole number from {} to {}, so zenvoyd run refuses it at start",
+                            bounds.0, bounds.1
+                        ),
+                    ));
+                }
             }
             Rule::Forbidden => out.findings.push(Finding::fail(
                 "forbidden_argument",
@@ -934,7 +976,10 @@ impl UnitView {
                     }
                     .into(),
                 ));
-                for def in ARGS.iter().filter(|d| d.rule == Rule::Choice && d.run_only) {
+                for def in ARGS
+                    .iter()
+                    .filter(|d| matches!(d.rule, Rule::Choice | Rule::Within(_)) && d.run_only)
+                {
                     if let Some(v) = a.get(def.name) {
                         f.push((format!("unit ExecStart {}", def.name), v.to_string()));
                     }
