@@ -7,7 +7,6 @@
 mod support;
 
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -58,12 +57,7 @@ fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .spawn()
         .unwrap();
     let pid = child.id();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, stdin.as_bytes());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -556,7 +550,7 @@ fn the_agent_client_and_unlock_service_are_exempt_from_the_owner_check() {
 /// the connection open.
 #[cfg(unix)]
 fn agent_api_stand_in(sock: &Path, answer: Option<&'static str>) {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
     std::thread::spawn(move || {
         let mut held = Vec::new();
@@ -934,5 +928,54 @@ fn unlock_service_judges_the_data_directory_before_touching_it() {
             "{}",
             stderr(&out)
         );
+    }
+}
+
+/// #140: a child that exits before reading its stdin (as a refusing zenvoyd may) must not make
+/// the stdin write panic the test. The payload is larger than any pipe buffer and the child
+/// never reads, so the write is guaranteed to hit a closed pipe; the result must be reported,
+/// and the child's exit status and output stay available for the assertions.
+#[test]
+fn stdin_feed_tolerates_a_child_that_exits_without_reading() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .arg("--help")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = support::feed_stdin(&mut child, &vec![b'x'; 4 << 20]);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !written,
+        "a 4 MiB write to a child that never reads cannot complete"
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage"));
+}
+
+/// #140: only a broken pipe is tolerated. Any other failure of the stdin write (here a
+/// descriptor that is not open for writing) still panics the test.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "writing the child's stdin failed")]
+fn stdin_feed_panics_on_a_write_error_other_than_a_broken_pipe() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .arg("--help")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let read_only = std::fs::File::open("/dev/null").unwrap();
+    child.stdin = Some(std::process::ChildStdin::from(std::os::fd::OwnedFd::from(
+        read_only,
+    )));
+    let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::feed_stdin(&mut child, b"x")
+    }));
+    let _ = child.wait();
+    if let Err(panic) = fed {
+        std::panic::resume_unwind(panic);
     }
 }
