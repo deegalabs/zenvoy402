@@ -97,8 +97,8 @@ enum Cmd {
     },
     /// Unlock and run the daemon: create the account if needed, sync, manage notes.
     Run {
-        /// Seconds between sync rounds.
-        #[arg(long, default_value_t = 15)]
+        /// Seconds between sync rounds, 1 to 3600.
+        #[arg(long, default_value_t = 15, value_parser = u64_within(SYNC_INTERVAL_BOUNDS))]
         interval: u64,
         /// Target number of spendable Ironwood notes to maintain.
         #[arg(long, default_value_t = 4)]
@@ -109,8 +109,10 @@ enum Cmd {
         /// Exit after one sync + note-management round (for scripted checks; no agent API).
         #[arg(long)]
         once: bool,
-        /// Max seconds to keep retrying a merchant after paying (also capped by the challenge).
-        #[arg(long, default_value_t = 120)]
+        /// Max seconds to keep retrying a merchant after paying, 0 to 3600 (the x402 profile's
+        /// largest `maxTimeoutSeconds`; the wait is also capped by the challenge's value; 0
+        /// sends the proof once, without polling).
+        #[arg(long, default_value_t = 120, value_parser = u64_within(MAX_WAIT_BOUNDS))]
         max_wait: u64,
         /// Additional trusted root CA (PEM) for private merchants. Operator setting only.
         #[arg(long)]
@@ -120,8 +122,8 @@ enum Cmd {
         #[arg(long, default_value = "600")]
         socket_mode: String,
         /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
-        /// exiting. Unsettled reservations are reconciled at the next start (issue #22).
-        #[arg(long, default_value_t = 30)]
+        /// exiting, 0 to 3600. Unsettled reservations are reconciled at the next start (issue #22).
+        #[arg(long, default_value_t = 30, value_parser = u64_within(SHUTDOWN_WAIT_BOUNDS))]
         shutdown_wait: u64,
         #[command(flatten)]
         response_limit: http::ResponseLimitArg,
@@ -247,12 +249,34 @@ const UNLOCK_TIMEOUT_MAX_SECS: u64 = 3600;
 /// The upper bound of `agent --timeout`, in seconds: above a paid call's worst-case floor when a
 /// challenge asks for the x402 profile's largest `maxTimeoutSeconds` (3600 s, 4357 s in all,
 /// docs/API.md "How long a call can take"), so a raised `--max-wait` stays reachable (#132).
+/// `--max-wait` itself is bounded by that same `zenvoy_x402::MAX_TIMEOUT_SECS` (#141); a test
+/// ties this bound to it (#142).
 const AGENT_TIMEOUT_MAX_SECS: u64 = 7200;
+
+/// `run --max-wait`, in seconds: up to the x402 profile's largest `maxTimeoutSeconds` (the wait
+/// is capped by the challenge's value anyway), so the pending entry's expiry fits the clock; 0
+/// sends the proof once, without polling (#141).
+const MAX_WAIT_BOUNDS: (u64, u64) = (0, zenvoy_x402::MAX_TIMEOUT_SECS);
+
+/// `run --interval`, in seconds: 0 would make the wallet task's timer panic, and the guard's
+/// chain view, refreshed each round, must stay within its clock tolerance (ZV-141-1).
+const SYNC_INTERVAL_BOUNDS: (u64, u64) = (1, 3600);
+const _: () = assert!(SYNC_INTERVAL_BOUNDS.1 < zenvoy_guard::CLOCK_TOLERANCE_SECS);
+
+/// `run --shutdown-wait`, in seconds; 0 does not wait (#141).
+const SHUTDOWN_WAIT_BOUNDS: (u64, u64) = (0, 3600);
+
+/// The parser of every bounded number flag of the daemon: a whole number within `bounds`
+/// (inclusive). `zenvoyd doctor` judges a unit's `ExecStart` values with it too, so the two
+/// cannot disagree (ZV-141-3).
+fn u64_within(bounds: (u64, u64)) -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(bounds.0..=bounds.1)
+}
 
 /// The parser of every `--timeout`-style flag: whole seconds from 1 to `max`, so a deadline
 /// computed from it cannot overflow the clock (ZV-118-3).
 fn timeout_secs_up_to(max: u64) -> clap::builder::RangedU64ValueParser<u64> {
-    clap::value_parser!(u64).range(1..=max)
+    u64_within((1, max))
 }
 
 /// `zenvoyd agent`'s exit code for a `pay_and_fetch` whose answer was lost (ADR-0029): not 1,
@@ -1666,6 +1690,96 @@ mod tests {
             7200
         );
         assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
+    }
+
+    /// #142: the agent bound stays above the floor docs/API.md derives ("How long a call can
+    /// take") for the x402 profile's largest `maxTimeoutSeconds`; fails when that cap is raised.
+    #[test]
+    fn the_agent_timeout_bound_is_above_the_floor_for_the_profiles_largest_max_timeout() {
+        // First fetch 150 s, wallet step 452 s, the wait, one 5 s retry interval, one more fetch.
+        let floor = 150 + 452 + zenvoy_x402::MAX_TIMEOUT_SECS + 5 + 150;
+        assert_eq!(floor, 4357, "docs/API.md and ADR-0029 quote this figure");
+        assert!(AGENT_TIMEOUT_MAX_SECS > floor);
+    }
+
+    /// #141: `run --max-wait` is bounded at parse time by the x402 profile's largest
+    /// `maxTimeoutSeconds` (the wait is capped by the challenge's value anyway), so the pending
+    /// entry's expiry computed from it cannot overflow the clock; 0 stays valid (the proof is
+    /// sent once, no polling) and 120 s stays the default.
+    #[test]
+    fn run_max_wait_is_bounded_at_parse_time_by_the_profiles_largest_max_timeout() {
+        let max_wait_of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Run { max_wait, .. }) => Ok(max_wait),
+            Ok(_) => panic!("not the run command"),
+            Err(e) => Err(e),
+        };
+        let above = (zenvoy_x402::MAX_TIMEOUT_SECS + 1).to_string();
+        for bad in ["3601", above.as_str(), "18446744073709551615", "-1"] {
+            assert!(
+                max_wait_of(&["zenvoyd", "run", "--max-wait", bad]).is_err(),
+                "--max-wait {bad} was accepted"
+            );
+        }
+        let cap = zenvoy_x402::MAX_TIMEOUT_SECS.to_string();
+        assert_eq!(
+            max_wait_of(&["zenvoyd", "run", "--max-wait", cap.as_str()]).ok(),
+            Some(zenvoy_x402::MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            max_wait_of(&["zenvoyd", "run", "--max-wait", "0"]).ok(),
+            Some(0),
+            "--max-wait 0 (send the proof once) was refused"
+        );
+        assert_eq!(max_wait_of(&["zenvoyd", "run"]).ok(), Some(120));
+    }
+
+    /// #141, ZV-141-1: `run --interval` takes 1 to 3600 s (0 made the wallet task's timer
+    /// panic; above the guard's clock tolerance payments would be refused between rounds) and
+    /// `--shutdown-wait` 0 to 3600 s (0: do not wait); defaults 15 s and 30 s.
+    #[test]
+    fn run_interval_and_shutdown_wait_are_bounded_at_parse_time() {
+        let of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Run {
+                interval,
+                shutdown_wait,
+                ..
+            }) => Ok((interval, shutdown_wait)),
+            Ok(_) => panic!("not the run command"),
+            Err(e) => Err(e),
+        };
+        for bad in ["0", "3601", "18446744073709551615", "-1"] {
+            assert!(
+                of(&["zenvoyd", "run", "--interval", bad]).is_err(),
+                "--interval {bad} was accepted"
+            );
+        }
+        for bad in ["3601", "18446744073709551615", "-1"] {
+            assert!(
+                of(&["zenvoyd", "run", "--shutdown-wait", bad]).is_err(),
+                "--shutdown-wait {bad} was accepted"
+            );
+        }
+        assert_eq!(
+            of(&["zenvoyd", "run", "--interval", "1"]).ok(),
+            Some((1, 30))
+        );
+        assert_eq!(
+            of(&[
+                "zenvoyd",
+                "run",
+                "--interval",
+                "3600",
+                "--shutdown-wait",
+                "3600"
+            ])
+            .ok(),
+            Some((3600, 3600))
+        );
+        assert_eq!(
+            of(&["zenvoyd", "run", "--shutdown-wait", "0"]).ok(),
+            Some((15, 0))
+        );
+        assert_eq!(of(&["zenvoyd", "run"]).ok(), Some((15, 30)));
     }
 
     /// #122: `run --max-response-bytes` takes 64 KiB to 32 MiB, whole bytes, and defaults to

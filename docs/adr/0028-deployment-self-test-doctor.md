@@ -6,6 +6,8 @@
 
 **Amendment 2026-11-20 (issue #111):** SOCK-04 (decision 39) also walks every directory above the unlock socket's directory as consumed (decision 7, owners root only). An untrusted step above it is FAIL (`untrusted_ancestor`), whether the directory exists or not, so "absent" passes only under a root-controlled chain; a missing or unreadable step is NOT CHECKED. The rule is one function, `doctor::trust::unlock_dir`, which `unlock-service` applies before it hands the passphrase over (ADR-0014, amendment of the same date). Decision 39 is otherwise unchanged.
 
+**Amendment 2026-11-21 (issue #141):** in UNIT-03's argument table (decision 36) a fourth kind joins fixed, choice and forbidden: bounded. `--max-wait` (0 to 3600), `--interval` (1 to 3600), `--shutdown-wait` (0 to 3600) and `--max-response-bytes` (65,536 to 33,554,432, #122; before this amendment it was `unknown_argument`) are judged with the bounds and the parser `zenvoyd run` itself uses (`u64_within` and the same constants, no second copy; a test compares the doctor's judgement with the daemon's parse over each range's edges): a value the daemon refuses at start is FAIL (`argument_out_of_range`), any other is printed as a fact.
+
 ## Context
 
 ADR-0023 made the isolation claim carry a deployment requirement (its decision 1). The demo scripts refuse the checkable parts for the demo only. Nothing checked an installed system. ADR-0023 rejected having `zenvoyd run` refuse to start, because the daemon does not know which account is the agent.
