@@ -230,8 +230,8 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
         // reads and discards a refused request (up to the end of its line, 8 MiB or 1 s)
         // before it closes, so the write no longer fails; the wait stays as defence in depth
         // for a daemon without that drain, a refused request over 8 MiB or still being
-        // written after 1 s. There a refusal can still be reported as a lost answer: the
-        // cautious side.
+        // written after 1 s, and a `busy` sent while every drain slot is in use. There a
+        // refusal can still be reported as a lost answer: the cautious side.
         setTimeout(() => {
           if (done) return;
           // Before the write, not in its callback: the SDK cannot tell how much of a failed
