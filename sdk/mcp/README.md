@@ -13,7 +13,7 @@ Tools:
 
 ## What `pay_and_fetch` returns
 
-The body is never truncated or replaced, paid or free. zenvoyd already refuses bodies over 10 MiB, so the adapter adds no size ceiling of its own. A successful result has:
+The body is never truncated or replaced, paid or free. zenvoyd already refuses bodies over its response limit (the operator's `--max-response-bytes`: 10 MiB by default, at most 32 MiB), so the adapter adds no size ceiling of its own. An operator who raises the limit should check that the MCP client accepts results that large. A successful result has:
 
 - `content[0]` — adapter metadata as text: HTTP status, payment (`paid N zats (txid …)`, `no payment needed`, or for a dry run `dry run, nothing paid; the policy's verdict for this challenge of N zats: allowed` / `not allowed: <code>`), body size, how the body was delivered, and the merchant's content-type JSON-quoted.
 - `content[1]` — the merchant's body, verbatim:

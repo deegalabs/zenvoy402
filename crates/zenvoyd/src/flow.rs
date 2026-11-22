@@ -82,8 +82,9 @@ impl HttpResponse {
 pub enum FetchError {
     /// Not sent, not reached, timed out or broken off; the detail is for the operator's log.
     Failed(String),
-    /// The response body is over the fetcher's limit (10 MiB): the same request meets the same
-    /// limit, so this is not "could not be reached" (#116).
+    /// The response body is over the fetcher's limit (the operator's `--max-response-bytes`,
+    /// 10 MiB by default, #122): the same request meets the same limit, so this is not "could
+    /// not be reached" (#116).
     TooLarge,
     /// The merchant's name resolved to an address the merchant address policy refuses (not
     /// publicly routable, and the domain does not allow private addresses), so no connection
@@ -101,7 +102,7 @@ impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FetchError::Failed(detail) => f.write_str(detail),
-            FetchError::TooLarge => f.write_str("response body exceeds 10 MiB"),
+            FetchError::TooLarge => f.write_str("response body exceeds the response size limit"),
             FetchError::AddressRefused => f.write_str(
                 "the merchant's address is outside the merchant address policy; no connection made",
             ),
@@ -873,12 +874,13 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
     }
 }
 
-/// `response_too_large` after paying: the payment stays pending and the txid is attached.
-const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
+/// `response_too_large` after paying: the payment stays pending and the txid is attached. It
+/// names no size: the limit is an operator setting (#122), which a fixed number would misstate.
+pub(crate) const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's response size limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
 /// `response_too_large` on the first answer, before this call presented or made a payment. It
 /// speaks only of this call: a payment an earlier call made for the same request may exist and
 /// stays pending (the pending entry is looked up only after a 402 is read).
-const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's 10 MiB limit and was not delivered; this call paid nothing (a payment an earlier call made for the same request, if any, stays pending); a retry meets the same limit";
+pub(crate) const TOO_LARGE_UNPAID: &str = "the merchant's response is over the daemon's response size limit and was not delivered; this call paid nothing (a payment an earlier call made for the same request, if any, stays pending); a retry meets the same limit";
 
 /// Why a merchant refused a payment proof for good (spec section 4). The agent is told only
 /// the category, never the merchant's text, which is untrusted.
@@ -984,6 +986,24 @@ fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #122, ZV-122-4: the two over-limit messages name no size: the limit is an operator
+    // setting, so a number in them would be wrong for any other value. Pinned word for word.
+    #[test]
+    fn the_over_limit_messages_name_no_size() {
+        assert_eq!(
+            TOO_LARGE_PAID,
+            "payment broadcast but the merchant's response is over the daemon's response size limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant"
+        );
+        assert_eq!(
+            TOO_LARGE_UNPAID,
+            "the merchant's response is over the daemon's response size limit and was not delivered; this call paid nothing (a payment an earlier call made for the same request, if any, stays pending); a retry meets the same limit"
+        );
+        for m in [TOO_LARGE_PAID, TOO_LARGE_UNPAID] {
+            assert!(!m.chars().any(|c| c.is_ascii_digit()), "{m}");
+            assert!(!m.contains("MiB") && !m.contains("KiB"), "{m}");
+        }
+    }
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};

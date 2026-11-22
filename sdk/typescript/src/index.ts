@@ -7,7 +7,9 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+// Longest answer line read from zenvoyd: the daemon's `ipc::MAX_ANSWER_BYTES` (64 MiB), which fits
+// the base64 of a body at the largest response limit an operator can set (32 MiB, #122).
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 /**
  * The agent API's error codes (docs/API.md, ADR-0029): code -> [error class, retryable,
@@ -203,7 +205,10 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
       // early answer would otherwise go unread.
       const payload = Buffer.from(JSON.stringify(request) + "\n", "utf8");
       const conn = createConnection({ path: endpoint });
-      let buf = Buffer.alloc(0);
+      // The answer's chunks so far, joined once its newline arrives: copying the line on every
+      // chunk would be quadratic in its length (an answer can be 43 MiB of base64, #122).
+      const chunks: Buffer[] = [];
+      let received = 0;
       let done = false;
       let written = false;
       const lost = (detail: string) =>
@@ -236,11 +241,14 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
         }, EARLY_ANSWER_WAIT_MS);
       });
       conn.on("data", (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        if (buf.length > MAX_RESPONSE_BYTES) return finish(() => reject(lost("response too large")));
-        const nl = buf.indexOf(0x0a);
+        if (done) return;
+        const inChunk = chunk.indexOf(0x0a);
+        const nl = inChunk >= 0 ? received + inChunk : -1;
+        chunks.push(chunk);
+        received += chunk.length;
+        if ((nl >= 0 ? nl : received) > MAX_RESPONSE_BYTES) return finish(() => reject(lost("response too large")));
         if (nl >= 0) {
-          const line = buf.subarray(0, nl).toString("utf8");
+          const line = Buffer.concat(chunks, received).subarray(0, nl).toString("utf8");
           finish(() => {
             let parsed: unknown;
             try {

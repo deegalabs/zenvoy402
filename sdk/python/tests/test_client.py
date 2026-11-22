@@ -459,6 +459,82 @@ class ClientTests(unittest.TestCase):
             t.join()
             srv.close()
 
+    def test_the_answer_line_limit_is_the_daemons(self):
+        # #122: the same 64 MiB as `ipc::MAX_ANSWER_BYTES`, which the daemon derives from its
+        # largest response limit (32 MiB of body is 44,739,244 bytes of base64).
+        src = os.path.join(os.path.dirname(__file__), "..", "..", "..", "crates", "zenvoyd", "src", "ipc.rs")
+        with open(src, encoding="utf-8") as f:
+            self.assertIn("pub const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;", f.read())
+        self.assertEqual(zenvoy402.MAX_RESPONSE_BYTES, 64 * 1024 * 1024)
+
+    def _serve_once(self, path, answer):
+        """A stub daemon at `path`: reads one request line, sends `answer`, then holds the
+        connection open until the client closes it."""
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(1)
+
+        def serve():
+            conn, _ = srv.accept()
+            with conn:
+                _read_line(conn.recv)
+                try:
+                    conn.sendall(answer)
+                    while conn.recv(65536):
+                        pass
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=serve)
+        t.start()
+        return srv, t
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_an_answer_with_a_body_at_the_daemons_largest_limit_is_returned_whole(self):
+        # #122: the operator can raise the daemon's response limit to 32 MiB; the answer then
+        # carries 42.7 MiB of base64 on one line, which the client reads whole.
+        body = bytes([0xA5]) * (32 * 1024 * 1024)
+        answer = json.dumps({"id": 1, "ok": True, "result": {
+            "status": 200,
+            "content_type": "text/plain; x=\"" + "\\" * (200 * 1024) + "\"",
+            "body_base64": base64.b64encode(body).decode(),
+            "payment": {"txid": "ab" * 32, "amount_zats": 50000, "settlement_success": True},
+        }}).encode() + b"\n"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "zenvoyd.sock")
+            srv, t = self._serve_once(path, answer)
+            try:
+                r = Zenvoy(path, timeout=60).pay_and_fetch("https://x/")
+            finally:
+                t.join()
+                srv.close()
+        self.assertEqual(len(r.body), len(body))
+        self.assertEqual(r.body, body)
+        self.assertEqual(r.payment.txid, "ab" * 32)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
+    def test_the_client_stops_reading_an_answer_over_its_line_limit(self):
+        # #122, ZV-122-5: a peer that sends more than the line limit without a newline gets no
+        # more read. A status call says why; a pay_and_fetch is the lost-answer case. Red without
+        # the check: the client reads on until its timeout.
+        over = b"a" * (zenvoy402.MAX_RESPONSE_BYTES + 1024 * 1024)
+        for method in ("status", "pay_and_fetch"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "zenvoyd.sock")
+                srv, t = self._serve_once(path, over)
+                try:
+                    z = Zenvoy(path, timeout=30)
+                    with self.assertRaises(Unavailable) as cm:
+                        z.status() if method == "status" else z.pay_and_fetch("https://x/")
+                finally:
+                    t.join()
+                    srv.close()
+                if method == "status":
+                    self.assertIn("too large", cm.exception.message)
+                else:
+                    self.assertEqual(cm.exception.message, zenvoy402.LOST_ANSWER_MESSAGE)
+                    self.assertEqual((cm.exception.retryable, cm.exception.owner_action), (False, True))
+
     def test_unreachable_daemon_raises_unavailable(self):
         with self.assertRaises(Unavailable):
             Zenvoy(os.path.join(tempfile.gettempdir(), "definitely-missing.sock"), timeout=1).status()

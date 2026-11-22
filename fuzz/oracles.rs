@@ -178,6 +178,13 @@ pub fn ipc(data: &[u8]) {
             }
             let v: serde_json::Value = serde_json::from_str(line).expect("accepted line is JSON");
             assert_eq!(req.id, v.get("id").cloned().unwrap_or_default());
+            // The echoed id is bounded (#122): null, an integer or a string of at most 256 bytes.
+            assert!(match &req.id {
+                serde_json::Value::Null => true,
+                serde_json::Value::Number(n) => n.is_i64() || n.is_u64(),
+                serde_json::Value::String(t) => t.len() <= crate::wire::MAX_ID_BYTES,
+                _ => false,
+            });
             // The dry_run flag is parsed strictly: an accepted pay_and_fetch carries only the
             // parameters it reads, and is a payment only when `dry_run` is absent or false.
             if let Call::PayAndFetch(p) = &req.call {
@@ -200,6 +207,9 @@ pub fn ipc(data: &[u8]) {
         Err(rej) => {
             if rej.id.is_null() && rej.message == "request is not valid JSON" {
                 assert!(serde_json::from_str::<serde_json::Value>(line).is_err());
+            } else if rej.message == crate::wire::BAD_ID {
+                // An id that may not be echoed is not: the refusal carries null.
+                assert!(rej.id.is_null());
             } else {
                 let v: serde_json::Value =
                     serde_json::from_str(line).expect("a refusal other than bad JSON");
