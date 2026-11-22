@@ -7,7 +7,9 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+// Longest answer line read from zenvoyd: the daemon's `ipc::MAX_ANSWER_BYTES` (64 MiB), which fits
+// the base64 of a body at the largest response limit an operator can set (32 MiB, #122).
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 /**
  * The agent API's error codes (docs/API.md, ADR-0029): code -> [error class, retryable,
@@ -19,7 +21,6 @@ export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
   unsupported_challenge: ["MerchantError", false, false],
   no_compatible_option: ["MerchantError", false, false],
   merchant_not_allowed: ["PolicyDenied", false, true],
-  no_challenge: ["check_only", false, false],
   payee_mismatch: ["PolicyDenied", false, true],
   price_not_allowed: ["PolicyDenied", false, true],
   rate_limited: ["PolicyDenied", true, false],
@@ -120,11 +121,20 @@ export interface Payment {
   settlementSuccess: boolean | null;
 }
 
+/** The policy's answer for the challenge a dry run received (#79): `code` is the coarse denial code when not allowed; `amountZats` is the merchant's price. Nothing was paid or reserved; the answer can change before a real payment. */
+export interface Verdict {
+  allowed: boolean;
+  code: string | null;
+  amountZats: number;
+}
+
 export interface FetchResult {
   status: number;
   contentType: string | null;
   body: Buffer;
   payment: Payment | null;
+  /** Set only by a dry run that reached a 402 with a Zcash option. */
+  verdict?: Verdict;
 }
 
 export interface Status {
@@ -155,12 +165,50 @@ export function defaultEndpoint(network = "testnet"): string {
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
 
+/**
+ * How long the socket may stay silent while waiting for zenvoyd's answer (#118): 1200 s, above
+ * the worst case of a paid call under `--tor` with the daemon's defaults (derived in
+ * docs/API.md, "How long a call can take"). Pass `socketTransport(endpoint, ms)` to change it,
+ * and raise it when the operator raises `--max-wait`. A wait that runs out after the request
+ * was written is the lost-answer case (`LOST_ANSWER_MESSAGE`).
+ */
+export const DEFAULT_TIMEOUT_MS = 1_200_000;
+
+/** The largest timeout Node's socket timer takes (2^31 - 1 ms); a longer one is truncated. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * How long the client waits after connecting before it writes the request, so that an answer
+ * zenvoyd sends without reading the request (`busy` when its connections are in use) is read
+ * first (#118): Node discards unread input once a write fails, and a refused connection makes
+ * the write fail. Measured on an i7-8750H (WSL2) against a refusing server in another process,
+ * 2026-11-20: with 25 ms, 0 lost of 3 x 1000 calls (1 B, 100 KiB, 4 MiB bodies, load average
+ * about 20) and 0 of 2 x 1000 large calls with 16 CPU spinners added; with 10 ms, up to 9 of 500
+ * 4 MiB calls lost under that load; with no wait, 33 % of 100 KiB and 40 % of 4 MiB calls lost.
+ * Every call pays this delay once (a paid call takes seconds).
+ */
+const EARLY_ANSWER_WAIT_MS = 25;
+
+/** Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status does not list the `dry_run` feature: an older daemon ignores the flag and pays (#79). */
+export const DRY_RUN_UNSUPPORTED_MESSAGE =
+  "the daemon does not offer dry runs; nothing was sent; ask the operator to upgrade zenvoyd (its status lists no dry_run feature); this client reads the status once, so restart it after an upgrade";
+
 /** One request/response over the socket or named pipe (newline-delimited JSON). */
-export function socketTransport(endpoint: string, timeoutMs = 300_000): Transport {
+export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TIMEOUT_MS): Transport {
+  // 0 means "never" to Node, and NaN or a negative value would throw once the socket exists.
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new RangeError(`timeoutMs must be a number of milliseconds above 0 and at most ${MAX_TIMEOUT_MS}, got ${String(timeoutMs)}`);
+  }
   return (request) =>
     new Promise((resolve, reject) => {
+      // Encoded before connecting: for a large body this takes milliseconds, during which an
+      // early answer would otherwise go unread.
+      const payload = Buffer.from(JSON.stringify(request) + "\n", "utf8");
       const conn = createConnection({ path: endpoint });
-      let buf = Buffer.alloc(0);
+      // The answer's chunks so far, joined once its newline arrives: copying the line on every
+      // chunk would be quadratic in its length (an answer can be 43 MiB of base64, #122).
+      const chunks: Buffer[] = [];
+      let received = 0;
       let done = false;
       let written = false;
       const lost = (detail: string) =>
@@ -176,15 +224,31 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
       };
       conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
       conn.on("connect", () => {
-        written = true; // from here the daemon may receive the request
-        conn.write(JSON.stringify(request) + "\n");
+        // zenvoyd answers and closes without reading when it refuses a connection (`busy`),
+        // and Node discards what is unread once a write fails, so the client waits
+        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Residual: a refusal
+        // sent later than that (a daemon not scheduled within 25 ms of the connect), or one
+        // sent while a large request is being written (an oversized request, answered after
+        // the daemon read 1 MiB), can still be reported as a lost answer: the cautious side.
+        // Closing that gap for every client needs the daemon to drain before it closes.
+        setTimeout(() => {
+          if (done) return;
+          // Before the write, not in its callback: the SDK cannot tell how much of a failed
+          // or timed-out write the daemon read, so a write cut short with no answer stays the
+          // cautious lost-answer case (tested, #118).
+          written = true;
+          conn.write(payload);
+        }, EARLY_ANSWER_WAIT_MS);
       });
       conn.on("data", (chunk: Buffer) => {
-        buf = Buffer.concat([buf, chunk]);
-        if (buf.length > MAX_RESPONSE_BYTES) return finish(() => reject(lost("response too large")));
-        const nl = buf.indexOf(0x0a);
+        if (done) return;
+        const inChunk = chunk.indexOf(0x0a);
+        const nl = inChunk >= 0 ? received + inChunk : -1;
+        chunks.push(chunk);
+        received += chunk.length;
+        if ((nl >= 0 ? nl : received) > MAX_RESPONSE_BYTES) return finish(() => reject(lost("response too large")));
         if (nl >= 0) {
-          const line = buf.subarray(0, nl).toString("utf8");
+          const line = Buffer.concat(chunks, received).subarray(0, nl).toString("utf8");
           finish(() => {
             let parsed: unknown;
             try {
@@ -202,9 +266,14 @@ export function socketTransport(endpoint: string, timeoutMs = 300_000): Transpor
     });
 }
 
+/** The options `payAndFetch` reads; any other is refused. */
+const PAY_AND_FETCH_OPTIONS = ["method", "headers", "body", "dryRun"];
+
 export class Zenvoy {
   private readonly send: Transport;
   private nextId = 1;
+  /** The daemon's status `features`, read once on the first dry run. */
+  private features?: Set<string>;
 
   constructor(endpoint: string = defaultEndpoint(), transport?: Transport) {
     this.send = transport ?? socketTransport(endpoint);
@@ -219,24 +288,45 @@ export class Zenvoy {
     throw errorFor(String(err.code ?? "unknown"), String(err.message ?? ""), err.txid as string | undefined, { retryable: err.retryable, owner_action: err.owner_action });
   }
 
-  /** Fetch an https URL, paying its x402 challenge if the operator's policy allows it. */
-  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer } = {}): Promise<FetchResult> {
+  /**
+   * Fetch an https URL, paying its x402 challenge if the operator's policy allows it. With
+   * `dryRun: true` zenvoyd sends the same unpaid request and, on a 402 with a Zcash option,
+   * returns the policy's `verdict` for that challenge and stops: nothing is paid or reserved.
+   */
+  async payAndFetch(url: string, opts: { method?: string; headers?: Record<string, string>; body?: Buffer; dryRun?: boolean } = {}): Promise<FetchResult> {
+    // The dry run flag is parsed strictly on every route.
+    if (Object.keys(opts).some((k) => !PAY_AND_FETCH_OPTIONS.includes(k)) || (opts.dryRun !== undefined && typeof opts.dryRun !== "boolean")) {
+      throw new ZenvoyError("invalid_request", "unknown option, or dryRun is not a boolean; nothing was sent", undefined, { retryable: false, owner_action: false });
+    }
     const params: Json = { url, method: opts.method ?? "GET", headers: opts.headers ?? {} };
     if (opts.body) params.body_base64 = opts.body.toString("base64");
+    if (opts.dryRun) {
+      // Only a daemon that lists the feature is sent the flag; an older one would pay.
+      if (!(await this.daemonFeatures()).has("dry_run")) {
+        throw new ZenvoyError("invalid_request", DRY_RUN_UNSUPPORTED_MESSAGE, undefined, { retryable: false, owner_action: true });
+      }
+      params.dry_run = true;
+    }
     const r = await this.call("pay_and_fetch", params);
     const p = r.payment as Json | null;
-    return {
+    const v = r.verdict as Json | undefined;
+    const out: FetchResult = {
       status: Number(r.status),
       contentType: (r.content_type as string | null) ?? null,
       body: Buffer.from(String(r.body_base64 ?? ""), "base64"),
       payment: p ? { txid: String(p.txid), amountZats: Number(p.amount_zats), settlementSuccess: (p.settlement_success as boolean | null) ?? null } : null,
     };
+    if (v && typeof v === "object") out.verdict = { allowed: v.allowed === true, code: typeof v.code === "string" ? v.code : null, amountZats: Number(v.amount_zats) };
+    return out;
   }
 
-  /** Dry run for a payment a merchant just asked for: null if allowed now, else the denial code. `no_challenge` for a host, payee and amount no recent challenge contained. Reserves nothing. */
-  async check(url: string, payTo: string, amountZats: number): Promise<string | null> {
-    const r = await this.call("check", { url, pay_to: payTo, amount_zats: amountZats });
-    return r.allowed === true ? null : String(r.code);
+  /** The daemon's `features`, asked once per client. A failed status call throws and is not cached; anything but a list of strings counts as no features. */
+  private async daemonFeatures(): Promise<Set<string>> {
+    if (!this.features) {
+      const f = (await this.call("status")).features;
+      this.features = new Set(Array.isArray(f) ? f.filter((x): x is string => typeof x === "string") : []);
+    }
+    return this.features;
   }
 
   /** Coarse daemon status. */

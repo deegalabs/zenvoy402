@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-10
 
+**Note 2026-11-21 (#141):** `--interval` now takes 1 to 3600 s, refused at parse time outside. 0 made the wallet task's timer panic after start, and a round interval above the guard's 7200 s clock tolerance would leave payments refused between rounds; a compile-time check keeps the maximum below that tolerance.
+
 **Note 2026-11-13:** the ~4 s figure included a one-time proving-key build of ≈ 2.1 s; the per-payment proof is ≈ 1.7 s ([results/1794400688-prove-i7-8750H-wsl2.json](../../results/1794400688-prove-i7-8750H-wsl2.json), [results/README.md](../../results/README.md)).
 
 ## Context

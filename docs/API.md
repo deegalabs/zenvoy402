@@ -21,9 +21,21 @@ Protocol: one JSON object per line in each direction. Every request may carry an
 
 Every error carries `retryable` and `owner_action` (see [Error codes](#error-codes)). A client written before they existed ignores them.
 
+### What a request line may contain
+
+The daemon reads a request line strictly and refuses, with `invalid_request` and before anything is sent or paid, what it does not read:
+
+- The top level may carry only `id`, `method` and `params`. Any other key: "unknown field in request".
+- `pay_and_fetch` reads only `url`, `method`, `headers`, `body_base64` and `dry_run` in `params`; `status` reads no parameter (a `params` object with any key is refused). Any other parameter: "unknown parameter".
+- A key may appear only once in any object of the line, at any depth: the top level, `params`, `headers` (a header name given twice with the same spelling) and objects inside arrays. A repeated key: "repeated key in request". To send two values for one header, join them in one value, separated by `, `. Header names that differ only in letter case are different keys to the parser.
+- An unknown `method`: "unknown method".
+- `id`, when present, must be null, an integer (no fraction or exponent) or a string of at most 256 bytes; it is echoed in the answer, so its size is bounded (#122). Anything else: "id must be null, an integer or a string of at most 256 bytes", with `"id": null` in the refusal. The bundled clients send integers.
+
+This is how the dry_run flag is parsed strictly on every route: a field a daemon does not read is refused, never ignored. The bundled SDKs and the MCP adapter apply the same rule to their own options and arguments before they send anything, and the agent CLI refuses a `--header` name given twice (compared without case).
+
 ### Limits
 
-The daemon protects itself from a misbehaving client. The limits are fixed in the daemon; no method reads or changes them.
+The daemon protects itself from a misbehaving client. The limits are fixed in the daemon, except the response body limit, which the operator sets when starting it; no method reads or changes any of them.
 
 | Limit | Value | When exceeded |
 |---|---|---|
@@ -33,6 +45,10 @@ The daemon protects itself from a misbehaving client. The limits are fixed in th
 | Requests across all connections | 50 back to back, then 50 per second | `too_many_requests`, connection closed |
 | Idle connection | 30 s after connecting or after the last answered request (blank lines do not count) | connection closed without a reply |
 | Time to read one response | 30 s | connection closed |
+| Merchant response body | the operator's `zenvoyd run --max-response-bytes`: 10 MiB by default, 64 KiB to 32 MiB | `response_too_large` (see [Error codes](#error-codes)) |
+| Answer line a client must accept | 64 MiB | the bundled clients stop reading there; for `pay_and_fetch` that is the lost-answer case |
+
+A `pay_and_fetch` answer carries the merchant's body as base64 on one line, so an answer line is about 4/3 of the body plus the rest of the answer: at the largest response limit (32 MiB) that is 44,739,244 bytes of base64 plus under 1 MiB (the echoed `id`, the merchant's `content-type`). The bundled clients (`zenvoyd agent`, the Python and TypeScript SDKs, and the MCP adapter through the TypeScript SDK) read answer lines up to 64 MiB; a client of your own must accept the same, or a paid answer at the operator's largest setting arrives as more than it reads. The daemon checks at build time that the largest answer fits that line limit (#122, ADR-0017 amendment 2026-11-21). A client also needs memory for it: without a memory limit the bundled clients peaked at about 4 to 8 times the body (141 to 276 MiB for a 32 MiB body), and all three completed under a 256 MiB limit, what the Compose example gives the agent container (measured 2026-11-21).
 
 Refusals carry `"id": null`, because the request was not parsed; there is no id to match them with. The time a request spends being handled (a payment can take a minute) does not count against the 30 s. The bundled SDKs open one connection per request, so a normal client stays well inside these limits. They report `busy`, `too_many_requests` and a close without a reply as `Unavailable`; retry after a short pause. Rationale: [ADR-0017](adr/0017-agent-api-resource-limits.md).
 
@@ -42,9 +58,9 @@ Quick test from a shell (Linux/macOS):
 echo '{"id":1,"method":"status"}' | socat - UNIX-CONNECT:$HOME/.zenvoy/testnet/zenvoyd.sock
 ```
 
-Reference client: `zenvoyd agent status | check | fetch` (prints the response JSON; adds `body_text` for UTF-8 bodies).
+Reference client: `zenvoyd agent [--timeout <seconds>] status | fetch [--dry-run]` (prints the response JSON; adds `body_text` for UTF-8 bodies). Like the SDKs, it returns an answer the daemon sent before reading the whole request, reports a `pay_and_fetch` whose answer was lost with the fixed lost-answer message, and waits 1200 s by default (`--timeout` takes 1 to 7200 s, see "How long a call can take"). Exit codes: 0 for an `ok` answer; 2 for a daemon error answer (printed on stdout) and for a command-line error; 3 for a `pay_and_fetch` whose answer was lost (a payment may have been made: do not retry, the operator checks); 1 for anything else, such as a daemon that cannot be reached (nothing was sent).
 
-Ready-made clients (no dependencies, no secrets): [Python](../sdk/python/), [TypeScript/Node](../sdk/typescript/), and an [MCP adapter](../sdk/mcp/) exposing `pay_and_fetch`, `check_payment` and `zenvoy_status` to MCP clients.
+Ready-made clients (no dependencies, no secrets): [Python](../sdk/python/), [TypeScript/Node](../sdk/typescript/), and an [MCP adapter](../sdk/mcp/) exposing `pay_and_fetch` (with `dry_run`) and `zenvoy_status` to MCP clients.
 
 ## Methods
 
@@ -57,9 +73,12 @@ Fetches an `https` URL. If the server answers `402` with an x402 v2 challenge of
   "url": "https://api.example.com/premium/report",
   "method": "GET",
   "headers": {"Accept": "application/json"},
-  "body_base64": null
+  "body_base64": null,
+  "dry_run": false
 }}
 ```
+
+`dry_run` is optional (default `false`); see [Dry run](#dry-run-a-price-preview-before-paying). Any value other than a JSON boolean, `null` included, is refused with `invalid_request` and the message "dry_run must be a boolean", before anything is sent: a dry run is never read as a request to pay.
 
 Success:
 
@@ -102,34 +121,63 @@ The other message, for a proof rejected as malformed or unsupported, reads "paym
 
 Before any request, the daemon checks that the host is listed in the operator's allowlist and that payments are not paused; otherwise the call fails with `merchant_not_allowed` or `paused` and nothing is fetched. A host given as an IP address is `invalid_request`.
 
-### `check`
+**How long a call can take.** The daemon answers when the merchant delivers, refuses for good, or the retry deadline passes. With its default settings and every network step at its own limit, a paid call under `--tor` takes about 877 s when the wallet has one block range to scan, the ordinary case (a block every 25 s, a sync round every 15 s). This is the one derivation of that figure; the SDKs, the MCP adapter and `zenvoyd agent` refer to it.
 
-Would the payment a merchant just asked for be allowed right now? It answers only for a (`url` host, `pay_to`, `amount_zats`) that a merchant challenge seen by this daemon in the last ten minutes contained (a `pay_and_fetch` that reached a `402`); for anything else, whatever the host, it answers `{"allowed": false, "code": "no_challenge"}`, so it cannot be used to probe caps, budgets or the allowlist with made-up amounts. Reserves nothing; the answer can change before a real payment. Whether the method is still worth having is tracked in issue #79. The budget check is for the price plus the operator's fee ceiling, so an amount that fits the remaining budget by itself can still answer `budget_exhausted`.
+| Step | Limit |
+|---|---|
+| First merchant fetch: Tor connect and TLS 30 s, response headers 60 s, body 60 s (`zcash_client_backend` 0.25 `tor::Timeouts` and `tor/http.rs`, `retry_limit` 0; `crates/zenvoyd/src/http.rs`) | 150 s |
+| Wallet step (`service::pay_once`): lightwalletd connect 30 s; sync 360 s, six gRPC calls of up to 60 s each (`zcash_client_backend` 0.25 `sync::run`: `GetSubtreeRoots` for Sapling, Orchard and Ironwood, `GetLatestBlock`, then `GetBlockRange` and `GetTreeState` for the range); proving about 2 s; broadcast 60 s | 452 s |
+| Paid retries: the challenge's `maxTimeoutSeconds` capped by `--max-wait` (120 s; the flag takes 0 to 3600 s), one 5 s retry interval, one more fetch (150 s) (`flow.rs`) | 275 s |
+| **Total** | **877 s** |
+
+At the tip with nothing to scan, the sync is four calls (240 s) and the total 757 s. Both are floors, not bounds: the 60 s request limit covers a gRPC call's response headers only (a streamed response after them is bounded by keep-alive); a wallet further behind adds two calls per range of up to 1,000 blocks, and a sync starts over when its ranges change; a payment waits behind a running sync round or another payment; the wallet step has no overall bound in the daemon. Over clearnet a merchant fetch is capped at 30 s, and lightwalletd has no timeout. Typical times are far shorter (testnet medians: Tor sync round 5.0 s, first Tor fetch to a host 3.0 s, `results/1794425676-tor-latency-i7-8750H-wsl2.json`; paid end-to-end request over clearnet 25.9 s, `results/20261120T1032Z-e2e-payment-time.md`). The bundled clients wait 1200 s by default (1.37x the 877 s), and a wait that runs out after the request was written is the client's lost-answer case (`unavailable`, see [Error codes](#error-codes)). Change it with `Zenvoy(timeout=…)` (Python, seconds), `new Zenvoy(endpoint, socketTransport(endpoint, ms))` (TypeScript), `--timeout <seconds>` (MCP adapter, at least 1 s) or `zenvoyd agent --timeout <seconds> …` (1 to 7200 s), and raise it when the operator raises `--max-wait`. The agent flag goes to 7200 s, not 3600 s like `unlock-service --timeout`, because a challenge may ask for the profile's largest `maxTimeoutSeconds` (3600 s), which puts the floor above at 4357 s when the operator raises `--max-wait` that far (#132). `--max-wait` itself takes 0 to 3600 s, the same largest `maxTimeoutSeconds` (0 sends the proof once, without polling), and a value outside that range stops `zenvoyd run` at start with exit code 2 (#141), so 4357 s is the largest floor any setting gives. It also bounds how long a payment is remembered for a retry: at most `maxTimeoutSeconds` + `--max-wait`, 7200 s.
+
+### Dry run: a price preview before paying
+
+`pay_and_fetch` with `"dry_run": true` sends the same unpaid first request a `pay_and_fetch` always sends (after the same checks: https, allowlist, kill switch, no body on GET or HEAD) and stops there. If the answer is a `402` with an x402 v2 challenge offering a compatible Zcash `exact` option, the result is that answer plus `verdict`: what the operator's policy would decide about paying that challenge right now.
 
 ```json
-{"id": 2, "method": "check", "params": {"url": "https://api.example.com/premium", "pay_to": "utest1…", "amount_zats": 50000}}
-{"id": 2, "ok": true, "result": {"allowed": false, "code": "payee_mismatch"}}
+{"id": 8, "method": "pay_and_fetch", "params": {"url": "https://api.example.com/premium/report", "dry_run": true}}
+{"id": 8, "ok": true, "result": {"status": 402, "content_type": "application/json", "body_base64": "…", "payment": null,
+  "verdict": {"allowed": false, "code": "payee_mismatch", "amount_zats": 50000}}}
 ```
+
+| `verdict` field | Meaning |
+|---|---|
+| `allowed` | A payment of this challenge would pass the policy now: kill switch, payee pin, price caps, the wallet cross-check and the clock check against the wallet's chain view (ADR-0031), rate limit and budgets. |
+| `code` | Present only when not allowed: a code from the [error codes](#error-codes) list (`payee_mismatch`, `price_not_allowed`, `rate_limited`, `budget_exhausted`, `unavailable` when the daemon's state or clock would refuse any payment now, …), with the same coarseness as the error a real payment would get. |
+| `amount_zats` | The price in the merchant's challenge. |
+
+A dry run never pays, reserves, sends a payment proof, writes the ledger (not even a denial) or touches the daemon's pending payments: a payment an earlier call made for the same request stays pending as it was, its proof is not sent, and the verdict does not say whether one exists (a real `pay_and_fetch` would reuse it rather than pay again). The verdict covers only the challenge received in that call and can change before a real payment, because the merchant may ask for another price or payee next time and the budgets move. The budget check is for the price plus the operator's fee ceiling, so a price that fits the remaining budget by itself can still answer `budget_exhausted`.
+
+Everything else is answered as `pay_and_fetch` answers it: a non-402 answer (a free resource) comes back unchanged, with `payment: null` and no `verdict`; a refusal before the request (`merchant_not_allowed`, `paused`, `invalid_request`), an unreachable merchant, a 402 without a usable challenge (`unsupported_challenge`, `no_compatible_option`) or an over-limit answer are the same errors. The unpaid request does reach the merchant, with its method and body, exactly as the first request of a real call would.
+
+A daemon built before this option (issue #79) ignores `dry_run` and handles the call as a real `pay_and_fetch`, which pays; no such daemon was released (see [Versioning](#versioning)). A daemon that supports dry runs lists `"dry_run"` in the `features` of its `status`. A client must send `dry_run` only to a daemon that lists it: the Python and TypeScript SDKs and the MCP adapter read `status` once per client before their first dry run and, when `dry_run` is not listed (or `features` is missing or not a list of strings), refuse locally with `invalid_request`, `retryable: false`, `owner_action: true` and the fixed message "the daemon does not offer dry runs; nothing was sent; …", without sending the request. A failed `status` call is raised as it is and not remembered. A feature list that was read is kept for the life of the client, in both directions: after a daemon downgrade, a client that read `dry_run` earlier still sends it (and an older daemon pays); after an upgrade, a client that read no `dry_run` keeps refusing until it is restarted. Restart long-lived clients, such as the MCP adapter, with the daemon. The reference CLI (`zenvoyd agent fetch --dry-run`) does not read `features`: it assumes the daemon is its own version, which holds only when both are deployed together. The dry_run flag is parsed strictly on every route.
 
 ### `status`
 
 ```json
 {"id": 3, "method": "status"}
-{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2}}
+{"id": 3, "ok": true, "result": {"api_version": "1", "network": "testnet", "paused": false, "synced": true, "chain_tip": 4608197, "spendable_notes": 2, "features": ["dry_run"]}}
 ```
 
 | Field | Meaning |
 |---|---|
-| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. SDKs treat it as absent on a daemon that predates it. |
+| `api_version` | Version of this API, a string (`"1"`). It changes only when a field or method is removed or changes meaning; adding a field or method does not bump it. A request field added later is refused by a daemon that does not read it ("unknown parameter"), not ignored; only builds from before issue #79, never released, ignore an unknown field. SDKs treat `api_version` as absent on a daemon that predates it. |
 | `network` | `"testnet"` or `"mainnet"`, the spelling used by `policy.toml` and the CLI (not the CAIP-2 `zcash:testnet` of the x402 wire format). Absent on a daemon that predates it. |
 | `paused` | Operator kill switch engaged. |
 | `synced` | Wallet has scanned up to the chain tip. |
 | `chain_tip` | Chain tip height known to the daemon. |
 | `spendable_notes` | See below. |
+| `features` | Optional behaviours this daemon offers, a list of strings: `["dry_run"]` today. A client uses an optional request field only when its feature is listed. A daemon from issue #79 on refuses a field it does not read; the list matters against builds from before issue #79 (never released), which ignore an unknown field, so they would handle a `dry_run` call as a real payment. Absent on a daemon that predates it (read as none). |
 
-These six keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
+These seven keys are the whole result. SDKs expose `api_version` and `network` as absent (TypeScript) or `None` (Python) when an older daemon omits them.
 
 `spendable_notes` counts the notes above the daemon's minimum value that a payment could spend now. Notes still waiting for confirmations are not counted, so `0` right after funding is expected.
+
+## Versioning
+
+`api_version` changes only when a field or method is removed or changes meaning. One removal was made without a bump: the `check` method (and its `no_challenge` result code) was removed and `dry_run` added to `pay_and_fetch` (issue #79, 2026-11-20) before any release of zenvoy402 existed, so no released client or daemon used them, and `api_version` stays `"1"`. A request with `"method": "check"` now gets `invalid_request` ("unknown method"). A second change made the same way, before the first release tag: a request `id` must be null, an integer or a string of at most 256 bytes (issue #122, 2026-11-21); an `id` of another type or length, accepted and echoed before, now gets `invalid_request` ("id must be null, an integer or a string of at most 256 bytes") with `"id": null`. The bundled clients send integers. From the first release on, a removal bumps the version. A field added in a later version and sent to an older daemon from issue #79 on is refused as "unknown parameter", not ignored, so a client learns that the daemon does not read it before anything happens; check `features` first to avoid the refusal.
 
 ## Error codes
 
@@ -143,11 +191,10 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Code | Meaning | Money moved? | `retryable` | `owner_action` |
 |---|---|---|---|---|
-| `invalid_request` | Malformed request, non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD` | no | false | false |
+| `invalid_request` | Malformed request (including "unknown field in request", "unknown parameter" and "repeated key in request", see [What a request line may contain](#what-a-request-line-may-contain)), non-https URL, userinfo in URL, unknown method, a body on `GET` or `HEAD`. The SDKs also raise it themselves for a dry run asked of a daemon whose `status` does not list the `dry_run` feature: nothing was sent, and the pair is `false`, `true` (the daemon never sends that pair) | no | false | false (true for the SDK's dry-run refusal) |
 | `unsupported_challenge` | 402 without a parseable x402 v2 `PAYMENT-REQUIRED` header | no | false | false |
 | `no_compatible_option` | No Zcash `exact` option valid for this network | no | false | false |
 | `merchant_not_allowed` | Domain not in the operator's allowlist; checked before the first request, so nothing was fetched | no | false | true |
-| `no_challenge` | `check` only: no merchant challenge with this host, payee and amount was seen in the last ten minutes. A `check` result, never an error, so it carries neither field | no | — | — |
 | `payee_mismatch` | Challenge asks to pay an address other than the one pinned for this domain | no | false | true |
 | `price_not_allowed` | Amount above the operator's caps (or zero) | no | false | true |
 | `rate_limited` | Too many payments in the last minute | no | true | false |
@@ -155,9 +202,9 @@ The two booleans depend only on what the error already shows: the code, its fixe
 | `paused` | Operator kill switch engaged (also refuses plain fetches: nothing is requested while paused) | no | false | true |
 | `payment_failed` | The wallet could not build/broadcast the payment, including a network fee above the operator's ceiling. If it failed before broadcast (a fee above the ceiling included) the reservation is released; if the outcome is uncertain it keeps counting until the daemon reconciles it at its next start, and `txid` is included when the transaction's id is known (the payment may have been sent; retrying the same request reuses it) | maybe | see below | see below |
 | `not_accepted` | Paid, but the merchant has not delivered the content (still answering 402, answering with an error status, or refusing the proof for good as replayed or invalid; the message says which); `txid` included. While the daemon remembers the payment a retry reuses it and is not paid again. After a refusal for good a retry gets the same refusal, and once the daemon has forgotten the payment a retry pays again, within the budgets; reconcile with the merchant instead | **yes** | true if not yet, false if refused for good | false if not yet, true if refused for good |
-| `fetch_failed` | Merchant unreachable or timeout (if after payment, `txid` included and a retry reuses the payment) | maybe | true | false |
-| `response_too_large` | The merchant's response is over the daemon's 10 MiB limit and was not delivered; a retry meets the same limit. After payment the `txid` is included and the payment stays pending (a retry while the daemon remembers it is not paid again); without a `txid` this call paid nothing, and a payment an earlier call made for the same request, if any, stays pending. The limit is a daemon constant | maybe | false | true |
-| `unavailable` | Daemon state unavailable (e.g. ledger problem), or the daemon is shutting down. The SDKs also raise it themselves: when they cannot connect (`true`, `true`, nothing was sent) and, for `pay_and_fetch` only, when the request was written but its answer was lost (closed connection, timeout, unreadable answer). That last case is never sent by the daemon; it carries `false`, `true` and the fixed message "the request reached zenvoyd but its answer was lost; a payment may have been made; …", because the daemon may have paid and, after a restart, no longer remembers it | no from the daemon; maybe for the SDK's lost answer | true (false for the SDK's lost answer) | true |
+| `fetch_failed` | Merchant unreachable or timeout, or, without Tor, the merchant's name resolved to an address that is not publicly routable and its domain does not allow private addresses, so no connection was made (ADR-0034) (if after payment, `txid` included and a retry reuses the payment) | maybe | true | false |
+| `response_too_large` | The merchant's response is over the daemon's response size limit and was not delivered; a retry meets the same limit. After payment the `txid` is included and the payment stays pending (a retry while the daemon remembers it is not paid again); without a `txid` this call paid nothing, and a payment an earlier call made for the same request, if any, stays pending. The limit is an operator setting (`zenvoyd run --max-response-bytes`, 10 MiB by default, 64 KiB to 32 MiB, #122); no method reads or changes it, and the message names no size | maybe | false | true |
+| `unavailable` | Daemon state unavailable (e.g. ledger problem; the wallet's view or chain view not loaded yet, as right after a start; or the host's clock, or the daemon's spend ledger, more than 2 h away from the chain the wallet has synced, until the wallet syncs or the operator acts), or the daemon is shutting down. The SDKs also raise it themselves: when they cannot connect (`true`, `true`, nothing was sent) and, for `pay_and_fetch` only, when the request was written but its answer was lost (connection closed with no answer, timeout, unreadable answer). An answer the daemon sent before it read the whole request (`busy`, or `invalid_request` for a request line over 1 MiB) is returned as that error, not as a lost answer. The lost-answer case is never sent by the daemon; it carries `false`, `true` and the fixed message "the request reached zenvoyd but its answer was lost; a payment may have been made; …", because the daemon may have paid and, after a restart, no longer remembers it | no from the daemon; maybe for the SDK's lost answer | true (false for the SDK's lost answer) | true |
 | `busy` | Too many agent connections open at once; retry shortly (see [Limits](#limits)) | no | true | false |
 | `too_many_requests` | Too many requests on one connection or across all connections; the connection is closed (see [Limits](#limits)). Not the same as `rate_limited`, which is about payments | no | true | false |
 
@@ -170,7 +217,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 | "the wallet could not confirm the payment": the id is unknown, so a retry is a new payment decision and may pay again | no | false | true |
 | "invalid txid": the proof could not be built, and the same request fails the same way | yes | false | true |
 
-`check` answers with a code from the same list (`{"allowed": false, "code": …}`); it is a result, not an error, and has no `retryable` or `owner_action`.
+A dry run's `verdict.code` is a code from the same list; it is part of a result, not an error, and has no `retryable` or `owner_action`.
 
 Messages are intentionally coarse. Operators see full details (caps, amounts, parser errors) in zenvoyd's logs.
 

@@ -100,6 +100,7 @@ max_internal_per_day = 24
 [domains."$HOST"]
 pay_to = "$PAY_TO"
 max_price_zats = 60000
+allow_private_addresses = true      # the demo merchant listens on 127.0.0.1 (testnet only, ADR-0034)
 EOF
 chown zenvoy:zenvoy "$DATA/policy.toml"
 chmod 0600 "$DATA/policy.toml"

@@ -268,6 +268,102 @@ fn exec_arguments_follow_the_per_argument_table() {
     assert_eq!(a.findings.len(), 1);
 }
 
+/// #141, ZV-141-3: the run flags the daemon bounds at parse time are judged with the same
+/// bounds: a value `zenvoyd run` refuses at start is FAIL, one it accepts passes, and
+/// `--max-response-bytes` (#122) is in the table.
+#[test]
+fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
+    let fails = |s: &str| -> Vec<&'static str> {
+        parse_args(&words(s))
+            .findings
+            .iter()
+            .map(|f| f.code)
+            .collect()
+    };
+    let base = "--dir /d --socket /s/x.sock run --socket-mode 660";
+    for ok in [
+        "--max-wait 0",
+        "--max-wait 3600",
+        "--interval 1",
+        "--interval=3600",
+        "--shutdown-wait 0",
+        "--shutdown-wait 3600",
+        "--max-response-bytes 65536",
+        "--max-response-bytes 33554432",
+    ] {
+        assert!(fails(&format!("{base} {ok}")).is_empty(), "{ok} was FAIL");
+    }
+    for bad in [
+        "--max-wait 3601",
+        "--max-wait=18446744073709551615",
+        "--interval 0",
+        "--interval 3601",
+        "--shutdown-wait 3601",
+        "--max-response-bytes 65535",
+        "--max-response-bytes 33554433",
+        "--max-wait abc",
+    ] {
+        assert_eq!(
+            fails(&format!("{base} {bad}")),
+            vec!["argument_out_of_range"],
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        fails("--dir /d --socket /s/x.sock --max-wait 5 run --socket-mode 660"),
+        vec!["before_subcommand"]
+    );
+}
+
+/// #141: the doctor's judgement of each bounded flag is the daemon's own parse of it, over the
+/// edges of every range and some malformed values.
+#[test]
+fn the_doctors_bounded_flags_agree_with_the_daemons_parser() {
+    let values = [
+        "0",
+        "1",
+        "+1",
+        "3600",
+        "3601",
+        "65535",
+        "65536",
+        "33554432",
+        "33554433",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1.5",
+        "abc",
+        "",
+    ];
+    let bounded = [
+        "--max-wait",
+        "--interval",
+        "--shutdown-wait",
+        "--max-response-bytes",
+    ];
+    for name in bounded {
+        for v in values {
+            let daemon =
+                <crate::Cli as clap::Parser>::try_parse_from(["zenvoyd", "run", name, v]).is_ok();
+            let argv = vec![
+                "--dir".to_string(),
+                "/d".into(),
+                "--socket".into(),
+                "/s/x.sock".into(),
+                "run".into(),
+                "--socket-mode".into(),
+                "660".into(),
+                format!("{name}={v}"),
+            ];
+            let doctor = parse_args(&argv).findings.is_empty();
+            assert_eq!(
+                doctor, daemon,
+                "{name}={v}: doctor {doctor}, daemon {daemon}"
+            );
+        }
+    }
+}
+
 // ---- TRUST-01 ----
 
 #[test]
@@ -761,6 +857,113 @@ fn unit_file_words_that_differ_from_systemctl_show_are_not_checked() {
     // match the unit file's line.
     let (s, o) = with_show_argv(&format!("{BINARY} --dir /var/lib/a b run"));
     assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::NotChecked);
+}
+
+// ---- the opt-in IP filter (ADR-0034, I-169) ----
+
+/// The shipped unit's commented IP filter lines for `key`, uncommented, as one prefix list.
+fn shipped_block(key: &str) -> String {
+    UNIT_FILE
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("#{key}=")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_opt_in_ip_filter_is_commented_in_the_shipped_unit_and_matches_the_doctor() {
+    for (key, reference) in IP_FILTER {
+        assert!(
+            assignments(UNIT_FILE, key).is_empty(),
+            "{key} must stay off (commented) in the shipped unit"
+        );
+        let block = shipped_block(key);
+        assert!(!block.is_empty(), "the unit documents the opt-in {key}");
+        assert_eq!(
+            prefix_set(&block),
+            prefix_set(&reference.join(" ")),
+            "{key}: the unit's commented block and the doctor's reference differ"
+        );
+    }
+}
+
+#[test]
+fn unit03_accepts_the_opt_in_ip_filter_and_fails_another_value() {
+    // Off (absent, as in the fixture) passes.
+    assert!(!unit_show(&[]).contains("IPAddressDeny="));
+    let (s, o) = reference();
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "PASS:matches_reference");
+    // Empty values pass too.
+    let (s, o) = with_show(&[("IPAddressDeny", Some("")), ("IPAddressAllow", Some(""))]);
+    assert_eq!(code(&go(&s, &o), "UNIT-03"), "PASS:matches_reference");
+    // The shipped opt-in block, in another order and with the mapped prefix in dotted form
+    // (systemd's own order and notation are not known), passes.
+    let mut deny: Vec<String> = shipped_block("IPAddressDeny")
+        .split_whitespace()
+        .map(|w| {
+            if w == "::ffff:0:0/96" {
+                "::ffff:0.0.0.0/96".into()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    deny.reverse();
+    let deny = deny.join(" ");
+    let allow = shipped_block("IPAddressAllow");
+    let (s, o) = with_show(&[
+        ("IPAddressDeny", Some(&deny)),
+        ("IPAddressAllow", Some(&allow)),
+    ]);
+    let r = go(&s, &o);
+    assert_eq!(
+        code(&r, "UNIT-03"),
+        "PASS:matches_reference",
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    assert!(
+        r.facts
+            .iter()
+            .any(|(k, v)| k == "IP filter (from the unit)" && v == "IPAddressDeny set"),
+        "{:?}",
+        r.facts
+    );
+    // Any other value fails: a narrower deny list, an allow list that reopens everything, a
+    // word that is not a prefix.
+    for over in [
+        vec![("IPAddressDeny", Some("127.0.0.0/8 ::1/128"))],
+        vec![("IPAddressDeny", Some(format!("{deny} 8.8.8.0/24").as_str()))],
+        vec![
+            ("IPAddressDeny", Some(deny.as_str())),
+            ("IPAddressAllow", Some("0.0.0.0/0 ::/0")),
+        ],
+        vec![("IPAddressAllow", Some("any"))],
+        vec![("IPAddressDeny", Some("localhost"))],
+    ] {
+        let over: Vec<(&str, Option<&str>)> = over;
+        let (s, o) = with_show(&over);
+        let r = go(&s, &o);
+        assert_eq!(
+            code(&r, "UNIT-03"),
+            "FAIL:property_differs",
+            "{over:?}: {}",
+            by_id(&r, "UNIT-03").reason
+        );
+    }
+}
+
+#[test]
+fn prefix_sets_normalize_order_notation_and_host_bits() {
+    assert_eq!(prefix_set("10.1.2.3/8"), prefix_set("10.0.0.0/8"));
+    assert_eq!(
+        prefix_set("::1 10.0.0.0/8"),
+        prefix_set("10.0.0.0/8 ::1/128")
+    );
+    assert_eq!(prefix_set("::ffff:0.0.0.0/96"), prefix_set("::ffff:0:0/96"));
+    assert_eq!(prefix_set(""), Some(Default::default()));
+    assert_eq!(prefix_set("10.0.0.0/33"), None);
+    assert_eq!(prefix_set("localhost"), None);
 }
 
 // ---- environment files ----

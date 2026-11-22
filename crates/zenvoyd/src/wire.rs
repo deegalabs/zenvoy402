@@ -2,7 +2,8 @@
 //! URL inside it, and the Tor fetcher's reading of that URL. Pure functions of their input, with
 //! no dependency on the rest of the daemon, so the fuzz targets (`fuzz/`, #41) and the corpus
 //! replay test include this file by path and run the same code the daemon runs. Keep it that
-//! way: no `crate::` imports, and no crate the fuzz tree lacks (`serde_json`, `base64`, `hyper`).
+//! way: no `crate::` imports, and no crate the fuzz tree lacks (`serde`, `serde_json`,
+//! `base64`, `hyper`).
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -21,19 +22,13 @@ pub struct PayAndFetch {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Check {
-    pub url: String,
-    pub pay_to: String,
-    pub amount_zats: u64,
+    /// Stop at the challenge and return the guard's verdict; never pay (#79).
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     PayAndFetch(PayAndFetch),
-    Check(Check),
     Status,
 }
 
@@ -43,17 +38,113 @@ pub struct Request {
     pub call: Call,
 }
 
+/// The longest string `id` accepted, in bytes. The id is echoed in the answer, so it is bounded
+/// to keep the answer line's size known (#122, ZV-122-6); a client needs no more to match answers.
+pub const MAX_ID_BYTES: usize = 256;
+
+/// The refusal of an `id` that is not null, an integer or a short string.
+pub const BAD_ID: &str = "id must be null, an integer or a string of at most 256 bytes";
+
+/// Whether `id` may be echoed: absent or null, an integer (no fraction or exponent), or a string
+/// of at most [`MAX_ID_BYTES`] bytes.
+fn id_ok(id: &Value) -> bool {
+    match id {
+        Value::Null => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        Value::String(t) => t.len() <= MAX_ID_BYTES,
+        _ => false,
+    }
+}
+
+/// Keys a request line may carry at its top level.
+const TOP_LEVEL_KEYS: &[&str] = &["id", "method", "params"];
+/// Parameters `pay_and_fetch` reads; any other is refused.
+const PAY_AND_FETCH_KEYS: &[&str] = &["url", "method", "headers", "body_base64", "dry_run"];
+
+/// Deserializes any JSON value and fails on an object that repeats a key, at any depth.
+/// `serde_json::Value` keeps the last of repeated keys; the parser refuses them instead.
+struct NoRepeatedKeys;
+
+impl<'de> serde::Deserialize<'de> for NoRepeatedKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(NoRepeatedKeysVisitor)
+    }
+}
+
+struct NoRepeatedKeysVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NoRepeatedKeysVisitor {
+    type Value = NoRepeatedKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<NoRepeatedKeys>()?.is_some() {}
+        Ok(NoRepeatedKeys)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(serde::de::Error::custom("repeated key"));
+            }
+            map.next_value::<NoRepeatedKeys>()?;
+        }
+        Ok(NoRepeatedKeys)
+    }
+}
+
+/// Whether `v`, when an object, has only keys from `allowed`. Anything but an object passes.
+fn only_keys(v: &Value, allowed: &[&str]) -> bool {
+    v.as_object()
+        .is_none_or(|m| m.keys().all(|k| allowed.contains(&k.as_str())))
+}
+
 /// Parses one request line. Every refusal is a [`Reject`]; nothing here can fail otherwise.
+/// The dry_run flag is parsed strictly on every route: a line with a repeated key, a key
+/// other than `id`, `method` and `params`, or a parameter the method does not read is refused.
 pub fn parse_request(line: &str) -> Result<Request, Reject> {
     let req: Value = serde_json::from_str(line).map_err(|_| Reject {
         id: Value::Null,
         message: "request is not valid JSON",
     })?;
     let id = req.get("id").cloned().unwrap_or(Value::Null);
+    // An id that may not be echoed is not echoed: the refusal carries null.
+    if !id_ok(&id) {
+        return Err(Reject {
+            id: Value::Null,
+            message: BAD_ID,
+        });
+    }
     let reject = |message| Reject {
         id: id.clone(),
         message,
     };
+    if serde_json::from_str::<NoRepeatedKeys>(line).is_err() {
+        return Err(reject("repeated key in request"));
+    }
+    if !only_keys(&req, TOP_LEVEL_KEYS) {
+        return Err(reject("unknown field in request"));
+    }
     let empty = Value::Object(Default::default());
     let params = req.get("params").unwrap_or(&empty);
     let text = |key: &str, missing: &'static str| {
@@ -65,6 +156,9 @@ pub fn parse_request(line: &str) -> Result<Request, Reject> {
     };
     let call = match req.get("method").and_then(Value::as_str) {
         Some("pay_and_fetch") => {
+            if !only_keys(params, PAY_AND_FETCH_KEYS) {
+                return Err(reject("unknown parameter"));
+            }
             let url = text("url", "missing url")?;
             let method = params
                 .get("method")
@@ -88,27 +182,28 @@ pub fn parse_request(line: &str) -> Result<Request, Reject> {
                 ),
                 None => None,
             };
+            // Absent is false. Any value other than a JSON boolean is refused, never read as
+            // false: a dry run spelled `"true"` must not turn into a payment (#79).
+            let dry_run = match params.get("dry_run") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| reject("dry_run must be a boolean"))?,
+            };
             Call::PayAndFetch(PayAndFetch {
                 url,
                 method,
                 headers,
                 body,
+                dry_run,
             })
         }
-        Some("check") => {
-            let url = text("url", "missing url")?;
-            let pay_to = text("pay_to", "missing pay_to")?;
-            let amount_zats = params
-                .get("amount_zats")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| reject("missing amount_zats"))?;
-            Call::Check(Check {
-                url,
-                pay_to,
-                amount_zats,
-            })
+        Some("status") => {
+            if !only_keys(params, &[]) {
+                return Err(reject("unknown parameter"));
+            }
+            Call::Status
         }
-        Some("status") => Call::Status,
         _ => return Err(reject("unknown method")),
     };
     Ok(Request { id, call })
@@ -195,40 +290,131 @@ mod tests {
                 "header values must be strings",
             ),
             (
-                r#"{"id":{"k":1},"method":"pay_and_fetch","params":{"url":"https://a.example","body_base64":"***"}}"#,
-                json!({"k": 1}),
+                r#"{"id":"k1","method":"pay_and_fetch","params":{"url":"https://a.example","body_base64":"***"}}"#,
+                json!("k1"),
                 "body_base64 is not base64",
             ),
-            (
-                r#"{"id":3,"method":"check","params":{"pay_to":"u","amount_zats":1}}"#,
-                json!(3),
-                "missing url",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","amount_zats":1}}"#,
-                json!(3),
-                "missing pay_to",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u"}}"#,
-                json!(3),
-                "missing amount_zats",
-            ),
-            (
-                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u","amount_zats":-1}}"#,
-                json!(3),
-                "missing amount_zats",
-            ),
+            // #122: an id that may not be echoed is refused, and the refusal carries null.
+            (r#"{"id":{"k":1},"method":"status"}"#, Value::Null, BAD_ID),
+            (r#"{"id":[1,2],"method":"status"}"#, Value::Null, BAD_ID),
+            (r#"{"id":1.5,"method":"status"}"#, Value::Null, BAD_ID),
+            (r#"{"id":1e15,"method":"status"}"#, Value::Null, BAD_ID),
+            (r#"{"id":true,"method":"status"}"#, Value::Null, BAD_ID),
             (
                 r#"{"id":3,"method":"check","params":[]}"#,
                 json!(3),
-                "missing url",
+                "unknown method",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":"true"}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":1}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            (
+                r#"{"id":4,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":null}}"#,
+                json!(4),
+                "dry_run must be a boolean",
+            ),
+            // #79: the dry_run flag is parsed strictly on every route.
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","dryRun":true}}"#,
+                json!(5),
+                "unknown parameter",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run ":true}}"#,
+                json!(5),
+                "unknown parameter",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","dry_run":true,"params":{"url":"https://a.example"}}"#,
+                json!(5),
+                "unknown field in request",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":true,"dry_run":false}}"#,
+                json!(5),
+                "repeated key in request",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":"true","dry_run":false}}"#,
+                json!(5),
+                "repeated key in request",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","dry_run":true},"params":{"url":"https://a.example"}}"#,
+                json!(5),
+                "repeated key in request",
+            ),
+            (
+                r#"{"id":5,"method":"pay_and_fetch","params":{"url":"https://a.example","headers":{"Accept":"a","Accept":"b"}}}"#,
+                json!(5),
+                "repeated key in request",
+            ),
+            (
+                // In an object inside an array: the repeated-key check reads the whole line
+                // before the field check (an array id is refused on its own, #122).
+                r#"{"id":5,"x":[{"a":1,"a":2}],"method":"status"}"#,
+                json!(5),
+                "repeated key in request",
+            ),
+            (
+                r#"{"id":5,"id":6,"method":"status"}"#,
+                json!(6),
+                "repeated key in request",
+            ),
+            (
+                r#"{"id":5,"method":"status","params":{"dry_run":true}}"#,
+                json!(5),
+                "unknown parameter",
+            ),
+            // #79: `check` was removed before the first release; it is an unknown method now.
+            (
+                r#"{"id":3,"method":"check","params":{"url":"https://a.example","pay_to":"u","amount_zats":1}}"#,
+                json!(3),
+                "unknown method",
             ),
         ];
         for (line, id, message) in table {
             let rej = parse_request(line).expect_err(line);
             assert_eq!((&rej.id, rej.message), (id, *message), "{line}");
         }
+    }
+
+    // #122, ZV-122-6: the id is echoed, so it is bounded: null, an integer or a string of at
+    // most 256 bytes. A refused id never comes back, and an accepted one comes back no longer
+    // than six times its bytes (JSON escaping), whatever the request line's size.
+    #[test]
+    fn the_echoed_id_is_bounded() {
+        let line = |id: &Value| json!({"id": id, "method": "status"}).to_string();
+        for id in [
+            Value::Null,
+            json!(0),
+            json!(-9_223_372_036_854_775_808_i64),
+            json!(18_446_744_073_709_551_615_u64),
+            json!("a".repeat(MAX_ID_BYTES)),
+            json!("\u{1}".repeat(MAX_ID_BYTES)),
+        ] {
+            let r = parse_request(&line(&id)).unwrap();
+            assert_eq!(r.id, id);
+            assert!(r.id.to_string().len() <= 6 * MAX_ID_BYTES + 2);
+        }
+        let long = json!("a".repeat(MAX_ID_BYTES + 1));
+        let many = json!(vec![1e15; 60_000]);
+        for id in [long, many] {
+            let rej = parse_request(&line(&id)).unwrap_err();
+            assert_eq!((rej.id, rej.message), (Value::Null, BAD_ID));
+        }
+        // An absent id is null.
+        assert_eq!(
+            parse_request(r#"{"method":"status"}"#).unwrap().id,
+            Value::Null
+        );
     }
 
     #[test]
@@ -244,9 +430,29 @@ mod tests {
                 url: "https://a.example".into(),
                 method: "GET".into(),
                 headers: vec![],
-                body: None
+                body: None,
+                dry_run: false,
             })
         );
+        // Every key the clients send is accepted, and an escaped spelling of a key is that key.
+        let full = parse_request(
+            r#"{"id":1,"method":"pay_and_fetch","params":{"url":"https://a.example","method":"POST","headers":{"Accept":"a"},"body_base64":"e30=","dry\u005frun":true}}"#,
+        )
+        .unwrap();
+        match full.call {
+            Call::PayAndFetch(p) => assert!(p.dry_run && p.method == "POST"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_request(r#"{"id":1,"method":"status","params":{}}"#).is_ok());
+        for (flag, want) in [("true", true), ("false", false)] {
+            let line = format!(
+                r#"{{"id":1,"method":"pay_and_fetch","params":{{"url":"https://a.example","dry_run":{flag}}}}}"#
+            );
+            match parse_request(&line).unwrap().call {
+                Call::PayAndFetch(p) => assert_eq!(p.dry_run, want, "{line}"),
+                other => panic!("{other:?}"),
+            }
+        }
         assert_eq!(
             parse_request(r#"{"method":"status"}"#).unwrap().id,
             Value::Null

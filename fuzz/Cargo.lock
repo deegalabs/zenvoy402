@@ -666,6 +666,7 @@ dependencies = [
  "base64",
  "hyper",
  "libfuzzer-sys",
+ "serde",
  "serde_json",
  "url",
  "zenvoy-guard",

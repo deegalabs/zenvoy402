@@ -24,7 +24,12 @@ fn guard(extra: &str) -> (tempfile::TempDir, Guard) {
     let dir = tempfile::tempdir().unwrap();
     let key = LedgerKey::derive(&[3u8; 64]).unwrap();
     let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
-    (dir, Guard::new(policy, ledger).with_observed_spends(vec![]))
+    (
+        dir,
+        Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(T0),
+    )
 }
 
 fn intent(amount: u64) -> SpendIntent<'static> {
@@ -183,6 +188,9 @@ fn a_note_split_is_refused_until_the_wallet_cross_check_is_loaded() {
     g.clear_observed_spends();
     assert!(g.authorize_internal("split", 25_000, T0).is_err());
     g.set_observed_spends(vec![]);
+    // Clearing the cross-check also cleared the chain view (ADR-0031): still refused.
+    assert!(g.authorize_internal("split", 25_000, T0).is_err());
+    g.set_chain_view(Some(T0));
     assert!(g.authorize_internal("split", 25_000, T0).is_ok());
 }
 
@@ -205,7 +213,12 @@ fn the_domain_budget_counts_the_fee_ceiling_of_the_candidate_payment() {
         let dir = tempfile::tempdir().unwrap();
         let key = LedgerKey::derive(&[3u8; 64]).unwrap();
         let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
-        (dir, Guard::new(p, ledger).with_observed_spends(vec![]))
+        (
+            dir,
+            Guard::new(p, ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(T0),
+        )
     };
     // price 1000 + ceiling 25,000 = 26,000
     let (_d, mut g) = fresh(policy(25_999));
@@ -269,7 +282,9 @@ fn reservations_written_before_the_fee_field_count_with_the_current_ceiling() {
         "testnet",
     )
     .unwrap();
-    let g = Guard::new(policy, ledger).with_observed_spends(vec![]);
+    let g = Guard::new(policy, ledger)
+        .with_observed_spends(vec![])
+        .with_chain_view(T0);
     let u = g.usage(T0 + 10);
     assert_eq!(u.total, 26_000 + 25_000);
     assert_eq!(u.per_host, vec![("api.example.com".to_string(), 26_000)]);
@@ -293,7 +308,8 @@ fn a_new_reservation_keeps_its_own_ceiling_when_the_policy_changes_later() {
     };
     {
         let mut g = Guard::new(policy(30_000), Ledger::create(&path, key(), T0).unwrap())
-            .with_observed_spends(vec![]);
+            .with_observed_spends(vec![])
+            .with_chain_view(T0);
         let r = g.evaluate(&intent(1000), T0 + 1).unwrap();
         assert_eq!((r.amount_zats(), r.fee_ceiling_zats()), (1000, 30_000));
     }
@@ -301,8 +317,9 @@ fn a_new_reservation_keeps_its_own_ceiling_when_the_policy_changes_later() {
         .unwrap()
         .contains(r#""amount_zats":1000,"resource":"/r","fee_ceiling_zats":30000"#));
     // The operator lowers the ceiling: the stored reservation still counts what it reserved.
-    let g =
-        Guard::new(policy(5_000), Ledger::open(&path, key()).unwrap()).with_observed_spends(vec![]);
+    let g = Guard::new(policy(5_000), Ledger::open(&path, key()).unwrap())
+        .with_observed_spends(vec![])
+        .with_chain_view(T0);
     assert_eq!(g.usage(T0 + 2).total, 31_000);
 }
 

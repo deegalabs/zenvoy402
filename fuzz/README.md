@@ -45,8 +45,8 @@ crash in about a minute; the hash confirms it. It does not keep an unfixed crash
 
 `crates/zenvoyd/tests/fuzz_corpus.rs` includes `oracles.rs` and `wire.rs` by path and replays
 `seeds/` and `regressions/` through the same entry functions, so `cargo test --workspace` fails
-when a parser regresses, without a nightly build. `wire.rs` must keep no `crate::` imports and use no crate this tree lacks (`serde_json`,
-`base64`, `hyper`).
+when a parser regresses, without a nightly build. `wire.rs` must keep no `crate::` imports and use no crate this tree lacks (`serde`,
+`serde_json`, `base64`, `hyper`).
 
 ## Supply chain
 

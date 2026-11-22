@@ -4,8 +4,9 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod support;
+
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
     sync::mpsc,
@@ -56,12 +57,7 @@ fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .spawn()
         .unwrap();
     let pid = child.id();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, stdin.as_bytes());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -112,13 +108,35 @@ fn assert_approved_then_network_failed(out: &Output) {
     );
 }
 
+/// `init`, then a wallet that has scanned the chain up to now, so the guard has a chain view
+/// (ADR-0031) and the tests below reach the rule they test.
 fn init(dir: &Path) {
+    init_unsynced(dir);
+    scanned(dir, 4_600_100, now());
+}
+
+fn init_unsynced(dir: &Path) {
     let out = zenvoyd(dir, &["init"], &format!("{PASS}\n{PASS}\n"));
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Records a scanned block at `height` dated `time` in the wallet database, as a sync would.
+fn scanned(dir: &Path, height: u32, time: u64) {
+    zenvoy_wallet::Wallet::open(dir, zenvoy_wallet::NetworkKind::Testnet)
+        .unwrap()
+        .fixture_scanned_block(height, time)
+        .unwrap();
 }
 
 fn send(dir: &Path, url: &str, to: &str, zats: &str) -> Output {
@@ -144,7 +162,7 @@ fn allow(dir: &Path, host: &str, pay_to: &str, max: u64) {
 
 #[test]
 fn default_policy_denies_everything() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
     assert_refused(&out, "not in the allowlist");
@@ -152,7 +170,7 @@ fn default_policy_denies_everything() {
 
 #[test]
 fn payee_swap_is_denied() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(
@@ -166,7 +184,7 @@ fn payee_swap_is_denied() {
 
 #[test]
 fn over_price_and_plain_http_and_userinfo_are_denied() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let over = send(d.path(), "https://api.example.com/data", ADDR, "50001");
@@ -179,7 +197,7 @@ fn over_price_and_plain_http_and_userinfo_are_denied() {
 
 #[test]
 fn approved_payment_without_network_is_released() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
@@ -192,9 +210,47 @@ fn approved_payment_without_network_is_released() {
     );
 }
 
+// ADR-0031: `send` reads the chain view from the wallet as stored and never syncs before the
+// guard decides. A wallet that has scanned nothing, or not for longer than the tolerance,
+// refuses before any network access; a sync lets the same payment through.
+#[test]
+fn send_is_refused_without_a_current_chain_view() {
+    let d = support::data_tempdir();
+    init_unsynced(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "wallet chain view not loaded");
+    scanned(d.path(), 4_600_100, now() - 3 * 3_600);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "more than 2 h ahead of the wallet's chain view");
+    scanned(d.path(), 4_600_200, now());
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
+}
+
+// ADR-0031: `split` reads the chain view from the wallet as stored, like `send`.
+#[test]
+fn split_is_refused_without_a_current_chain_view() {
+    let d = support::data_tempdir();
+    init_unsynced(d.path());
+    let split = |dir: &Path| {
+        zenvoyd(
+            dir,
+            &["split", "--notes", "4", "--min-note-zats", "1000000"],
+            &format!("{PASS}\n"),
+        )
+    };
+    assert_refused(&split(d.path()), "wallet chain view not loaded");
+    scanned(d.path(), 4_600_100, now() - 3 * 3_600);
+    assert_refused(
+        &split(d.path()),
+        "more than 2 h ahead of the wallet's chain view",
+    );
+}
+
 #[test]
 fn deleted_ledger_fails_closed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
@@ -204,7 +260,7 @@ fn deleted_ledger_fails_closed() {
 
 #[test]
 fn tampered_ledger_fails_closed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     // Writes reserve+release.
@@ -230,8 +286,8 @@ fn tampered_ledger_fails_closed() {
 
 #[test]
 fn forged_ledger_from_another_seed_fails_closed() {
-    let d1 = tempfile::tempdir().unwrap();
-    let d2 = tempfile::tempdir().unwrap();
+    let d1 = support::data_tempdir();
+    let d2 = support::data_tempdir();
     init(d1.path());
     init(d2.path());
     allow(d1.path(), "api.example.com", ADDR, 50_000);
@@ -247,7 +303,7 @@ fn forged_ledger_from_another_seed_fails_closed() {
 
 #[test]
 fn ledger_reset_requires_explicit_flag() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "reset"], &format!("{PASS}\n"));
     assert_refused(&out, "--confirm-budget-reset");
@@ -263,7 +319,7 @@ fn backups(dir: &Path) -> Vec<String> {
 
 #[test]
 fn ledger_reset_refuses_while_the_ledger_is_in_use_and_moves_nothing() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let before = std::fs::read(d.path().join("ledger.jsonl")).unwrap();
     // What a running daemon holds: the exclusive lock on <ledger>.lock.
@@ -288,7 +344,7 @@ fn ledger_reset_refuses_while_the_ledger_is_in_use_and_moves_nothing() {
 
 #[test]
 fn ledger_reset_keeps_an_engaged_kill_switch() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = zenvoyd(
@@ -308,9 +364,73 @@ fn ledger_reset_keeps_an_engaged_kill_switch() {
     assert_refused(&out, "payments are paused by the operator (kill switch)");
 }
 
+/// I-163: `ledger reset` tells the operator, on stdout, where the old ledger went, that the
+/// daemon never reads it, how to remove it in both deployments, and which files must stay.
+#[test]
+fn ledger_reset_names_the_backup_and_how_to_remove_it() {
+    let d = support::data_tempdir();
+    init(d.path());
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let names = backups(d.path());
+    assert_eq!(names.len(), 1);
+    let full = std::path::absolute(d.path().join(&names[0])).unwrap();
+    let full = full.to_str().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("previous ledger moved to {full}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("zenvoyd never reads"), "{stdout}");
+    // How the path is quoted is `reset_notice_tests`' subject: a temporary directory may hold
+    // characters the shell needs quoted (every Windows path does).
+    let systemd = stdout
+        .lines()
+        .find(|l| l.contains("sudo -u zenvoy rm -- "))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(systemd.contains(&names[0]), "{stdout}");
+    assert!(
+        stdout.contains(&format!("rm -- /data/testnet/{}", names[0])),
+        "{stdout}"
+    );
+    assert!(stdout.contains("--user 10499:10499"), "{stdout}");
+    assert!(
+        stdout.contains("never remove ledger.jsonl or ledger.lock"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn ledger_reset_without_a_previous_ledger_says_no_backup_was_made() {
+    let d = support::data_tempdir();
+    init(d.path());
+    std::fs::remove_file(d.path().join("ledger.jsonl")).unwrap();
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(backups(d.path()).is_empty());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("there was no previous ledger; no backup was made"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(" rm "), "{stdout}");
+    assert!(
+        stdout.contains("never remove ledger.jsonl or ledger.lock"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let path = d.path().join("ledger.jsonl");
@@ -334,7 +454,7 @@ fn a_cut_short_last_line_is_named_and_only_the_operator_repairs_it() {
 
 #[test]
 fn ledger_repair_refuses_a_tampered_ledger() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let path = d.path().join("ledger.jsonl");
     let text = std::fs::read_to_string(&path)
@@ -350,7 +470,7 @@ fn ledger_repair_refuses_a_tampered_ledger() {
 #[cfg(unix)]
 fn root_dir_is_ours() -> bool {
     use std::os::unix::fs::MetadataExt;
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     std::fs::metadata("/").unwrap().uid() == std::fs::metadata(d.path()).unwrap().uid()
 }
 
@@ -365,6 +485,38 @@ fn operator_commands_refuse_a_data_dir_owned_by_another_user() {
     assert_refused(&out, "is owned by another user");
     let out = zenvoyd(Path::new("/"), &["policy-check"], "");
     assert_refused(&out, "is owned by another user");
+}
+
+/// Operator commands take the data directory itself, never a link to it (#136): a `--dir` whose
+/// last component is a link is refused, and the directory it points to keeps its mode and
+/// receives nothing.
+#[cfg(unix)]
+#[test]
+fn operator_commands_refuse_a_data_dir_link_and_change_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    // As root the link's directory must pass the root rule, or the refusal would be for a
+    // step above it (ZV-136-2).
+    let t = support::data_tempdir();
+    let target = t.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for (args, stdin) in [
+        (&["status"][..], String::new()),
+        (&["policy-check"][..], String::new()),
+        (&["init"][..], format!("{PASS}\n{PASS}\n")),
+    ] {
+        let out = zenvoyd(&link, args, &stdin);
+        assert_refused(&out, "is a symlink");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "{args:?}: the link's target keeps its mode");
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "{args:?}: nothing is created in the link's target"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -394,9 +546,103 @@ fn the_agent_client_and_unlock_service_are_exempt_from_the_owner_check() {
     );
 }
 
+/// Serves `sock` from a thread: reads each request line, then sends `answer` (if any) and keeps
+/// the connection open.
+#[cfg(unix)]
+fn agent_api_stand_in(sock: &Path, answer: Option<&'static str>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            if let Some(a) = answer {
+                let _ = conn.write_all(a.as_bytes());
+            }
+            held.push(conn);
+        }
+    });
+}
+
+/// ZV-118-6: a script around `zenvoyd agent` can tell a lost `pay_and_fetch` answer (exit 3:
+/// a payment may have been made, do not retry) from a daemon that cannot be reached (exit 1,
+/// nothing was sent) and from a refusal (exit 2).
+#[cfg(unix)]
+#[test]
+fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
+    let d = support::data_tempdir();
+    let silent = d.path().join("silent.sock");
+    agent_api_stand_in(&silent, None);
+    let refusing = d.path().join("refusing.sock");
+    agent_api_stand_in(
+        &refusing,
+        Some(
+            "{\"id\":1,\"ok\":false,\"error\":{\"code\":\"busy\",\"message\":\"retry shortly\"}}\n",
+        ),
+    );
+    let missing = d.path().join("missing.sock");
+    // Its own 30 s limit, not CHILD_TIMEOUT: with `--timeout 1` a client that ignored the flag
+    // (and waited its 1200 s default) fails here within 30 s (ZV-118-8).
+    let agent = |sock: &Path, cmd: &[&str]| {
+        let child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+            .args([
+                "--socket",
+                sock.to_str().unwrap(),
+                "agent",
+                "--timeout",
+                "1",
+            ])
+            .args(cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(out) => out.unwrap(),
+            Err(_) => {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+                panic!("zenvoyd agent --timeout 1 {cmd:?} did not exit within 30 s");
+            }
+        }
+    };
+    let fetch = ["fetch", "https://x.test/"];
+
+    let out = agent(&silent, &fetch);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a payment may have been made"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&silent, &["status"]);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("a payment may have been made"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&missing, &fetch);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cannot reach zenvoyd"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agent(&refusing, &fetch);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+}
+
 #[test]
 fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(
         d.path(),
@@ -423,7 +669,7 @@ fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
 #[test]
 fn group_writable_policy_fails_closed() {
     use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     std::fs::set_permissions(
@@ -437,7 +683,7 @@ fn group_writable_policy_fails_closed() {
 
 #[test]
 fn kill_switch_denies_until_resumed() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
     let out = zenvoyd(
@@ -462,7 +708,7 @@ fn kill_switch_denies_until_resumed() {
 
 #[test]
 fn policy_edits_between_runs_are_recorded() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
     assert!(out.status.success(), "{}", stderr(&out));
@@ -479,7 +725,7 @@ fn policy_edits_between_runs_are_recorded() {
 
 #[test]
 fn mainnet_requires_explicit_opt_in() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     let out = zenvoyd(
         d.path(),
         &["--network", "mainnet", "init"],
@@ -492,9 +738,46 @@ fn mainnet_requires_explicit_opt_in() {
     );
 }
 
+/// #73 (ADR-0034): `allow_private_addresses` is refused when the policy loads on mainnet, and
+/// `policy-check` names it on testnet.
+#[cfg(unix)]
+#[test]
+fn allow_private_addresses_is_refused_on_mainnet_and_shown_on_testnet() {
+    use std::os::unix::fs::PermissionsExt;
+    let policy = |network: &str| {
+        format!(
+            "network = \"{network}\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\n\n[domains.\"local.test\"]\npay_to = \"{ADDR}\"\n\
+             max_price_zats = 50000\nallow_private_addresses = true\n"
+        )
+    };
+    let write = |dir: &Path, text: &str| {
+        let path = dir.join("policy.toml");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let d = support::data_tempdir();
+    write(d.path(), &policy("mainnet"));
+    let out = zenvoyd(
+        d.path(),
+        &["--network", "mainnet", "--allow-mainnet", "policy-check"],
+        "",
+    );
+    assert_refused(&out, "allow_private_addresses is refused on mainnet");
+    let d = support::data_tempdir();
+    write(d.path(), &policy("testnet"));
+    let out = zenvoyd(d.path(), &["policy-check"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout.contains("local.test -> ") && stdout.contains("private addresses allowed"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn tor_refuses_a_private_merchant_ca_before_unlocking() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     let ca = d.path().join("ca.pem");
     std::fs::write(&ca, "not used").unwrap();
@@ -518,7 +801,7 @@ fn tor_refuses_a_private_merchant_ca_before_unlocking() {
 
 #[test]
 fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     init(d.path());
     // A file where Arti's state directory must go: Tor cannot start.
     std::fs::write(d.path().join("tor"), "not a directory").unwrap();
@@ -533,7 +816,23 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
 #[test]
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
-    let d = tempfile::tempdir().unwrap();
+    // The data directory must pass unlock-service's own rule first (#127), or the refusal
+    // below would be the data directory's and the socket check would go untested (ZV-127-2).
+    let d = match support::scratch_data_dir() {
+        Ok(d) => d,
+        Err(why) if std::env::var_os("CI").is_some() => panic!(
+            "no scratch directory here passes unlock-service's data-directory rule, so the \
+             socket check cannot be reached: {why}; give CARGO_TARGET_TMPDIR, TMPDIR or HOME \
+             a chain owned by root or the test user with no group or other write"
+        ),
+        Err(why) => {
+            eprintln!(
+                "SKIPPED (not proven here): no scratch directory passes unlock-service's \
+                 data-directory rule ({why}); with CI set this fails"
+            );
+            return;
+        }
+    };
     init(d.path());
     // The socket directories sit under a 0777 directory of their own, apart from the data
     // directory, so every case is refused for that ancestor whoever runs the test and wherever
@@ -576,5 +875,107 @@ fn unlock_service_refuses_a_shared_socket_directory() {
             mode.is_some(),
             "{name}: no socket directory is created"
         );
+    }
+}
+
+/// `unlock-service` judges the data directory before it creates or touches anything in it or
+/// anywhere else, and before the passphrase is read (#127): a link
+/// is refused; a missing directory is refused and not created; nothing is created or changed.
+#[cfg(target_os = "linux")]
+#[test]
+fn unlock_service_judges_the_data_directory_before_touching_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Where the steps above are not trusted, that is the reason given; the rest holds anyway.
+    let chain_ok = support::untrusted_step_above(t.path()).is_none();
+    let target = t.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let missing = t.path().join("absent").join("testnet");
+    let sock_dir = t.path().join("unlock");
+    for (dir, words) in [(&link, "is a symlink"), (&missing, "does not exist")] {
+        // Empty stdin: the refusal must be the data directory's, not a failed read.
+        let out = zenvoyd(
+            dir,
+            &[
+                "unlock-service",
+                "--unit",
+                "zenvoyd-does-not-exist.service",
+                "--unlock-socket",
+                sock_dir.join("socket").to_str().unwrap(),
+            ],
+            "",
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "{words}: unlock-service changes nothing");
+        assert!(
+            !t.path().join("absent").exists(),
+            "{words}: nothing is created"
+        );
+        assert!(
+            !sock_dir.exists(),
+            "{words}: no socket directory is created"
+        );
+        assert_refused(&out, "refusing to unlock the service: data directory");
+        if chain_ok {
+            assert_refused(&out, words);
+        }
+        assert_refused(&out, "ADR-0014");
+        assert!(
+            !stderr(&out).contains("empty passphrase"),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+/// #140: a child that exits before reading its stdin (as a refusing zenvoyd may) must not make
+/// the stdin write panic the test. The payload is larger than any pipe buffer and the child
+/// never reads, so the write is guaranteed to hit a closed pipe; the result must be reported,
+/// and the child's exit status and output stay available for the assertions.
+#[test]
+fn stdin_feed_tolerates_a_child_that_exits_without_reading() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .arg("--help")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = support::feed_stdin(&mut child, &vec![b'x'; 4 << 20]);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !written,
+        "a 4 MiB write to a child that never reads cannot complete"
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage"));
+}
+
+/// #140: only a broken pipe is tolerated. Any other failure of the stdin write (here a
+/// descriptor that is not open for writing) still panics the test.
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "writing the child's stdin failed")]
+fn stdin_feed_panics_on_a_write_error_other_than_a_broken_pipe() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .arg("--help")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let read_only = std::fs::File::open("/dev/null").unwrap();
+    child.stdin = Some(std::process::ChildStdin::from(std::os::fd::OwnedFd::from(
+        read_only,
+    )));
+    let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        support::feed_stdin(&mut child, b"x")
+    }));
+    let _ = child.wait();
+    if let Err(panic) = fed {
+        std::panic::resume_unwind(panic);
     }
 }
