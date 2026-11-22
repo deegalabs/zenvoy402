@@ -23,6 +23,8 @@ impl ResponseLimit {
     pub const MIN_BYTES: u64 = 64 * 1024;
     /// The largest accepted setting: 32 MiB.
     pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    /// The accepted range, inclusive: `MIN_BYTES..=MAX_BYTES`.
+    pub const BOUNDS: (u64, u64) = (Self::MIN_BYTES, Self::MAX_BYTES);
     /// The default: 10 MiB, the fixed limit before #122.
     pub const DEFAULT_BYTES: u64 = 10 * 1024 * 1024;
     /// The default limit.
@@ -51,7 +53,7 @@ impl Default for ResponseLimit {
 
 /// The parser of `zenvoyd run --max-response-bytes`: whole bytes within the limit's bounds.
 fn response_limit_parser() -> clap::builder::RangedU64ValueParser<u64> {
-    clap::value_parser!(u64).range(ResponseLimit::MIN_BYTES..=ResponseLimit::MAX_BYTES)
+    crate::u64_within(ResponseLimit::BOUNDS)
 }
 
 /// `zenvoyd run --max-response-bytes`, flattened into the `run` command. The merchant fetcher is
