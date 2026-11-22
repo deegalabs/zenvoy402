@@ -146,6 +146,14 @@ pub struct NoteSplit {
 }
 
 impl NoteSplit {
+    /// The note counts `new` accepts, inclusive: at least one note, at most what `usize` holds.
+    /// `zenvoyd` parses `--target-notes` / `--notes` with these bounds (#146).
+    pub const TARGET_NOTES_BOUNDS: (u64, u64) = (1, usize::MAX as u64);
+    /// The minimum note values `new` accepts, inclusive, in zatoshis: 0 to `MAX_MONEY`
+    /// (21,000,000 ZEC), the range of `Zatoshis`. `zenvoyd` parses `--min-note-zats` with these
+    /// bounds (#146).
+    pub const MIN_NOTE_ZATS_BOUNDS: (u64, u64) = (0, zcash_protocol::value::MAX_MONEY);
+
     pub fn new(target_notes: usize, min_note_zats: u64) -> Result<Self, WalletError> {
         Ok(Self {
             target_notes: NonZeroUsize::new(target_notes)
@@ -886,6 +894,19 @@ fn db_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #146: the bounds `zenvoyd` parses the note flags with are exactly what `new` accepts.
+    #[test]
+    fn note_split_bounds_are_what_new_accepts() {
+        let (min_n, max_n) = NoteSplit::TARGET_NOTES_BOUNDS;
+        let (min_z, max_z) = NoteSplit::MIN_NOTE_ZATS_BOUNDS;
+        let n = |v: u64| usize::try_from(v).unwrap();
+        assert!(NoteSplit::new(n(min_n), min_z).is_ok());
+        assert!(NoteSplit::new(n(max_n), max_z).is_ok());
+        assert!(NoteSplit::new(n(min_n) - 1, min_z).is_err());
+        assert!(NoteSplit::new(n(min_n), max_z + 1).is_err());
+        assert_eq!(min_z, 0);
+    }
 
     #[test]
     fn network_parsing_requires_explicit_name() {

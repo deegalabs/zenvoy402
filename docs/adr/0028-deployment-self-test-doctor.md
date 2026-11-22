@@ -8,6 +8,8 @@
 
 **Amendment 2026-11-21 (issue #141):** in UNIT-03's argument table (decision 36) a fourth kind joins fixed, choice and forbidden: bounded. `--max-wait` (0 to 3600), `--interval` (1 to 3600), `--shutdown-wait` (0 to 3600) and `--max-response-bytes` (65,536 to 33,554,432, #122; before this amendment it was `unknown_argument`) are judged with the bounds and the parser `zenvoyd run` itself uses (`u64_within` and the same constants, no second copy; a test compares the doctor's judgement with the daemon's parse over each range's edges): a value the daemon refuses at start is FAIL (`argument_out_of_range`), any other is printed as a fact.
 
+**Amendment 2026-11-21 (issue #146):** `--target-notes` (1 to the largest `usize`) and `--min-note-zats` (0 to 2,100,000,000,000,000, `MAX_MONEY`) move from choice to bounded in UNIT-03's argument table, judged the same way with the bounds `zenvoyd run` now parses them with (the wallet's `NoteSplit::TARGET_NOTES_BOUNDS` and `NoteSplit::MIN_NOTE_ZATS_BOUNDS`, what `NoteSplit::new` accepts). Before, a unit with `--target-notes 0` passed UNIT-03 and the daemon refused it only at start, after the passphrase.
+
 ## Context
 
 ADR-0023 made the isolation claim carry a deployment requirement (its decision 1). The demo scripts refuse the checkable parts for the demo only. Nothing checked an installed system. ADR-0023 rejected having `zenvoyd run` refuse to start, because the daemon does not know which account is the agent.
