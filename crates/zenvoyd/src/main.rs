@@ -1668,6 +1668,16 @@ mod tests {
         assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
     }
 
+    /// #142: the agent bound stays above the floor docs/API.md derives ("How long a call can
+    /// take") for the x402 profile's largest `maxTimeoutSeconds`; fails when that cap is raised.
+    #[test]
+    fn the_agent_timeout_bound_is_above_the_floor_for_the_profiles_largest_max_timeout() {
+        // First fetch 150 s, wallet step 452 s, the wait, one 5 s retry interval, one more fetch.
+        let floor = 150 + 452 + zenvoy_x402::MAX_TIMEOUT_SECS + 5 + 150;
+        assert_eq!(floor, 4357, "docs/API.md and ADR-0029 quote this figure");
+        assert!(AGENT_TIMEOUT_MAX_SECS > floor);
+    }
+
     /// #122: `run --max-response-bytes` takes 64 KiB to 32 MiB, whole bytes, and defaults to
     /// the 10 MiB of before.
     #[test]
