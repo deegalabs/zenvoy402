@@ -406,7 +406,8 @@ struct Pending {
     /// The proof built for the challenge that was paid, sent again as it is. `None` only if it
     /// could not be built (an invalid txid); a later call then rebuilds it and fails the same way.
     signature: Option<String>,
-    expires: Instant,
+    /// `None`: kept until a restart (the window did not fit the clock).
+    expires: Option<Instant>,
 }
 
 /// Payments broadcast but not yet accepted, found by what was asked and who is paid
@@ -425,7 +426,8 @@ pub struct PendingPayments {
 impl PendingPayments {
     fn get(&self, key: &str) -> Option<Pending> {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, p| p.expires > Instant::now());
+        let now = Instant::now();
+        map.retain(|_, p| p.expires.is_none_or(|e| e > now));
         map.get(key).cloned()
     }
     fn put(&self, key: String, pending: Pending) {
@@ -768,9 +770,12 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             signature: payment_signature(option, &txid).ok(),
             txid,
             amount_zats: option.amount_zats,
-            expires: Instant::now()
-                + Duration::from_secs(option.max_timeout_seconds)
-                + self.config.max_wait,
+            // A window too large for the clock (unreachable from the CLI, which bounds
+            // `--max-wait`, #141) keeps the entry until a restart rather than panicking after
+            // the payment went out or forgetting it early.
+            expires: Duration::from_secs(option.max_timeout_seconds)
+                .checked_add(self.config.max_wait)
+                .and_then(|window| Instant::now().checked_add(window)),
         };
         self.pending.put(key.to_string(), pending.clone());
         pending
@@ -1785,7 +1790,7 @@ mod tests {
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(err.code, "not_accepted");
-        let entries = |f: &Flow<_, _>| -> Vec<(String, String, Instant)> {
+        let entries = |f: &Flow<_, _>| -> Vec<(String, String, Option<Instant>)> {
             f.pending
                 .entries
                 .lock()
@@ -1813,6 +1818,27 @@ mod tests {
             payer.calls.load(Ordering::SeqCst),
             1,
             "the real call still reuses it"
+        );
+    }
+
+    /// #141: a retry window too large to add to the clock does not panic after the payment
+    /// went out: the call still returns its txid and the payment stays pending (with no expiry
+    /// until a restart), so the same request reuses it instead of paying again.
+    #[tokio::test]
+    async fn a_retry_window_beyond_the_clock_keeps_the_payment_pending_without_panicking() {
+        let (_d, _merchant, payer, mut flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        flow.config.max_wait = Duration::from_secs(u64::MAX);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert!(err.txid.is_some(), "the txid is returned");
+        assert_eq!(flow.pending.entries.lock().unwrap().len(), 1);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            1,
+            "the second call reuses the pending payment"
         );
     }
 
