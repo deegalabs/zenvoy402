@@ -1518,10 +1518,13 @@ mod tests {
 
     /// #122: answers a `pay_and_fetch` with a paid 200 whose body is `body_len` bytes, through
     /// the daemon's own answer serialization (`outcome_json`, `ok_response`); the id is echoed.
+    /// Unix only, like the one test that uses it.
+    #[cfg(unix)]
     struct BigAnswer {
         body_len: usize,
     }
 
+    #[cfg(unix)]
     impl Handler for BigAnswer {
         fn handle_line(&self, line: &str) -> impl Future<Output = Value> + Send {
             let id = serde_json::from_str::<Value>(line)
