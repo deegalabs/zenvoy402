@@ -113,11 +113,11 @@ fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
     let rx = UnixDatagram::bind(&sock).unwrap();
     rx.set_nonblocking(true).unwrap();
     let out = wait_exit(run(d.path(), "https://127.0.0.1:9", &sock, pass));
-    assert!(
-        !out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    // The stop is the wallet's, after the unlock: a daemon that never read the passphrase
+    // also exits without READY and would prove nothing.
+    assert!(err.contains("wallet database error"), "{err}");
     let mut buf = [0u8; 64];
     match rx.recv(&mut buf) {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -141,6 +141,13 @@ fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
             .as_nanos()
     );
     init(d.path(), &pass);
+    // The keystore opens with the piped passphrase, checked without the binary: an unlocked
+    // daemon below then had to read it, so a count of zero is not a passphrase never read.
+    zenvoy_keystore::reveal_mnemonic(
+        &d.path().join(zenvoy_keystore::KEYSTORE_FILE),
+        &zenvoy_keystore::Passphrase::new(pass.clone()),
+    )
+    .expect("the keystore does not open with the piped passphrase");
     let sock = d.path().join("notify");
     let rx = UnixDatagram::bind(&sock).unwrap();
     rx.set_read_timeout(Some(WAIT)).unwrap();

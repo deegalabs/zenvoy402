@@ -8,7 +8,6 @@
 mod support;
 
 use std::{
-    io::Write,
     path::Path,
     process::{Command, Stdio},
 };
@@ -145,6 +144,10 @@ fn mismatched_passphrases_create_nothing() {
     let dir = support::data_tempdir();
     let out = run_init(dir.path(), &format!("{PASS}\n{PASS}x\n"), &[]);
     assert!(!out.status.success());
+    // The refusal is the comparison's: both lines were read (a child that never read them
+    // fails with another message).
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("passphrases do not match"), "{err}");
     assert!(!dir.path().join(KEYSTORE_FILE).exists());
 }
 
@@ -307,7 +310,7 @@ fn the_binary_starts_with_payment_detail_off() {
 fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
     use rustix::event::{poll, PollFd, PollFlags};
     use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
