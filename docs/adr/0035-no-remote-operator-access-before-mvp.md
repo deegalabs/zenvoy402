@@ -88,7 +88,7 @@ A remote operator channel may exist only after these steps, in this order. Steps
 
 ## Consequences
 
-- No code changes. `docs/INVARIANTS.md` gains I-185, marked UNTESTED: a running `zenvoyd` holds no listening network socket. `docs/threat-model.md` gains A13 at Design: a party on the network reaches a control or operator channel of the daemon. A12 (`threat-model.md:41`) stays about the local channel.
+- No code changes. `docs/INVARIANTS.md` gains I-186, marked UNTESTED: a running `zenvoyd` holds no listening network socket. `docs/threat-model.md` gains A13 at Design: a party on the network reaches a control or operator channel of the daemon. A12 (`threat-model.md:41`) stays about the local channel.
 - ADR-0018 rule 12, section 4 and its follow-up list now point here, with a dated update line at the top of ADR-0018, and so does ADR-0012's rejected remote control socket. ADR-0003 gets the same pointer in its status line when this ADR is accepted.
 - Follow-ups, each filed as an issue when this ADR is accepted:
   - A test that a running daemon holds no listening TCP socket and no UDP socket bound for unsolicited datagrams, with proof that the detector sees a listener. In the same issue: a `[bans]` entry for `tor-hsservice` in `deny.toml`, so that an onion-service crate fails `cargo deny`; and `ports` and `expose` in the forbidden keys of `deploy/docker/lint.sh`.
