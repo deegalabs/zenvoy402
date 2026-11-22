@@ -1774,8 +1774,9 @@ mod tests {
     }
 
     /// #118: a daemon that reads at most `read_bytes` of the request, writes `answer` (or
-    /// nothing) and closes with the rest unread, as zenvoyd does for an oversized request
-    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+    /// nothing) and closes with the rest unread, as zenvoyd did for an oversized request
+    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read) before #133, and
+    /// still does past its drain bounds (8 MiB, 1 s) or with a daemon older than that.
     #[cfg(unix)]
     async fn early_close(answer: Option<Value>, read_bytes: usize, method: &str) -> Result<Value> {
         early_close_raw(answer.map(|a| format!("{a}\n")), read_bytes, method).await
