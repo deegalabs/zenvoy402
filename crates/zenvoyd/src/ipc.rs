@@ -448,8 +448,8 @@ impl Shared {
 /// whole, so that closing does not reset a connection with unread input and the peer, still
 /// writing, reads the refusal (#133). Stops at the end of that request line, at EOF, after
 /// `max_bytes` or after `limit`, whichever comes first; the bytes go into one fixed buffer and
-/// are never parsed or handled. Called with the connection's slot (or refusal slot) held, so
-/// drains are bounded by the same limits as connections.
+/// are never parsed or handled. Called with the connection's slot (oversized line) or a drain
+/// slot (`busy`) held, so the number of drains is bounded.
 async fn drain_refused<R: AsyncRead + Unpin>(rd: &mut R, max_bytes: usize, limit: Duration) {
     let mut buf = vec![0u8; 8192];
     let mut left = max_bytes;
@@ -554,6 +554,9 @@ pub(crate) struct Gate<H> {
     handler: Arc<H>,
     connections: Arc<Semaphore>,
     refusals: Arc<Semaphore>,
+    /// Drains after a written `busy`, separate from `refusals` so a drain never delays the
+    /// next refusal; when none is free the refused connection is closed at once.
+    drains: Arc<Semaphore>,
     limits: Limits,
     shared: Arc<Shared>,
 }
@@ -564,6 +567,7 @@ impl<H: Handler> Gate<H> {
             handler,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
             refusals: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
+            drains: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
             limits,
             shared: Arc::new(Shared {
                 global: Mutex::new(TokenBucket::new(
@@ -595,6 +599,7 @@ impl<H: Handler> Gate<H> {
                     return; // dropping the stream closes it without a reply
                 };
                 let limits = self.limits;
+                let drains = self.drains.clone();
                 tokio::spawn(async move {
                     let mut stream = stream;
                     let resp = error_response(
@@ -603,14 +608,19 @@ impl<H: Handler> Gate<H> {
                     );
                     if write_line(&mut stream, &resp, REFUSAL_WRITE_TIMEOUT).await {
                         let _ = timeout(REFUSAL_WRITE_TIMEOUT, stream.shutdown()).await;
-                        drain_refused(
-                            &mut stream,
-                            limits.refusal_drain_bytes,
-                            limits.refusal_drain_timeout,
-                        )
-                        .await;
+                        // The refusal slot covers only the write: the next caller can still be
+                        // told `busy` while this connection drains. The drain takes a slot of
+                        // its own, and without one the connection is closed now.
+                        drop(permit);
+                        if let Ok(_drain) = drains.try_acquire_owned() {
+                            drain_refused(
+                                &mut stream,
+                                limits.refusal_drain_bytes,
+                                limits.refusal_drain_timeout,
+                            )
+                            .await;
+                        }
                     }
-                    drop(permit); // held through the drain: drains count as refusals in flight
                 });
             }
         }
@@ -1419,6 +1429,37 @@ mod tests {
         assert!(garbage.recv().await.is_none());
 
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+        // A line that is not UTF-8 was read to its end: nothing is drained after it, so the
+        // connection is closed at once though the client stays connected and the drain
+        // deadline is long.
+        let gate = Gate::new(
+            fake.clone(),
+            Limits {
+                max_connections: 1,
+                refusal_drain_timeout: Duration::from_secs(30),
+                ..test_limits()
+            },
+        );
+        let mut garbage = Client::connect(&gate);
+        garbage.send_bytes(&[0xff, 0xfe, b'\n']).await;
+        assert_eq!(code(&garbage.recv().await.unwrap()), "invalid_request");
+        wait_for_close(&mut garbage).await;
+        wait_until(|| gate.connections.available_permits() == 1).await;
+    }
+
+    #[test]
+    fn the_production_refusal_drain_bounds() {
+        assert_eq!(LIMITS.refusal_drain_bytes, 8 * 1024 * 1024);
+        assert_eq!(LIMITS.refusal_drain_timeout, Duration::from_secs(1));
+        // One drain slot per refusal slot.
+        let gate = Gate::new(Arc::new(Fake::default()), LIMITS);
+        assert_eq!(
+            gate.drains.available_permits(),
+            gate.refusals.available_permits()
+        );
+        assert_eq!(gate.refusals.available_permits(), 64);
+        assert_eq!(gate.connections.available_permits(), 16);
     }
 
     #[test]
@@ -1642,7 +1683,7 @@ mod tests {
         assert!(n <= CAP + 4096 + 4096, "{n} bytes read");
         assert_eq!(code(&refused.recv().await.unwrap()), "busy");
         assert!(refused.recv().await.is_none());
-        wait_until(|| gate.refusals.available_permits() == limits.max_refusals_in_flight).await;
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
 
         // A refused request that ends its line is closed at once, though the client stays
         // connected: the drain stops at the newline, not at its 30 s deadline. (Reading EOF
@@ -1650,11 +1691,11 @@ mod tests {
         let mut whole = Client::connect(&gate);
         whole.send(STATUS).await;
         assert_eq!(code(&whole.recv().await.unwrap()), "busy");
-        wait_until(|| gate.refusals.available_permits() == limits.max_refusals_in_flight).await;
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
         let mut big = Client::connect(&gate);
         big.send(&format!("{}\n", "a".repeat(2000))).await;
         assert_eq!(code(&big.recv().await.unwrap()), "busy");
-        wait_until(|| gate.refusals.available_permits() == limits.max_refusals_in_flight).await;
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
         hold.add_permits(1);
         assert_eq!(holder.recv().await.unwrap()["ok"], true);
         drop(holder);
@@ -1707,7 +1748,7 @@ mod tests {
         let mut stalled = Client::connect(&gate);
         stalled.send("{\"method\"").await;
         assert_eq!(code(&stalled.recv().await.unwrap()), "busy");
-        wait_until(|| gate.refusals.available_permits() == limits.max_refusals_in_flight).await;
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
         assert!(start.elapsed() < BOUND, "held {:?}", start.elapsed());
         drop(stalled);
 
@@ -1724,7 +1765,7 @@ mod tests {
             .expect("the daemon kept a dripping refused client past its deadline");
         assert!(start.elapsed() < BOUND, "held {:?}", start.elapsed());
         assert_eq!(code(&drip.recv().await.unwrap()), "busy");
-        wait_until(|| gate.refusals.available_permits() == limits.max_refusals_in_flight).await;
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
         assert_eq!(
             fake.calls.load(Ordering::SeqCst),
             1,
@@ -1734,7 +1775,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refusal_drains_count_against_the_connection_limits() {
+    async fn refused_clients_that_stay_connected_do_not_cost_the_next_caller_its_busy() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let limits = Limits {
+            max_connections: 1,
+            max_refusals_in_flight: 2,
+            refusal_drain_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        let gate = Gate::new(fake.clone(), limits);
+        let mut holder = Client::connect(&gate);
+        holder.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+
+        // As many refused clients as there are refusal slots, each told `busy` and then
+        // connected without writing anything.
+        let mut quiet = Vec::new();
+        for _ in 0..limits.max_refusals_in_flight {
+            let mut c = Client::connect(&gate);
+            assert_eq!(code(&c.recv().await.unwrap()), "busy");
+            quiet.push(c);
+        }
+        // The next caller is still told `busy`, not closed without a reply.
+        let mut next = Client::connect(&gate);
+        next.send(STATUS).await;
+        assert_eq!(
+            code(&next.recv().await.expect("a refusal, not a silent close")),
+            "busy"
+        );
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "only the holder handled"
+        );
+        hold.add_permits(1);
+        drop(quiet);
+    }
+
+    /// Writes one byte at a time until the daemon has closed the connection (a write fails),
+    /// which a shutdown of its side alone does not cause. Fails the test after 5 s.
+    async fn wait_for_close(c: &mut Client) {
+        timeout(Duration::from_secs(5), async {
+            while c.wr.write_all(b"a").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the daemon did not close the connection within 5 s");
+    }
+
+    #[tokio::test]
+    async fn refusal_drains_are_bounded_by_their_own_slots() {
         let fake = Arc::new(Fake::default());
         let limits = Limits {
             max_connections: 1,
@@ -1744,10 +1839,13 @@ mod tests {
         };
         let gate = Gate::new(fake.clone(), limits);
 
-        // An oversized line whose client stalls: its drain keeps the only connection slot.
+        // An oversized line whose client stalls: the daemon shuts down its side, and its
+        // drain keeps the only connection slot.
         let mut big = Client::connect(&gate);
         big.send(&"a".repeat(2000)).await;
         assert_eq!(code(&big.recv().await.unwrap()), "invalid_request");
+        assert!(big.recv().await.is_none(), "the daemon's side is shut down");
+        assert_eq!(gate.connections.available_permits(), 0);
         let mut refused = Client::connect(&gate);
         refused.send("{\"method\"").await;
         assert_eq!(
@@ -1755,18 +1853,27 @@ mod tests {
             "busy",
             "a draining connection still holds its slot"
         );
-        // That refusal's drain keeps the only refusal slot: the next one gets no reply.
-        let mut unanswered = Client::connect(&gate);
         assert!(
-            unanswered.recv().await.is_none(),
-            "a draining refusal still counts as a refusal in flight"
+            refused.recv().await.is_none(),
+            "the daemon's side is shut down"
         );
+        // That refusal's drain keeps the only drain slot and frees its refusal slot.
+        wait_until(|| gate.refusals.available_permits() == 1).await;
+        assert_eq!(gate.drains.available_permits(), 0);
+
+        // The next one is still told `busy`, and with no drain slot free it is closed at once.
+        let mut next = Client::connect(&gate);
+        next.send("{\"method\"").await;
+        assert_eq!(code(&next.recv().await.unwrap()), "busy");
+        wait_for_close(&mut next).await;
+        wait_until(|| gate.refusals.available_permits() == 1).await;
+        assert_eq!(gate.drains.available_permits(), 0, "still the first drain");
 
         // The clients leave; the slots come back and a normal client is served.
         drop(big);
         drop(refused);
         wait_until(|| gate.connections.available_permits() == 1).await;
-        wait_until(|| gate.refusals.available_permits() == 1).await;
+        wait_until(|| gate.drains.available_permits() == 1).await;
         let mut normal = Client::connect(&gate);
         normal.send(STATUS).await;
         assert_eq!(normal.recv().await.unwrap()["ok"], true);
