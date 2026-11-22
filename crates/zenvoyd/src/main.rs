@@ -100,7 +100,7 @@ enum Cmd {
         /// Seconds between sync rounds, 1 to 3600.
         #[arg(long, default_value_t = 15, value_parser = u64_within(SYNC_INTERVAL_BOUNDS))]
         interval: u64,
-        /// Target number of spendable Ironwood notes to maintain, at least 1.
+        /// Target number of spendable Ironwood notes to maintain, 1 to 1000.
         #[arg(long, default_value_t = 4, value_parser = u64_within(TARGET_NOTES_BOUNDS))]
         target_notes: u64,
         /// Minimum value (zatoshis) of a note counted towards the target, 0 to
@@ -150,7 +150,7 @@ enum Cmd {
     Address,
     /// Operator: split the spendable balance into N notes now.
     Split {
-        /// Number of notes, at least 1.
+        /// Number of notes, 1 to 1000.
         #[arg(long, default_value_t = 4, value_parser = u64_within(TARGET_NOTES_BOUNDS))]
         notes: u64,
         /// Minimum value (zatoshis) of each note, 0 to 2,100,000,000,000,000.
@@ -270,8 +270,8 @@ const _: () = assert!(SYNC_INTERVAL_BOUNDS.1 < zenvoy_guard::CLOCK_TOLERANCE_SEC
 /// `run --shutdown-wait`, in seconds; 0 does not wait (#141).
 const SHUTDOWN_WAIT_BOUNDS: (u64, u64) = (0, 3600);
 
-/// `run --target-notes` and `split --notes`: what the wallet's `NoteSplit` accepts, at least
-/// one note (#146).
+/// `run --target-notes` and `split --notes`: what the wallet's `NoteSplit` accepts, 1 to
+/// `NoteSplit::MAX_TARGET_NOTES` (1,000) notes (#146).
 const TARGET_NOTES_BOUNDS: (u64, u64) = NoteSplit::TARGET_NOTES_BOUNDS;
 
 /// `--min-note-zats` of `run`, `split` and `status`, in zatoshis: what the wallet's `NoteSplit`
@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     /// #146: the note flags are bounded at parse time by what the wallet's `NoteSplit` accepts:
-    /// a note count of at least 1 and a minimum note value of at most 21,000,000 ZEC in
+    /// a note count of 1 to 1,000 and a minimum note value of at most 21,000,000 ZEC in
     /// zatoshis (`MAX_MONEY`), on `run`, `split` and `status` alike; defaults 4 and 1,000,000.
     #[test]
     fn note_flags_are_bounded_at_parse_time_on_run_split_and_status() {
@@ -1830,7 +1830,14 @@ mod tests {
             Err(e) => Err(e),
         };
         let max_money = "2100000000000000";
-        for bad in ["0", "-1", "18446744073709551616", "abc"] {
+        for bad in [
+            "0",
+            "1001",
+            "18446744073709551615",
+            "-1",
+            "18446744073709551616",
+            "abc",
+        ] {
             assert!(
                 run(&["zenvoyd", "run", "--target-notes", bad]).is_err(),
                 "run --target-notes {bad} was accepted"
@@ -1885,10 +1892,32 @@ mod tests {
         );
         assert_eq!(split(&["zenvoyd", "split"]).ok(), Some((4, 1_000_000)));
         assert_eq!(
+            run(&["zenvoyd", "run", "--target-notes", "1000"]).ok(),
+            Some((1_000, 1_000_000))
+        );
+        assert_eq!(
+            split(&["zenvoyd", "split", "--notes", "1000"]).ok(),
+            Some((1_000, 1_000_000))
+        );
+        assert_eq!(
             status(&["zenvoyd", "status", "--min-note-zats", max_money]).ok(),
             Some(2_100_000_000_000_000)
         );
         assert_eq!(status(&["zenvoyd", "status"]).ok(), Some(1_000_000));
+    }
+
+    /// #146 review M-1: the second check `run` and `split` make before the passphrase refuses
+    /// what the wallet refuses. This pins the function; its place before the prompt cannot be
+    /// observed while the parser holds the same bounds.
+    #[test]
+    fn note_split_refuses_what_the_wallet_refuses() {
+        let max_money = 2_100_000_000_000_000_u64;
+        assert!(note_split(0, 0).is_err());
+        assert!(note_split(1_001, 0).is_err());
+        assert!(note_split(u64::MAX, 0).is_err());
+        assert!(note_split(1, max_money + 1).is_err());
+        assert!(note_split(1, 0).is_ok());
+        assert!(note_split(1_000, max_money).is_ok());
     }
 
     /// #122: `run --max-response-bytes` takes 64 KiB to 32 MiB, whole bytes, and defaults to

@@ -809,8 +809,10 @@ fn note_flags_out_of_range_are_refused_before_the_passphrase() {
     init_unsynced(d.path());
     for args in [
         &["run", "--once", "--target-notes", "0"][..],
+        &["run", "--once", "--target-notes", "1001"],
         &["run", "--once", "--min-note-zats", "2100000000000001"],
         &["split", "--notes", "0"],
+        &["split", "--notes", "1001"],
         &["split", "--min-note-zats", "2100000000000001"],
         &["status", "--min-note-zats", "2100000000000001"],
     ] {
@@ -830,6 +832,7 @@ fn note_flags_out_of_range_are_refused_before_the_passphrase() {
             "0",
         ][..],
         &["run", "--once", "--min-note-zats", "2100000000000000"],
+        &["run", "--once", "--target-notes", "1000"],
         &[
             "split",
             "--notes",

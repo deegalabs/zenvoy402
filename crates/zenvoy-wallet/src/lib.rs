@@ -146,15 +146,24 @@ pub struct NoteSplit {
 }
 
 impl NoteSplit {
-    /// The note counts `new` accepts, inclusive: at least one note, at most what `usize` holds.
+    /// The largest note count `new` accepts. The same `NoteSplit` shapes the change of every
+    /// payment, and zcash_client_backend's `SplitPolicy::split_count` counts down from the
+    /// target one by one on every proposal (about 4 ns a step), while the fee for that many
+    /// actions overflows `Zatoshis` above about 4.2 × 10^11; 1,000 notes cost about 5,000,000
+    /// zats of ZIP 317 fee and a negligible countdown (#146 review I-1).
+    pub const MAX_TARGET_NOTES: usize = 1_000;
+    /// The note counts `new` accepts, inclusive: 1 to `MAX_TARGET_NOTES`.
     /// `zenvoyd` parses `--target-notes` / `--notes` with these bounds (#146).
-    pub const TARGET_NOTES_BOUNDS: (u64, u64) = (1, usize::MAX as u64);
+    pub const TARGET_NOTES_BOUNDS: (u64, u64) = (1, Self::MAX_TARGET_NOTES as u64);
     /// The minimum note values `new` accepts, inclusive, in zatoshis: 0 to `MAX_MONEY`
     /// (21,000,000 ZEC), the range of `Zatoshis`. `zenvoyd` parses `--min-note-zats` with these
     /// bounds (#146).
     pub const MIN_NOTE_ZATS_BOUNDS: (u64, u64) = (0, zcash_protocol::value::MAX_MONEY);
 
     pub fn new(target_notes: usize, min_note_zats: u64) -> Result<Self, WalletError> {
+        if target_notes > Self::MAX_TARGET_NOTES {
+            return Err(WalletError::InvalidSplit("target_notes must be <= 1000"));
+        }
         Ok(Self {
             target_notes: NonZeroUsize::new(target_notes)
                 .ok_or(WalletError::InvalidSplit("target_notes must be >= 1"))?,
@@ -905,7 +914,23 @@ mod tests {
         assert!(NoteSplit::new(n(max_n), max_z).is_ok());
         assert!(NoteSplit::new(n(min_n) - 1, min_z).is_err());
         assert!(NoteSplit::new(n(min_n), max_z + 1).is_err());
+        assert!(NoteSplit::new(n(max_n) + 1, min_z).is_err());
         assert_eq!(min_z, 0);
+    }
+
+    /// #146 review I-1: the note count has a real maximum, 1,000, enforced by `new` itself, so
+    /// the change of every payment is shaped with a bounded count (the split countdown walks
+    /// down one by one; huge counts overflow the fee).
+    #[test]
+    fn note_split_refuses_more_than_max_target_notes() {
+        assert_eq!(NoteSplit::MAX_TARGET_NOTES, 1_000);
+        assert_eq!(NoteSplit::TARGET_NOTES_BOUNDS, (1, 1_000));
+        assert!(NoteSplit::new(1_000, 1_000_000).is_ok());
+        assert!(matches!(
+            NoteSplit::new(1_001, 1_000_000),
+            Err(WalletError::InvalidSplit(_))
+        ));
+        assert!(NoteSplit::new(usize::MAX, 0).is_err());
     }
 
     #[test]

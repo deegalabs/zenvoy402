@@ -291,7 +291,7 @@ fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
         "--max-response-bytes 65536",
         "--max-response-bytes 33554432",
         "--target-notes 1",
-        "--target-notes=18446744073709551615",
+        "--target-notes=1000",
         "--min-note-zats 0",
         "--min-note-zats 2100000000000000",
     ] {
@@ -307,6 +307,8 @@ fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
         "--max-response-bytes 33554433",
         "--max-wait abc",
         "--target-notes 0",
+        "--target-notes 1001",
+        "--target-notes=18446744073709551615",
         "--target-notes 18446744073709551616",
         "--min-note-zats 2100000000000001",
         "--min-note-zats=18446744073709551615",
