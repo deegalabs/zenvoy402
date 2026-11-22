@@ -89,7 +89,7 @@ A later ADR may add an operator channel only if it meets all of these. Each rule
 9. **No policy content over a socket.** A reload request carries no rules. The daemon re-reads the policy file from disk through the same loader as at start (`Policy::load_with_hash`), and the change is recorded in the ledger as today. A reload reads the file once, computes its SHA-256, classifies and applies exactly those bytes, and records that hash. A file that does not load leaves the current policy in force and is reported. Only an explicit operator request triggers a reload: never a signal or a file watch. Write authority stays where the attack demo already tests it: the file's permissions.
 10. **No spend and no approval.** The channel has no method that pays, sends, splits, approves a pending payment, or turns a request into a policy entry. Every spend still enters through the agent API or the operator CLI and passes the guard (invariant 4).
 11. **Anything the agent caused is untrusted input.** Hosts, URLs, amounts, addresses and error text that reach an operator view came from the agent or a merchant. They are bounded, escaped for the terminal (as ADR-0017 does for logs), never free text chosen by the agent, and never offered as a ready-made rule. A list of refused requests is a way for a hijacked agent to ask the operator to allowlist an attacker. A refusal for a host that is already pinned (a different payee, or another network) never appears as a candidate change; it is shown as a possible attack. Hosts are shown with the registrable domain marked, and a host one edit away from an allowlisted host is flagged. Any list of such requests has a fixed size, keeps the oldest entries and counts the ones it dropped.
-12. **No remote access.** The channel is reachable only from the same host and kernel. Remote operator access is the subject of a separate ADR (#44). The peer check cannot tell a local client from one forwarded over the operator's own SSH session; that access is the operator's, and the deployment's SSH configuration governs it.
+12. **No remote access.** The channel is reachable only from the same host and kernel. Remote operator access is ruled out before MVP by [ADR-0035](0035-no-remote-operator-access-before-mvp.md) (#44), which also sets the order in which it could be considered later. The peer check cannot tell a local client from one forwarded over the operator's own SSH session; that access is the operator's, and the deployment's SSH configuration governs it.
 13. **The client checks the daemon too.** An operator client connects only to a fixed path set by root-owned configuration; no flag, environment variable or file in the operator's home chooses it. Before sending any byte it reads the server's peer credentials and refuses unless the uid is the service user's. A client that cannot read them does not connect.
 
 ### 4. What this supersedes or amends, and what stays
@@ -97,7 +97,7 @@ A later ADR may add an operator channel only if it meets all of these. Each rule
 Superseded when this ADR is accepted:
 
 - **ADR-0012, the "root / operator" row of the principal table** (`0012:19`). The operator is the principal defined in section 1. Root remains how the operator acts in the systemd and demo deployments today.
-- **ADR-0012, the rejected alternative "A remote control socket for pause/resume: more attack surface than a signal for one bit of state"** (`0012:33`), as far as it rules out a *local* operator socket. A local operator socket is no longer rejected in principle; it is permitted only under the rules of section 3 and only after its own ADR. The rejection of a *remote* control channel stays (#44).
+- **ADR-0012, the rejected alternative "A remote control socket for pause/resume: more attack surface than a signal for one bit of state"** (`0012:33`), as far as it rules out a *local* operator socket. A local operator socket is no longer rejected in principle; it is permitted only under the rules of section 3 and only after its own ADR. The rejection of a *remote* control channel stays ([ADR-0035](0035-no-remote-operator-access-before-mvp.md), #44).
 
 Scoped by this ADR, and amended in text by the operator-channel ADR when one is accepted (section 2):
 
@@ -151,5 +151,5 @@ Until an operator-channel ADR is accepted and its code lands, the signal is stil
   - How a human presents the passphrase to a running daemon for a loosening change (rule 8), or a decision that a restart remains the only way.
   - Peer credentials for macOS and Windows named pipes (#16).
   - A uid of its own for the daemon image, and an operator channel for namespaced (rootless) deployments.
-  - Remote operator access (#44).
+  - Remote operator access (#44): decided in [ADR-0035](0035-no-remote-operator-access-before-mvp.md): none before MVP.
 - Revisit when the first operator-channel ADR is drafted, and again if a deployment needs more than one operator account.
