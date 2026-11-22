@@ -371,7 +371,9 @@ pub struct MerchantFetcher {
 }
 
 impl MerchantFetcher {
-    pub fn new(transport: MerchantTransport, limit: ResponseLimit) -> Self {
+    /// Private: outside this module a fetcher is built only by [`ResponseLimitArg::fetcher`],
+    /// so `run` cannot build one with another limit than the flag's.
+    fn new(transport: MerchantTransport, limit: ResponseLimit) -> Self {
         Self { transport, limit }
     }
 }
@@ -1092,10 +1094,10 @@ mod tests {
     }
 
     // #122, ZV-122-3: the value parsed from `--max-response-bytes` is the value the merchant
-    // fetcher applies. `run` builds its fetcher with `ResponseLimitArg::fetcher` and nothing
-    // else; the fetcher hands its one limit to either transport by one call, so the clearnet
-    // request here exercises the line the Tor path takes too. Red when `fetcher` builds with the
-    // default: the over-limit body is delivered.
+    // fetcher applies on the clearnet transport: `ResponseLimitArg::fetcher` (the only way to
+    // build a fetcher outside this module) and `MerchantFetcher::fetch` handing its limit to the
+    // transport. The Tor arm (`TorFetcher::fetch_limited`) is not run here: it needs a circuit.
+    // Red when `fetcher` builds with the default: the over-limit body is delivered.
     #[tokio::test]
     async fn the_run_flag_is_the_limit_the_merchant_fetcher_applies() {
         use clap::Parser;
