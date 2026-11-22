@@ -1842,6 +1842,62 @@ mod tests {
         );
     }
 
+    /// #141, ZV-141-2: a paid call's pending entry lives the challenge's `maxTimeoutSeconds`
+    /// plus `--max-wait`, counted from when it was recorded (a retry window distinct from zero,
+    /// so dropping either term fails).
+    #[tokio::test]
+    async fn a_pending_entry_lives_the_challenges_timeout_plus_the_retry_window() {
+        let (_d, _merchant, _payer, mut flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let max_wait = Duration::from_secs(30);
+        flow.config.max_wait = max_wait;
+        let lifetime = Duration::from_secs(60) + max_wait;
+        let before = Instant::now();
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let after = Instant::now();
+        assert_eq!(err.code, "not_accepted");
+        let expires: Vec<Option<Instant>> = flow
+            .pending
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.expires)
+            .collect();
+        assert_eq!(expires.len(), 1);
+        let expires = expires[0].expect("a window that fits the clock has an expiry");
+        assert!(
+            expires >= before + lifetime && expires <= after + lifetime,
+            "the entry lives {:?} from the call, expected {lifetime:?}",
+            expires.duration_since(before)
+        );
+    }
+
+    /// #141, ZV-141-2: an entry past its expiry is forgotten, so the same request is a new
+    /// purchase through the guard; one still alive is reused.
+    #[tokio::test]
+    async fn an_expired_pending_entry_is_forgotten_and_a_live_one_is_reused() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            1,
+            "a live entry is reused"
+        );
+        let past = Instant::now();
+        for p in flow.pending.entries.lock().unwrap().values_mut() {
+            p.expires = Some(past);
+        }
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            payer.calls.load(Ordering::SeqCst),
+            2,
+            "an expired entry is forgotten and the request paid again"
+        );
+    }
+
     /// #79, ZV-79-1: the agent API's routing of a parsed request line. A line with
     /// `dry_run: true` never reaches the payer; the same line without it pays once.
     #[tokio::test]
