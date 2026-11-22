@@ -58,12 +58,7 @@ fn zenvoyd(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .spawn()
         .unwrap();
     let pid = child.id();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, stdin.as_bytes());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -935,4 +930,27 @@ fn unlock_service_judges_the_data_directory_before_touching_it() {
             stderr(&out)
         );
     }
+}
+
+/// #140: a child that exits before reading its stdin (as a refusing zenvoyd may) must not make
+/// the stdin write panic the test. The payload is larger than any pipe buffer and the child
+/// never reads, so the write is guaranteed to hit a closed pipe; the result must be reported,
+/// and the child's exit status and output stay available for the assertions.
+#[test]
+fn stdin_feed_tolerates_a_child_that_exits_without_reading() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .arg("--help")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = support::feed_stdin(&mut child, &vec![b'x'; 4 << 20]);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !written,
+        "a 4 MiB write to a child that never reads cannot complete"
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage"));
 }

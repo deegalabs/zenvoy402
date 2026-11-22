@@ -5,10 +5,7 @@
 
 mod support;
 
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 const PASS: &str = "integration test passphrase";
 
@@ -22,12 +19,7 @@ fn init_reports_the_work_factor_written_to_the_keystore() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{PASS}\n{PASS}\n").as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, format!("{PASS}\n{PASS}\n").as_bytes());
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{err}");

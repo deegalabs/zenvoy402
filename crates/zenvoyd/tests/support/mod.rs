@@ -6,6 +6,22 @@
 
 use std::path::Path;
 
+/// Writes `bytes` to the child's piped stdin, then closes it. Returns whether every byte was
+/// written. A child that exits before reading all of its stdin (a refusing zenvoyd may) closes
+/// the pipe and the write fails with a broken pipe (#140): that is tolerated, so the caller
+/// asserts on the child's exit status and output instead. Bytes in the pipe are not bytes read:
+/// a test that needs the passphrase read proves it from the child's behavior (a successful
+/// init, an unlocked daemon). Any other write error panics.
+pub fn feed_stdin(child: &mut std::process::Child, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    let mut stdin = child.stdin.take().unwrap();
+    match stdin.write_all(bytes) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(e) => panic!("writing the child's stdin failed: {e}"),
+    }
+}
+
 /// A temporary data directory the operator commands accept whoever runs the tests (#136,
 /// ZV-136-2): a plain temporary directory for a user other than root; as root, one whose
 /// chain passes the root rule ([`scratch_data_dir`]), since root refuses a data directory

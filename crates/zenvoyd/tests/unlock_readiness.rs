@@ -9,7 +9,6 @@
 mod support;
 
 use std::{
-    io::Write,
     net::TcpListener,
     os::unix::{fs::FileExt, net::UnixDatagram},
     path::Path,
@@ -28,12 +27,7 @@ fn init(dir: &Path, pass: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{pass}\n{pass}\n").as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n{pass}\n").as_bytes());
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -52,12 +46,7 @@ fn run(dir: &Path, server: &str, notify: &Path, pass: &str) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{pass}\n").as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n").as_bytes());
     child
 }
 
