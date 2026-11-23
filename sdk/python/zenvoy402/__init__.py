@@ -233,7 +233,7 @@ def _read_line(recv: Callable[[int], bytes]) -> bytes:
 
 # A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
 # unreadable answer). The daemon may have paid, and a payment it could not record (a crash right
-# after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+# after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ADR-0029).
 # Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status
 # does not list the dry_run feature: an older daemon ignores the flag and pays (#79).
 DRY_RUN_UNSUPPORTED_MESSAGE = (

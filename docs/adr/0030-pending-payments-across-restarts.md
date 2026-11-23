@@ -33,7 +33,7 @@ on Unix). It is keyed from the seed, like the ledger, and bound to the ledger's 
 
 ### 2. Keys, labels and identity
 
-Two keys are derived from the seed with fixed labels (`zenvoy402/pending-id/v1`,
+Three keys are derived from the seed with fixed labels (`zenvoy402/pending-id/v1`,
 `zenvoy402/pending-seal/v1`, `zenvoy402/pending-mac/v1`); known-answer vectors in the tests pin
 them. An entry's identity is an HMAC under the id key over the request's method, its URL
 normalised by the one rule of I-178, the payee and the SHA-256 of the body. Not the price: a
@@ -51,6 +51,9 @@ MAC in constant time before any parse, the format number, the strict parse, the 
 ledger's chain id, every entry's shape (the same validation the writer runs before every write,
 so the writer never writes a file the load refuses), that every reservation is a payment
 reservation of this ledger, and that every sealed blob opens under its entry's associated data.
+An entry whose recorded lifetime (expiry minus creation) is over the format's maximum refuses
+the load; that maximum is part of format 1 and never shrinks, so a file one binary writes always
+loads in a later binary of the same format.
 
 Per entry the file holds: the keyed id, the reservation id, the txid, the amount, the creation
 and expiry times (wall seconds), whether the payment went over Tor, and a sealed blob. The blob
@@ -92,6 +95,11 @@ create entries that outlive their window. A live entry is reused byte for byte (
 without calling the payer; an expired one is gone, and the same request is then a new purchase
 through the guard.
 
+At load, and at every later look, the time an entry has left is bounded by the entry's own
+recorded lifetime, not by the current `--max-wait`. So a lower `--max-wait` between runs never
+shortens an entry already recorded, and a clock that went back gains an entry at most its own
+lifetime.
+
 ### 7. Startup
 
 `zenvoyd run` opens the guard, then loads the store, then opens the wallet. A store it cannot
@@ -127,6 +135,12 @@ writer of the data directory: such a writer can delete the file, which loads emp
 `zenvoyd pending discard --confirm-may-pay-again`, which moves the store aside (never replacing
 an existing backup) under the ledger's lock.
 
+Moving the store aside makes a hard link to the backup name before it removes `pending.json`,
+so it needs a filesystem with hard links.
+Where the data directory has none, `zenvoyd pending discard` moves nothing and `zenvoyd ledger
+reset` refuses before it touches the ledger; both say so, and the way out is to move
+`pending.json` out of the data directory by hand with zenvoyd stopped.
+
 ## Alternatives rejected
 
 - **Pending events in the ledger.** The ledger is append-only and HMAC-chained; entries that
@@ -147,9 +161,10 @@ an existing backup) under the ledger's lock.
   the merchant's `maxTimeoutSeconds` shapes how long an entry stays; file times and old disk
   blocks can reveal activity; a `.bak` left by an operator command keeps old entries; the Tor
   flag is recorded but not yet enforced, so a retry after a restart without `--tor` may reach the
-  merchant over clearnet; anyone with the seed can open the store.
-- **Crash window.** A crash between the broadcast and the record (or a shutdown wait that runs
-  out) can still lose a payment.
+  merchant over clearnet; anyone with the seed can open the store; an entry kept in memory
+  only (one the file cannot hold, or recorded while writes fail) is forgotten by a restart, and
+  a retry of its request after the restart pays again, within the guard's caps and budgets.
+- **Crash window.** A crash between the broadcast and the record can still lose a payment.
 - **Rollback.** A writer of the data directory can restore an older file or delete it; the
   effect is a payment suppressed or paid again, as with no store, never a payment the store
   causes.
@@ -166,4 +181,4 @@ an existing backup) under the ledger's lock.
   sections 3 and 7; enforcing the Tor flag and narrowing the crash window are follow-ups.
 - Amends ADR-0011 (pending payments kept across restarts until expiry), ADR-0021 (no ledger
   format change; reset moves the store aside), ADR-0022 (what the store holds) and ADR-0029
-  (message text only).
+  (message text, a fifth `payment_failed` case and three `unavailable` messages; no new code or pair).

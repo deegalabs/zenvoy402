@@ -5,7 +5,7 @@
 - **Amends:** [ADR-0011](0011-agent-api-and-payment-flow.md) (the "Errors" paragraph: the error object gains two fields)
 - **Related:** [ADR-0010](0010-guard-policy-and-ledger.md) (coarse denial codes), issue #36, issue #113, PR #112 (terminal 402 refusals)
 
-**Amendment 2026-11-23 (issue #74, [ADR-0030](0030-pending-payments-across-restarts.md)):** text only. A retry with a `txid` reuses the payment until it expires, restarts included; the messages say "until it expires" instead of "while it remembers it". Codes and their `retryable`/`owner_action` pairs are unchanged.
+**Amendment 2026-11-23 (issue #74, [ADR-0030](0030-pending-payments-across-restarts.md)):** text only. A retry with a `txid` reuses the payment until it expires, restarts included; the messages say "until it expires" instead of "while it remembers it". No code is added and no existing pair changes. `payment_failed` gains a fifth case, "a payment for this request was already made but its proof cannot be sent again; …" (txid when recorded, `false`, `true`): a recorded payment whose proof the daemon cannot send, not paid again until it expires. `unavailable` gains three messages, all with its daemon pair (`true`, `true`) and sent before any payment, so nothing was paid: the pending-payment store is full, could not be written, or hit an internal error.
 
 ## Context
 

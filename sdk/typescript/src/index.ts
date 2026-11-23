@@ -161,7 +161,7 @@ export function defaultEndpoint(network = "testnet"): string {
 /**
  * A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
  * unreadable answer). The daemon may have paid, and a payment it could not record (a crash right
- * after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+ * after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ADR-0029).
  */
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
