@@ -374,6 +374,13 @@ pub struct LoadReport {
     pub write_failed: bool,
 }
 
+/// The store reached 75 % of its cap on the way up. Counts only; the caller logs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crossing {
+    pub entries: usize,
+    pub cap: usize,
+}
+
 struct Entry {
     reservation: u64,
     txid: Option<String>,
@@ -397,6 +404,8 @@ struct Inner {
     /// recording, proof opening and removal keep working), but no new slot is given until a
     /// restart: a write that succeeds does not clear this.
     poisoned: bool,
+    /// The 75 % mark was reported and the entries have not fallen below it since.
+    watermark_fired: bool,
 }
 
 pub struct PendingStore {
@@ -519,6 +528,7 @@ impl PendingStore {
                 slots: 0,
                 degraded: false,
                 poisoned: false,
+                watermark_fired: false,
             }),
         };
         let mut report = LoadReport::default();
@@ -740,6 +750,26 @@ impl PendingStore {
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// `Some` once when the entries reach 75 % of the cap; quiet while they stay there, armed
+    /// again once they fall below. The caller asks after each fill and each sweep.
+    pub fn crossed_watermark(&self) -> Option<Crossing> {
+        let mut inner = self.lock();
+        let entries = inner.entries.len();
+        let above = entries.saturating_mul(4) >= self.cap.saturating_mul(3);
+        if !above {
+            inner.watermark_fired = false;
+            return None;
+        }
+        if inner.watermark_fired {
+            return None;
+        }
+        inner.watermark_fired = true;
+        Some(Crossing {
+            entries,
+            cap: self.cap,
+        })
     }
 
     /// Serializes, validates shapes and bounds with the loader's own function, MACs and writes

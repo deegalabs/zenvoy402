@@ -1484,6 +1484,27 @@ fn a_store_at_the_cap_with_expired_entries_drops_them_and_gives_the_slot() {
 }
 
 #[test]
+fn the_three_quarter_mark_fires_once_on_the_way_up_and_rearms_below() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(8);
+    assert_eq!(s.crossed_watermark(), None);
+    for n in 1..=5 {
+        add(&s, id_of(n), 2, TXID, None).unwrap();
+        assert_eq!(s.crossed_watermark(), None, "{n} of 8");
+    }
+    add(&s, id_of(6), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), Some(Crossing { entries: 6, cap: 8 }));
+    assert_eq!(s.crossed_watermark(), None, "it fires once");
+    add(&s, id_of(7), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), None, "still above the mark");
+    assert!(s.remove_if(&id_of(7), TXID).unwrap());
+    assert!(s.remove_if(&id_of(6), TXID).unwrap());
+    assert_eq!(s.crossed_watermark(), None, "below the mark: armed again");
+    add(&s, id_of(6), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), Some(Crossing { entries: 6, cap: 8 }));
+}
+
+#[test]
 fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
     // Deterministic: a hook runs in the window between the check and the take and tries to
     // take the last slot itself. With one step under the lock it cannot get in.
