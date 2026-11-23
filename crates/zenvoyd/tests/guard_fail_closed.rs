@@ -307,6 +307,18 @@ fn ledger_reset_requires_explicit_flag() {
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "reset"], &format!("{PASS}\n"));
     assert_refused(&out, "--confirm-budget-reset");
+    // Said before the fact: the reset also forgets pending payments.
+    assert_refused(&out, "a retry of those requests pays again");
+}
+
+#[test]
+fn pending_discard_requires_explicit_flag() {
+    let d = support::data_tempdir();
+    init(d.path());
+    let out = zenvoyd(d.path(), &["pending", "discard"], &format!("{PASS}\n"));
+    assert_refused(&out, "--confirm-may-pay-again");
+    assert_refused(&out, "a retry of those requests pays again");
+    assert!(backups(d.path()).is_empty(), "{:?}", backups(d.path()));
 }
 
 fn backups(dir: &Path) -> Vec<String> {

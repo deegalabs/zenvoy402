@@ -58,7 +58,7 @@ use chacha20poly1305::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use zenvoy_guard::{Guard, Ledger};
+use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, LEDGER_FILE};
 use zenvoy_wallet::NetworkKind;
 use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
 use zeroize::Zeroizing;
@@ -71,8 +71,11 @@ pub const PENDING_FORMAT: u32 = 1;
 /// The most entries the store holds. Candidate value, to be confirmed by the founders against
 /// the measured rewrite cost (results/20261120T*-pending-store-write-cost.md).
 pub const ENTRY_CAP: usize = 1024;
-/// The largest `--max-wait` an entry's lifetime may include. The CLI bound that enforces it
-/// comes with the wiring; until then a longer lifetime is clamped (see [`Slot::fill`]).
+/// The largest `--max-wait` an entry's lifetime may include. Part of file format 1 (an entry
+/// whose lifetime exceeds [`MAX_LIFETIME_SECS`] refuses the load), so it never shrinks: a lower
+/// value would refuse files an earlier zenvoyd wrote. It is deliberately not an alias of the
+/// CLI's `--max-wait` bound; `main.rs` asserts at compile time that the CLI bound stays at or
+/// below it. The store clamps on its own anyway (see [`Slot::fill`] and the load).
 pub const MAX_ALLOWED_MAX_WAIT: u64 = 3600;
 /// The longest lifetime an entry may record: the longest `maxTimeoutSeconds` the client
 /// profile accepts plus the largest retry window.
@@ -149,8 +152,18 @@ pub enum PendingError {
     Degraded,
     #[error("pending-payment store write failed: {0}")]
     Write(std::io::Error),
+    /// The store's path could not be inspected before a move: nothing was moved.
+    #[error("pending-payment store could not be inspected ({0}); nothing was moved")]
+    Inspect(std::io::Error),
     #[error("pending-payment entry refused: {0}")]
     Entry(&'static str),
+    /// The ledger's lock could not be taken (a running daemon holds it): nothing was moved.
+    #[error("{0}; nothing was moved")]
+    Lock(zenvoy_guard::LedgerError),
+    #[error(
+        "a pending-payment backup already exists at {0}; nothing was moved (retry in a second)"
+    )]
+    BackupExists(PathBuf),
 }
 
 macro_rules! secret_key {
@@ -487,9 +500,9 @@ impl PendingStore {
             drop(inner);
             return Ok((store, report));
         };
-        let body = store.verify_envelope(&raw)?;
+        let body = verify_envelope(&store.keys, &raw)?;
         let parsed = store.parse_checked(body, ledger)?;
-        // The CLI bound on `--max-wait` comes with the wiring; the store never relies on it.
+        // The CLI bounds `--max-wait` at or below the format's bound; the store never relies on it.
         let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
         for (id, e) in parsed {
             if e.expires_at <= now {
@@ -513,34 +526,6 @@ impl PendingStore {
         }
         drop(inner);
         Ok((store, report))
-    }
-
-    /// Splits the file into its two lines and checks the MAC over the exact body bytes.
-    fn verify_envelope<'r>(&self, raw: &'r [u8]) -> Result<&'r [u8], PendingError> {
-        let text = raw
-            .strip_suffix(b"\n")
-            .ok_or(PendingError::Malformed("no final newline"))?;
-        let mut lines = text.split(|b| *b == b'\n');
-        let (Some(body), Some(mac), None) = (lines.next(), lines.next(), lines.next()) else {
-            return Err(PendingError::Malformed("not exactly two lines"));
-        };
-        if body.is_empty() || mac.len() != 64 {
-            return Err(PendingError::Malformed(
-                "empty body or MAC of the wrong length",
-            ));
-        }
-        if !mac
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        {
-            return Err(PendingError::Malformed("MAC is not lowercase hex"));
-        }
-        let given = hex::decode(mac).map_err(|_| PendingError::Malformed("MAC is not hex"))?;
-        self.keys
-            .mac_of(body)?
-            .verify_slice(&given)
-            .map_err(|_| PendingError::Mac)?;
-        Ok(body)
     }
 
     /// Everything after the MAC: format, strict parse, network, chain, shapes, reservations,
@@ -848,6 +833,135 @@ impl PendingStore {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Operator commands: `zenvoyd pending discard` and `zenvoyd ledger reset`
+
+/// How many entries a moved-aside file held, as far as can be told without trusting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// The file passed its MAC under this seed's key and held this many entries.
+    Verified(usize),
+    /// The file could not be read whole, failed its MAC, or did not parse after it.
+    Unverified,
+}
+
+/// Where a moved-aside store went.
+#[derive(Debug)]
+pub struct MovedAside {
+    pub backup: PathBuf,
+    pub count: Count,
+}
+
+/// `pending.json.<ts>.bak` in `dir`.
+pub fn backup_path(dir: &Path, ts: u64) -> PathBuf {
+    dir.join(format!("{PENDING_FILE}.{ts}.bak"))
+}
+
+/// Moves the store of `dir` to [`backup_path`]`(dir, ts)`, as is: the operator's way out of a
+/// store the load refuses (`zenvoyd pending discard`), and part of `zenvoyd ledger reset`. A
+/// retry of a request whose entry was moved pays again. `None` when there is no store.
+///
+/// `_held` proves the caller holds the ledger's lock (no daemon is running). An existing path
+/// at the backup's name, a dangling link included, is never replaced: the call fails and moves
+/// nothing. The count comes from a bounded read checked with this seed's MAC key; the contents
+/// are never printed, and the backup is never read again.
+pub fn move_aside(
+    dir: &Path,
+    keys: &PendingKeys,
+    ts: u64,
+    _held: &impl HoldsLedgerLock,
+) -> Result<Option<MovedAside>, PendingError> {
+    let path = dir.join(PENDING_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(PendingError::Inspect(e)),
+    };
+    let backup = backup_path(dir, ts);
+    ensure_backup_free(&backup)?;
+    // Only a regular file is counted; anything else is moved without being opened.
+    let count = if meta.file_type().is_file() {
+        count_entries(&path, keys)
+    } else {
+        Count::Unverified
+    };
+    // Only the lock holder creates either name, so nothing appears at `backup` in between.
+    std::fs::rename(&path, &backup).map_err(PendingError::Write)?;
+    // The move happened; a failed directory sync is not reported as "nothing was moved". If
+    // the rename is lost to a crash, the store is back and the next start reuses its entries,
+    // which pays nothing.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(Some(MovedAside { backup, count }))
+}
+
+/// `Ok` only when nothing at all is at `backup`, a dangling link included; an existing path
+/// is `BackupExists` and an error other than "not found" refuses too.
+pub fn ensure_backup_free(backup: &Path) -> Result<(), PendingError> {
+    match std::fs::symlink_metadata(backup) {
+        Ok(_) => Err(PendingError::BackupExists(backup.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PendingError::Inspect(e)),
+    }
+}
+
+/// The entry count of the file at `path` if it passes its MAC under `keys`. Nothing else is
+/// checked: the count is for the operator's line, not a reason to keep or refuse the file.
+fn count_entries(path: &Path, keys: &PendingKeys) -> Count {
+    #[derive(Deserialize)]
+    struct EntriesOnly {
+        entries: Vec<serde::de::IgnoredAny>,
+    }
+    let Ok(raw) = read_bounded(path) else {
+        return Count::Unverified;
+    };
+    let Ok(body) = verify_envelope(keys, &raw) else {
+        return Count::Unverified;
+    };
+    serde_json::from_slice::<EntriesOnly>(body)
+        .map_or(Count::Unverified, |b| Count::Verified(b.entries.len()))
+}
+
+/// `zenvoyd pending discard`: takes the ledger's lock first (refused while a daemon runs; the
+/// ledger itself need not be intact), then moves the store aside ([`move_aside`]).
+pub fn discard(
+    dir: &Path,
+    keys: &PendingKeys,
+    ts: u64,
+) -> Result<Option<MovedAside>, PendingError> {
+    let lock = LedgerLock::acquire(&dir.join(LEDGER_FILE)).map_err(PendingError::Lock)?;
+    let moved = move_aside(dir, keys, ts, &lock)?;
+    drop(lock);
+    Ok(moved)
+}
+
+/// Splits the file into its two lines and checks the MAC over the exact body bytes.
+fn verify_envelope<'r>(keys: &PendingKeys, raw: &'r [u8]) -> Result<&'r [u8], PendingError> {
+    let text = raw
+        .strip_suffix(b"\n")
+        .ok_or(PendingError::Malformed("no final newline"))?;
+    let mut lines = text.split(|b| *b == b'\n');
+    let (Some(body), Some(mac), None) = (lines.next(), lines.next(), lines.next()) else {
+        return Err(PendingError::Malformed("not exactly two lines"));
+    };
+    if body.is_empty() || mac.len() != 64 {
+        return Err(PendingError::Malformed(
+            "empty body or MAC of the wrong length",
+        ));
+    }
+    if !mac
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return Err(PendingError::Malformed("MAC is not lowercase hex"));
+    }
+    let given = hex::decode(mac).map_err(|_| PendingError::Malformed("MAC is not hex"))?;
+    keys.mac_of(body)?
+        .verify_slice(&given)
+        .map_err(|_| PendingError::Mac)?;
+    Ok(body)
+}
+
 /// `at` + `secs` on the monotonic clock, checked: callers pass at most [`MAX_LIFETIME_SECS`],
 /// and an overflow is an error rather than a panic.
 fn deadline_after(at: Instant, secs: u64) -> Result<Instant, PendingError> {
@@ -1090,9 +1204,27 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Opens `path` for reading only if it is a regular file: a link is not followed and the open
+/// never waits (on Unix), and the type is checked on the opened handle.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
 /// Reads at most [`MAX_FILE_BYTES`]; a larger file is refused before anything is parsed.
 fn read_bounded(path: &Path) -> Result<Vec<u8>, PendingError> {
-    let f = std::fs::File::open(path).map_err(PendingError::Read)?;
+    let f = open_regular(path).map_err(PendingError::Read)?;
     let mut raw = Vec::new();
     f.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut raw)
