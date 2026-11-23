@@ -1550,6 +1550,33 @@ fn a_store_at_the_cap_with_expired_entries_drops_them_and_gives_the_slot() {
 }
 
 #[test]
+fn a_store_at_the_cap_whose_rewrite_fails_refuses_the_slot_until_the_retry() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(3);
+    let at = Instant::now();
+    for n in [1, 2, 3] {
+        let slot = s.reserve_slot(at).unwrap();
+        slot.fill(
+            NewEntry {
+                lifetime_secs: 1,
+                ..made(id_of(n), TXID, Content::NoProof)
+            },
+            at,
+        )
+        .unwrap();
+    }
+    let before = fx.raw();
+    let later = at + Duration::from_secs(2);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    assert!(matches!(s.reserve_slot(later), Err(PendingError::Degraded)));
+    assert!(s.is_degraded());
+    assert_eq!(fx.raw(), before, "the file changed after a failed rewrite");
+    s.retry_write().unwrap();
+    assert!(!s.is_degraded());
+    assert!(s.reserve_slot(later).is_ok());
+}
+
+#[test]
 fn the_three_quarter_mark_fires_once_on_the_way_up_and_rearms_below() {
     let fx = Fx::new();
     let s = fx.store().with_cap(8);
