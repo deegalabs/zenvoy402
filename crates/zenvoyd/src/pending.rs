@@ -739,14 +739,6 @@ impl PendingStore {
         self.keys.entry_id(method, url, pay_to, body)
     }
 
-    /// The entry of `id`, unless it has expired by `at`.
-    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
-    pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
-        let inner = self.lock();
-        let e = inner.entries.get(id)?;
-        view(e, at)
-    }
-
     /// The entry of `id` and its opened content, in one step under the store's lock: what a
     /// call that reuses a payment sends. `None` when there is no entry or it has expired by
     /// `at`. Content that does not open is [`Opened::Unusable`] (no proof to send).
@@ -767,24 +759,16 @@ impl PendingStore {
         Some((v, opened))
     }
 
-    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry or it
-    /// has expired by `at` (the same rule as [`PendingStore::get`], `Entry::live_at`).
-    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
-    pub fn open_proof(&self, id: &EntryId, at: Instant) -> Result<Option<Opened>, PendingError> {
-        let inner = self.lock();
-        let Some(e) = inner.entries.get(id).filter(|e| e.live_at(at)) else {
-            return Ok(None);
-        };
-        if e.sealed.is_empty() {
-            // Recorded after a sealing failure: there is no proof to send.
-            return Ok(Some(Opened::Unusable));
-        }
-        open(
-            &self.keys,
-            &ad(id, e.reservation, e.txid.as_deref()),
-            &e.sealed,
-        )
-        .map(Some)
+    /// The entry of `id`, unless it has expired by `at` ([`PendingStore::lookup`]).
+    #[cfg(test)]
+    pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
+        self.lookup(id, at).map(|(v, _)| v)
+    }
+
+    /// The opened content of `id`, unless it has expired by `at` ([`PendingStore::lookup`]).
+    #[cfg(test)]
+    pub fn open_proof(&self, id: &EntryId, at: Instant) -> Option<Opened> {
+        self.lookup(id, at).map(|(_, o)| o)
     }
 
     /// Removes the entry of `id` only if it records `txid` (the transaction that was
@@ -813,7 +797,7 @@ impl PendingStore {
     }
 
     /// Writes the current state to disk now (clears the degraded state on success).
-    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
+    #[cfg(test)]
     pub fn retry_write(&self) -> Result<(), PendingError> {
         let mut inner = self.lock();
         self.persist(&mut inner)
