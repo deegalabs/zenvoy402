@@ -90,7 +90,9 @@ export class PolicyDenied extends ZenvoyError {}
  */
 export class NotAccepted extends ZenvoyError {
   get refusedForGood(): boolean {
-    return !this.retryable;
+    // Not just "not retryable": a payment kept while the daemon shuts down that is not on disk
+    // is also (false, true) and is not a refusal by the merchant.
+    return !this.retryable && this.message.includes(REFUSED_FOR_GOOD);
   }
 }
 /**

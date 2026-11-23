@@ -27,6 +27,7 @@ mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod level;
 mod mainnet_gate;
 mod merchant_addr;
 mod pending;
@@ -605,9 +606,11 @@ async fn run(cli: Cli) -> Result<()> {
             });
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
             let api_for_shutdown = api.clone();
+            let api_control = ipc::Control::daemon();
             let server_task = tokio::spawn({
                 let endpoint = endpoint.clone();
-                async move { ipc::serve(api, &endpoint, socket_mode).await }
+                let control = api_control.clone();
+                async move { ipc::serve(api, &endpoint, socket_mode, control).await }
             });
             let pause_guard = guard_for_signal;
             let requested = async {
@@ -618,8 +621,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             };
             let stop = until_stop(requested, server_task, &mut sweep_task).await;
-            service::shutdown(
+            service::shutdown_answering(
                 &api_for_shutdown.flow.gate,
+                &api_control,
                 &guard_for_shutdown,
                 Duration::from_secs(shutdown_wait),
                 wallet_task,

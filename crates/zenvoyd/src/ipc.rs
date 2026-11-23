@@ -38,6 +38,7 @@ use zenvoy_x402::ZcashNetwork;
 use crate::{
     flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
     http::{MerchantFetcher, ResponseLimit},
+    level::Level,
     service::WalletHandle,
     wire::{self, Call},
 };
@@ -307,7 +308,7 @@ fn ok_response(id: Value, result: Value) -> Value {
     json!({ "id": id, "ok": true, "result": result })
 }
 
-fn error_response(id: Value, e: &AgentError) -> Value {
+pub(crate) fn error_response(id: Value, e: &AgentError) -> Value {
     let mut err = json!({
         "code": e.code,
         "message": e.message,
@@ -486,6 +487,7 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     limits: Limits,
     shared: Arc<Shared>,
+    stop: Arc<Level>,
 ) {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
@@ -494,11 +496,19 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     // line cannot keep a connection (and its slot) alive.
     let mut idle_deadline = Instant::now() + limits.io_timeout;
     loop {
-        let read = timeout_at(
-            idle_deadline,
-            read_bounded_line(&mut rd, limits.max_request_bytes),
-        )
-        .await;
+        // After the shutdown signal no further request is read: an idle connection closes at
+        // once, one with an answer in progress closes after writing it (ADR-0030).
+        if stop.is_set() {
+            break;
+        }
+        let read = tokio::select! {
+            biased;
+            () = stop.wait() => break,
+            r = timeout_at(
+                idle_deadline,
+                read_bounded_line(&mut rd, limits.max_request_bytes),
+            ) => r,
+        };
         let line = match read {
             Ok(Ok(Some(l))) => l,
             Ok(Ok(None)) => break,
@@ -549,9 +559,52 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// How the daemon's shutdown reaches the agent API (ADR-0030, shutdown): stops the accept loop
+/// and the connection loops, and waits until every answer in progress is written. Cheap to
+/// clone; the clone held by the shutdown path shares the listener's connection slots.
+#[derive(Clone)]
+pub struct Control {
+    stop: Arc<Level>,
+    connections: Arc<Semaphore>,
+    max_connections: usize,
+}
+
+impl Control {
+    /// The daemon's own: sized by [`LIMITS`].
+    pub fn daemon() -> Self {
+        Self::new(&LIMITS)
+    }
+
+    pub(crate) fn new(limits: &Limits) -> Self {
+        Control {
+            stop: Arc::new(Level::default()),
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            max_connections: limits.max_connections,
+        }
+    }
+
+    /// Sets the signal: no connection is accepted and no further request is read. Never
+    /// cleared. An answer being written is not cut.
+    pub fn stop(&self) {
+        self.stop.set();
+    }
+
+    /// Waits until every connection slot is back, which means every answer in progress is
+    /// written (a write is bounded by `io_timeout`) and every idle connection is closed, or
+    /// until `limit`. True if all slots came back.
+    pub async fn drained(&self, limit: Duration) -> bool {
+        let all = u32::try_from(self.max_connections).unwrap_or(u32::MAX);
+        matches!(
+            timeout(limit, self.connections.acquire_many(all)).await,
+            Ok(Ok(_))
+        )
+    }
+}
+
 /// Admission control shared by the Unix-socket and named-pipe accept loops.
 pub(crate) struct Gate<H> {
     handler: Arc<H>,
+    control: Control,
     connections: Arc<Semaphore>,
     refusals: Arc<Semaphore>,
     /// Drains after a written `busy`, separate from `refusals` so a drain never delays the
@@ -562,10 +615,16 @@ pub(crate) struct Gate<H> {
 }
 
 impl<H: Handler> Gate<H> {
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon builds its gate with `with_control`
     pub(crate) fn new(handler: Arc<H>, limits: Limits) -> Self {
+        Self::with_control(handler, limits, Control::new(&limits))
+    }
+
+    pub(crate) fn with_control(handler: Arc<H>, limits: Limits, control: Control) -> Self {
         Gate {
             handler,
-            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            connections: control.connections.clone(),
+            control,
             refusals: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
             drains: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
             limits,
@@ -588,8 +647,9 @@ impl<H: Handler> Gate<H> {
                 let handler = self.handler.clone();
                 let limits = self.limits;
                 let shared = self.shared.clone();
+                let stop = self.control.stop.clone();
                 tokio::spawn(async move {
-                    serve_connection(handler, stream, limits, shared).await;
+                    serve_connection(handler, stream, limits, shared, stop).await;
                     drop(permit);
                 });
             }
@@ -628,18 +688,27 @@ impl<H: Handler> Gate<H> {
 }
 
 #[cfg(unix)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32, control: Control) -> Result<()> {
     let listener = bind_unix(endpoint, mode)?;
     info!(socket = %endpoint.display(), mode = %format!("{mode:o}"), "agent API listening");
-    accept_unix(listener, Gate::new(api, LIMITS)).await
+    accept_unix(listener, Gate::with_control(api, LIMITS, control)).await
 }
 
 /// Accept errors (e.g. EMFILE) are transient: back off and keep serving instead of stopping
 /// the daemon.
 #[cfg(unix)]
 async fn accept_unix<H: Handler>(listener: tokio::net::UnixListener, gate: Gate<H>) -> Result<()> {
+    let stop = gate.control.stop.clone();
     loop {
-        match listener.accept().await {
+        if stop.is_set() {
+            return Ok(());
+        }
+        let accepted = tokio::select! {
+            biased;
+            () = stop.wait() => return Ok(()),
+            a = listener.accept() => a,
+        };
+        match accepted {
             Ok((stream, _)) => gate.admit(stream),
             Err(e) => {
                 warn!(error = %e, "agent API accept failed; retrying");
@@ -675,7 +744,7 @@ pub(crate) fn bind_unix(endpoint: &Path, mode: u32) -> Result<tokio::net::UnixLi
 }
 
 #[cfg(windows)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32, control: Control) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = endpoint.to_string_lossy().to_string();
     // Only the first instance may fail the call: it proves no other process owns the name.
@@ -684,9 +753,14 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
         .reject_remote_clients(true)
         .create(&name)?;
     info!(pipe = %name, "agent API listening");
-    let gate = Gate::new(api, LIMITS);
+    let gate = Gate::with_control(api, LIMITS, control);
+    let stop = gate.control.stop.clone();
     loop {
-        let connected = server.connect().await;
+        let connected = tokio::select! {
+            biased;
+            () = stop.wait() => return Ok(()),
+            c = server.connect() => c,
+        };
         // Always have the next instance listening before handing this one off. Errors here
         // (a client that vanished, resource exhaustion) are transient: back off and retry
         // instead of stopping the agent API.
@@ -1115,6 +1189,109 @@ mod tests {
         })
         .await
         .expect("condition not reached within 5 s");
+    }
+
+    // ---- shutdown (ADR-0030) ----
+
+    #[tokio::test]
+    async fn the_shutdown_answer_is_written_before_the_drain_ends() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+
+        control.stop();
+        assert!(
+            !control.drained(Duration::from_millis(100)).await,
+            "an answer in progress holds the drain"
+        );
+        hold.add_permits(1);
+        assert!(control.drained(Duration::from_secs(2)).await);
+        // The slot came back only after the answer was written: it is there to read now.
+        let resp = timeout(Duration::from_millis(500), c.recv())
+            .await
+            .expect("written before the drain ended")
+            .expect("an answer, not a close");
+        assert_eq!(resp["ok"], true);
+        assert!(c.recv().await.is_none(), "closed after the answer");
+    }
+
+    #[tokio::test]
+    async fn an_idle_kept_open_connection_does_not_hold_up_shutdown() {
+        let fake = Arc::new(Fake::default());
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        assert_eq!(c.recv().await.expect("answer")["ok"], true);
+        // The client keeps the connection open and says nothing.
+        let start = Instant::now();
+        control.stop();
+        assert!(control.drained(Duration::from_secs(3)).await);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "closed at once, not after the idle timeout"
+        );
+        assert!(c.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_request_is_read_after_the_signal() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        control.stop();
+        // A second line is already on the wire when the first answer is written.
+        c.send(STATUS).await;
+        hold.add_permits(2);
+        assert_eq!(c.recv().await.expect("the answer in progress")["ok"], true);
+        assert!(
+            c.recv().await.is_none(),
+            "closed without handling the second"
+        );
+        assert!(control.drained(Duration::from_secs(2)).await);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_made_after_the_signal_is_closed_unread() {
+        let fake = Arc::new(Fake::default());
+        let gate = Gate::new(fake.clone(), test_limits());
+        gate.control.stop();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        assert!(c.recv().await.is_none());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_accept_loop_ends_on_the_signal_and_the_socket_refuses_new_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let gate = Gate::new(Arc::new(Fake::default()), test_limits());
+        let control = gate.control.clone();
+        let server = tokio::spawn(accept_unix(bind_unix(&path, 0o600).unwrap(), gate));
+        control.stop();
+        let ended = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the accept loop ends")
+            .unwrap();
+        assert!(ended.is_ok());
+        assert!(tokio::net::UnixStream::connect(&path).await.is_err());
     }
 
     #[tokio::test]

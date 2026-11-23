@@ -470,19 +470,44 @@ pub fn prepare_guard(wallet: &Wallet, guard: &Arc<Mutex<Guard>>, now: u64) -> Re
     Ok(())
 }
 
-/// Shutdown sequence (issue #22): refuse new payments, wait up to `wait` for those in flight
-/// while the wallet task keeps running (their broadcasts need it), then stop the wallet task.
-/// Returns false if the wait expired; those reservations stay open for the next start.
-pub async fn shutdown(
+/// The longest the daemon spends writing the answers of calls still open after the pay steps
+/// are done (ADR-0030, shutdown). Total shutdown time is at most `--shutdown-wait` plus this.
+pub const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// The whole shutdown sequence (ADR-0030, shutdown):
+///
+/// 1. at one moment: stop accepting connections, close the payment gate, set the level-triggered
+///    signal (calls in the retry sleep wake, no call starts a new send);
+/// 2. wait up to `wait` for pay steps, which the signal never touches;
+/// 3. drain, up to `min(wait, DRAIN_LIMIT)`: wait until every connection slot is back, which
+///    means every answer is written; at the last fifth of the limit the calls still running
+///    are answered from the step they are in (`PaymentGate::cut_calls`);
+/// 4. take the guard lock, stop the wallet task.
+///
+/// Returns false if the pay-step wait expired.
+pub async fn shutdown_answering(
     gate: &PaymentGate,
+    control: &crate::ipc::Control,
     guard: &Mutex<Guard>,
     wait: Duration,
     wallet_task: tokio::task::JoinHandle<()>,
 ) -> bool {
+    control.stop();
+    gate.begin_shutdown();
     let settled = gate.close_and_wait(wait).await;
+    // Counted now: the cut below drops the calls still in their pay step, and the count after
+    // it would read zero.
+    let in_flight = gate.in_flight();
+    let drain = wait.min(DRAIN_LIMIT);
+    let grace = drain / 5;
+    if !control.drained(drain.saturating_sub(grace)).await {
+        warn!("drain limit reached; answering the calls still running");
+        gate.cut_calls();
+        let _ = control.drained(grace).await;
+    }
     if !settled {
         warn!(
-            in_flight = gate.in_flight(),
+            in_flight,
             "shutdown wait expired; their reservations stay open and are reconciled at the next start"
         );
     }

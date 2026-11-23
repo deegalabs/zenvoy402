@@ -814,6 +814,27 @@ impl PendingStore {
         Some((v, opened))
     }
 
+    /// Whether the entry of `id` would be found again after a restart with a proof to send:
+    /// it is live, the file holds it (the store is not degraded and the entry is not
+    /// memory-only) and its content opens as a proof. What the shutdown answer promises.
+    pub fn survives_restart(&self, id: &EntryId, at: Instant) -> bool {
+        let inner = self.lock();
+        let Some(e) = inner.entries.get(id) else {
+            return false;
+        };
+        if !e.live_at(at) || e.memory_only || inner.degraded || e.sealed.is_empty() {
+            return false;
+        }
+        matches!(
+            open(
+                &self.keys,
+                &ad(id, e.reservation, e.txid.as_deref()),
+                &e.sealed,
+            ),
+            Ok(Opened::Proof(_))
+        )
+    }
+
     /// The entry of `id`, unless it has expired by `at` ([`PendingStore::lookup`]).
     #[cfg(test)]
     pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
