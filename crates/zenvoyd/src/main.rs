@@ -464,6 +464,31 @@ async fn run(cli: Cli) -> Result<()> {
             announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
+            // Fail closed as well: payments made and not yet delivered are known before the
+            // agent API exists, so a retry after a restart reuses them (ADR-0030).
+            let pending_store = {
+                let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+                let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                let (store, report) = pending::PendingStore::load(
+                    &dir,
+                    keys,
+                    cli.network,
+                    &*g,
+                    unix_now(),
+                    std::time::Instant::now(),
+                )?;
+                info!(
+                    entries = store.len(),
+                    expired_dropped = report.expired_dropped,
+                    clock_ahead = report.clock_ahead,
+                    created = report.created,
+                    "pending-payment store loaded"
+                );
+                if report.write_failed {
+                    warn!("pending-payment store could not be rewritten after dropping expired entries; new payments are refused until a write succeeds");
+                }
+                Arc::new(store)
+            };
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
@@ -531,12 +556,13 @@ async fn run(cli: Cli) -> Result<()> {
                     })?,
                     payer: handle.clone(),
                     guard: guard.clone(),
-                    pending: flow::PendingPayments::default(),
+                    pending: flow::PendingPayments::new(pending_store.clone()),
                     gate: flow::PaymentGate::default(),
                     config: flow::FlowConfig {
                         network: x402_network(cli.network),
                         max_wait: Duration::from_secs(max_wait),
                         retry_interval: Duration::from_secs(5),
+                        tor: cli.tor,
                     },
                     now: unix_now,
                 },
@@ -549,6 +575,10 @@ async fn run(cli: Cli) -> Result<()> {
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
             });
+            // Expired entries leave the disk on every interval, and a store that could not
+            // write retries here (it refuses new payments meanwhile).
+            let sweep_task =
+                tokio::spawn(sweep_pending(pending_store, Duration::from_secs(interval)));
             let pause_guard = guard_for_signal;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
@@ -563,6 +593,7 @@ async fn run(cli: Cli) -> Result<()> {
                 wallet_task,
             )
             .await;
+            sweep_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
@@ -944,6 +975,23 @@ fn approx_duration(secs: u64) -> String {
         format!("{mins} min")
     } else {
         format!("{} h {} min", mins / 60, mins % 60)
+    }
+}
+
+/// Sweeps the pending-payment store every `interval`. Never ends on its own; a failed write
+/// is logged and retried on the next round.
+async fn sweep_pending(store: Arc<pending::PendingStore>, interval: Duration) {
+    let mut tick = tokio::time::interval(interval.max(Duration::from_secs(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match store.sweep(std::time::Instant::now()) {
+            Ok(0) => {}
+            Ok(dropped) => info!(dropped, "expired pending payments dropped"),
+            Err(e) => {
+                warn!(error = %e, "pending-payment store could not be written; new payments are refused until a write succeeds")
+            }
+        }
     }
 }
 

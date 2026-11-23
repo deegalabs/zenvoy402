@@ -16,8 +16,11 @@ use async_trait::async_trait;
 use tracing::{info, warn};
 
 use crate::errors::{default_contract, Contract, NEEDS_OPERATOR, RETRY_REUSES_PAYMENT};
+use crate::pending::{
+    store_now, Content, EntryId, NewEntry, Opened, PendingError, PendingStore, Slot,
+};
 use crate::redact::{Meta, TxidTag};
-use zenvoy_guard::{Denial, Guard, SpendIntent};
+use zenvoy_guard::{Denial, Guard, ReservationId, SpendIntent};
 use zenvoy_x402::{
     parse_payment_required, parse_settlement_response, payment_signature, select_option,
     ZcashNetwork, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
@@ -163,9 +166,9 @@ pub trait Payer: Send + Sync {
 /// A payment [`reserve_pay_settle`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paid {
-    /// The reservation the payment was made under: the pending-payment store records it
-    /// with the entry (#74).
-    pub id: u64,
+    /// The reservation the payment was made under, as the guard issued it: the
+    /// pending-payment store records it with the entry (#74).
+    pub id: ReservationId,
     pub txid: String,
     /// False when the ledger could not record the commit: the reservation then stays open
     /// and counting, and startup reconciliation records it later.
@@ -182,7 +185,7 @@ pub enum SpendError {
     /// The payment may have been sent; reservation `id` stays open and counting until startup
     /// reconciliation settles it (fail closed, issue #22).
     MaybeSent {
-        id: u64,
+        id: ReservationId,
         txid: Option<String>,
         detail: String,
     },
@@ -195,7 +198,8 @@ impl fmt::Display for SpendError {
             SpendError::NotSent(d) => write!(f, "payment not sent: {d}"),
             SpendError::MaybeSent { id, detail, .. } => write!(
                 f,
-                "payment may have been sent: {detail}; reservation {id} stays open until reconciled"
+                "payment may have been sent: {detail}; reservation {} stays open until reconciled",
+                id.get()
             ),
         }
     }
@@ -228,8 +232,8 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
         warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(intent.host)), "guard denied payment");
         SpendError::Denied(d)
     })?;
-    let id = reservation.id();
-    info!(id, zats = %Meta(intent.amount_zats), host = %Meta(clip(intent.host)), "guard approved; reservation recorded");
+    let id = reservation.issued_id();
+    info!(id = id.get(), zats = %Meta(intent.amount_zats), host = %Meta(clip(intent.host)), "guard approved; reservation recorded");
 
     // The ceiling the reservation accounted for; the wallet enforces the same one.
     let result = payer
@@ -255,15 +259,15 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
             Ok(Paid { id, txid, recorded })
         }
         Err(PayError::NotSent(detail)) => {
-            warn!(detail = %Meta(clip(&detail)), id, "payment failed; releasing reservation");
+            warn!(detail = %Meta(clip(&detail)), id = id.get(), "payment failed; releasing reservation");
             if let Err(e) = g.release(reservation, &detail, now()) {
-                warn!(error = %e, id, "could not record release; the reservation keeps counting");
+                warn!(error = %e, id = id.get(), "could not record release; the reservation keeps counting");
             }
             Err(SpendError::NotSent(detail))
         }
         Err(PayError::MaybeSent { txid, detail }) => {
             // Fail closed: never release what may have left; reconciliation settles it.
-            warn!(detail = %Meta(clip(&detail)), id, "payment outcome unknown; reservation stays open until reconciled");
+            warn!(detail = %Meta(clip(&detail)), id = id.get(), "payment outcome unknown; reservation stays open until reconciled");
             drop(reservation);
             Err(SpendError::MaybeSent { id, txid, detail })
         }
@@ -399,66 +403,112 @@ pub struct FlowConfig {
     /// Upper bound on how long we keep retrying after paying (also capped by the challenge).
     pub max_wait: Duration,
     pub retry_interval: Duration,
+    /// Merchants are reached over Tor (`--tor`); recorded with each pending entry.
+    pub tor: bool,
 }
 
-/// A payment broadcast (or possibly broadcast) whose content the merchant has not delivered.
-#[derive(Clone)]
-struct Pending {
-    txid: String,
-    amount_zats: u64,
-    /// The proof built for the challenge that was paid, sent again as it is. `None` only if it
-    /// could not be built (an invalid txid); a later call then rebuilds it and fails the same way.
-    signature: Option<String>,
-    /// `None`: kept until a restart (the window did not fit the clock).
-    expires: Option<Instant>,
-}
-
-/// Payments broadcast but not yet accepted, found by what was asked and who is paid
-/// (method, URL, request body and payee; not the challenge bytes or the price, which a
-/// merchant may change with every challenge), so a retried `pay_and_fetch` reuses the
-/// transaction instead of paying again. Request headers are not part of it. Held in memory:
-/// a daemon restart forgets them, and so does their expiry (`max_timeout_seconds` + the retry
-/// window). One lock per key serializes the stretch from the lookup to the entry being
-/// written, so two identical calls never both pay.
-#[derive(Default)]
+/// Payments broadcast (or possibly broadcast) whose content the merchant has not delivered,
+/// found by what was asked and who is paid (method, URL, request body and payee; not the
+/// challenge bytes or the price, which a merchant may change with every challenge), so a
+/// retried `pay_and_fetch` reuses the transaction instead of paying again. Request headers are
+/// not part of it. The entries live in the pending-payment store (ADR-0030): kept across
+/// restarts until they expire (`maxTimeoutSeconds` plus `--max-wait`, counted from the
+/// payment). One lock per entry id serializes the stretch from the lookup to the entry being
+/// recorded, so two identical calls never both pay.
 pub struct PendingPayments {
-    entries: Mutex<HashMap<String, Pending>>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    store: Arc<PendingStore>,
+    locks: Mutex<HashMap<EntryId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The monotonic clock the store's expiry is read with (a test moves it).
+    clock: fn() -> Instant,
 }
 
 impl PendingPayments {
-    fn get(&self, key: &str) -> Option<Pending> {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        map.retain(|_, p| p.expires.is_none_or(|e| e > now));
-        map.get(key).cloned()
+    pub fn new(store: Arc<PendingStore>) -> Self {
+        Self {
+            store,
+            locks: Mutex::new(HashMap::new()),
+            clock: Instant::now,
+        }
     }
-    fn put(&self, key: String, pending: Pending) {
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key, pending);
+
+    pub fn store(&self) -> &Arc<PendingStore> {
+        &self.store
     }
-    fn remove(&self, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: fn() -> Instant) -> Self {
+        self.clock = clock;
+        self
     }
-    /// Waits for, then holds, the lock of `key`. Locks nobody holds or waits for are dropped
+
+    /// Waits for, then holds, the lock of `id`. Locks nobody holds or waits for are dropped
     /// here, so the table stays as small as the number of calls in flight.
-    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock(&self, id: EntryId) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             locks.retain(|_, l| Arc::strong_count(l) > 1);
-            locks.entry(key.to_string()).or_default().clone()
+            locks.entry(id).or_default().clone()
         };
         lock.lock_owned().await
     }
 }
 
-/// First line of every pending key: names the key's format, so a change of format can never
-/// be read as the old one. v2 (#109) put the normalised URL where v1 had the URL as given. The
-/// map is in memory only, so no v1 entry outlives the daemon that wrote it.
-const PENDING_KEY_LABEL: &str = "zenvoy-pending-v2";
+/// A pending-payment store in `dir` for tests, keyed like the tests' ledger.
+#[cfg(test)]
+pub(crate) fn test_pending(dir: &std::path::Path, guard: &Mutex<Guard>) -> PendingPayments {
+    let keys =
+        crate::pending::PendingKeys::derive(&[5u8; 64]).unwrap_or_else(|e| unreachable!("{e}"));
+    let g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    let (store, _) = PendingStore::load(
+        dir,
+        keys,
+        zenvoy_wallet::NetworkKind::Testnet,
+        &*g,
+        1_800_000_000,
+        Instant::now(),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
+    PendingPayments::new(Arc::new(store))
+}
+
+/// [`test_pending`] with room for `cap` entries.
+#[cfg(test)]
+pub(crate) fn test_pending_capped(
+    dir: &std::path::Path,
+    guard: &Mutex<Guard>,
+    cap: usize,
+) -> PendingPayments {
+    std::fs::create_dir_all(dir).unwrap_or_else(|e| unreachable!("{e}"));
+    let store = test_pending(dir, guard).store;
+    let store = Arc::try_unwrap(store).unwrap_or_else(|_| unreachable!("one owner"));
+    PendingPayments::new(Arc::new(store.with_cap(cap)))
+}
+
+/// What a call presents to the merchant: the payment it made itself, or the one it reuses.
+struct Held {
+    txid: String,
+    amount_zats: u64,
+    signature: String,
+}
+
+/// `unavailable` texts of a store that refuses new payments (ADR-0029 daemon case). Fixed, no
+/// numbers; nothing was reserved when one is returned.
+pub(crate) const STORE_FULL: &str = "the daemon cannot record new payments right now (its pending-payment store is full); nothing was paid; retry later or ask the operator";
+pub(crate) const STORE_UNWRITABLE: &str = "the daemon cannot record new payments right now (its pending-payment store could not be written); nothing was paid; retry later or ask the operator";
+pub(crate) const STORE_INTERNAL: &str = "the daemon cannot record new payments right now (its pending-payment store hit an internal error); nothing was paid; retry later or ask the operator";
+
+/// The store refused a slot: `unavailable`, before the guard reserves.
+fn store_refusal(e: &PendingError) -> AgentError {
+    warn!(error = %e, "new payment refused before reserving: the pending-payment store cannot record it");
+    AgentError::new(
+        "unavailable",
+        match e {
+            PendingError::Full { .. } => STORE_FULL,
+            PendingError::Poisoned => STORE_INTERNAL,
+            _ => STORE_UNWRITABLE,
+        },
+    )
+}
 
 /// The URL as the pending key holds it (spec section 4, #109): `https://`, the host as the
 /// guard normalises it (lower case, one trailing dot removed: `normalize_host`), then the path
@@ -474,24 +524,23 @@ fn key_url(target: &UrlTarget) -> Option<String> {
 
 /// What identifies a payment across calls: the method, the URL (normalised by [`key_url`]),
 /// the request body and the payee, so a proof is sent again only with the request that
-/// received the paid challenge. The body enters as its SHA-256 digest, so an entry's size does
-/// not depend on it; no body and an empty body are the same request (both send zero body
-/// bytes), whatever the method. Not the price, which a merchant may quote differently with
-/// every challenge; the proof of the original payment (with its own amount) is what is sent
-/// again.
-fn pending_key(req: &HttpRequest, url: &str, option: &zenvoy_x402::SelectedOption) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    let mut key = format!(
-        "{PENDING_KEY_LABEL}\n{}\n{url}\n{}\n",
-        req.method.to_ascii_uppercase(),
-        option.pay_to,
-    );
-    for b in Sha256::digest(req.body.as_deref().unwrap_or_default()) {
-        // Writing to a String cannot fail.
-        let _ = write!(key, "{b:02x}");
-    }
-    key
+/// received the paid challenge. Keyed with the store's id key ([`PendingStore::entry_id`]); the
+/// body enters as its SHA-256 digest, so an entry's size does not depend on it; no body and an
+/// empty body are the same request (both send zero body bytes), whatever the method. Not the
+/// price, which a merchant may quote differently with every challenge; the proof of the
+/// original payment (with its own amount) is what is sent again.
+fn entry_id(
+    store: &PendingStore,
+    req: &HttpRequest,
+    url: &str,
+    option: &zenvoy_x402::SelectedOption,
+) -> EntryId {
+    store.entry_id(
+        &req.method,
+        url,
+        &option.pay_to,
+        req.body.as_deref().unwrap_or_default(),
+    )
 }
 
 /// GET and HEAD, in any case: the methods that never carry a request body (#108), and the
@@ -662,43 +711,30 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "the request was refused by the operator's policy",
             )
         })?;
-        let key = pending_key(&req, &url, &option);
+        let store = self.pending.store();
+        let id = entry_id(store, &req, &url, &option);
         // Held from the lookup until the payment is on record: a second identical call waits
         // here and then finds it.
-        let key_lock = self.pending.lock(&key).await;
-        let pending = match self.pending.get(&key) {
-            Some(prev) => {
-                info!(txid = %TxidTag(&prev.txid), "reusing pending payment for the same request");
-                prev
+        let key_lock = self.pending.lock(id).await;
+        let held = match store.lookup(&id, (self.pending.clock)()) {
+            Some((view, opened)) => reused(view, opened, &option)?,
+            None => {
+                // The place in the store is taken before the guard reserves: a store that
+                // cannot record a payment refuses it before any money moves.
+                let slot = store
+                    .reserve_slot((self.pending.clock)())
+                    .map_err(|e| store_refusal(&e))?;
+                self.pay(&target, &option, id, slot).await?
             }
-            None => match self.pay(&target, &option).await {
-                Ok(txid) => self.remember(&key, &option, txid),
-                Err(e) => {
-                    // The payment may have gone out and its id is known: keep it.
-                    if let Some(txid) = &e.txid {
-                        self.remember(&key, &option, txid.clone());
-                    }
-                    return Err(e);
-                }
-            },
         };
         drop(key_lock);
-        let Pending {
+        // From here on the call presents what it holds: it never reads the store again, so an
+        // entry that leaves the store meanwhile can never lead to a second payment in this call.
+        let Held {
             txid,
             amount_zats: amount,
             signature,
-            ..
-        } = pending;
-
-        let signature = match signature {
-            Some(s) => s,
-            // The same request would fail the same way: the operator has to look.
-            None => payment_signature(&option, &txid).map_err(|_| {
-                AgentError::new("payment_failed", "invalid txid")
-                    .with_txid(txid.clone())
-                    .with_contract(NEEDS_OPERATOR)
-            })?,
-        };
+        } = held;
         let mut paid_req = req.clone();
         paid_req
             .headers
@@ -718,7 +754,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             sends += 1;
             let resp = self.fetch(&paid_req, Some(&txid)).await?;
             if (200..300).contains(&resp.status) {
-                self.pending.remove(&key);
+                // Only the entry of the delivered transaction leaves. A failed write leaves the
+                // store degraded; the content is still the answer.
+                if let Err(e) = store.remove_if(&id, &txid) {
+                    warn!(error = %e, txid = %TxidTag(&txid), "delivered payment left the pending-payment store in memory only; the file is rewritten by the next sweep");
+                }
                 let settlement = resp
                     .header(HEADER_PAYMENT_RESPONSE)
                     .and_then(|h| parse_settlement_response(h).ok())
@@ -739,15 +779,15 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 warn!(txid = %TxidTag(&txid), status = resp.status, "merchant answered the paid request with an error");
                 return Err(AgentError::new(
                     "not_accepted",
-                    "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it",
+                    "payment broadcast but the merchant did not deliver the content; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires",
                 )
                 .with_txid(txid));
             }
             // A refusal the profile marks as terminal (spec section 4) ends the call now: the
             // same proof would be refused again. The entry is not removed, so the same request
-            // is not paid again while it lives (until `maxTimeoutSeconds` + the retry window,
-            // or a restart; after that a retry is a new purchase, #74); any other 402 means
-            // "not yet".
+            // is not paid again while it lives (until `maxTimeoutSeconds` + `--max-wait` from
+            // the payment, restarts included; after that a retry is a new purchase, #74); any
+            // other 402 means "not yet".
             if let Some(refusal) = terminal_refusal(&resp) {
                 warn!(txid = %TxidTag(&txid), category = refusal.category(), "merchant refused the payment proof for good");
                 return Err(AgentError::new("not_accepted", refusal.message())
@@ -758,7 +798,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 warn!(txid = %TxidTag(&txid), "merchant did not accept the payment before the deadline");
                 return Err(AgentError::new(
                     "not_accepted",
-                    "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it",
+                    "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires",
                 )
                 .with_txid(txid));
             }
@@ -766,30 +806,57 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         }
     }
 
-    /// Records a payment as pending for the same request, with the proof for the challenge
-    /// that was paid, and returns the entry.
-    fn remember(&self, key: &str, option: &zenvoy_x402::SelectedOption, txid: String) -> Pending {
-        let pending = Pending {
-            signature: payment_signature(option, &txid).ok(),
+    /// Records a payment that was made, with the proof for the challenge that was paid (or
+    /// none when it cannot be built). Runs on the paying task, synchronously, while the gate
+    /// ticket is held; it never fails the call: a store that cannot write keeps the entry in
+    /// memory (degraded) and the error goes to the log.
+    fn record(
+        &self,
+        slot: Slot<'_>,
+        id: EntryId,
+        option: &zenvoy_x402::SelectedOption,
+        reservation: ReservationId,
+        txid: &str,
+        proof: Option<&str>,
+    ) {
+        // Read once, under the guard's lock and never under the store's: the store's clock
+        // never runs behind the ledger's last time.
+        let created_at = {
+            let g = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            store_now((self.now)(), &*g)
+        };
+        // Seconds, rounded up: an entry lives at least its whole retry window.
+        let retry_window = self
+            .config
+            .max_wait
+            .as_secs()
+            .saturating_add(u64::from(self.config.max_wait.subsec_nanos() > 0));
+        let entry = NewEntry {
+            id,
+            reservation,
             txid,
             amount_zats: option.amount_zats,
-            // A window too large for the clock (unreachable from the CLI, which bounds
-            // `--max-wait`, #141) keeps the entry until a restart rather than panicking after
-            // the payment went out or forgetting it early.
-            expires: Duration::from_secs(option.max_timeout_seconds)
-                .checked_add(self.config.max_wait)
-                .and_then(|window| Instant::now().checked_add(window)),
+            created_at,
+            lifetime_secs: option.max_timeout_seconds.saturating_add(retry_window),
+            tor: self.config.tor,
+            content: proof.map_or(Content::NoProof, |p| Content::Proof(p.as_bytes())),
         };
-        self.pending.put(key.to_string(), pending.clone());
-        pending
+        if let Err(e) = slot.fill(entry, (self.pending.clock)()) {
+            warn!(error = %e, txid = %TxidTag(txid), "payment recorded in memory only; new payments are refused until the pending-payment store can be written");
+        }
+        if let Some(c) = self.pending.store().crossed_watermark() {
+            warn!(entries = c.entries, cap = c.cap, "pending-payment store at 75 % of its cap; at the cap new payments are refused until entries are delivered or expire");
+        }
     }
 
     async fn pay(
         &self,
         target: &UrlTarget,
         option: &zenvoy_x402::SelectedOption,
-    ) -> Result<String, AgentError> {
-        // Held until the reservation is settled below; shutdown waits for it.
+        id: EntryId,
+        slot: Slot<'_>,
+    ) -> Result<Held, AgentError> {
+        // Held until the payment is settled and recorded below; shutdown waits for it.
         let _ticket = self.gate.enter().ok_or_else(|| {
             AgentError::new("unavailable", "the daemon is shutting down; retry later")
         })?;
@@ -800,8 +867,27 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             pay_to: &option.pay_to,
             amount_zats: option.amount_zats,
         };
-        match reserve_pay_settle(&self.guard, &self.payer, &intent, option.memo(), self.now).await {
-            Ok(paid) => Ok(paid.txid),
+        let result =
+            reserve_pay_settle(&self.guard, &self.payer, &intent, option.memo(), self.now).await;
+        // Between the payer returning and the pending entry being stored there is no
+        // suspension point: the store write is synchronous and runs on this task while the
+        // gate ticket is held. Do not add an `.await` before `record`.
+        match result {
+            Ok(paid) => {
+                let signature = payment_signature(option, &paid.txid).ok();
+                self.record(slot, id, option, paid.id, &paid.txid, signature.as_deref());
+                match signature {
+                    Some(signature) => Ok(Held {
+                        txid: paid.txid,
+                        amount_zats: option.amount_zats,
+                        signature,
+                    }),
+                    // The same request would fail the same way: the operator has to look.
+                    None => Err(AgentError::new("payment_failed", "invalid txid")
+                        .with_txid(paid.txid)
+                        .with_contract(NEEDS_OPERATOR)),
+                }
+            }
             // The code is coarse and safe for the agent; the detail went to the log.
             Err(SpendError::Denied(d)) => Err(AgentError::new(
                 d.code(),
@@ -812,13 +898,21 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "the wallet could not make the payment",
             )),
             // The wallet could not confirm it. When its id is known the agent gets it and the
-            // flow remembers it, so retrying the same request does not pay again.
-            Err(SpendError::MaybeSent { txid: Some(txid), .. }) => Err(AgentError::new(
-                "payment_failed",
-                "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request (same method, URL and body bytes) later and the daemon reuses it",
-            )
-            .with_txid(txid)
-            .with_contract(RETRY_REUSES_PAYMENT)),
+            // payment is recorded, so retrying the same request does not pay again.
+            Err(SpendError::MaybeSent {
+                id: reservation,
+                txid: Some(txid),
+                ..
+            }) => {
+                let signature = payment_signature(option, &txid).ok();
+                self.record(slot, id, option, reservation, &txid, signature.as_deref());
+                Err(AgentError::new(
+                    "payment_failed",
+                    "the wallet could not confirm the payment; it may have been sent (transaction id attached); retry the same request (same method, URL and body bytes) later and the daemon reuses it",
+                )
+                .with_txid(txid)
+                .with_contract(RETRY_REUSES_PAYMENT))
+            }
             // Nothing to reuse: a retry is a new payment decision, so it may pay again while
             // this one still counts. The operator reconciles first.
             Err(SpendError::MaybeSent { txid: None, .. }) => Err(AgentError::new(
@@ -831,8 +925,8 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
 
     /// Fetches `req`; `txid` is the payment the request carries, if any, and is attached to
     /// the error. An over-limit answer is `response_too_large` (#116): not retryable, for the
-    /// operator, and with a txid the payment stays pending, so a retry is not paid again while
-    /// the daemon remembers it (it meets the same limit).
+    /// operator, and with a txid the payment stays pending, so a retry is not paid again until
+    /// the entry expires (it meets the same limit).
     async fn fetch(
         &self,
         req: &HttpRequest,
@@ -882,6 +976,47 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
     }
 }
 
+/// What a call that finds a recorded payment presents: the proof as it was first sent. An
+/// entry without a proof is rebuilt from its txid as before; content that cannot be used is
+/// `payment_failed` with the txid, for the operator. Never a new payment.
+fn reused(
+    view: crate::pending::EntryView,
+    opened: Opened,
+    option: &zenvoy_x402::SelectedOption,
+) -> Result<Held, AgentError> {
+    let Some(txid) = view.txid else {
+        warn!("a pending payment for this request records no transaction id; not paying again");
+        return Err(AgentError::new("payment_failed", UNUSABLE_PROOF).with_contract(NEEDS_OPERATOR));
+    };
+    info!(txid = %TxidTag(&txid), "reusing pending payment for the same request");
+    let signature = match opened {
+        Opened::Proof(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+        // The same request would fail the same way: the operator has to look.
+        Opened::NoProof => Some(payment_signature(option, &txid).map_err(|_| {
+            AgentError::new("payment_failed", "invalid txid")
+                .with_txid(txid.clone())
+                .with_contract(NEEDS_OPERATOR)
+        })?),
+        Opened::Unusable => None,
+    };
+    match signature {
+        Some(signature) => Ok(Held {
+            txid,
+            amount_zats: view.amount_zats,
+            signature,
+        }),
+        None => {
+            warn!(txid = %TxidTag(&txid), "the recorded proof of a pending payment cannot be sent; not paying again");
+            Err(AgentError::new("payment_failed", UNUSABLE_PROOF)
+                .with_txid(txid)
+                .with_contract(NEEDS_OPERATOR))
+        }
+    }
+}
+
+/// `payment_failed` for a recorded payment whose proof cannot be sent again.
+pub(crate) const UNUSABLE_PROOF: &str = "a payment for this request was already made but its proof cannot be sent again; the daemon does not pay the same request again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
+
 /// `response_too_large` after paying: the payment stays pending and the txid is attached. It
 /// names no size: the limit is an operator setting (#122), which a fixed number would misstate.
 pub(crate) const TOO_LARGE_PAID: &str = "payment broadcast but the merchant's response is over the daemon's response size limit and was not delivered; a retry meets the same limit; ask the operator to reconcile the transaction id with the merchant";
@@ -910,8 +1045,8 @@ impl TerminalRefusal {
     }
     fn message(self) -> &'static str {
         match self {
-            Self::Replayed => "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant",
-            Self::Invalid => "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant",
+            Self::Replayed => "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant",
+            Self::Invalid => "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant",
         }
     }
 }
@@ -1014,7 +1149,7 @@ mod tests {
     }
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use zenvoy_guard::{Ledger, LedgerKey, Policy, LEDGER_FILE};
 
     const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
@@ -1249,16 +1384,18 @@ mod tests {
             fee_ceilings: Mutex::new(vec![]),
             fail,
         });
+        let g = guard(dir.path(), max_price);
         let flow = Flow {
             fetcher: merchant.clone(),
             payer: payer.clone(),
-            guard: guard(dir.path(), max_price),
-            pending: PendingPayments::default(),
+            guard: g.clone(),
+            pending: test_pending(dir.path(), &g),
             gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(50),
                 retry_interval: Duration::from_millis(1),
+                tor: false,
             },
             now: || 1_800_000_000,
         };
@@ -1747,7 +1884,8 @@ mod tests {
             "nothing reserved or recorded"
         );
         assert_eq!(flow.guard.lock().unwrap().usage(1_800_000_000).total, 0);
-        assert!(flow.pending.entries.lock().unwrap().is_empty());
+        assert_eq!(flow.pending.store().len(), 0);
+        assert_eq!(on_disk(d.path(), &flow), 0);
     }
 
     #[tokio::test]
@@ -1784,31 +1922,51 @@ mod tests {
         assert_eq!(ledger_text(d.path()), before);
     }
 
+    /// The store's file, as text.
+    fn pending_file(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(crate::pending::PENDING_FILE)).unwrap()
+    }
+
+    /// The live entries' fields that do not move with the clock.
+    fn entries<F: Fetcher, P: Payer>(f: &Flow<F, P>) -> Vec<(u64, Option<String>, u64, u64, u64)> {
+        f.pending
+            .store()
+            .views(Instant::now())
+            .into_iter()
+            .map(|v| {
+                (
+                    v.reservation,
+                    v.txid,
+                    v.amount_zats,
+                    v.created_at,
+                    v.expires_at,
+                )
+            })
+            .collect()
+    }
+
     /// A payment an earlier call made for the same request stays pending as it was: the dry run
-    /// neither sends its proof again nor removes, extends or replaces the entry, and the next
-    /// real call still reuses it.
+    /// neither sends its proof again nor removes, extends or replaces the entry (its file is
+    /// byte for byte the same), and the next real call still reuses it.
     #[tokio::test]
     async fn a_dry_run_leaves_a_pending_payment_for_the_same_request_untouched() {
         let (d, merchant, payer, flow) =
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
         let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
         assert_eq!(err.code, "not_accepted");
-        let entries = |f: &Flow<_, _>| -> Vec<(String, String, Option<Instant>)> {
-            f.pending
-                .entries
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, p)| (k.clone(), p.txid.clone(), p.expires))
-                .collect()
-        };
         let pending = entries(&flow);
         assert_eq!(pending.len(), 1);
+        let file = pending_file(d.path());
         let proofs = merchant.seen_signatures.lock().unwrap().len();
         let ledger = ledger_text(d.path());
         let out = flow.dry_run(get(URL)).await.unwrap();
         assert!(out.verdict.is_some());
         assert_eq!(entries(&flow), pending, "the pending entry is untouched");
+        assert_eq!(
+            pending_file(d.path()),
+            file,
+            "the store's file is untouched"
+        );
         assert_eq!(
             merchant.seen_signatures.lock().unwrap().len(),
             proofs,
@@ -1825,8 +1983,8 @@ mod tests {
     }
 
     /// #141: a retry window too large to add to the clock does not panic after the payment
-    /// went out: the call still returns its txid and the payment stays pending (with no expiry
-    /// until a restart), so the same request reuses it instead of paying again.
+    /// went out: the call still returns its txid and the payment stays pending (for the
+    /// store's longest lifetime), so the same request reuses it instead of paying again.
     #[tokio::test]
     async fn a_retry_window_beyond_the_clock_keeps_the_payment_pending_without_panicking() {
         let (_d, _merchant, payer, mut flow) =
@@ -1835,7 +1993,9 @@ mod tests {
         let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
         assert_eq!(err.code, "not_accepted");
         assert!(err.txid.is_some(), "the txid is returned");
-        assert_eq!(flow.pending.entries.lock().unwrap().len(), 1);
+        let e = entries(&flow);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].4 - e[0].3, crate::pending::MAX_LIFETIME_SECS);
         let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
         assert_eq!(err.code, "not_accepted");
         assert_eq!(
@@ -1846,53 +2006,52 @@ mod tests {
     }
 
     /// #141, ZV-141-2: a paid call's pending entry lives the challenge's `maxTimeoutSeconds`
-    /// plus `--max-wait`, counted from when it was recorded (a retry window distinct from zero,
-    /// so dropping either term fails).
+    /// plus `--max-wait` (rounded up to whole seconds), counted from when it was recorded (a
+    /// retry window distinct from zero, so dropping either term fails).
     #[tokio::test]
     async fn a_pending_entry_lives_the_challenges_timeout_plus_the_retry_window() {
-        let (_d, _merchant, _payer, mut flow) =
-            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
-        let max_wait = Duration::from_secs(30);
-        flow.config.max_wait = max_wait;
-        let lifetime = Duration::from_secs(60) + max_wait;
-        let before = Instant::now();
-        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
-        let after = Instant::now();
-        assert_eq!(err.code, "not_accepted");
-        let expires: Vec<Option<Instant>> = flow
-            .pending
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-            .map(|p| p.expires)
-            .collect();
-        assert_eq!(expires.len(), 1);
-        let expires = expires[0].expect("a window that fits the clock has an expiry");
-        assert!(
-            expires >= before + lifetime && expires <= after + lifetime,
-            "the entry lives {:?} from the call, expected {lifetime:?}",
-            expires.duration_since(before)
-        );
+        for (max_wait, window) in [
+            (Duration::from_secs(30), 30),
+            (Duration::from_millis(29_001), 30),
+        ] {
+            let (_d, _merchant, _payer, mut flow) =
+                setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+            flow.config.max_wait = max_wait;
+            flow.config.retry_interval = Duration::from_millis(1);
+            // The merchant never accepts: end the retries at once.
+            let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+            assert_eq!(err.code, "not_accepted");
+            let views = flow.pending.store().views(Instant::now());
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].created_at, 1_800_000_000);
+            assert_eq!(views[0].expires_at, 1_800_000_000 + 60 + window);
+            assert!(views[0].remaining <= Duration::from_secs(60 + window));
+            assert!(views[0].remaining > Duration::from_secs(60 + window - 5));
+        }
     }
 
     /// #141, ZV-141-2: an entry past its expiry is forgotten, so the same request is a new
     /// purchase through the guard; one still alive is reused.
     #[tokio::test]
     async fn an_expired_pending_entry_is_forgotten_and_a_live_one_is_reused() {
-        let (_d, _merchant, payer, flow) =
+        static SKEW: AtomicU64 = AtomicU64::new(0);
+        fn clock() -> Instant {
+            static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            *BASE.get_or_init(Instant::now) + Duration::from_secs(SKEW.load(Ordering::SeqCst))
+        }
+        let (_d, _merchant, payer, mut flow) =
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        flow.pending = PendingPayments::new(flow.pending.store().clone()).with_clock(clock);
         let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        SKEW.store(60, Ordering::SeqCst);
         let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
         assert_eq!(
             payer.calls.load(Ordering::SeqCst),
             1,
             "a live entry is reused"
         );
-        let past = Instant::now();
-        for p in flow.pending.entries.lock().unwrap().values_mut() {
-            p.expires = Some(past);
-        }
+        // 60 s + 50 ms rounded up to 61 s: past it, the entry is gone.
+        SKEW.store(61 + 1, Ordering::SeqCst);
         let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
         assert_eq!(
             payer.calls.load(Ordering::SeqCst),
@@ -2013,16 +2172,18 @@ mod tests {
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
+        let g = guard(dir.path(), 54_321);
         let flow = Flow {
             fetcher: PricedByQuery(AtomicUsize::new(0)),
             payer: payer.clone(),
-            guard: guard(dir.path(), 54_321),
-            pending: PendingPayments::default(),
+            guard: g.clone(),
+            pending: test_pending(dir.path(), &g),
             gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(10),
                 retry_interval: Duration::from_millis(1),
+                tor: false,
             },
             now: || 1_800_000_000,
         };
@@ -2071,16 +2232,18 @@ mod tests {
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
+        let g = guard(dir.path(), 60_000);
         let flow = Flow {
             fetcher: Plain,
             payer: payer.clone(),
-            guard: guard(dir.path(), 60_000),
-            pending: PendingPayments::default(),
+            guard: g.clone(),
+            pending: test_pending(dir.path(), &g),
             gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(10),
                 retry_interval: Duration::from_millis(1),
+                tor: false,
             },
             now: || 1,
         };
@@ -2267,16 +2430,18 @@ mod tests {
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
+        let g = guard(dir.path(), 60_000);
         let flow = Flow {
             fetcher: Plain,
             payer: payer.clone(),
-            guard: guard(dir.path(), 60_000),
-            pending: PendingPayments::default(),
+            guard: g.clone(),
+            pending: test_pending(dir.path(), &g),
             gate: PaymentGate::default(),
             config: FlowConfig {
                 network: ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(10),
                 retry_interval: Duration::from_millis(1),
+                tor: false,
             },
             now: || 1,
         };
@@ -2359,7 +2524,7 @@ mod tests {
             fetcher: merchant,
             payer: payer.clone(),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -2585,7 +2750,7 @@ mod tests {
             reserve_pay_settle(&g, &paid, &operator_intent(10_000), Some("m".into()), now).await;
         let id = result.as_ref().map(|p| p.id).unwrap();
         assert!(
-            g.lock().unwrap().is_reserve(id),
+            g.lock().unwrap().is_reserve(id.get()),
             "Paid carries the id of the reservation it was made under"
         );
         assert_eq!(
@@ -2623,7 +2788,7 @@ mod tests {
             let gg = g.lock().unwrap();
             assert_eq!(
                 gg.open_reservations(),
-                vec![id],
+                vec![id.get()],
                 "only the uncertain one stays open"
             );
             assert_eq!(
@@ -3143,10 +3308,14 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 4);
     }
 
-    // The key's exact shape: the format label, upper-case method, normalised URL, payee and
-    // the full SHA-256 of the body, one per line.
+    // What the flow feeds the entry id: the upper-cased method, the normalised URL, the
+    // payee and the body bytes (no body and an empty body alike). The keyed encoding itself is
+    // pinned by the store's known-answer test.
     #[test]
-    fn the_pending_key_has_a_fixed_shape() {
+    fn the_entry_id_is_fed_the_normalised_request() {
+        let (d, _m, _p, flow) = setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let _ = d;
+        let store = flow.pending.store();
         let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
         let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
         let req = HttpRequest {
@@ -3159,10 +3328,19 @@ mod tests {
         let url = key_url(&parse_url(&req.url).unwrap()).unwrap();
         assert_eq!(url, "https://api.example.com/report?q=A");
         assert_eq!(
-            pending_key(&req, &url, &option),
-            format!(
-                "zenvoy-pending-v2\nPOST\nhttps://api.example.com/report?q=A\n{PAY_TO}\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-            )
+            entry_id(store, &req, &url, &option),
+            store.entry_id("POST", "https://api.example.com/report?q=A", PAY_TO, b"abc")
+        );
+        assert_eq!(
+            entry_id(store, &with_body(post(URL), None), URL, &option),
+            entry_id(store, &with_body(post(URL), Some(b"")), URL, &option)
+        );
+        let big = vec![b'a'; 1024 * 1024];
+        let mut other = big.clone();
+        other[1024 * 1024 - 1] = b'b';
+        assert_ne!(
+            entry_id(store, &with_body(post(URL), Some(&big)), URL, &option),
+            entry_id(store, &with_body(post(URL), Some(&other)), URL, &option)
         );
     }
 
@@ -3198,25 +3376,6 @@ mod tests {
         }
     }
 
-    // The key holds a fixed-size digest of the body, never the body: a pending entry costs
-    // the same memory for a 1 MiB body as for none.
-    #[test]
-    fn the_pending_key_does_not_grow_with_the_body() {
-        let required = parse_payment_required(&challenge(PAY_TO, "50000", json!({}))).unwrap();
-        let option = select_option(&required, ZcashNetwork::Testnet).unwrap();
-        let empty = pending_key(&with_body(post(URL), None), URL, &option);
-        let big = vec![b'a'; 1024 * 1024];
-        let large = pending_key(&with_body(post(URL), Some(&big)), URL, &option);
-        assert_eq!(empty.len(), large.len());
-        assert_ne!(empty, large);
-        let mut other = big.clone();
-        other[1024 * 1024 - 1] = b'b';
-        assert_ne!(
-            large,
-            pending_key(&with_body(post(URL), Some(&other)), URL, &option)
-        );
-    }
-
     /// The fake merchant, except that every paid request gets an answer over the fetcher's
     /// size limit (#116).
     struct PaidTooLarge(Arc<FakeMerchant>);
@@ -3247,7 +3406,7 @@ mod tests {
             fetcher: PaidTooLarge(merchant.clone()),
             payer: payer.clone(),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3296,7 +3455,7 @@ mod tests {
             fetcher: PaidDown(merchant.clone()),
             payer: payer.clone(),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3341,7 +3500,7 @@ mod tests {
             fetcher: UnpaidTooLarge(merchant.clone(), big.clone()),
             payer: payer.clone(),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3402,7 +3561,7 @@ mod tests {
             fetcher: merchant,
             payer: payer.clone(),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3506,7 +3665,7 @@ mod tests {
                 detail: "broadcast timed out".into(),
             })),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3542,7 +3701,7 @@ mod tests {
                 detail: "wallet task stopped".into(),
             })),
             guard: flow.guard,
-            pending: PendingPayments::default(),
+            pending: flow.pending,
             gate: PaymentGate::default(),
             config: flow.config,
             now: flow.now,
@@ -3619,7 +3778,7 @@ mod tests {
                 fetcher: Down,
                 payer: FixedPayer::new(Ok(TXID.into())),
                 guard: paid.guard,
-                pending: PendingPayments::default(),
+                pending: paid.pending,
                 gate: PaymentGate::default(),
                 config: paid.config,
                 now: paid.now,
@@ -3632,7 +3791,7 @@ mod tests {
                 fetcher: PaidTooLarge(merchant),
                 payer: FixedPayer::new(Ok(TXID.into())),
                 guard: big.guard,
-                pending: PendingPayments::default(),
+                pending: big.pending,
                 gate: PaymentGate::default(),
                 config: big.config,
                 now: big.now,
@@ -3648,7 +3807,7 @@ mod tests {
                     detail: format!("lost api.example.com after 50000 zats, txid {TXID}"),
                 })),
                 guard: unsure.guard,
-                pending: PendingPayments::default(),
+                pending: unsure.pending,
                 gate: PaymentGate::default(),
                 config: unsure.config,
                 now: unsure.now,
@@ -3696,5 +3855,532 @@ mod tests {
         ] {
             assert!(!logs.contains(needle), "log carries {needle:?}:\n{logs}");
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The pending-payment store (ADR-0030)
+
+    /// How many entries a fresh load of `dir` finds: what a restart would know.
+    fn on_disk<F: Fetcher, P: Payer>(dir: &std::path::Path, flow: &Flow<F, P>) -> usize {
+        let keys = crate::pending::PendingKeys::derive(&[5u8; 64]).unwrap();
+        let g = flow.guard.lock().unwrap();
+        let (store, _) = PendingStore::load(
+            dir,
+            keys,
+            zenvoy_wallet::NetworkKind::Testnet,
+            &*g,
+            1_800_000_000,
+            Instant::now(),
+        )
+        .unwrap();
+        store.len()
+    }
+
+    /// The daemon started again on `dir`: the ledger and the store are opened from disk, with
+    /// the store's wall clock at `wall`.
+    fn reopen<P: Payer>(
+        dir: &std::path::Path,
+        merchant: Arc<FakeMerchant>,
+        payer: P,
+        wall: u64,
+    ) -> Flow<Arc<FakeMerchant>, P> {
+        let ledger = Ledger::open(
+            &dir.join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+        )
+        .unwrap();
+        let g = Arc::new(Mutex::new(
+            Guard::new(policy(60_000), ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
+        ));
+        let keys = crate::pending::PendingKeys::derive(&[5u8; 64]).unwrap();
+        let (store, _) = PendingStore::load(
+            dir,
+            keys,
+            zenvoy_wallet::NetworkKind::Testnet,
+            &*g.lock().unwrap(),
+            wall,
+            Instant::now(),
+        )
+        .unwrap();
+        Flow {
+            fetcher: merchant,
+            payer,
+            guard: g,
+            pending: PendingPayments::new(Arc::new(store)),
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(50),
+                retry_interval: Duration::from_millis(1),
+                tor: false,
+            },
+            now: || 1_800_000_000,
+        }
+    }
+
+    fn fresh_payer() -> Arc<FakePayer> {
+        Arc::new(FakePayer {
+            calls: AtomicUsize::new(0),
+            memos: Mutex::new(vec![]),
+            fee_ceilings: Mutex::new(vec![]),
+            fail: false,
+        })
+    }
+
+    /// The same flow with another payer.
+    fn with_payer<P: Payer>(
+        flow: Flow<Arc<FakeMerchant>, Arc<FakePayer>>,
+        payer: P,
+    ) -> Flow<Arc<FakeMerchant>, P> {
+        Flow {
+            fetcher: flow.fetcher,
+            payer,
+            guard: flow.guard,
+            pending: flow.pending,
+            gate: flow.gate,
+            config: flow.config,
+            now: flow.now,
+        }
+    }
+
+    /// A payer that lets other tasks run before it pays.
+    struct Yielding(Arc<FakePayer>);
+
+    #[async_trait]
+    impl Payer for Yielding {
+        async fn pay(
+            &self,
+            to: &str,
+            zats: u64,
+            memo: Option<String>,
+            max_fee_zats: u64,
+        ) -> Result<String, PayError> {
+            tokio::task::yield_now().await;
+            self.0.pay(to, zats, memo, max_fee_zats).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_payment_survives_a_restart() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let first_proof = merchant.seen_signatures.lock().unwrap()[0].clone();
+        drop(flow);
+
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant.clone(), again.clone(), 1_800_000_010);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0, "not paid again");
+        let seen = merchant.seen_signatures.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&first_proof), "the proof as first sent");
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_calls_after_restart_pay_once() {
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        drop(flow);
+        let payer = fresh_payer();
+        let flow = reopen(d.path(), merchant, Yielding(payer.clone()), 1_800_000_000);
+        let (a, b) = tokio::join!(flow.pay_and_fetch(post(URL)), flow.pay_and_fetch(post(URL)));
+        assert_eq!(a.unwrap_err().txid.as_deref(), Some(TXID));
+        assert_eq!(b.unwrap_err().txid.as_deref(), Some(TXID));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(flow.pending.store().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_is_a_new_purchase_after_restart() {
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        // 60 s of challenge timeout plus 50 ms of retry window, rounded up: 61 s.
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant, again.clone(), 1_800_000_062);
+        assert_eq!(flow.pending.store().len(), 0, "dropped at load");
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(again.calls.load(Ordering::SeqCst), 1, "a new purchase");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_refusal_is_remembered_across_restart() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        mark_replayed(&merchant);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        drop(flow);
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant, again.clone(), 1_800_000_010);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_maybe_sent_payment_with_a_txid_survives_restart() {
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = with_payer(
+            flow,
+            FixedPayer::new(Err(PayError::MaybeSent {
+                txid: Some(TXID.into()),
+                detail: "broadcast timed out".into(),
+            })),
+        );
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        drop(flow);
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant.clone(), again.clone(), 1_800_000_010);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0, "not paid again");
+        let seen = merchant.seen_signatures.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the recorded proof is presented");
+        assert!(seen.iter().all(|s| s == &seen[0]));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_until_the_pending_entry_is_on_disk() {
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = Arc::new(flow);
+        let in_flight = Arc::new(AtomicUsize::new(usize::MAX));
+        {
+            let (flow, in_flight) = (flow.clone(), in_flight.clone());
+            crate::pending::on_next_write(Box::new(move || {
+                in_flight.store(flow.gate.in_flight(), Ordering::SeqCst);
+            }));
+        }
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            in_flight.load(Ordering::SeqCst),
+            1,
+            "the payment counts as in flight while its entry is written"
+        );
+        assert_eq!(on_disk(d.path(), &flow), 1);
+    }
+
+    // Between the payer returning and the entry being stored the call never yields: a call
+    // dropped at its first suspension after paying (an agent that disconnects) still leaves the
+    // payment on record.
+    #[tokio::test]
+    async fn a_call_dropped_right_after_paying_still_leaves_the_payment_on_record() {
+        let (d, _merchant, payer, mut flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        flow.config.max_wait = Duration::from_secs(3600);
+        flow.config.retry_interval = Duration::from_secs(3600);
+        let mut call = Box::pin(flow.pay_and_fetch(post(URL)));
+        let polled = std::future::Future::poll(
+            call.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        );
+        assert!(polled.is_pending());
+        drop(call);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(flow.pending.store().len(), 1);
+        assert_eq!(on_disk(d.path(), &flow), 1);
+    }
+
+    /// Takes the entry out of the store at the first paid request, as an expiry sweep could.
+    struct SweptMidway(Arc<FakeMerchant>, Arc<PendingStore>);
+
+    #[async_trait]
+    impl Fetcher for SweptMidway {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            let paid = req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE);
+            if paid {
+                let _ = self.1.sweep(Instant::now() + Duration::from_secs(86_400));
+            }
+            self.0.fetch(req).await
+        }
+    }
+
+    // A call presents the payment it holds until it ends: an entry that leaves the store
+    // meanwhile never leads to a second payment in the same call.
+    #[tokio::test]
+    async fn an_entry_that_leaves_the_store_mid_call_never_leads_to_a_second_payment() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 3, false, 60_000);
+        let store = flow.pending.store().clone();
+        let flow = Flow {
+            fetcher: SweptMidway(merchant.clone(), store.clone()),
+            payer: payer.clone(),
+            guard: flow.guard,
+            pending: flow.pending,
+            gate: flow.gate,
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_secs(5),
+                retry_interval: Duration::from_millis(1),
+                tor: false,
+            },
+            now: flow.now,
+        };
+        let out = flow.pay_and_fetch(get(URL)).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let seen = merchant.seen_signatures.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|s| s == &seen[0]), "one proof throughout");
+    }
+
+    #[tokio::test]
+    async fn a_full_store_refuses_before_reserving() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = Flow {
+            pending: test_pending_capped(&d.path().join("capped"), &flow.guard, 1),
+            ..flow
+        };
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let before = ledger_text(d.path());
+        let err = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert_eq!(err.message, STORE_FULL);
+        assert!(err.txid.is_none());
+        assert_eq!(ledger_text(d.path()), before, "nothing reserved");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        // What is already paid is still reused.
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        drop(merchant);
+    }
+
+    #[tokio::test]
+    async fn the_cap_holds_under_concurrency() {
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = Flow {
+            pending: test_pending_capped(&d.path().join("capped"), &flow.guard, 1),
+            ..flow
+        };
+        let flow = with_payer(flow, Yielding(payer.clone()));
+        let (a, b) = tokio::join!(
+            flow.pay_and_fetch(with_body(post(URL), Some(b"one"))),
+            flow.pay_and_fetch(with_body(post(URL), Some(b"two")))
+        );
+        let codes = [a.unwrap_err().code, b.unwrap_err().code];
+        assert!(codes.contains(&"unavailable"), "{codes:?}");
+        assert!(codes.contains(&"not_accepted"), "{codes:?}");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(flow.pending.store().len(), 1);
+    }
+
+    // A payment whose entry cannot be written is still answered with its txid and still
+    // reused; new payments are refused before reserving until a write succeeds.
+    #[tokio::test]
+    async fn a_degraded_store_refuses_new_payments_and_recovers() {
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        crate::pending::fail_next_write();
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "reused in memory");
+        let before = ledger_text(d.path());
+        let err = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert_eq!(err.message, STORE_UNWRITABLE);
+        assert_eq!(ledger_text(d.path()), before, "nothing reserved");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        // The next sweep writes the file: new payments are accepted again.
+        flow.pending.store().sweep(Instant::now()).unwrap();
+        assert_eq!(on_disk(d.path(), &flow), 1);
+        let _ = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_hit_an_internal_error_refuses_new_payments_before_reserving() {
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        flow.pending.store().poison_for_tests();
+        let before = ledger_text(d.path());
+        let err = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert_eq!(err.message, STORE_INTERNAL);
+        assert_eq!(ledger_text(d.path()), before);
+        // What is already paid keeps working.
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_whose_removal_cannot_be_written_still_returns_the_content() {
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        // The entry's own write works; the write that removes it fails.
+        crate::pending::on_next_write(Box::new(|| {
+            crate::pending::on_next_write(Box::new(crate::pending::fail_next_write));
+        }));
+        let out = flow.pay_and_fetch(post(URL)).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(flow.pending.store().len(), 0, "gone in memory");
+        assert_eq!(on_disk(d.path(), &flow), 1, "not yet on disk");
+        flow.pending.store().sweep(Instant::now()).unwrap();
+        assert_eq!(on_disk(d.path(), &flow), 0, "the next sweep writes it");
+    }
+
+    // A txid the wallet returned in a shape no proof can carry: the call ends for the
+    // operator with the txid, and the payment stays on record so a retry pays nothing.
+    #[tokio::test]
+    async fn a_payment_with_an_unusable_txid_is_recorded_and_not_paid_again() {
+        let (_d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = with_payer(flow, FixedPayer::new(Ok("not a txid".into())));
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(err.txid.as_deref(), Some("not a txid"));
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(flow.payer.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_delivery_removes_the_entry() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        *merchant.paid_status.lock().unwrap() = Some(500);
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(on_disk(d.path(), &flow), 1, "an error status keeps it");
+        *merchant.paid_status.lock().unwrap() = None;
+        let out = flow.pay_and_fetch(post(URL)).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(on_disk(d.path(), &flow), 0, "the delivery removes it");
+    }
+
+    #[tokio::test]
+    async fn expired_entries_leave_the_disk_without_a_new_payment() {
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(on_disk(d.path(), &flow), 1);
+        let dropped = flow
+            .pending
+            .store()
+            .sweep(Instant::now() + Duration::from_secs(62))
+            .unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(on_disk(d.path(), &flow), 0);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // The entry names the reservation its payment was made under, the one the ledger holds.
+    #[tokio::test]
+    async fn each_entry_names_the_reservation_of_its_payment() {
+        let (_d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let _ = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        let reservations: Vec<u64> = flow
+            .pending
+            .store()
+            .views(Instant::now())
+            .iter()
+            .map(|v| v.reservation)
+            .collect();
+        assert_eq!(reservations.len(), 2);
+        assert_ne!(reservations[0], reservations[1]);
+        let g = flow.guard.lock().unwrap();
+        for r in reservations {
+            assert!(g.is_reserve(r), "reservation {r} is a reserve entry");
+        }
+    }
+
+    // An entry's time never runs behind the ledger's last time, even when the wall clock does.
+    #[tokio::test]
+    async fn an_entry_is_dated_no_earlier_than_the_ledgers_last_time() {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        drop(flow);
+        let dir = d.path().join("ahead");
+        std::fs::create_dir(&dir).unwrap();
+        let ledger = Ledger::create(
+            &dir.join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+            1_800_000_500,
+        )
+        .unwrap();
+        let g = Arc::new(Mutex::new(
+            Guard::new(policy(60_000), ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
+        ));
+        let flow = Flow {
+            fetcher: merchant,
+            payer: payer.clone(),
+            pending: test_pending(&dir, &g),
+            guard: g,
+            gate: PaymentGate::default(),
+            config: FlowConfig {
+                network: ZcashNetwork::Testnet,
+                max_wait: Duration::from_millis(50),
+                retry_interval: Duration::from_millis(1),
+                tor: false,
+            },
+            now: || 1_800_000_000,
+        };
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        let views = flow.pending.store().views(Instant::now());
+        assert_eq!(views.len(), 1);
+        assert!(
+            views[0].created_at >= 1_800_000_500,
+            "{}",
+            views[0].created_at
+        );
+    }
+
+    // A recorded proof that cannot be opened is never replaced by a new payment: the retry
+    // ends for the operator with the txid.
+    #[tokio::test]
+    async fn a_recorded_payment_whose_proof_cannot_be_opened_is_not_paid_again() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        crate::pending::fail_sealing(true);
+        let first = flow.pay_and_fetch(post(URL)).await;
+        crate::pending::fail_sealing(false);
+        assert_eq!(first.unwrap_err().code, "not_accepted");
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(err.message, UNUSABLE_PROOF);
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 }
