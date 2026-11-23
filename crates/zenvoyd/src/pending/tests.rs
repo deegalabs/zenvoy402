@@ -132,7 +132,7 @@ fn add(
     slot.fill(
         NewEntry {
             id,
-            reservation,
+            reservation: ReservationId::for_tests(reservation),
             txid,
             amount_zats: 1_000 + reservation,
             created_at: T0 + 20,
@@ -296,7 +296,7 @@ fn an_entry_view_debug_shows_neither_txid_nor_amount() {
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 987_654_321,
             created_at: T0 + 20,
@@ -1025,7 +1025,7 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
     slot.fill(
         NewEntry {
             id: id_of(3),
-            reservation: 4,
+            reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1152,7 +1152,7 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0,
@@ -1479,7 +1479,7 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     b.fill(
         NewEntry {
             id: id_of(2),
-            reservation: 3,
+            reservation: ReservationId::for_tests(3),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1493,7 +1493,7 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     c.fill(
         NewEntry {
             id: id_of(3),
-            reservation: 4,
+            reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1706,7 +1706,7 @@ fn the_sealed_blob_opens_under_the_known_answer_seal_key() {
 fn made<'a>(id: EntryId, txid: &'a str, content: Content<'a>) -> NewEntry<'a> {
     NewEntry {
         id,
-        reservation: 2,
+        reservation: ReservationId::for_tests(2),
         txid,
         amount_zats: 1,
         created_at: T0 + 20,
@@ -1843,7 +1843,7 @@ fn a_lifetime_beyond_the_maximum_is_clamped_not_refused() {
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1881,7 +1881,7 @@ fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() 
     slot.fill(
         NewEntry {
             id,
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1984,7 +1984,7 @@ fn the_maximal_entry_fits_the_read_bound() {
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: u64::MAX >> 1,
+            reservation: ReservationId::for_tests(u64::MAX >> 1),
             txid: &txid,
             amount_zats: u64::MAX,
             created_at: u64::MAX - MAX_LIFETIME_SECS,

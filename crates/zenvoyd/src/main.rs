@@ -2219,7 +2219,7 @@ mod pending_cmd_tests {
             .fill(
                 pending::NewEntry {
                     id,
-                    reservation: 1,
+                    reservation: zenvoy_guard::ReservationId::for_tests(1),
                     txid: TXID,
                     amount_zats: 1_000,
                     created_at: T + 2,

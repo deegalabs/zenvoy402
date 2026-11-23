@@ -16,9 +16,9 @@
 //! ([`validate_body`], the same function the writer runs before every write), that every
 //! reservation is a payment `Reserve` of this ledger, and that every sealed blob opens under
 //! its entry's associated data. The writer checks shapes and bounds only: it never writes a
-//! file whose shapes or bounds the load would refuse, but it does not consult the ledger, so
-//! the reservation ids it records are the caller's responsibility. Any failure refuses the start with a typed [`PendingError`]
-//! naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
+//! file whose shapes or bounds the load would refuse, but it does not consult the ledger: the
+//! reservation id of a new entry is a [`ReservationId`], which only the guard issues. Any
+//! failure refuses the start with a typed [`PendingError`] naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
 //! a writer of the data directory can delete the file, which loads as an empty store.
 //!
 //! What the file holds per entry: a keyed id (HMAC of the request's method, URL, payee and
@@ -59,7 +59,7 @@ use chacha20poly1305::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, LEDGER_FILE};
+use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, ReservationId, LEDGER_FILE};
 use zenvoy_wallet::NetworkKind;
 use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
 use zeroize::Zeroizing;
@@ -354,7 +354,8 @@ pub enum Opened {
 /// A payment to record. This binary always records a txid.
 pub struct NewEntry<'a> {
     pub id: EntryId,
-    pub reservation: u64,
+    /// The reservation the guard issued for this payment (never a bare integer).
+    pub reservation: ReservationId,
     pub txid: &'a str,
     pub amount_zats: u64,
     /// The store's now ([`store_now`]) when the payment was made.
@@ -498,13 +499,13 @@ impl Slot<'_> {
         // An empty blob is "no usable proof" in memory and a shape the writer refuses.
         let sealed = seal(
             &self.store.keys,
-            &ad(&e.id, e.reservation, txid.as_deref()),
+            &ad(&e.id, e.reservation.get(), txid.as_deref()),
             kind,
             content,
         )
         .unwrap_or_default();
         let entry = Entry {
-            reservation: e.reservation,
+            reservation: e.reservation.get(),
             txid,
             amount_zats: e.amount_zats,
             created_at: e.created_at,
