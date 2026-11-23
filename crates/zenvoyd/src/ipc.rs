@@ -615,7 +615,7 @@ pub(crate) struct Gate<H> {
 }
 
 impl<H: Handler> Gate<H> {
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon builds its gate with `with_control`
     pub(crate) fn new(handler: Arc<H>, limits: Limits) -> Self {
         Self::with_control(handler, limits, Control::new(&limits))
     }
