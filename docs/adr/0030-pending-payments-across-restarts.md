@@ -100,13 +100,39 @@ recorded lifetime, not by the current `--max-wait`. So a lower `--max-wait` betw
 shortens an entry already recorded, and a clock that went back gains an entry at most its own
 lifetime.
 
+An entry's creation time has its own type, issued only by the store's clock function (the one
+that never runs behind the ledger's last time), so no other clock can date an entry.
+
+A live entry is reused under the policy of the run that finds it, not the one that recorded
+it. Before any request the guard asks whether the host may be contacted: a host removed from
+the allowlist, or a paused daemon, gets no request and its entry is kept until it expires. A
+resent proof is checked against that host rule only: it moves no money, so the payee pin and
+the price caps do not apply to it, and a host whose pin changed while its entry lives receives
+the recorded proof of the old payment. Once the entry expires the same request is a new
+purchase, and the guard refuses a challenge for the old payee.
+
 ### 7. Startup
 
 `zenvoyd run` opens the guard, then loads the store, then opens the wallet. A store it cannot
 trust refuses the start with an error that names `zenvoyd pending discard`. A missing file loads
 as an empty store. The load logs its counts and the entries created ahead of the clock, and
-warns when the store could not be written at load. While running, the daemon sweeps the store every sync
-interval, dropping expired entries and rewriting the file whenever it is degraded.
+warns when the store could not be written at load.
+
+After the guard is reconciled with the wallet and before the daemon reports ready, every entry
+is checked against the ledger state of its reservation (committed with the entry's txid,
+committed with another or an unknown txid, still open, released, or not a reservation of this
+ledger). The check logs one summary line with the counts and one warning per entry that is not
+committed with its own txid; a warning carries the reservation id and the txid tag only. The
+check removes nothing and writes nothing (section 5). When the file was missing and the ledger
+records a commit within the store's maximum lifetime, one warning says that a retry of a
+request paid in that time pays again.
+
+While running, the daemon sweeps the store every sync interval, dropping expired entries and
+rewriting the file whenever it is degraded. The sweep task starts before the daemon reports
+ready and is watched: if it ends, for any reason, the daemon logs an error, shuts down as on a
+stop request, and exits with an error, so a supervisor sees the failure. It is not restarted
+in place: a store that is never swept again would keep expired entries on disk and, once
+degraded, refuse new payments for good.
 
 ### 8. Recording a payment
 
@@ -120,6 +146,11 @@ txid of a shape the format refuses, or content that could not be sealed) stays i
 and is left out of the file; the other entries still reach the disk, and the store stays
 degraded, refusing new payments, until that entry is delivered or expires. A recorded proof that cannot be
 opened is `payment_failed` with the txid for the operator, never a new payment.
+
+Two txid checks exist, with different bounds, on purpose: the file's shape (at most 128 bytes,
+checked by the store when it writes and loads) and the proof's shape (checked by the x402
+client when it builds the proof). Every combination ends without a second payment; which one
+fails decides only whether the entry reaches the file or the store degrades.
 
 A call keeps presenting the proof it holds: it never reads the store again after paying or
 finding the entry, so an entry that leaves the store meanwhile never leads to a second payment
