@@ -175,7 +175,7 @@ fn file03_pass_fail_and_not_checked() {
 }
 
 // The pending-payment store is checked like the other data files when it exists; its absence
-// (before the first run, or after `pending discard`) is no finding.
+// (before the first run, or after `pending discard` or `ledger reset`) is no finding.
 #[test]
 fn file03_checks_the_pending_store_only_when_it_exists() {
     let (s, o) = reference();

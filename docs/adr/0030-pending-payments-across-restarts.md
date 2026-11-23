@@ -101,38 +101,51 @@ shortens an entry already recorded, and a clock that went back gains an entry at
 lifetime.
 
 An entry's creation time has its own type, issued only by the store's clock function (the one
-that never runs behind the ledger's last time), so no other clock can date an entry.
+that never runs behind the ledger's last time), so an entry cannot be dated with a time that
+skipped that floor.
 
 A live entry is reused under the policy of the run that finds it, not the one that recorded
 it. Before any request the guard asks whether the host may be contacted: a host removed from
 the allowlist, or a paused daemon, gets no request and its entry is kept until it expires. A
 resent proof is checked against that host rule only: it moves no money, so the payee pin and
 the price caps do not apply to it, and a host whose pin changed while its entry lives receives
-the recorded proof of the old payment. Once the entry expires the same request is a new
-purchase, and the guard refuses a challenge for the old payee.
+the recorded proof of the old payment when its challenge still names the payee that was paid.
+A challenge that names the new payee is another request (the payee is part of the request
+identity, ADR-0011): a new purchase, decided by the guard like any other, and the entry for the
+old payee is not used for it. Once the entry expires the same request is a new purchase, and
+the guard refuses a challenge for the old payee.
 
 ### 7. Startup
 
 `zenvoyd run` opens the guard, then loads the store, then opens the wallet. A store it cannot
 trust refuses the start with an error that names `zenvoyd pending discard`. A missing file loads
-as an empty store. The load logs its counts and the entries created ahead of the clock, and
-warns when the store could not be written at load.
+as an empty store, and the load writes the empty file. The load logs its counts and the
+entries created ahead of the clock, and warns when the store could not be written at load.
+When the file was missing and the ledger records a commit within the store's maximum
+lifetime, one warning says that a payment made in that time and not yet delivered is no longer
+on record, so a retry of its request pays again. It is given at load, before the wallet is
+opened: a start that fails later has already written the empty file, so the next start would
+find one and could not give it. The startup check below gives it instead only when the load did
+not, so a recent commit that reconciliation adds still counts.
 
 After the guard is reconciled with the wallet and before the daemon reports ready, every entry
 is checked against the ledger state of its reservation (committed with the entry's txid,
 committed with another or an unknown txid, still open, released, or not a reservation of this
 ledger). The check logs one summary line with the counts and one warning per entry that is not
 committed with its own txid; a warning carries the reservation id and the txid tag only. The
-check removes nothing and writes nothing (section 5). When the file was missing and the ledger
-records a commit within the store's maximum lifetime, one warning says that a retry of a
-request paid in that time pays again.
+check removes nothing and writes nothing (section 5). The place of the check, after
+reconciliation and before ready, holds by reading `zenvoyd run`; the test of the running daemon
+shows that the check runs and comes before the first sweep, not its order against
+reconciliation.
 
 While running, the daemon sweeps the store every sync interval, dropping expired entries and
 rewriting the file whenever it is degraded. The sweep task starts before the daemon reports
-ready and is watched: if it ends, for any reason, the daemon logs an error, shuts down as on a
-stop request, and exits with an error, so a supervisor sees the failure. It is not restarted
-in place: a store that is never swept again would keep expired entries on disk and, once
-degraded, refuse new payments for good.
+ready. From the moment the agent API serves it is watched: if it has ended, for any reason, the
+daemon logs an error, shuts down as on a stop request, and exits with an error, so a supervisor
+sees the failure. `run --once` stops the task and does not watch it. The daemon does not keep
+serving without it: a store that is never swept again would keep expired entries on disk and,
+once degraded, could refuse new payments indefinitely. The task is not restarted in place;
+starting again is left to the operator or the supervisor.
 
 ### 8. Recording a payment
 

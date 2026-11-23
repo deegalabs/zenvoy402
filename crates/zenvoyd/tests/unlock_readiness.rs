@@ -215,7 +215,7 @@ fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
 }
 
 // `zenvoyd run` checks the pending-payment store against the ledger before it says READY, and
-// starts the sweep task that rewrites the store every interval (ADR-0030). The task's debug
+// starts the sweep task that sweeps the store every interval (ADR-0030). The task's debug
 // line, every `--interval 1` s while the daemon waits on lightwalletd, shows it runs.
 #[test]
 fn the_running_daemon_checks_the_pending_store_and_starts_its_sweep() {

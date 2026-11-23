@@ -1524,9 +1524,9 @@ mod tests {
         server.abort();
     }
 
-    // An agent that disconnects while its request runs does not cancel it: a payment in
-    // progress runs to its end (and its pending entry is recorded), so the agent's retry
-    // reuses it instead of paying again (ADR-0030).
+    // An agent that disconnects while its request runs does not cancel it: the call runs on as
+    // if the agent were still connected, and a payment it makes is recorded like any other
+    // (ADR-0030).
     #[tokio::test]
     async fn a_disconnect_does_not_cancel_the_request_in_progress() {
         let hold = Arc::new(Semaphore::new(0));
