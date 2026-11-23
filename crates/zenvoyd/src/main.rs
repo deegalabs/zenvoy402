@@ -470,7 +470,7 @@ async fn run(cli: Cli) -> Result<()> {
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
             // Fail closed as well: payments made and not yet delivered are known before the
             // agent API exists, so a retry after a restart reuses them (ADR-0030).
-            let pending_store = {
+            let (pending_store, pending_load) = {
                 let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
                 let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
                 let (store, report) = pending::PendingStore::load(
@@ -481,17 +481,8 @@ async fn run(cli: Cli) -> Result<()> {
                     unix_now(),
                     std::time::Instant::now(),
                 )?;
-                info!(
-                    entries = store.len(),
-                    expired_dropped = report.expired_dropped,
-                    clock_ahead = report.clock_ahead,
-                    created = report.created,
-                    "pending-payment store loaded"
-                );
-                if report.write_failed {
-                    warn!("could not write the pending store at load; new payments are refused until a write succeeds");
-                }
-                Arc::new(store)
+                flow::log_pending_load(&store, &report);
+                (Arc::new(store), report)
             };
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
@@ -499,6 +490,19 @@ async fn run(cli: Cli) -> Result<()> {
             // Load the wallet's view of recent spends and settle reservations a previous
             // process left open, before any payment can be evaluated (issues #8, #22).
             service::prepare_guard(&wallet, &guard, unix_now())?;
+            // After reconciliation: every pending entry against its reservation's ledger state,
+            // logged; nothing is removed (ADR-0030).
+            {
+                let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                flow::startup_check(&pending_store, &pending_load, &*g, unix_now());
+            }
+            // Expired entries leave the disk on every interval, and a store that could not
+            // write retries here (it refuses new payments meanwhile). Watched below: the daemon
+            // stops if it ends.
+            let mut sweep_task = tokio::spawn(flow::sweep_pending(
+                pending_store.clone(),
+                Duration::from_secs(interval),
+            ));
             // Every local start step passed; only the network ones follow (ADR-0027).
             sd_notify::ready();
             let transport = base_transport(cli.tor, &dir).await?;
@@ -523,6 +527,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
 
             if once {
+                sweep_task.abort();
                 if let Err(e) = service::round(&mut wallet, &guard, &lwd, &seed, split).await {
                     service::log_round_failure(&e, "round failed");
                 }
@@ -579,19 +584,15 @@ async fn run(cli: Cli) -> Result<()> {
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
             });
-            // Expired entries leave the disk on every interval, and a store that could not
-            // write retries here (it refuses new payments meanwhile).
-            let sweep_task = tokio::spawn(flow::sweep_pending(
-                pending_store,
-                Duration::from_secs(interval),
-            ));
             let pause_guard = guard_for_signal;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
-                _ = sigterm() => info!("SIGTERM received; shutting down"),
-                r = server_task => warn!(result = ?r, "agent API stopped"),
-                _ = pause_on_sigusr1(pause_guard) => {}
-            }
+            let requested = async {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
+                    _ = sigterm() => info!("SIGTERM received; shutting down"),
+                    _ = pause_on_sigusr1(pause_guard) => {}
+                }
+            };
+            let stop = until_stop(requested, server_task, &mut sweep_task).await;
             service::shutdown(
                 &api_for_shutdown.flow.gate,
                 &guard_for_shutdown,
@@ -603,6 +604,9 @@ async fn run(cli: Cli) -> Result<()> {
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
+            if stop.is_failure() {
+                bail!("the pending-payment sweep stopped, so the daemon stopped with it; start it again");
+            }
         }
         Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
@@ -917,6 +921,45 @@ fn network_name(n: NetworkKind) -> &'static str {
 
 /// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
 /// stopping the process. Only the daemon's OS user or root can send it — not the agent.
+/// Why `zenvoyd run` stopped serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// A signal asked for it.
+    Requested,
+    /// The agent API's task ended.
+    ApiStopped,
+    /// The pending-payment sweep task ended: expired entries would stay on disk and a store
+    /// that could not write would never recover, so the daemon stops (ADR-0030).
+    SweepStopped,
+}
+
+impl Stop {
+    /// The daemon exits with an error.
+    fn is_failure(self) -> bool {
+        self == Self::SweepStopped
+    }
+}
+
+/// Serves until a stop is requested, the agent API ends, or the sweep task ends.
+async fn until_stop(
+    requested: impl std::future::Future<Output = ()>,
+    server_task: tokio::task::JoinHandle<Result<()>>,
+    sweep_task: &mut tokio::task::JoinHandle<()>,
+) -> Stop {
+    tokio::select! {
+        () = requested => Stop::Requested,
+        r = server_task => {
+            warn!(result = ?r, "agent API stopped");
+            Stop::ApiStopped
+        }
+        r = sweep_task => {
+            let how = if r.is_err() { "failed" } else { "ended" };
+            tracing::error!(how, "the pending-payment sweep task stopped; the daemon stops with it");
+            Stop::SweepStopped
+        }
+    }
+}
+
 /// Never returns on Unix; resolves immediately-pending forever on other platforms.
 /// Resolves on SIGTERM (systemctl stop, docker stop) so shutdown runs the same cleanup as
 /// Ctrl-C. Never resolves where SIGTERM does not exist.
@@ -2261,7 +2304,7 @@ mod pending_cmd_tests {
                     reservation: zenvoy_guard::ReservationId::for_tests(1),
                     txid: TXID,
                     amount_zats: 1_000,
-                    created_at: T + 2,
+                    created_at: pending::StoreTime::at(T + 2),
                     lifetime_secs: 600,
                     tor: false,
                     content: pending::Content::Proof(b"secret-proof-bytes"),
@@ -2439,5 +2482,56 @@ mod pending_cmd_tests {
                 }
             }
         ));
+    }
+}
+
+/// What stops `zenvoyd run` once it serves.
+#[cfg(test)]
+mod stop_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn serving() -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(std::future::pending())
+    }
+
+    // The sweep task is watched: if it ends, for any reason, the daemon stops serving and
+    // reports it, instead of running on with a store that is never swept again.
+    #[tokio::test]
+    async fn a_sweep_task_that_ends_stops_the_daemon() {
+        let mut ended = tokio::spawn(async {});
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            until_stop(std::future::pending(), serving(), &mut ended),
+        )
+        .await
+        .expect("a daemon whose sweep task ended kept serving");
+        assert_eq!(stop, Stop::SweepStopped);
+
+        #[allow(unreachable_code)]
+        let mut panicked = tokio::spawn(async { panic!("sweep failed") });
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            until_stop(std::future::pending(), serving(), &mut panicked),
+        )
+        .await
+        .expect("a daemon whose sweep task panicked kept serving");
+        assert_eq!(stop, Stop::SweepStopped);
+        assert!(stop.is_failure());
+    }
+
+    #[tokio::test]
+    async fn a_requested_stop_and_a_stopped_api_are_told_apart() {
+        let mut sweeping = tokio::spawn(std::future::pending::<()>());
+        let stop = until_stop(async {}, serving(), &mut sweeping).await;
+        assert_eq!(stop, Stop::Requested);
+        assert!(!stop.is_failure());
+        let api = tokio::spawn(async { Ok(()) });
+        assert_eq!(
+            until_stop(std::future::pending(), api, &mut sweeping).await,
+            Stop::ApiStopped
+        );
+        sweeping.abort();
     }
 }

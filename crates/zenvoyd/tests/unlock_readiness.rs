@@ -184,3 +184,78 @@ fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
         "the piped passphrase is still in the daemon's memory"
     );
 }
+
+// `zenvoyd run` checks the pending-payment store against the ledger before it says READY, and
+// starts the sweep task that rewrites the store every interval (ADR-0030). The task's debug
+// line, every `--interval 1` s while the daemon waits on lightwalletd, shows it runs.
+#[test]
+fn the_running_daemon_checks_the_pending_store_and_starts_its_sweep() {
+    let d = support::data_tempdir();
+    let pass = "pending sweep test passphrase";
+    init(d.path(), pass);
+    let sock = d.path().join("notify");
+    let rx = UnixDatagram::bind(&sock).unwrap();
+    rx.set_read_timeout(Some(WAIT)).unwrap();
+    let lwd = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("https://{}", lwd.local_addr().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .args([
+            "--dir",
+            d.path().to_str().unwrap(),
+            "--server",
+            &server,
+            "run",
+            "--interval",
+            "1",
+        ])
+        .env("NOTIFY_SOCKET", &sock)
+        .env("RUST_LOG", "info,zenvoyd=debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n").as_bytes());
+    let stderr = child.stderr.take().unwrap();
+    let (tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = [0u8; 64];
+    let n = rx.recv(&mut buf).expect("no READY from the daemon");
+    assert_eq!(&buf[..n], b"READY=1\nSTATUS=unlocked\n");
+    let deadline = Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    let swept = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                let done = line.contains("pending-payment store swept");
+                seen.push(line);
+                if done {
+                    break true;
+                }
+            }
+            Err(_) => break false,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let log = seen.join("\n");
+    assert!(swept, "no sweep line from the running daemon:\n{log}");
+    let check = seen
+        .iter()
+        .position(|l| l.contains("pending-payment startup check; no entry removed"))
+        .unwrap_or_else(|| panic!("no startup check line:\n{log}"));
+    let sweep = seen
+        .iter()
+        .position(|l| l.contains("pending-payment store swept"))
+        .unwrap();
+    assert!(check < sweep, "{log}");
+}
