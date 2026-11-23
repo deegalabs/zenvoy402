@@ -610,9 +610,7 @@ async fn run(cli: Cli) -> Result<()> {
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
-            if stop.is_failure() {
-                bail!("the pending-payment sweep stopped, so the daemon stopped with it; start it again");
-            }
+            stop.exit()?;
         }
         Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
@@ -925,8 +923,6 @@ fn network_name(n: NetworkKind) -> &'static str {
     }
 }
 
-/// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
-/// stopping the process. Only the daemon's OS user or root can send it — not the agent.
 /// Why `zenvoyd run` stopped serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -935,14 +931,20 @@ enum Stop {
     /// The agent API's task ended.
     ApiStopped,
     /// The pending-payment sweep task ended: expired entries would stay on disk and a store
-    /// that could not write would never recover, so the daemon stops (ADR-0030).
+    /// that could not write might never recover, so the daemon stops (ADR-0030).
     SweepStopped,
 }
 
 impl Stop {
-    /// The daemon exits with an error.
-    fn is_failure(self) -> bool {
-        self == Self::SweepStopped
+    /// How `zenvoyd run` ends after this stop: with an error when the sweep task stopped, so a
+    /// supervisor sees the failure.
+    fn exit(self) -> Result<()> {
+        if self == Self::SweepStopped {
+            bail!(
+                "the pending-payment sweep stopped, so the daemon stopped with it; start it again"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -966,7 +968,6 @@ async fn until_stop(
     }
 }
 
-/// Never returns on Unix; resolves immediately-pending forever on other platforms.
 /// Resolves on SIGTERM (systemctl stop, docker stop) so shutdown runs the same cleanup as
 /// Ctrl-C. Never resolves where SIGTERM does not exist.
 async fn sigterm() {
@@ -984,6 +985,9 @@ async fn sigterm() {
     std::future::pending::<()>().await
 }
 
+/// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
+/// stopping the process. Only the daemon's OS user or root can send it, not the agent.
+/// Never returns on Unix; resolves immediately-pending forever on other platforms.
 async fn pause_on_sigusr1(guard: Arc<Mutex<Guard>>) {
     #[cfg(unix)]
     {
@@ -2524,7 +2528,16 @@ mod stop_tests {
         .await
         .expect("a daemon whose sweep task panicked kept serving");
         assert_eq!(stop, Stop::SweepStopped);
-        assert!(stop.is_failure());
+    }
+
+    // `zenvoyd run` ends with an error only when the sweep task stopped; the other stops end
+    // it with success. The call at the end of `run` is by reading.
+    #[test]
+    fn only_a_stopped_sweep_ends_the_run_with_an_error() {
+        let err = Stop::SweepStopped.exit().unwrap_err();
+        assert!(err.to_string().contains("sweep stopped"), "{err}");
+        assert!(Stop::Requested.exit().is_ok());
+        assert!(Stop::ApiStopped.exit().is_ok());
     }
 
     #[tokio::test]
@@ -2532,7 +2545,6 @@ mod stop_tests {
         let mut sweeping = tokio::spawn(std::future::pending::<()>());
         let stop = until_stop(async {}, serving(), &mut sweeping).await;
         assert_eq!(stop, Stop::Requested);
-        assert!(!stop.is_failure());
         let api = tokio::spawn(async { Ok(()) });
         assert_eq!(
             until_stop(std::future::pending(), api, &mut sweeping).await,
