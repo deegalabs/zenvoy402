@@ -874,11 +874,10 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         match step.get() {
             Stage::Early => AgentError::new("unavailable", SHUTTING_DOWN_UNPAID),
             // Never a retryable pair: the payment may have been made.
-            Stage::Paying => AgentError::new(
-                "payment_failed",
-                "the wallet could not confirm the payment",
-            )
-            .with_contract(NEEDS_OPERATOR),
+            Stage::Paying => {
+                AgentError::new("payment_failed", "the wallet could not confirm the payment")
+                    .with_contract(NEEDS_OPERATOR)
+            }
             Stage::Holding { id, txid } => self.shutdown_kept(id, txid),
         }
     }
@@ -1381,8 +1380,8 @@ fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use crate::pending::ReservationOutcome;
+    use std::sync::atomic::AtomicBool;
 
     // #122, ZV-122-4: the two over-limit messages name no size: the limit is an operator
     // setting, so a number in them would be wrong for any other value. Pinned word for word.
@@ -3138,7 +3137,11 @@ mod tests {
             .unwrap();
         assert_eq!(out.status, 200);
         assert_eq!(out.payment.unwrap().txid, TXID);
-        assert_eq!(flow.pending.store().len(), 0, "delivered: the entry is removed");
+        assert_eq!(
+            flow.pending.store().len(),
+            0,
+            "delivered: the entry is removed"
+        );
     }
 
     #[tokio::test]
@@ -3157,7 +3160,10 @@ mod tests {
         merchant.sent.notified().await;
         flow.gate.begin_shutdown();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!task.is_finished(), "the send on the wire is not cut by the signal");
+        assert!(
+            !task.is_finished(),
+            "the send on the wire is not cut by the signal"
+        );
         flow.gate.cut_calls();
         let err = task.await.unwrap().unwrap_err();
         assert_eq!(err.code, "not_accepted");

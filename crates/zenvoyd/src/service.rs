@@ -473,6 +473,7 @@ pub fn prepare_guard(wallet: &Wallet, guard: &Arc<Mutex<Guard>>, now: u64) -> Re
 /// Shutdown sequence (issue #22): refuse new payments, wait up to `wait` for those in flight
 /// while the wallet task keeps running (their broadcasts need it), then stop the wallet task.
 /// Returns false if the wait expired; those reservations stay open for the next start.
+#[cfg(test)]
 pub async fn shutdown(
     gate: &PaymentGate,
     guard: &Mutex<Guard>,

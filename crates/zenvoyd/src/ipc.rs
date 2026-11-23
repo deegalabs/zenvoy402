@@ -36,9 +36,9 @@ use zenvoy_guard::Guard;
 use zenvoy_x402::ZcashNetwork;
 
 use crate::{
-    level::Level,
     flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
     http::{MerchantFetcher, ResponseLimit},
+    level::Level,
     service::WalletHandle,
     wire::{self, Call},
 };
@@ -615,6 +615,7 @@ pub(crate) struct Gate<H> {
 }
 
 impl<H: Handler> Gate<H> {
+    #[cfg(test)]
     pub(crate) fn new(handler: Arc<H>, limits: Limits) -> Self {
         Self::with_control(handler, limits, Control::new(&limits))
     }
@@ -1257,7 +1258,10 @@ mod tests {
         c.send(STATUS).await;
         hold.add_permits(2);
         assert_eq!(c.recv().await.expect("the answer in progress")["ok"], true);
-        assert!(c.recv().await.is_none(), "closed without handling the second");
+        assert!(
+            c.recv().await.is_none(),
+            "closed without handling the second"
+        );
         assert!(control.drained(Duration::from_secs(2)).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }

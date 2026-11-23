@@ -172,8 +172,7 @@ finding the entry, so an entry that leaves the store meanwhile never leads to a 
 in the same call. One lock per request identity is held from the lookup until the payment is
 recorded, so identical concurrent calls pay once.
 
-Shutdown behaviour for calls in progress is decided separately and will be recorded as an
-amendment.
+Shutdown behaviour for calls in progress is section 10.
 
 ### 9. Fail-closed load and recovery
 
@@ -187,6 +186,36 @@ so it needs a filesystem with hard links.
 Where the data directory has none, `zenvoyd pending discard` moves nothing and `zenvoyd ledger
 reset` refuses before it touches the ledger; both say so, and the way out is to move
 `pending.json` out of the data directory by hand with zenvoyd stopped.
+
+### 10. Shutdown (amendment, 2026-11-23)
+
+Shutdown answers the calls it can answer before the process exits, and never tells a call
+whose payment may exist to retry as is.
+
+- **Signal.** One level-triggered flag, set once and never cleared (`level::Level`). A waiter
+  registers before it checks the level, so a call that asks after the flag was set still sees
+  it; an edge-triggered notify is not used. Setting it closes the payment gate, ends the accept
+  loop and the retry sleeps, and stops every connection loop from reading a further request.
+- **Sequence.** Signal, then wait up to `--shutdown-wait` for the pay steps (the signal never
+  touches them), then drain up to `min(--shutdown-wait, 5 s)`: the shutdown path waits until
+  every connection slot is back, which means every answer is written (the slots are shared with
+  the accept loop through `ipc::Control`; #133's refusal drains use their own slots and are not
+  counted). At the last fifth of the drain the calls still running are answered (`cut_calls`),
+  then the guard lock is taken and the wallet task stopped. Total at most `--shutdown-wait` plus
+  5 s, which fits Compose's 45 s and systemd's 90 s.
+- **Answers.** A call before the pay step: `unavailable` (no money moved). A call in the pay step
+  at the cut: `payment_failed` "could not confirm" (`false`, `true`), no txid, never a retryable
+  pair. A call holding a payment (made, or found in the store) and about to send, or in its retry
+  sleep: `not_accepted` with the txid, and no new send starts. A paid request already on the wire
+  finishes within the drain; past it, the same `not_accepted`. The `not_accepted` is `true`,
+  `false` only when the store holds the entry in its file with a proof to send, otherwise
+  `false`, `true`. The message is fixed and names no number.
+- **Rejected:** cancelling the pay step on the signal (a reservation would open with no answer
+  and no record); an edge-triggered notify (a late arrival misses it); answering only from the
+  connection layer (it does not know which step a call is in).
+- **Trade-off.** A call that paid during the wait gets `not_accepted` instead of the content
+  even if the merchant would have delivered at once: the daemon starts no new send once it is
+  stopping. The payment is kept, so the retry after the restart is not a second payment.
 
 ## Alternatives rejected
 

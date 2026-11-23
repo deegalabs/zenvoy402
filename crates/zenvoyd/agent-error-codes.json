@@ -103,8 +103,8 @@
       "money_moved": "yes",
       "fallback": { "retryable": true, "owner_action": false },
       "cases": [
-        { "when": "not yet accepted, or an error status: a retry reuses the payment", "retryable": true, "owner_action": false },
-        { "when": "message '... will not accept it ...': refused for good as replayed or invalid", "retryable": false, "owner_action": true }
+        { "when": "not yet accepted, or an error status, or the daemon is shutting down with the payment on disk: a retry reuses the payment", "retryable": true, "owner_action": false },
+        { "when": "message '... will not accept it ...': refused for good as replayed or invalid; or the daemon is shutting down and the payment is not on disk", "retryable": false, "owner_action": true }
       ]
     },
     {
