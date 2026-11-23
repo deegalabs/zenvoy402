@@ -2215,7 +2215,7 @@ mod pending_cmd_tests {
         .unwrap();
         let id = pending_keys().entry_id("GET", "https://a.example/r", "utest1x", b"");
         store
-            .reserve_slot()
+            .reserve_slot(std::time::Instant::now())
             .unwrap()
             .fill(
                 pending::NewEntry {

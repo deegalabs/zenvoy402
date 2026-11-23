@@ -626,7 +626,12 @@ impl PendingStore {
     /// Takes a place for a payment about to be made, before the guard reserves. The check and
     /// the take are one step under the store's lock. Refused while the store is degraded or
     /// full, or after a panic while it was locked; nothing is reserved and no money moves.
-    pub fn reserve_slot(&self) -> Result<Slot<'_>, PendingError> {
+    ///
+    /// The count is every entry in memory plus the slots taken, the same entries the writer
+    /// validates against the cap. At the cap, entries expired by `at` are removed first (and
+    /// the file rewritten), then the count is taken again; a failed rewrite leaves the store
+    /// degraded and refuses.
+    pub fn reserve_slot(&self, at: Instant) -> Result<Slot<'_>, PendingError> {
         let mut inner = self.lock();
         if inner.poisoned {
             return Err(PendingError::Poisoned);
@@ -635,7 +640,14 @@ impl PendingStore {
             return Err(PendingError::Degraded);
         }
         if inner.entries.len().saturating_add(inner.slots) >= self.cap {
-            return Err(PendingError::Full { cap: self.cap });
+            let before = inner.entries.len();
+            inner.entries.retain(|_, e| e.deadline > at);
+            if inner.entries.len() < before && self.persist(&mut inner).is_err() {
+                return Err(PendingError::Degraded);
+            }
+            if inner.entries.len().saturating_add(inner.slots) >= self.cap {
+                return Err(PendingError::Full { cap: self.cap });
+            }
         }
         #[cfg(test)]
         self.in_slot_window();

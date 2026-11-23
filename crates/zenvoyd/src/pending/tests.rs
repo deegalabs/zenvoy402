@@ -134,7 +134,7 @@ fn add(
     txid: &str,
     proof: Option<&[u8]>,
 ) -> Result<(), PendingError> {
-    let slot = store.reserve_slot()?;
+    let slot = store.reserve_slot(Instant::now())?;
     slot.fill(
         NewEntry {
             id,
@@ -298,7 +298,7 @@ fn key_types_and_the_store_have_redacted_debug() {
 fn an_entry_view_debug_shows_neither_txid_nor_amount() {
     let fx = Fx::new();
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
@@ -1032,7 +1032,7 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
     let fx = Fx::new();
     drop(two_entries(&fx)); // both expire at T0 + 620
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(3),
@@ -1079,7 +1079,7 @@ fn downtime_counts_against_the_remaining_time() {
 fn a_clock_that_went_backwards_is_clamped_to_the_maximum_lifetime() {
     let fx = Fx::new();
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
@@ -1130,7 +1130,7 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
         Instant::now(),
     )
     .unwrap();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
@@ -1275,11 +1275,14 @@ fn a_failed_write_degrades_the_store_keeps_the_old_file_and_recovers() {
         // The entry is kept in memory: a retry within this run reuses it.
         assert!(s.get(&id_of(3), Instant::now()).is_some());
         // New payments are refused before reserving.
-        assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+        assert!(matches!(
+            s.reserve_slot(Instant::now()),
+            Err(PendingError::Degraded)
+        ));
         // The next sweep retries the whole-file write and clears the state.
         s.sweep(Instant::now()).unwrap();
         assert!(!s.is_degraded());
-        assert!(s.reserve_slot().is_ok());
+        assert!(s.reserve_slot(Instant::now()).is_ok());
         drop(s);
         assert_eq!(fx.store().len(), 3);
     }
@@ -1324,7 +1327,10 @@ fn a_store_whose_creation_write_fails_starts_degraded() {
     let (s, report) = fx.load().unwrap();
     assert!(report.created && report.write_failed);
     assert!(s.is_degraded());
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
     s.retry_write().unwrap();
     assert!(fx.file().exists());
 }
@@ -1333,7 +1339,7 @@ fn a_store_whose_creation_write_fails_starts_degraded() {
 fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
     let fx = Fx::new();
     let s = two_entries(&fx);
-    let slot = s.reserve_slot().unwrap(); // a payment already under way
+    let slot = s.reserve_slot(Instant::now()).unwrap(); // a payment already under way
     let crashed = std::thread::scope(|sc| {
         sc.spawn(|| {
             let _held = s.lock();
@@ -1343,7 +1349,10 @@ fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
     });
     assert!(crashed.is_err());
     assert!(s.is_degraded());
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Poisoned)));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Poisoned)
+    ));
     // What is already paid keeps working: the payment under way is recorded, and lookup,
     // proof opening and removal still answer.
     slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now())
@@ -1358,11 +1367,14 @@ fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
     s.retry_write().unwrap();
     s.sweep(Instant::now()).unwrap();
     assert!(s.is_degraded());
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Poisoned)));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Poisoned)
+    ));
     drop(s);
     let s = fx.store();
     assert_eq!(s.len(), 2);
-    assert!(s.reserve_slot().is_ok());
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1374,14 +1386,14 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     assert_eq!(fx.store().cap(), ENTRY_CAP);
     let s = fx.store().with_cap(3);
     add(&s, id_of(1), 2, TXID, None).unwrap();
-    let a = s.reserve_slot().unwrap();
-    let b = s.reserve_slot().unwrap();
+    let a = s.reserve_slot(Instant::now()).unwrap();
+    let b = s.reserve_slot(Instant::now()).unwrap();
     assert!(matches!(
-        s.reserve_slot(),
+        s.reserve_slot(Instant::now()),
         Err(PendingError::Full { cap: 3 })
     ));
     drop(a); // nothing was paid: the slot comes back
-    let c = s.reserve_slot().unwrap();
+    let c = s.reserve_slot(Instant::now()).unwrap();
     // Filling at the cap never fails because of the cap.
     b.fill(
         NewEntry {
@@ -1412,7 +1424,48 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     )
     .unwrap();
     assert_eq!(s.len(), 3);
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Full { .. })));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Full { .. })
+    ));
+}
+
+#[test]
+fn a_store_at_the_cap_with_expired_entries_drops_them_and_gives_the_slot() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(3);
+    let at = Instant::now();
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // live 600 s
+    for n in [2, 3] {
+        let slot = s.reserve_slot(at).unwrap();
+        slot.fill(
+            NewEntry {
+                lifetime_secs: 1,
+                ..made(id_of(n), TXID, Content::NoProof)
+            },
+            at,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.len(), 3);
+    // Two of the three have expired, but no sweep ran yet.
+    let later = at + Duration::from_secs(2);
+    let slot = s
+        .reserve_slot(later)
+        .expect("a store full of expired entries refused a new slot");
+    slot.fill(made(id_of(4), TXID2, Content::NoProof), later)
+        .expect("the entry was not written");
+    assert!(!s.is_degraded());
+    assert_eq!(s.len(), 2);
+    let (body, _) = split(&fx.raw());
+    assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+    // Live entries still count: the cap holds.
+    assert!(s.reserve_slot(later).is_ok());
+    let _held = s.reserve_slot(later).unwrap();
+    assert!(matches!(
+        s.reserve_slot(later),
+        Err(PendingError::Full { cap: 3 })
+    ));
 }
 
 #[test]
@@ -1429,14 +1482,14 @@ fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
             seen.set(Some(store.try_take_slot_now()));
         })))
     });
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     assert_eq!(
         got_in.get(),
         Some(None),
         "the store's lock was free inside the window"
     );
     assert!(matches!(
-        s.reserve_slot(),
+        s.reserve_slot(Instant::now()),
         Err(PendingError::Full { cap: 2 })
     ));
     drop(slot);
@@ -1456,7 +1509,7 @@ fn the_cap_holds_under_concurrent_slot_requests() {
             let (s, start, tried) = (Arc::clone(&s), Arc::clone(&start), Arc::clone(&tried));
             std::thread::spawn(move || {
                 start.wait();
-                let won = match s.reserve_slot() {
+                let won = match s.reserve_slot(Instant::now()) {
                     Ok(slot) => Some(slot),
                     Err(PendingError::Full { .. }) => None,
                     Err(e) => panic!("{e}"),
@@ -1473,7 +1526,7 @@ fn the_cap_holds_under_concurrent_slot_requests() {
         .count();
     assert_eq!(won, 4);
     assert_eq!(s.len(), 1);
-    assert!(s.reserve_slot().is_ok());
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 // The next two tests are from the security review of #120 (confirmation), as written.
@@ -1499,7 +1552,7 @@ fn the_cap_is_never_exceeded_under_contention() {
             std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..20_000 {
-                    if let Ok(slot) = s.reserve_slot() {
+                    if let Ok(slot) = s.reserve_slot(Instant::now()) {
                         // Counted after the take and uncounted before the return, so the
                         // count never exceeds the slots really held.
                         let now = held.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1517,7 +1570,7 @@ fn the_cap_is_never_exceeded_under_contention() {
     }
     let worst = worst.load(Ordering::SeqCst);
     assert!(worst <= 2, "{worst} slots held at once");
-    assert!(s.reserve_slot().is_ok());
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 #[test]
@@ -1568,7 +1621,7 @@ fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
         let s = two_entries(&fx);
         let before = fx.raw();
         let at = Instant::now();
-        let slot = s.reserve_slot().unwrap();
+        let slot = s.reserve_slot(Instant::now()).unwrap();
         let err = slot
             .fill(made(id_of(3), bad_txid, Content::Proof(b"p")), at)
             .unwrap_err();
@@ -1585,12 +1638,15 @@ fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
         // The file stays whole and new payments are refused until the entry is gone.
         assert_eq!(fx.raw(), before);
         assert!(s.is_degraded());
-        assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+        assert!(matches!(
+            s.reserve_slot(Instant::now()),
+            Err(PendingError::Degraded)
+        ));
         assert!(s.retry_write().is_err());
         // Once it expires the sweep drops it, the write succeeds and the store recovers.
         s.sweep(at + Duration::from_secs(601)).unwrap();
         assert!(!s.is_degraded());
-        assert!(s.reserve_slot().is_ok());
+        assert!(s.reserve_slot(Instant::now()).is_ok());
     }
 }
 
@@ -1599,7 +1655,7 @@ fn a_proof_over_the_bound_is_recorded_as_an_entry_without_a_proof() {
     let fx = Fx::new();
     let s = fx.store().with_cap(1);
     let too_long = vec![7u8; MAX_PAYMENT_PROOF_BYTES + 1];
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         made(id_of(1), TXID, Content::Proof(&too_long)),
         Instant::now(),
@@ -1625,7 +1681,7 @@ fn a_payment_made_is_recorded_even_when_sealing_fails() {
     let s = two_entries(&fx);
     let before = fx.raw();
     FAIL_SEAL.with(|f| f.set(true));
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     let result = slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now());
     FAIL_SEAL.with(|f| f.set(false));
     assert!(result.is_err());
@@ -1639,7 +1695,10 @@ fn a_payment_made_is_recorded_even_when_sealing_fails() {
     ));
     assert_eq!(fx.raw(), before);
     assert!(s.is_degraded());
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
 }
 
 /// An instant so late that adding `margin` to it overflows the monotonic clock.
@@ -1664,7 +1723,7 @@ fn a_payment_made_is_recorded_even_when_its_deadline_is_past_the_monotonic_clock
     let fx = Fx::new();
     let s = fx.store();
     let at = instant_near_the_end(Duration::from_secs(600));
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     let result = slot.fill(made(id_of(1), TXID, Content::Proof(b"p")), at);
     assert!(result.is_ok(), "{result:?}");
     let e = s
@@ -1678,7 +1737,7 @@ fn a_payment_made_is_recorded_even_when_its_deadline_is_past_the_monotonic_clock
 fn a_lifetime_beyond_the_maximum_is_clamped_not_refused() {
     let fx = Fx::new();
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
@@ -1716,7 +1775,7 @@ fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() 
     );
     let proof = base64::engine::general_purpose::STANDARD.encode(&proof_json);
     let id = keys().entry_id("POST", url, payee, body);
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id,
@@ -1819,7 +1878,7 @@ fn the_maximal_entry_fits_the_read_bound() {
     let max = vec![b'p'; MAX_PAYMENT_PROOF_BYTES];
     // A txid of escaped characters at its bound.
     let txid = "\"".repeat(MAX_TXID_BYTES);
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
