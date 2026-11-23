@@ -429,6 +429,20 @@ pub struct LoadReport {
     pub write_failed: bool,
 }
 
+/// The shapes [`PendingStore::tamper_for_tests`] leaves.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum Tamper {
+    /// No txid (a sealed proof that opens).
+    NoTxid,
+    /// A recorded proof that is not text.
+    ProofNotText,
+    /// An entry without a proof, to be rebuilt from its txid.
+    NoProof,
+    /// Sealed content that does not open.
+    Unopenable,
+}
+
 /// What one sweep did. Counts only.
 #[derive(Debug)]
 pub struct Swept {
@@ -983,6 +997,45 @@ impl PendingStore {
                 memory_only: false,
             },
         );
+    }
+
+    /// Rewrites every entry in memory into a shape a format-1 writer or a bug could leave
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn tamper_for_tests(&self, how: Tamper) {
+        let mut inner = self.lock();
+        for (id, e) in inner.entries.iter_mut() {
+            match how {
+                Tamper::NoTxid => {
+                    e.txid = None;
+                    e.sealed = seal(&self.keys, &ad(id, e.reservation, None), KIND_PROOF, b"p")
+                        .unwrap_or_default();
+                }
+                Tamper::ProofNotText => {
+                    e.sealed = seal(
+                        &self.keys,
+                        &ad(id, e.reservation, e.txid.as_deref()),
+                        KIND_PROOF,
+                        &[0xff, 0xfe],
+                    )
+                    .unwrap_or_default();
+                }
+                Tamper::NoProof => {
+                    e.sealed = seal(
+                        &self.keys,
+                        &ad(id, e.reservation, e.txid.as_deref()),
+                        KIND_NO_PROOF,
+                        &[],
+                    )
+                    .unwrap_or_default();
+                }
+                Tamper::Unopenable => {
+                    if let Some(b) = e.sealed.last_mut() {
+                        *b ^= 1;
+                    }
+                }
+            }
+        }
     }
 
     /// Leaves the store's lock poisoned, as a bug that panics while holding it would (tests).

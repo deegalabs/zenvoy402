@@ -4334,29 +4334,100 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    // The entry names the reservation its payment was made under, the one the ledger holds.
+    /// A payer that answers each call with the next outcome of its list.
+    struct SeqPayer(Mutex<std::collections::VecDeque<Result<String, PayError>>>);
+
+    #[async_trait]
+    impl Payer for SeqPayer {
+        async fn pay(
+            &self,
+            _to: &str,
+            _zats: u64,
+            _memo: Option<String>,
+            _max_fee_zats: u64,
+        ) -> Result<String, PayError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(PayError::NotSent("no more outcomes".into())))
+        }
+    }
+
+    /// The ledger's lines as (kind, id, txid), in order.
+    fn ledger_events(dir: &std::path::Path) -> Vec<(String, u64, Option<String>)> {
+        ledger_text(dir)
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let e = &v["event"];
+                (
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["id"].as_u64().unwrap_or(0),
+                    e["txid"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    // Each entry names the reservation its own payment was made under: a paid one the
+    // reservation the ledger committed with its txid, a maybe-sent one the reservation issued
+    // for that call, which stays open.
     #[tokio::test]
     async fn each_entry_names_the_reservation_of_its_payment() {
-        let (_d, _merchant, _payer, flow) =
+        let (d, _merchant, _payer, flow) =
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
-        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
-        let _ = flow
-            .pay_and_fetch(with_body(post(URL), Some(b"another")))
-            .await
-            .unwrap_err();
-        let reservations: Vec<u64> = flow
-            .pending
-            .store()
-            .views(Instant::now())
-            .iter()
-            .map(|v| v.reservation)
-            .collect();
-        assert_eq!(reservations.len(), 2);
-        assert_ne!(reservations[0], reservations[1]);
-        let g = flow.guard.lock().unwrap();
-        for r in reservations {
-            assert!(g.is_reserve(r), "reservation {r} is a reserve entry");
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let flow = with_payer(
+            flow,
+            SeqPayer(Mutex::new(
+                [
+                    Ok(a.clone()),
+                    Ok(b.clone()),
+                    Err(PayError::MaybeSent {
+                        txid: Some(c.clone()),
+                        detail: "broadcast timed out".into(),
+                    }),
+                ]
+                .into(),
+            )),
+        );
+        for body in [&b"one"[..], b"two", b"three"] {
+            let _ = flow
+                .pay_and_fetch(with_body(post(URL), Some(body)))
+                .await
+                .unwrap_err();
         }
+        let events = ledger_events(d.path());
+        let reserves: Vec<u64> = events
+            .iter()
+            .filter(|(k, _, _)| k == "reserve")
+            .map(|(_, id, _)| *id)
+            .collect();
+        assert_eq!(reserves.len(), 3);
+        let committed = |txid: &str| {
+            events
+                .iter()
+                .find(|(k, _, t)| k == "commit" && t.as_deref() == Some(txid))
+                .map(|(_, id, _)| *id)
+        };
+        let views = flow.pending.store().views(Instant::now());
+        assert_eq!(views.len(), 3);
+        let of = |txid: &str| {
+            views
+                .iter()
+                .find(|v| v.txid.as_deref() == Some(txid))
+                .unwrap()
+                .reservation
+        };
+        assert_eq!(Some(of(&a)), committed(&a));
+        assert_eq!(Some(of(&b)), committed(&b));
+        assert_ne!(of(&a), of(&b));
+        // The third call's reservation: issued last, never committed.
+        assert_eq!(of(&c), reserves[2]);
+        assert!(events
+            .iter()
+            .all(|(k, id, _)| !(k == "commit" && *id == reserves[2])));
     }
 
     // An entry's time never runs behind the ledger's last time, even when the wall clock does.
@@ -4489,5 +4560,121 @@ mod tests {
             "reported again after the sweep: {}",
             thread_logs()
         );
+    }
+
+    // The entry's time is read after the payment is settled: never before the commit.
+    #[tokio::test]
+    async fn an_entry_is_dated_after_its_payment_is_settled() {
+        static CLOCK: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1_800_000_000);
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        // Every read of the wall clock is 10 s later than the one before.
+        let flow = Flow {
+            now: || CLOCK.fetch_add(10, Ordering::SeqCst),
+            ..flow
+        };
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let commit_ts = ledger_text(d.path())
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["event"]["kind"] == "commit")
+            .and_then(|v| v["event"]["ts"].as_u64())
+            .unwrap();
+        let views = flow.pending.store().views(Instant::now());
+        assert_eq!(views.len(), 1);
+        assert!(
+            views[0].created_at > commit_ts,
+            "created {} not after the commit at {commit_ts}",
+            views[0].created_at
+        );
+    }
+
+    // No suspension point between a maybe-sent payment with a txid and its record either: a
+    // call dropped after its first poll still leaves that payment on record.
+    #[tokio::test]
+    async fn a_call_dropped_right_after_a_maybe_sent_payment_still_leaves_it_on_record() {
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = with_payer(
+            flow,
+            FixedPayer::new(Err(PayError::MaybeSent {
+                txid: Some(TXID.into()),
+                detail: "broadcast timed out".into(),
+            })),
+        );
+        let mut call = Box::pin(flow.pay_and_fetch(post(URL)));
+        let _ = std::future::Future::poll(
+            call.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        );
+        drop(call);
+        assert_eq!(flow.payer.1.load(Ordering::SeqCst), 1);
+        assert_eq!(flow.pending.store().len(), 1);
+        assert_eq!(on_disk(d.path(), &flow), 1);
+    }
+
+    /// A first call that pays and leaves its entry, then the entry rewritten into `how`.
+    async fn paid_then(how: crate::pending::Tamper) -> Setup {
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+        flow.pending.store().tamper_for_tests(how);
+        (d, merchant, payer, flow)
+    }
+
+    // A recorded payment that cannot be presented is never replaced by a new payment, whatever
+    // the reason: no txid, a proof that is not text, or content that does not open.
+    #[tokio::test]
+    async fn a_recorded_payment_without_a_txid_is_not_paid_again() {
+        let (_d, _m, payer, flow) = paid_then(crate::pending::Tamper::NoTxid).await;
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            ("payment_failed", UNUSABLE_PROOF)
+        );
+        assert_eq!(err.txid, None);
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "not paid again");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_proof_that_is_not_text_is_not_paid_again() {
+        let (_d, _m, payer, flow) = paid_then(crate::pending::Tamper::ProofNotText).await;
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            ("payment_failed", UNUSABLE_PROOF)
+        );
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "not paid again");
+    }
+
+    #[tokio::test]
+    async fn recorded_content_that_does_not_open_is_not_paid_again() {
+        let (_d, _m, payer, flow) = paid_then(crate::pending::Tamper::Unopenable).await;
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(
+            (err.code, err.message.as_str()),
+            ("payment_failed", UNUSABLE_PROOF)
+        );
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "not paid again");
+    }
+
+    // An entry recorded without a proof presents one rebuilt from its txid.
+    #[tokio::test]
+    async fn an_entry_without_a_proof_presents_one_rebuilt_from_its_txid() {
+        let (_d, merchant, payer, flow) = paid_then(crate::pending::Tamper::NoProof).await;
+        let first = merchant.seen_signatures.lock().unwrap()[0].clone();
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "not paid again");
+        let seen = merchant.seen_signatures.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&first));
     }
 }
