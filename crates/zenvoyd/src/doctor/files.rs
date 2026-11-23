@@ -43,7 +43,7 @@ pub fn data_files() -> Vec<String> {
 }
 
 /// Data files FILE-03 checks only when they exist: the pending-payment store (ADR-0030), absent
-/// before the first run and after `pending discard`.
+/// before the first run and after `pending discard` or `ledger reset`.
 pub fn optional_data_files() -> Vec<String> {
     vec![crate::pending::PENDING_FILE.to_string()]
 }
