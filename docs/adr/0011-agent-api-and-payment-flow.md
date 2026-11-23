@@ -1,6 +1,6 @@
 # ADR-0011: Agent API over a local socket and the pay_and_fetch flow
 
-- **Status:** Accepted. ADR-0018 (Proposed) would scope the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
+- **Status:** Accepted. ADR-0018 (accepted 2026-11-23) scopes the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
 - **Date:** 2026-11-11
 
 **Amendment 2026-11-20 (ADR-0029, Proposed):** every error also carries `retryable` and `owner_action`, booleans fixed by the code, its fixed message and whether a txid is attached; the codes are listed once in `crates/zenvoyd/agent-error-codes.json`. See [ADR-0029](0029-agent-api-error-contract.md).

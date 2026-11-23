@@ -1,6 +1,6 @@
 # ADR-0012: Isolated reference deployment and demo merchant
 
-- **Status:** Accepted. ADR-0018 (Proposed) would supersede it in part: the operator principal and the rejected control socket.
+- **Status:** Accepted. ADR-0018 (accepted 2026-11-23) supersedes it in part: the operator principal and the rejected control socket. ADR-0018 and ADR-0035 were both accepted on 2026-11-23; read the 2026-11-21 pointer under the rejected remote control socket accordingly.
 - **Date:** 2026-11-11
 
 **Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). The decision above is otherwise unchanged.
