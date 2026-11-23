@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -280,7 +280,11 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
 /// released, so "no tickets" means no reservation of this process is unsettled by its flow.
 #[derive(Default)]
 pub struct PaymentGate {
-    closing: AtomicBool,
+    /// The shutdown signal: level-triggered, set once, never cleared (ADR-0030). Closing the
+    /// gate and signalling the waiting calls are the same event.
+    closing: crate::level::Level,
+    /// Set when the drain limit has passed: calls still running are answered now.
+    cut: crate::level::Level,
     active: AtomicUsize,
     idle: tokio::sync::Notify,
 }
@@ -291,10 +295,33 @@ impl PaymentGate {
     fn enter(&self) -> Option<GateTicket<'_>> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let ticket = GateTicket(self);
-        if self.closing.load(Ordering::SeqCst) {
+        if self.closing.is_set() {
             return None;
         }
         Some(ticket)
+    }
+
+    /// Sets the shutdown signal: no new payment starts and every wait on it ends.
+    pub fn begin_shutdown(&self) {
+        self.closing.set();
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_set()
+    }
+
+    /// Resolves once shutdown has begun, also for a caller that asks afterwards.
+    pub async fn closed(&self) {
+        self.closing.wait().await;
+    }
+
+    /// The drain limit has passed: calls still running are answered, then the process exits.
+    pub fn cut_calls(&self) {
+        self.cut.set();
+    }
+
+    async fn cut(&self) {
+        self.cut.wait().await;
     }
 
     /// Payments currently between reservation and settlement.
@@ -305,7 +332,7 @@ impl PaymentGate {
     /// Refuses new payments, then waits up to `limit` for in-flight ones to settle.
     /// Returns false if some were still in flight when the limit expired.
     pub async fn close_and_wait(&self, limit: Duration) -> bool {
-        self.closing.store(true, Ordering::SeqCst);
+        self.closing.set();
         tokio::time::timeout(limit, async {
             loop {
                 let idle = self.idle.notified();
@@ -830,7 +857,54 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         })
     }
 
+    /// One agent call. The shutdown signal never interrupts the pay step; at the end of the
+    /// drain limit (`PaymentGate::cut_calls`) a call that is still running is answered from
+    /// the step it was in (ADR-0030, shutdown answers), immediately before the process exits.
     pub async fn pay_and_fetch(&self, req: HttpRequest) -> Result<FetchOutcome, AgentError> {
+        let step = Step::default();
+        tokio::select! {
+            biased;
+            r = self.pay_and_fetch_steps(req, &step) => r,
+            () = self.gate.cut() => Err(self.cut_answer(&step)),
+        }
+    }
+
+    /// The answer for a call still running when the drain limit passed.
+    fn cut_answer(&self, step: &Step) -> AgentError {
+        match step.get() {
+            Stage::Early => AgentError::new("unavailable", SHUTTING_DOWN_UNPAID),
+            // Never a retryable pair: the payment may have been made.
+            Stage::Paying => AgentError::new(
+                "payment_failed",
+                "the wallet could not confirm the payment",
+            )
+            .with_contract(NEEDS_OPERATOR),
+            Stage::Holding { id, txid } => self.shutdown_kept(id, txid),
+        }
+    }
+
+    /// `not_accepted` with the txid for a call that holds a payment when the daemon stops.
+    /// A retry reuses the payment only if the file holds it with a proof to send.
+    fn shutdown_kept(&self, id: EntryId, txid: String) -> AgentError {
+        let contract = if self
+            .pending
+            .store()
+            .survives_restart(&id, (self.pending.clock)())
+        {
+            RETRY_REUSES_PAYMENT
+        } else {
+            NEEDS_OPERATOR
+        };
+        AgentError::new("not_accepted", SHUTDOWN_KEPT)
+            .with_txid(txid)
+            .with_contract(contract)
+    }
+
+    async fn pay_and_fetch_steps(
+        &self,
+        req: HttpRequest,
+        step: &Step,
+    ) -> Result<FetchOutcome, AgentError> {
         let (target, req, option) = match self.first_answer(req).await? {
             FirstAnswer::Done(out) => return Ok(out),
             FirstAnswer::Challenge(c) => (c.target, c.req, c.option),
@@ -855,7 +929,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 let slot = store
                     .reserve_slot((self.pending.clock)())
                     .map_err(|e| store_refusal(&e))?;
-                self.pay(&target, &option, id, slot).await?
+                self.pay(&target, &option, id, slot, step).await?
             }
         };
         drop(key_lock);
@@ -866,6 +940,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             amount_zats: amount,
             signature,
         } = held;
+        // No await since the payment was found or recorded: the call holds a payment from here.
+        step.set(Stage::Holding {
+            id,
+            txid: txid.clone(),
+        });
         let mut paid_req = req.clone();
         paid_req
             .headers
@@ -882,6 +961,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         };
         let mut sends = 0usize;
         loop {
+            // After the signal no new send starts: the payment is kept, the agent is told so.
+            // A send already on the wire is not cut here; it finishes (or the drain limit ends it).
+            if self.gate.is_closing() {
+                return Err(self.shutdown_kept(id, txid));
+            }
             sends += 1;
             let resp = self.fetch(&paid_req, Some(&txid)).await?;
             if (200..300).contains(&resp.status) {
@@ -933,7 +1017,11 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 )
                 .with_txid(txid));
             }
-            tokio::time::sleep(self.config.retry_interval).await;
+            // The signal ends the wait at once; the check above then answers.
+            tokio::select! {
+                () = tokio::time::sleep(self.config.retry_interval) => {}
+                () = self.gate.closed() => {}
+            }
         }
     }
 
@@ -984,11 +1072,14 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         option: &zenvoy_x402::SelectedOption,
         id: EntryId,
         slot: Slot<'_>,
+        step: &Step,
     ) -> Result<Held, AgentError> {
         // Held until the payment is settled and recorded below; shutdown waits for it.
-        let _ticket = self.gate.enter().ok_or_else(|| {
-            AgentError::new("unavailable", "the daemon is shutting down; retry later")
-        })?;
+        let _ticket = self
+            .gate
+            .enter()
+            .ok_or_else(|| AgentError::new("unavailable", SHUTTING_DOWN_UNPAID))?;
+        step.set(Stage::Paying);
         let intent = SpendIntent {
             https: target.https,
             host: &target.host,
@@ -1102,6 +1193,38 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             Some(t) => err.with_txid(t.to_string()),
             None => err,
         })
+    }
+}
+
+/// `unavailable` for a call that has not paid when the daemon stops: no money moved.
+const SHUTTING_DOWN_UNPAID: &str = "the daemon is shutting down; retry later";
+
+/// `not_accepted` for a call that holds a payment when the daemon stops (ADR-0030). Fixed, no
+/// numbers: the entry's lifetime is the operator's setting.
+pub(crate) const SHUTDOWN_KEPT: &str = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase";
+
+/// Where one call is, for the answer at the end of the drain limit.
+#[derive(Default, Clone)]
+enum Stage {
+    /// Before the pay step: nothing paid.
+    #[default]
+    Early,
+    /// In the pay step (holds a gate ticket): the payment may be made.
+    Paying,
+    /// Holds a recorded payment (made or found).
+    Holding { id: EntryId, txid: String },
+}
+
+#[derive(Default)]
+struct Step(Mutex<Stage>);
+
+impl Step {
+    fn set(&self, stage: Stage) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = stage;
+    }
+
+    fn get(&self) -> Stage {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1258,6 +1381,7 @@ fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use crate::pending::ReservationOutcome;
 
     // #122, ZV-122-4: the two over-limit messages name no size: the limit is an operator
@@ -2686,8 +2810,10 @@ mod tests {
         payer.finish.notify_one();
 
         assert!(closing.await.unwrap(), "settled within the limit");
-        let out = task.await.unwrap().unwrap();
-        assert_eq!(out.payment.unwrap().txid, TXID);
+        // The payment finished and is kept; no new send starts after the signal.
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
         let g = flow.guard.lock().unwrap();
         assert_eq!(g.usage(1_800_000_000).total, 50_000 + CEILING);
         // Settled: a fresh instance has nothing stale to reconcile.
@@ -2802,8 +2928,261 @@ mod tests {
         payer.finish.notify_one();
         assert!(shutdown.await.unwrap());
         assert!(stopped.await.is_err(), "wallet task stopped after the wait");
-        assert!(task.await.unwrap().is_ok());
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.txid.as_deref(), Some(TXID), "paid and kept");
         assert!(flow.guard.lock().unwrap().open_reservations().is_empty());
+    }
+
+    // ---- Shutdown answers (ADR-0030, shutdown) ----
+
+    /// Delays the merchant's answers: `unpaid` for a request without a proof, `paid` for one
+    /// with it. `sent` is notified when a request has reached the merchant.
+    struct Delayed {
+        inner: Arc<FakeMerchant>,
+        unpaid: Duration,
+        paid: Duration,
+        sent: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Fetcher for Arc<Delayed> {
+        async fn fetch(&self, req: &HttpRequest) -> Result<HttpResponse, FetchError> {
+            let has_proof = req
+                .headers
+                .iter()
+                .any(|(k, _)| k == HEADER_PAYMENT_SIGNATURE);
+            self.sent.notify_one();
+            tokio::time::sleep(if has_proof { self.paid } else { self.unpaid }).await;
+            self.inner.fetch(req).await
+        }
+    }
+
+    type DelayedFlow = Arc<Flow<Arc<Delayed>, Arc<FakePayer>>>;
+
+    /// A flow whose merchant answers after the given delays and accepts the first paid request
+    /// (`accept_after` 1) or never (`accept_after` 10 000).
+    fn delayed_setup(
+        accept_after: usize,
+        unpaid: Duration,
+        paid: Duration,
+        retry_interval: Duration,
+    ) -> (tempfile::TempDir, Arc<Delayed>, DelayedFlow) {
+        let (dir, merchant, payer, flow) = setup(
+            challenge(PAY_TO, "50000", json!({})),
+            accept_after,
+            false,
+            60_000,
+        );
+        let delayed = Arc::new(Delayed {
+            inner: merchant,
+            unpaid,
+            paid,
+            sent: tokio::sync::Notify::new(),
+        });
+        let mut config = flow.config;
+        config.max_wait = Duration::from_secs(60);
+        config.retry_interval = retry_interval;
+        let flow = Arc::new(Flow {
+            fetcher: delayed.clone(),
+            payer,
+            guard: flow.guard,
+            pending: flow.pending,
+            gate: PaymentGate::default(),
+            config,
+            now: flow.now,
+        });
+        (dir, delayed, flow)
+    }
+
+    fn assert_never_retryable(e: &AgentError) {
+        assert!(
+            !e.contract.retryable,
+            "{}: a call whose payment may exist is never told to retry as is",
+            e.code
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_in_the_pay_step_never_gets_a_retryable_answer() {
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        // The pay-step wait expires with the payment still open, then the drain limit.
+        flow.gate.begin_shutdown();
+        assert!(!flow.gate.close_and_wait(Duration::from_millis(30)).await);
+        flow.gate.cut_calls();
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("answered at the cut")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "payment_failed");
+        assert_eq!(err.contract, NEEDS_OPERATOR);
+        assert_never_retryable(&err);
+        assert!(err.txid.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_signal_does_not_interrupt_the_pay_step() {
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        payer.started.notified().await;
+        flow.gate.begin_shutdown();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "the pay step runs on");
+        payer.finish.notify_one();
+        let err = task.await.unwrap().unwrap_err();
+        // Paid, recorded, and no new send starts after the signal.
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert!(err.message.contains("until it expires"), "{}", err.message);
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        assert_eq!(flow.pending.store().len(), 1, "the payment is kept");
+    }
+
+    #[tokio::test]
+    async fn shutdown_answers_a_call_in_the_retry_sleep_with_not_accepted_and_the_txid() {
+        let (_d, merchant, flow) = delayed_setup(
+            10_000,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(300),
+        );
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(post(URL)).await }
+        });
+        // The unpaid request, then the paid one: the call is now in its retry sleep.
+        merchant.sent.notified().await;
+        merchant.sent.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task.is_finished());
+        flow.gate.begin_shutdown();
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the sleep ends at once")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        assert!(err.message.contains("until it expires"), "{}", err.message);
+        assert_eq!(
+            merchant.inner.paid_requests.load(Ordering::SeqCst),
+            1,
+            "no new send after the signal"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_answer_needs_the_operator_when_the_entry_is_not_on_disk() {
+        let (_d, merchant, flow) = delayed_setup(
+            10_000,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_secs(300),
+        );
+        crate::pending::fail_next_write();
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(post(URL)).await }
+        });
+        merchant.sent.notified().await;
+        merchant.sent.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        flow.gate.begin_shutdown();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, NEEDS_OPERATOR, "degraded store: not on disk");
+    }
+
+    #[tokio::test]
+    async fn a_call_reaching_the_retry_loop_after_the_signal_still_sees_it() {
+        let (_d, _payer, flow) = slow_setup(Ok(TXID.into()));
+        flow.gate.begin_shutdown();
+        // Set before the call asks: the level is what counts, not the moment of the change.
+        tokio::time::timeout(Duration::from_millis(100), flow.gate.closed())
+            .await
+            .expect("level-triggered");
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "unavailable", "nothing paid, nothing started");
+    }
+
+    #[tokio::test]
+    async fn a_paid_request_on_the_wire_finishes_during_shutdown() {
+        let (_d, merchant, flow) = delayed_setup(
+            1,
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        );
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        merchant.sent.notified().await; // unpaid
+        merchant.sent.notified().await; // paid, now on the wire
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        flow.gate.begin_shutdown();
+        let out = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("within the drain limit")
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.payment.unwrap().txid, TXID);
+        assert_eq!(flow.pending.store().len(), 0, "delivered: the entry is removed");
+    }
+
+    #[tokio::test]
+    async fn a_paid_request_still_open_at_the_cut_gets_not_accepted_with_the_txid() {
+        let (_d, merchant, flow) = delayed_setup(
+            1,
+            Duration::ZERO,
+            Duration::from_secs(300),
+            Duration::from_millis(1),
+        );
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        merchant.sent.notified().await;
+        merchant.sent.notified().await;
+        flow.gate.begin_shutdown();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task.is_finished(), "the send on the wire is not cut by the signal");
+        flow.gate.cut_calls();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+    }
+
+    #[tokio::test]
+    async fn a_call_before_the_pay_step_is_answered_unavailable_at_the_cut() {
+        let (_d, _merchant, flow) = delayed_setup(
+            1,
+            Duration::from_secs(300),
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        flow.gate.begin_shutdown();
+        flow.gate.cut_calls();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert_eq!(err.contract, default_contract("unavailable"));
     }
 
     // A broadcast error does not prove the payment never left: keep counting it.
