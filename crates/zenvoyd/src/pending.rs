@@ -35,7 +35,8 @@
 //!
 //! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
 //! the truth, the old file stays whole, and new payments are refused before reserving
-//! ([`PendingStore::reserve_slot`]).
+//! ([`PendingStore::reserve_slot`]). A panic while the store's lock is held leaves it refusing
+//! new payments until a restart; what is already recorded keeps working.
 
 // Wired into the flow and startup in the next step of #74; until then only the tests use it.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -150,6 +151,8 @@ pub enum PendingError {
     Full { cap: usize },
     #[error("pending-payment store could not be written; no new payment until a write succeeds")]
     Degraded,
+    #[error("pending-payment store hit an internal error; no new payment until zenvoyd restarts")]
+    Poisoned,
     #[error("pending-payment store write failed: {0}")]
     Write(std::io::Error),
     /// The store's path could not be inspected before a move: nothing was moved.
@@ -389,6 +392,10 @@ struct Inner {
     slots: usize,
     /// The last write failed: the file lags the map.
     degraded: bool,
+    /// A thread panicked while holding the store's lock. The map is still used (lookup,
+    /// recording, proof opening and removal keep working), but no new slot is given until a
+    /// restart: a write that succeeds does not clear this.
+    poisoned: bool,
 }
 
 pub struct PendingStore {
@@ -407,6 +414,7 @@ impl fmt::Debug for PendingStore {
             .field("entries", &inner.entries.len())
             .field("slots", &inner.slots)
             .field("degraded", &inner.degraded)
+            .field("poisoned", &inner.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -505,6 +513,7 @@ impl PendingStore {
                 entries: BTreeMap::new(),
                 slots: 0,
                 degraded: false,
+                poisoned: false,
             }),
         };
         let mut report = LoadReport::default();
@@ -604,15 +613,24 @@ impl PendingStore {
         Ok(out)
     }
 
+    /// The store's lock. A poisoned lock is taken anyway (refusing would lose what is already
+    /// paid) and marks the store as unable to give new slots.
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| {
+            let mut inner = e.into_inner();
+            inner.poisoned = true;
+            inner
+        })
     }
 
     /// Takes a place for a payment about to be made, before the guard reserves. The check and
     /// the take are one step under the store's lock. Refused while the store is degraded or
-    /// full; nothing is reserved and no money moves in either case.
+    /// full, or after a panic while it was locked; nothing is reserved and no money moves.
     pub fn reserve_slot(&self) -> Result<Slot<'_>, PendingError> {
         let mut inner = self.lock();
+        if inner.poisoned {
+            return Err(PendingError::Poisoned);
+        }
         if inner.degraded {
             return Err(PendingError::Degraded);
         }
@@ -698,8 +716,11 @@ impl PendingStore {
         self.lock().entries.len()
     }
 
+    /// The store refuses new slots for a reason other than the cap: a write failed, or a panic
+    /// happened while it was locked.
     pub fn is_degraded(&self) -> bool {
-        self.lock().degraded
+        let inner = self.lock();
+        inner.degraded || inner.poisoned
     }
 
     pub fn cap(&self) -> usize {
@@ -765,7 +786,10 @@ impl PendingStore {
     #[cfg(test)]
     fn try_take_slot_now(&self) -> Option<bool> {
         let mut inner = self.inner.try_lock().ok()?;
-        if inner.degraded || inner.entries.len().saturating_add(inner.slots) >= self.cap {
+        if inner.degraded
+            || inner.poisoned
+            || inner.entries.len().saturating_add(inner.slots) >= self.cap
+        {
             return Some(false);
         }
         inner.slots += 1;

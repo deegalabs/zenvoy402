@@ -1329,6 +1329,42 @@ fn a_store_whose_creation_write_fails_starts_degraded() {
     assert!(fx.file().exists());
 }
 
+#[test]
+fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let slot = s.reserve_slot().unwrap(); // a payment already under way
+    let crashed = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _held = s.lock();
+            panic!("injected: a bug while the store is locked");
+        })
+        .join()
+    });
+    assert!(crashed.is_err());
+    assert!(s.is_degraded());
+    assert!(matches!(s.reserve_slot(), Err(PendingError::Poisoned)));
+    // What is already paid keeps working: the payment under way is recorded, and lookup,
+    // proof opening and removal still answer.
+    slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now())
+        .unwrap();
+    assert!(s.get(&id_of(3), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        Some(Opened::Proof(p)) if p.as_slice() == b"proof-one"
+    ));
+    assert!(s.remove_if(&id_of(2), TXID2).unwrap());
+    // Successful writes do not clear the state: only a restart does.
+    s.retry_write().unwrap();
+    s.sweep(Instant::now()).unwrap();
+    assert!(s.is_degraded());
+    assert!(matches!(s.reserve_slot(), Err(PendingError::Poisoned)));
+    drop(s);
+    let s = fx.store();
+    assert_eq!(s.len(), 2);
+    assert!(s.reserve_slot().is_ok());
+}
+
 // ---------------------------------------------------------------------------------------------
 // The cap
 
