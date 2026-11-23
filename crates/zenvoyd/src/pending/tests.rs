@@ -1225,6 +1225,72 @@ fn the_sweep_removes_expired_entries_from_the_file() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Startup check against the ledger
+
+/// A ledger whose reserves are 1..=8, with a chosen outcome per reservation.
+struct Outcomes(std::collections::BTreeMap<u64, ReservationOutcome>);
+
+impl LedgerFacts for Outcomes {
+    fn chain_id(&self) -> [u8; 32] {
+        [0; 32]
+    }
+    fn is_reserve(&self, id: u64) -> bool {
+        (1..=8).contains(&id)
+    }
+    fn last_ts(&self) -> u64 {
+        T0
+    }
+}
+
+impl ReservationOutcomes for Outcomes {
+    fn reservation_outcome(&self, id: u64) -> ReservationOutcome {
+        self.0.get(&id).cloned().unwrap_or(ReservationOutcome::Open)
+    }
+}
+
+#[test]
+fn the_startup_check_sorts_every_entry_and_removes_none() {
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // committed, same txid
+    add(&s, id_of(2), 3, TXID, None).unwrap(); // committed, another txid
+    add(&s, id_of(3), 4, TXID, None).unwrap(); // committed, the unknown marker
+    add(&s, id_of(4), 5, TXID, None).unwrap(); // open
+    add(&s, id_of(5), 6, TXID, None).unwrap(); // released
+    s.inject_unvalidated(id_of(6), 9, Some(TXID.into())); // not a reserve
+    let outcomes = Outcomes(
+        [
+            (2, ReservationOutcome::Committed(TXID.into())),
+            (3, ReservationOutcome::Committed(TXID2.into())),
+            (
+                4,
+                ReservationOutcome::Committed("unknown (reconciled from wallet)".into()),
+            ),
+            (6, ReservationOutcome::Released),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let before = fx.raw();
+    let report = s.check_against(&outcomes);
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(report.committed_same, vec![2]);
+    assert_eq!(sorted(report.committed_other.clone()), vec![3, 4]);
+    assert_eq!(report.open, vec![5]);
+    assert_eq!(report.released, vec![6]);
+    assert_eq!(report.unknown, vec![9]);
+    // Nothing removed, nothing written.
+    assert_eq!(s.len(), 6);
+    for n in 1..=5 {
+        assert!(s.get(&id_of(n), Instant::now()).is_some());
+    }
+    assert_eq!(fx.raw(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Removal
 
 #[test]

@@ -298,6 +298,37 @@ impl LedgerFacts for Guard {
     }
 }
 
+/// How the spend ledger settled a reservation, as the startup check sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    /// Neither committed nor released (reconciliation could not settle it, or has not yet).
+    Open,
+    /// Committed with this txid.
+    Committed(String),
+    Released,
+}
+
+/// What the startup check needs from the guard besides [`LedgerFacts`]. Read-only.
+pub trait ReservationOutcomes {
+    fn reservation_outcome(&self, id: u64) -> ReservationOutcome;
+}
+
+/// The startup check's rows: per row, the reservation ids of the entries in it, for the
+/// caller's warnings (the count of a row is its length). The check removes nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Committed with the entry's own txid.
+    pub committed_same: Vec<u64>,
+    /// Committed with another txid, the reconciliation's unknown marker included, or the
+    /// entry records no txid.
+    pub committed_other: Vec<u64>,
+    /// Still open.
+    pub open: Vec<u64>,
+    pub released: Vec<u64>,
+    /// Not a payment reservation of this ledger (the load refuses such a file).
+    pub unknown: Vec<u64>,
+}
+
 /// The store's "now": never earlier than the last time recorded in the ledger, the floor the
 /// guard already applies at commit.
 pub fn store_now(wall: u64, ledger: &impl LedgerFacts) -> u64 {
@@ -750,6 +781,30 @@ impl PendingStore {
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// Sorts every entry into the row of its reservation's ledger state, after startup
+    /// reconciliation. Removes nothing and writes nothing: an entry leaves the store only on
+    /// delivery of its own transaction, on expiry, or by the operator's command.
+    pub fn check_against(&self, ledger: &(impl LedgerFacts + ReservationOutcomes)) -> CheckReport {
+        let inner = self.lock();
+        let mut report = CheckReport::default();
+        for e in inner.entries.values() {
+            let id = e.reservation;
+            if !ledger.is_reserve(id) {
+                report.unknown.push(id);
+                continue;
+            }
+            match ledger.reservation_outcome(id) {
+                ReservationOutcome::Committed(t) if e.txid.as_deref() == Some(t.as_str()) => {
+                    report.committed_same.push(id);
+                }
+                ReservationOutcome::Committed(_) => report.committed_other.push(id),
+                ReservationOutcome::Open => report.open.push(id),
+                ReservationOutcome::Released => report.released.push(id),
+            }
+        }
+        report
     }
 
     /// `Some` once when the entries reach 75 % of the cap; quiet while they stay there, armed
