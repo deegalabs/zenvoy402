@@ -99,7 +99,7 @@ ls -ld /var/lib/zenvoy "$DATA" /run/zenvoy
 
 if [ "${RESET_LEDGER:-0}" = 1 ]; then
   say "Operator: fresh budget window (ledger reset, old ledger kept as .bak)"
-  as_zenvoy_with_pass "$ZV" --dir "$DATA" ledger reset --confirm-budget-reset 2>&1 | tail -1
+  as_zenvoy_with_pass "$ZV" --dir "$DATA" ledger reset --confirm-budget-reset 2>&1 | grep -m1 "new spend ledger"
 fi
 
 say "Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)"
