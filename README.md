@@ -31,6 +31,7 @@ AI agents are untrusted actors: prompt injection and hallucination can turn them
 - [Roadmap](docs/roadmap.md)
 - [Invariants and their tests](docs/INVARIANTS.md) · [On-chain proof](docs/PROOF.md) · [Agent API](docs/API.md)
 - [Ecosystem research](docs/research/2026-11-10-competitive-analysis.md)
+- [PCZT remote signer feasibility](docs/research/2026-11-23-pczt-remote-signer.md)
 
 ## License
 
