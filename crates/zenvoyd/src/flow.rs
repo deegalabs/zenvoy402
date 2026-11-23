@@ -3921,9 +3921,86 @@ mod tests {
                 now: unsure.now,
             };
             let _ = unsure.pay_and_fetch(get(secret_url)).await;
+            // The pending-payment store (ADR-0030): a record that only reached memory, the
+            // refusal while degraded, a sweep that cannot write and one that can, a load that
+            // could not write, the startup check with every warning, the 75 % line and the
+            // move aside of `pending discard`.
+            let (d, _m, _p, store) =
+                setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+            crate::pending::fail_next_write();
+            let _ = store.pay_and_fetch(get(secret_url)).await;
+            let _ = store
+                .pay_and_fetch(get("https://api.example.com/second?k=OTHERSECRET"))
+                .await;
+            crate::pending::fail_next_write();
+            sweep_round(store.pending.store(), Instant::now());
+            sweep_round(store.pending.store(), Instant::now());
+            log_pending_load(
+                store.pending.store(),
+                &LoadReport {
+                    created: true,
+                    write_failed: true,
+                    ..LoadReport::default()
+                },
+            );
+            let ids: Vec<u64> = store
+                .pending
+                .store()
+                .views(Instant::now())
+                .iter()
+                .map(|v| v.reservation)
+                .collect();
+            for outcome in [
+                Some(ReservationOutcome::Committed("ab".repeat(32))),
+                Some(ReservationOutcome::Open),
+                Some(ReservationOutcome::Released),
+                None,
+            ] {
+                let settled = Settled(
+                    ids.iter()
+                        .filter_map(|id| outcome.clone().map(|o| (*id, o)))
+                        .collect(),
+                    Some(1_800_000_000),
+                );
+                let _ = startup_check(
+                    store.pending.store(),
+                    &LoadReport {
+                        created: true,
+                        ..LoadReport::default()
+                    },
+                    &settled,
+                    1_800_000_000,
+                );
+            }
+            let (_d2, _m, _p, mut capped) =
+                setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+            capped.pending = test_pending_capped(&d.path().join("capped"), &capped.guard, 4);
+            for q in ["a", "b", "c"] {
+                let _ = capped
+                    .pay_and_fetch(get(&format!("{secret_url}&n={q}")))
+                    .await;
+            }
+            crate::report_pending_moved(Some(&crate::pending::MovedAside {
+                backup: crate::pending::backup_path(d.path(), 1_800_000_000),
+                count: crate::pending::Count::Verified(2),
+            }));
         }
         let raw = thread_logs();
         for line in [
+            "payment recorded in memory only",
+            "new payment refused before reserving",
+            "pending-payment store could not be written",
+            "pending-payment store swept",
+            "pending-payment store loaded",
+            "could not write the pending store at load",
+            "pending-payment startup check",
+            "the ledger records another transaction",
+            "the ledger holds its reservation open",
+            "the ledger released its reservation",
+            "its reservation is not one of this ledger",
+            "no pending-payment store was found",
+            "pending-payment store at 75 % of its cap",
+            "pending-payment store moved aside by operator",
             "unparseable challenge",
             "no compatible option",
             "fetch failed",
