@@ -543,8 +543,16 @@ fn sweep_round(store: &PendingStore, at: Instant) {
     report_watermark(store);
 }
 
-/// The log lines of a load of the pending-payment store (counts only).
-pub(crate) fn log_pending_load(store: &PendingStore, report: &LoadReport) {
+/// The log lines of a load of the pending-payment store (counts only), and the warning about
+/// a missing file, given here where the file is found missing: the load writes the empty file,
+/// so a start that fails after it would lose a warning left for later. `wall_now` is the wall
+/// clock in seconds. Returns whether that warning was given.
+pub(crate) fn log_pending_load(
+    store: &PendingStore,
+    report: &LoadReport,
+    ledger: &impl ReservationOutcomes,
+    wall_now: u64,
+) -> bool {
     info!(
         entries = store.len(),
         expired_dropped = report.expired_dropped,
@@ -555,6 +563,23 @@ pub(crate) fn log_pending_load(store: &PendingStore, report: &LoadReport) {
     if report.write_failed {
         warn!("could not write the pending store at load; new payments are refused until a write succeeds");
     }
+    warn_missing_store(report, ledger, wall_now)
+}
+
+/// The one warning about a missing file: given when the load found no file and the ledger
+/// records a payment within the store's maximum lifetime. Returns whether it was given.
+fn warn_missing_store(load: &LoadReport, ledger: &impl ReservationOutcomes, wall_now: u64) -> bool {
+    let recent = ledger
+        .last_commit_ts()
+        .is_some_and(|ts| ts.saturating_add(MAX_LIFETIME_SECS) > wall_now);
+    if load.created && recent {
+        warn!(
+            max_lifetime_secs = MAX_LIFETIME_SECS,
+            "no pending-payment store was found, and the ledger records a payment within the store's maximum lifetime; if a payment made in that time was not delivered yet, a retry of its request pays again"
+        );
+        return true;
+    }
+    false
 }
 
 /// One warning per entry of a row: the reservation id and the txid tag, nothing else.
@@ -572,12 +597,15 @@ fn warn_row(row: &[CheckedEntry], what: &str) {
 /// The startup check (ADR-0030): after reconciliation and before the daemon reports ready,
 /// every entry of the store is sorted by how the ledger settled its reservation, and logged.
 /// Nothing is removed and nothing is written: startup never removes an entry. `wall_now` is
-/// the wall clock in seconds, for the one warning about a missing file.
+/// the wall clock in seconds; the warning about a missing file is given here only when the
+/// load did not give it (`warned_at_load`), so a recent commit the reconciliation added still
+/// counts.
 pub(crate) fn startup_check(
     store: &PendingStore,
     load: &LoadReport,
     ledger: &impl ReservationOutcomes,
     wall_now: u64,
+    warned_at_load: bool,
 ) -> CheckReport {
     let report = store.check_against(ledger);
     info!(
@@ -595,14 +623,8 @@ pub(crate) fn startup_check(
     warn_row(&report.open, "the ledger holds its reservation open");
     warn_row(&report.released, "the ledger released its reservation");
     warn_row(&report.unknown, "its reservation is not one of this ledger");
-    let recent = ledger
-        .last_commit_ts()
-        .is_some_and(|ts| ts.saturating_add(MAX_LIFETIME_SECS) > wall_now);
-    if load.created && recent {
-        warn!(
-            max_lifetime_secs = MAX_LIFETIME_SECS,
-            "no pending-payment store was found, and the ledger records a payment within the store's maximum lifetime; a retry of a request paid in that time pays again"
-        );
+    if !warned_at_load {
+        warn_missing_store(load, ledger, wall_now);
     }
     report
 }
@@ -3942,6 +3964,8 @@ mod tests {
                     write_failed: true,
                     ..LoadReport::default()
                 },
+                &Settled(std::collections::BTreeMap::new(), Some(1_800_000_000)),
+                1_800_000_000,
             );
             let ids: Vec<u64> = store
                 .pending
@@ -3970,6 +3994,7 @@ mod tests {
                     },
                     &settled,
                     1_800_000_000,
+                    false,
                 );
             }
             let (_d2, _m, _p, mut capped) =
@@ -4831,6 +4856,7 @@ mod tests {
             &LoadReport::default(),
             &settled,
             1_800_000_010,
+            false,
         );
         let logs = thread_logs();
         let rows = [
@@ -4881,23 +4907,73 @@ mod tests {
         };
         let line = "no pending-payment store was found";
         let cases = [
-            (&created, Some(now - MAX_LIFETIME_SECS + 1), 1),
-            (&created, Some(now + 5), 1),
-            (&created, Some(now - MAX_LIFETIME_SECS), 0),
-            (&created, None, 0),
-            (&LoadReport::default(), Some(now), 0),
+            (&created, Some(now - MAX_LIFETIME_SECS + 1), false, 1),
+            (&created, Some(now + 5), false, 1),
+            (&created, Some(now - MAX_LIFETIME_SECS), false, 0),
+            (&created, None, false, 0),
+            (&LoadReport::default(), Some(now), false, 0),
+            // Already given at load: not twice.
+            (&created, Some(now), true, 0),
         ];
-        for (load, commit, lines) in cases {
+        for (load, commit, warned_at_load, lines) in cases {
             start_logs();
             let _ = startup_check(
                 store,
                 load,
                 &Settled(std::collections::BTreeMap::new(), commit),
                 now,
+                warned_at_load,
             );
             let logs = thread_logs();
             assert_eq!(logs.matches(line).count(), lines, "{commit:?}: {logs}");
         }
+    }
+
+    // A start that fails after the load (at the wallet or at reconciliation) has already
+    // written the empty file, so the next start finds one: the warning about the missing file
+    // is not lost with the failed start.
+    #[tokio::test]
+    async fn a_start_that_fails_after_the_load_does_not_lose_the_missing_store_warning() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        std::fs::remove_file(d.path().join(crate::pending::PENDING_FILE)).unwrap();
+        let now = 1_800_000_010;
+        // The start steps of `zenvoyd run` that touch the store; `completes` is false for a
+        // start that fails between the load and the check.
+        let start = |completes: bool| {
+            let ledger = Ledger::open(
+                &d.path().join(LEDGER_FILE),
+                LedgerKey::derive(&[5u8; 64]).unwrap(),
+            )
+            .unwrap();
+            let g = Guard::new(policy(60_000), ledger);
+            let keys = crate::pending::PendingKeys::derive(&[5u8; 64]).unwrap();
+            let (store, report) = PendingStore::load(
+                d.path(),
+                keys,
+                zenvoy_wallet::NetworkKind::Testnet,
+                &g,
+                now,
+                Instant::now(),
+            )
+            .unwrap();
+            let warned = log_pending_load(&store, &report, &g, now);
+            if completes {
+                let _ = startup_check(&store, &report, &g, now, warned);
+            }
+        };
+        start_logs();
+        start(false);
+        start(true);
+        let logs = thread_logs();
+        assert_eq!(
+            logs.matches("no pending-payment store was found").count(),
+            1,
+            "{logs}"
+        );
     }
 
     // The real guard answers the check: a payment committed under its own txid.
@@ -4909,7 +4985,7 @@ mod tests {
         drop(flow);
         let flow = reopen(d.path(), merchant, fresh_payer(), 1_800_000_010);
         let g = flow.guard.lock().unwrap();
-        let report = startup_check(flow.pending.store(), &LoadReport::default(), &*g, 1);
+        let report = startup_check(flow.pending.store(), &LoadReport::default(), &*g, 1, false);
         assert_eq!(report.committed_same.len(), 1, "{report:?}");
     }
 

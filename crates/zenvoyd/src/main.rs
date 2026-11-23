@@ -470,7 +470,7 @@ async fn run(cli: Cli) -> Result<()> {
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
             // Fail closed as well: payments made and not yet delivered are known before the
             // agent API exists, so a retry after a restart reuses them (ADR-0030).
-            let (pending_store, pending_load) = {
+            let (pending_store, pending_load, missing_warned) = {
                 let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
                 let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
                 let (store, report) = pending::PendingStore::load(
@@ -481,8 +481,8 @@ async fn run(cli: Cli) -> Result<()> {
                     unix_now(),
                     std::time::Instant::now(),
                 )?;
-                flow::log_pending_load(&store, &report);
-                (Arc::new(store), report)
+                let warned = flow::log_pending_load(&store, &report, &*g, unix_now());
+                (Arc::new(store), report, warned)
             };
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
@@ -494,7 +494,13 @@ async fn run(cli: Cli) -> Result<()> {
             // logged; nothing is removed (ADR-0030).
             {
                 let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
-                flow::startup_check(&pending_store, &pending_load, &*g, unix_now());
+                flow::startup_check(
+                    &pending_store,
+                    &pending_load,
+                    &*g,
+                    unix_now(),
+                    missing_warned,
+                );
             }
             // Expired entries leave the disk on every interval, and a store that could not
             // write retries here (it refuses new payments meanwhile). Watched below: the daemon
