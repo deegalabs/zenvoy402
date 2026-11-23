@@ -1811,16 +1811,18 @@ mod tests {
         };
         let before = count();
         let calls = Arc::new(AtomicUsize::new(0));
+        let guard = Arc::new(std::sync::Mutex::new(guard));
         let flow = crate::flow::Flow {
             fetcher,
             payer: CountingPayer(calls.clone()),
-            guard: Arc::new(std::sync::Mutex::new(guard)),
-            pending: Default::default(),
+            pending: crate::flow::test_pending(gdir.path(), &guard),
+            guard,
             gate: Default::default(),
             config: crate::flow::FlowConfig {
                 network: zenvoy_x402::ZcashNetwork::Testnet,
                 max_wait: Duration::from_millis(200),
                 retry_interval: Duration::from_millis(5),
+                tor: false,
             },
             now: || 1_800_000_000,
         };

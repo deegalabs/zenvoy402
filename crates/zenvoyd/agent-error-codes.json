@@ -1,5 +1,5 @@
 {
-  "description": "Error codes of the zenvoyd agent API (docs/API.md, ADR-0029). The one list shared by the daemon and the SDKs. It lives under crates/ so that a change to it runs both the Rust and the SDK CI jobs (.github/ci/classify.sh skips docs/). The tests of crates/zenvoyd (errors::tests), sdk/python and sdk/typescript compare their own tables with this file. retryable: retrying the same request later can succeed with nobody changing anything. With a txid, a retry reuses the payment only while the daemon remembers it (maxTimeoutSeconds plus the retry window; forgotten on a restart); after that a retry pays again. owner_action: the operator has to act (or at least look) before it can succeed. cases: every pair the daemon sends for the code, each with the condition the agent already sees (code, message, txid). fallback: the pair an SDK assumes when a daemon older than this contract omits the fields.",
+  "description": "Error codes of the zenvoyd agent API (docs/API.md, ADR-0029). The one list shared by the daemon and the SDKs. It lives under crates/ so that a change to it runs both the Rust and the SDK CI jobs (.github/ci/classify.sh skips docs/). The tests of crates/zenvoyd (errors::tests), sdk/python and sdk/typescript compare their own tables with this file. retryable: retrying the same request later can succeed with nobody changing anything. With a txid, a retry reuses the payment until it expires (the challenge's maxTimeoutSeconds plus --max-wait, counted from the payment; restarts and downtime included; as little as about 1 s with --max-wait 0, 121 s or more at the default; ADR-0030); after that a retry pays again. owner_action: the operator has to act (or at least look) before it can succeed. cases: every pair the daemon sends for the code, each with the condition the agent already sees (code, message, txid). fallback: the pair an SDK assumes when a daemon older than this contract omits the fields.",
   "api_version": "1",
   "codes": [
     {
@@ -93,7 +93,8 @@
         { "when": "no txid, message 'the wallet could not make the payment': not sent", "retryable": true, "owner_action": true },
         { "when": "txid, message 'the wallet could not confirm the payment; it may have been sent ...': a retry reuses it", "retryable": true, "owner_action": false },
         { "when": "no txid, message 'the wallet could not confirm the payment': a retry may pay again", "retryable": false, "owner_action": true },
-        { "when": "txid, message 'invalid txid': a retry fails the same way", "retryable": false, "owner_action": true }
+        { "when": "txid, message 'invalid txid': a retry fails the same way", "retryable": false, "owner_action": true },
+        { "when": "message 'a payment for this request was already made but its proof cannot be sent again; ...' (with the txid when one is recorded): not paid again until the payment expires", "retryable": false, "owner_action": true }
       ]
     },
     {
@@ -121,7 +122,7 @@
       "money_moved": "maybe",
       "fallback": { "retryable": false, "owner_action": true },
       "cases": [
-        { "when": "always: the merchant's response is over the daemon's response size limit (operator setting, 10 MiB by default) and a retry meets the same limit; with a txid the payment was made and stays pending (not paid again while the daemon remembers it), without one this call paid nothing (a payment an earlier call made for the same request, if any, stays pending)", "retryable": false, "owner_action": true }
+        { "when": "always: the merchant's response is over the daemon's response size limit (operator setting, 10 MiB by default) and a retry meets the same limit; with a txid the payment was made and stays pending (not paid again until it expires), without one this call paid nothing (a payment an earlier call made for the same request, if any, stays pending)", "retryable": false, "owner_action": true }
       ]
     },
     {
@@ -130,7 +131,7 @@
       "money_moved": "no from the daemon; maybe for the SDK case",
       "fallback": { "retryable": true, "owner_action": true },
       "cases": [
-        { "when": "sent by the daemon, or raised by an SDK that could not deliver the request (connect failure)", "retryable": true, "owner_action": true },
+        { "when": "sent by the daemon (also before any payment when its pending-payment store is full, could not be written or hit an internal error: nothing was paid), or raised by an SDK that could not deliver the request (connect failure)", "retryable": true, "owner_action": true },
         { "when": "raised by an SDK only, never sent by the daemon: a pay_and_fetch request was written and its answer was lost (connection closed, timeout, unreadable answer); fixed message 'the request reached zenvoyd but its answer was lost; a payment may have been made; ...'", "sdk_only": true, "retryable": false, "owner_action": true }
       ]
     },

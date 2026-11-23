@@ -354,19 +354,19 @@ fn every_field_round_trips_through_the_file() {
     );
     let e = s.get(&id_of(2), at).unwrap();
     assert!(!e.tor);
-    match s.open_proof(&id_of(1), Instant::now()).unwrap() {
+    match s.open_proof(&id_of(1), Instant::now()) {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), max.as_slice()),
         _ => panic!("the 4096-byte proof did not round-trip"),
     }
-    match s.open_proof(&id_of(2), Instant::now()).unwrap() {
+    match s.open_proof(&id_of(2), Instant::now()) {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), b"x"),
         _ => panic!("the 1-byte proof did not round-trip"),
     }
     assert!(matches!(
-        s.open_proof(&id_of(3), Instant::now()).unwrap(),
+        s.open_proof(&id_of(3), Instant::now()),
         Some(Opened::NoProof)
     ));
-    assert!(s.open_proof(&id_of(9), Instant::now()).unwrap().is_none());
+    assert!(s.open_proof(&id_of(9), Instant::now()).is_none());
 }
 
 #[test]
@@ -383,7 +383,7 @@ fn a_proof_ending_in_zero_bytes_keeps_its_length() {
     }
     let s = fx.store();
     for (n, want) in [(1, &proof[..]), (2, &full_of_zeros[..]), (3, &b""[..])] {
-        match s.open_proof(&id_of(n), Instant::now()).unwrap() {
+        match s.open_proof(&id_of(n), Instant::now()) {
             Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), want, "entry {n}"),
             _ => panic!("entry {n} did not open as a proof"),
         }
@@ -852,6 +852,40 @@ fn pending_discard_never_overwrites_a_bak() {
 }
 
 #[test]
+fn a_backup_that_appears_after_the_check_is_not_replaced() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    let bak = backup_path(&dir, T0 + 30);
+    // Another process of the same user writes a file at the backup's name between the check
+    // and the move.
+    let planted = bak.clone();
+    before_next_move(Box::new(move || {
+        std::fs::write(&planted, b"an earlier backup").unwrap();
+    }));
+    let err = discard(&dir, &keys(), T0 + 30).unwrap_err();
+    assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
+    assert_eq!(std::fs::read(&bak).unwrap(), b"an earlier backup");
+    assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+}
+
+// Where the filesystem has no hard links nothing is moved, and the error says how to move
+// the file by hand.
+#[test]
+fn a_discard_without_hard_links_moves_nothing_and_says_what_to_do() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    fail_next_link();
+    let err = discard(&dir, &keys(), T0 + 30).unwrap_err();
+    assert!(matches!(err, PendingError::CannotLink(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("hard links"), "{text}");
+    assert!(text.contains("move pending.json"), "{text}");
+    assert!(text.contains("zenvoyd stopped"), "{text}");
+    assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+    assert!(!backup_path(&dir, T0 + 30).exists());
+}
+
+#[test]
 fn pending_discard_counts_verified_and_unverified_files() {
     let (_d, dir) = unlocked_with_two_entries();
     let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
@@ -1303,15 +1337,14 @@ fn the_startup_check_sorts_every_entry_and_removes_none() {
 // Removal
 
 #[test]
-fn an_expired_entry_proof_is_not_opened() {
+fn an_expired_entry_is_neither_found_nor_opened() {
     let fx = Fx::new();
     let s = two_entries(&fx); // live 600 s
     let at = Instant::now();
-    assert!(s.open_proof(&id_of(1), at).unwrap().is_some());
+    assert!(s.lookup(&id_of(1), at).is_some());
     for later in [600, 601, 10_000] {
         assert!(
-            s.open_proof(&id_of(1), at + Duration::from_secs(later))
-                .unwrap()
+            s.lookup(&id_of(1), at + Duration::from_secs(later))
                 .is_none(),
             "the proof of an entry expired {later} s after it was recorded was opened"
         );
@@ -1449,7 +1482,7 @@ fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
         .unwrap();
     assert!(s.get(&id_of(3), Instant::now()).is_some());
     assert!(matches!(
-        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        s.open_proof(&id_of(1), Instant::now()),
         Some(Opened::Proof(p)) if p.as_slice() == b"proof-one"
     ));
     assert!(s.remove_if(&id_of(2), TXID2).unwrap());
@@ -1465,6 +1498,56 @@ fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
     let s = fx.store();
     assert_eq!(s.len(), 2);
     assert!(s.reserve_slot(Instant::now()).is_ok());
+}
+
+#[test]
+fn a_payment_recorded_when_the_store_broke_reaches_the_disk_on_the_next_sweep() {
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, Some(b"proof-one")).unwrap();
+    // A bug strikes while the second payment is being written: it is in memory only.
+    let crashed = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            on_next_write(Box::new(|| panic!("injected: a bug while writing")));
+            let _ = add(&s, id_of(2), 3, TXID2, Some(b"proof-two"));
+        })
+        .join()
+    });
+    assert!(crashed.is_err());
+    assert!(s.get(&id_of(2), Instant::now()).is_some());
+    s.sweep(Instant::now()).unwrap();
+    drop(s);
+    // After a restart both payments are still known, so neither request is paid again.
+    let s = fx.store();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(2), Instant::now()),
+        Some(Opened::Proof(p)) if p.as_slice() == b"proof-two"
+    ));
+}
+
+#[test]
+fn an_entry_the_file_cannot_hold_does_not_keep_the_others_off_the_disk() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(made(id_of(3), "a b", Content::Proof(b"p")), Instant::now())
+        .unwrap_err();
+    // The delivered payment leaves the file even while the odd entry lives in memory.
+    assert!(s.remove_if(&id_of(2), TXID2).is_err());
+    assert!(s.get(&id_of(3), Instant::now()).is_some());
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
+    drop(s);
+    let s = fx.store();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(
+        s.get(&id_of(2), Instant::now()).is_none(),
+        "the delivered entry left the disk"
+    );
+    assert!(s.get(&id_of(3), Instant::now()).is_none());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1763,14 +1846,14 @@ fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
         let err = slot
             .fill(made(id_of(3), bad_txid, Content::Proof(b"p")), at)
             .unwrap_err();
-        assert!(matches!(err, PendingError::Write(_)), "{err}");
+        assert!(matches!(err, PendingError::MemoryOnly), "{err}");
         // The payment is in memory: a retry of the same request finds it and pays nothing.
         let e = s
             .get(&id_of(3), at)
             .expect("the payment made was not recorded");
         assert_eq!(e.txid.as_deref(), Some(bad_txid));
         assert!(matches!(
-            s.open_proof(&id_of(3), Instant::now()).unwrap(),
+            s.open_proof(&id_of(3), Instant::now()),
             Some(Opened::Proof(p)) if p.as_slice() == b"p"
         ));
         // The file stays whole and new payments are refused until the entry is gone.
@@ -1801,14 +1884,14 @@ fn a_proof_over_the_bound_is_recorded_as_an_entry_without_a_proof() {
     .unwrap();
     assert!(s.get(&id_of(1), Instant::now()).is_some());
     assert!(matches!(
-        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        s.open_proof(&id_of(1), Instant::now()),
         Some(Opened::NoProof)
     ));
     assert!(!s.is_degraded());
     drop(s);
     let s = fx.store();
     assert!(matches!(
-        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        s.open_proof(&id_of(1), Instant::now()),
         Some(Opened::NoProof)
     ));
 }
@@ -1828,7 +1911,7 @@ fn a_payment_made_is_recorded_even_when_sealing_fails() {
         .expect("the payment made was not recorded");
     assert_eq!(e.txid.as_deref(), Some(TXID));
     assert!(matches!(
-        s.open_proof(&id_of(3), Instant::now()).unwrap(),
+        s.open_proof(&id_of(3), Instant::now()),
         Some(Opened::Unusable)
     ));
     assert_eq!(fx.raw(), before);
@@ -2162,7 +2245,7 @@ fn a_reserved_kind_is_unusable_whatever_its_layout_and_never_refuses_the_start()
     assert_eq!(s.len(), 2);
     for n in [1, 2] {
         assert!(matches!(
-            s.open_proof(&id_of(n), Instant::now()).unwrap(),
+            s.open_proof(&id_of(n), Instant::now()),
             Some(Opened::Unusable)
         ));
     }
@@ -2303,7 +2386,7 @@ proptest! {
             // Never more than the entry's own lifetime, whatever the clock did.
             let left = Duration::from_secs((now + lifetime - load_now).min(*lifetime));
             prop_assert_eq!(e.remaining, left);
-            match (s.open_proof(id, Instant::now()).unwrap().unwrap(), *kind) {
+            match (s.open_proof(id, Instant::now()).unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
                 (Opened::Unusable, k) if k > KIND_PROOF => {}

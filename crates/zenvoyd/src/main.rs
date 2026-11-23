@@ -247,7 +247,9 @@ enum LedgerCmd {
     Repair,
     /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
     /// still count against budgets). Also moves the pending-payment store aside: a retry of
-    /// those requests pays again. Requires the passphrase and an explicit flag.
+    /// those requests pays again. Requires the passphrase and an explicit flag. Moving the
+    /// store aside needs a data directory on a filesystem with hard links; elsewhere the reset
+    /// is refused before anything changes.
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
@@ -259,6 +261,8 @@ enum PendingCmd {
     /// Move the pending-payment store aside (the way out when the daemon refuses to start on
     /// it). Payments the merchant had not accepted yet are forgotten: a retry of those requests
     /// pays again. Requires the passphrase and an explicit flag; refused while the daemon runs.
+    /// Needs a data directory on a filesystem with hard links; elsewhere nothing is moved and
+    /// the error says how to move the file by hand with the daemon stopped.
     Discard {
         #[arg(long)]
         confirm_may_pay_again: bool,
@@ -464,6 +468,31 @@ async fn run(cli: Cli) -> Result<()> {
             announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
+            // Fail closed as well: payments made and not yet delivered are known before the
+            // agent API exists, so a retry after a restart reuses them (ADR-0030).
+            let pending_store = {
+                let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+                let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                let (store, report) = pending::PendingStore::load(
+                    &dir,
+                    keys,
+                    cli.network,
+                    &*g,
+                    unix_now(),
+                    std::time::Instant::now(),
+                )?;
+                info!(
+                    entries = store.len(),
+                    expired_dropped = report.expired_dropped,
+                    clock_ahead = report.clock_ahead,
+                    created = report.created,
+                    "pending-payment store loaded"
+                );
+                if report.write_failed {
+                    warn!("could not write the pending store at load; new payments are refused until a write succeeds");
+                }
+                Arc::new(store)
+            };
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
@@ -531,12 +560,13 @@ async fn run(cli: Cli) -> Result<()> {
                     })?,
                     payer: handle.clone(),
                     guard: guard.clone(),
-                    pending: flow::PendingPayments::default(),
+                    pending: flow::PendingPayments::new(pending_store.clone()),
                     gate: flow::PaymentGate::default(),
                     config: flow::FlowConfig {
                         network: x402_network(cli.network),
                         max_wait: Duration::from_secs(max_wait),
                         retry_interval: Duration::from_secs(5),
+                        tor: cli.tor,
                     },
                     now: unix_now,
                 },
@@ -549,6 +579,12 @@ async fn run(cli: Cli) -> Result<()> {
                 let endpoint = endpoint.clone();
                 async move { ipc::serve(api, &endpoint, socket_mode).await }
             });
+            // Expired entries leave the disk on every interval, and a store that could not
+            // write retries here (it refuses new payments meanwhile).
+            let sweep_task = tokio::spawn(flow::sweep_pending(
+                pending_store,
+                Duration::from_secs(interval),
+            ));
             let pause_guard = guard_for_signal;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
@@ -563,6 +599,7 @@ async fn run(cli: Cli) -> Result<()> {
                 wallet_task,
             )
             .await;
+            sweep_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
@@ -1175,6 +1212,8 @@ fn reset_ledger(
     // Checked before the ledger is touched, so a taken name refuses the whole reset; checked
     // again under the lock by `move_aside`.
     pending::ensure_backup_free(&pending::backup_path(dir, ts))?;
+    // The move aside needs hard links; a filesystem without them refuses before the reset.
+    pending::ensure_can_link(dir)?;
     // The lock is taken before anything moves: a running daemon makes this fail.
     let (ledger, report) = Ledger::reset(&path, &backup, key, ts)?;
     // The old ledger's entries cite its reservations and chain: the new ledger never uses them.
@@ -2304,6 +2343,42 @@ mod pending_cmd_tests {
             std::fs::read(pending::backup_path(dir, T + 50)).unwrap(),
             b"earlier"
         );
+    }
+
+    #[test]
+    fn ledger_reset_refuses_before_resetting_on_a_filesystem_without_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
+        let pending_before = std::fs::read(dir.join(pending::PENDING_FILE)).unwrap();
+        pending::fail_next_link();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let Err(err) = reset_ledger(dir, key, &pending_keys(), T + 50) else {
+            panic!("the reset was expected to refuse");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<pending::PendingError>(),
+                Some(pending::PendingError::CannotLink(_))
+            ),
+            "{err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("move pending.json"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+        assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
+        assert_eq!(
+            std::fs::read(dir.join(pending::PENDING_FILE)).unwrap(),
+            pending_before
+        );
+        assert!(!dir.join(format!("{LEDGER_FILE}.{}.bak", T + 50)).exists());
+        assert!(!dir.join(".pending-link-probe").exists());
+        assert!(!dir.join(".pending-link-probe.link").exists());
+        // Without the failure the same reset goes through.
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let (_ledger, _report, moved) = reset_ledger(dir, key, &pending_keys(), T + 50).unwrap();
+        assert!(moved.unwrap().is_some());
     }
 
     #[test]
