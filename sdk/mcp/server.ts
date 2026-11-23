@@ -185,6 +185,7 @@ export async function callTool(z: Zenvoy, name: string, args: Json): Promise<Jso
 function guidance(e: ZenvoyError): string {
   if (e.txid) {
     if (e.retryable) return `The payment was made or may have been (txid ${e.txid}); retry the same request (same method, URL and body bytes) soon: the daemon reuses it without paying again until it expires; once it has expired a retry pays again.`;
+    if (e.code === "not_accepted" && !e.message.includes("will not accept it")) return `The payment was made (txid ${e.txid}) and the daemon is shutting down without being able to keep a record that survives the restart. Do not retry; tell the operator (the person running zenvoyd) to reconcile the txid.`;
     if (e.code === "not_accepted") return `The payment was made (txid ${e.txid}) but the merchant refused it for good. Do not retry: a retry gets the same refusal, or pays again once the payment has expired. Tell the operator (the person running zenvoyd) to reconcile the txid with the merchant.`;
     return `The payment may have been made (txid ${e.txid}). Do not retry; tell the operator (the person running zenvoyd).`;
   }

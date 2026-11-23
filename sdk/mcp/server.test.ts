@@ -134,6 +134,16 @@ test("a not_accepted refused for good tells the model not to retry and to involv
   }
 });
 
+test("a shutdown not_accepted that is not on disk is not described as a merchant refusal", async () => {
+  const txid = "cd".repeat(32);
+  const message = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase";
+  const r = await payCall(errWith({ code: "not_accepted", message, txid, retryable: false, owner_action: true }));
+  const t = (r.content as Json[])[0].text as string;
+  assert.match(t, /do not retry/i);
+  assert.match(t, /operator/);
+  assert.doesNotMatch(t, /refused it for good/);
+});
+
 test("a not_accepted not yet accepted tells the model to retry the same request later", async () => {
   const txid = "cd".repeat(32);
   for (const fields of [{ retryable: true, owner_action: false }, {}]) {

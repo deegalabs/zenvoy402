@@ -79,6 +79,15 @@ test("not_accepted tells not yet from refused for good, with and without the dae
   }
 });
 
+test("a shutdown not_accepted is never a refusal for good", async () => {
+  const txid = "cd".repeat(32);
+  const shutdown = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase";
+  const kept = (await raised(err("not_accepted", txid, shutdown, { retryable: true, owner_action: false }))) as NotAccepted;
+  assert.deepEqual([kept.retryable, kept.ownerAction, kept.refusedForGood], [true, false, false]);
+  const lost = (await raised(err("not_accepted", txid, shutdown, { retryable: false, owner_action: true }))) as NotAccepted;
+  assert.deepEqual([lost.retryable, lost.ownerAction, lost.refusedForGood], [false, true, false]);
+});
+
 test("an unknown code is not retryable and needs the owner", async () => {
   const e = await raised(err("something_new"));
   assert.equal(e.constructor, ZenvoyError);

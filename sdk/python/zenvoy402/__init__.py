@@ -128,11 +128,18 @@ class NotAccepted(ZenvoyError):
       merchant refused the proof as replayed or invalid and will not accept it. Do not retry:
       until the payment expires a retry gets the same refusal, and after that a
       retry pays again. Ask the operator to reconcile the txid with the merchant.
+
+    A `not_accepted` sent while the daemon shuts down (the message says so) is not a refusal
+    by the merchant: `retryable` True when the payment is on disk (retry the same request after
+    the restart), otherwise `retryable` False and `owner_action` True with `refused_for_good`
+    False: the payment exists, do not retry, ask the operator.
     """
 
     @property
     def refused_for_good(self) -> bool:
-        return not self.retryable
+        # Not just "not retryable": a payment kept while the daemon shuts down, that is not
+        # on disk, is also (false, true) and is not a refusal by the merchant.
+        return not self.retryable and _REFUSED_FOR_GOOD in self.message
 
 
 class PaymentFailed(ZenvoyError):

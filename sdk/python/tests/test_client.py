@@ -115,6 +115,15 @@ class ErrorContractTests(unittest.TestCase):
                     self.assertEqual(final.txid, txid)
                     self.assertEqual((final.retryable, final.owner_action, final.refused_for_good), (False, True, True))
 
+    def test_a_shutdown_not_accepted_is_never_a_refusal_for_good(self):
+        txid = "cd" * 32
+        shutdown = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase"
+        kept = raised(err("not_accepted", shutdown, txid, retryable=True, owner_action=False))
+        self.assertEqual((kept.retryable, kept.owner_action, kept.refused_for_good), (True, False, False))
+        lost = raised(err("not_accepted", shutdown, txid, retryable=False, owner_action=True))
+        self.assertIsInstance(lost, NotAccepted)
+        self.assertEqual((lost.retryable, lost.owner_action, lost.refused_for_good), (False, True, False))
+
     def test_an_unknown_code_is_not_retryable_and_needs_the_owner(self):
         e = raised(err("something_new"))
         self.assertEqual(type(e), ZenvoyError)
