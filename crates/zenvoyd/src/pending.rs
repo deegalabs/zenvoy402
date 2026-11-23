@@ -58,7 +58,7 @@ use chacha20poly1305::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use zenvoy_guard::{Guard, Ledger};
+use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, LEDGER_FILE};
 use zenvoy_wallet::NetworkKind;
 use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
 use zeroize::Zeroizing;
@@ -154,6 +154,13 @@ pub enum PendingError {
     Write(std::io::Error),
     #[error("pending-payment entry refused: {0}")]
     Entry(&'static str),
+    /// The ledger's lock could not be taken (a running daemon holds it): nothing was moved.
+    #[error("{0}; nothing was moved")]
+    Lock(zenvoy_guard::LedgerError),
+    #[error(
+        "a pending-payment backup already exists at {0}; nothing was moved (retry in a second)"
+    )]
+    BackupExists(PathBuf),
 }
 
 macro_rules! secret_key {
@@ -490,7 +497,7 @@ impl PendingStore {
             drop(inner);
             return Ok((store, report));
         };
-        let body = store.verify_envelope(&raw)?;
+        let body = verify_envelope(&store.keys, &raw)?;
         let parsed = store.parse_checked(body, ledger)?;
         // The CLI bounds `--max-wait` at or below the format's bound; the store never relies on it.
         let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
@@ -516,34 +523,6 @@ impl PendingStore {
         }
         drop(inner);
         Ok((store, report))
-    }
-
-    /// Splits the file into its two lines and checks the MAC over the exact body bytes.
-    fn verify_envelope<'r>(&self, raw: &'r [u8]) -> Result<&'r [u8], PendingError> {
-        let text = raw
-            .strip_suffix(b"\n")
-            .ok_or(PendingError::Malformed("no final newline"))?;
-        let mut lines = text.split(|b| *b == b'\n');
-        let (Some(body), Some(mac), None) = (lines.next(), lines.next(), lines.next()) else {
-            return Err(PendingError::Malformed("not exactly two lines"));
-        };
-        if body.is_empty() || mac.len() != 64 {
-            return Err(PendingError::Malformed(
-                "empty body or MAC of the wrong length",
-            ));
-        }
-        if !mac
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        {
-            return Err(PendingError::Malformed("MAC is not lowercase hex"));
-        }
-        let given = hex::decode(mac).map_err(|_| PendingError::Malformed("MAC is not hex"))?;
-        self.keys
-            .mac_of(body)?
-            .verify_slice(&given)
-            .map_err(|_| PendingError::Mac)?;
-        Ok(body)
     }
 
     /// Everything after the MAC: format, strict parse, network, chain, shapes, reservations,
@@ -849,6 +828,124 @@ impl PendingStore {
             },
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Operator commands: `zenvoyd pending discard` and `zenvoyd ledger reset`
+
+/// How many entries a moved-aside file held, as far as can be told without trusting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// The file passed its MAC under this seed's key and held this many entries.
+    Verified(usize),
+    /// The file could not be read whole, failed its MAC, or did not parse after it.
+    Unverified,
+}
+
+/// Where a moved-aside store went.
+#[derive(Debug)]
+pub struct MovedAside {
+    pub backup: PathBuf,
+    pub count: Count,
+}
+
+/// `pending.json.<ts>.bak` in `dir`.
+pub fn backup_path(dir: &Path, ts: u64) -> PathBuf {
+    dir.join(format!("{PENDING_FILE}.{ts}.bak"))
+}
+
+/// Moves the store of `dir` to [`backup_path`]`(dir, ts)`, as is: the operator's way out of a
+/// store the load refuses (`zenvoyd pending discard`), and part of `zenvoyd ledger reset`. A
+/// retry of a request whose entry was moved pays again. `None` when there is no store.
+///
+/// `_held` proves the caller holds the ledger's lock (no daemon is running). An existing path
+/// at the backup's name, a dangling link included, is never replaced: the call fails and moves
+/// nothing. The count comes from a bounded read checked with this seed's MAC key; the contents
+/// are never printed, and the backup is never read again.
+pub fn move_aside(
+    dir: &Path,
+    keys: &PendingKeys,
+    ts: u64,
+    _held: &impl HoldsLedgerLock,
+) -> Result<Option<MovedAside>, PendingError> {
+    let path = dir.join(PENDING_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(PendingError::Read(e)),
+    }
+    let backup = backup_path(dir, ts);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(_) => return Err(PendingError::BackupExists(backup)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(PendingError::Write(e)),
+    }
+    let count = count_entries(&path, keys);
+    // Only the lock holder creates either name, so nothing appears at `backup` in between.
+    std::fs::rename(&path, &backup).map_err(PendingError::Write)?;
+    // The move happened; a failed directory sync is not reported as "nothing was moved". If
+    // the rename is lost to a crash, the store is back and the next start reuses its entries,
+    // which pays nothing.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(Some(MovedAside { backup, count }))
+}
+
+/// The entry count of the file at `path` if it passes its MAC under `keys`. Nothing else is
+/// checked: the count is for the operator's line, not a reason to keep or refuse the file.
+fn count_entries(path: &Path, keys: &PendingKeys) -> Count {
+    #[derive(Deserialize)]
+    struct EntriesOnly {
+        entries: Vec<serde::de::IgnoredAny>,
+    }
+    let Ok(raw) = read_bounded(path) else {
+        return Count::Unverified;
+    };
+    let Ok(body) = verify_envelope(keys, &raw) else {
+        return Count::Unverified;
+    };
+    serde_json::from_slice::<EntriesOnly>(body)
+        .map_or(Count::Unverified, |b| Count::Verified(b.entries.len()))
+}
+
+/// `zenvoyd pending discard`: takes the ledger's lock first (refused while a daemon runs; the
+/// ledger itself need not be intact), then moves the store aside ([`move_aside`]).
+pub fn discard(
+    dir: &Path,
+    keys: &PendingKeys,
+    ts: u64,
+) -> Result<Option<MovedAside>, PendingError> {
+    let lock = LedgerLock::acquire(&dir.join(LEDGER_FILE)).map_err(PendingError::Lock)?;
+    let moved = move_aside(dir, keys, ts, &lock)?;
+    drop(lock);
+    Ok(moved)
+}
+
+/// Splits the file into its two lines and checks the MAC over the exact body bytes.
+fn verify_envelope<'r>(keys: &PendingKeys, raw: &'r [u8]) -> Result<&'r [u8], PendingError> {
+    let text = raw
+        .strip_suffix(b"\n")
+        .ok_or(PendingError::Malformed("no final newline"))?;
+    let mut lines = text.split(|b| *b == b'\n');
+    let (Some(body), Some(mac), None) = (lines.next(), lines.next(), lines.next()) else {
+        return Err(PendingError::Malformed("not exactly two lines"));
+    };
+    if body.is_empty() || mac.len() != 64 {
+        return Err(PendingError::Malformed(
+            "empty body or MAC of the wrong length",
+        ));
+    }
+    if !mac
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return Err(PendingError::Malformed("MAC is not lowercase hex"));
+    }
+    let given = hex::decode(mac).map_err(|_| PendingError::Malformed("MAC is not hex"))?;
+    keys.mac_of(body)?
+        .verify_slice(&given)
+        .map_err(|_| PendingError::Mac)?;
+    Ok(body)
 }
 
 /// `at` + `secs` on the monotonic clock, checked: callers pass at most [`MAX_LIFETIME_SECS`],

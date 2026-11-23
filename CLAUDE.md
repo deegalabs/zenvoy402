@@ -92,7 +92,8 @@ zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --z
 zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
 zenvoyd ledger repair                     # operator-only; verifies the chain, removes an incomplete last line left by a crash (ADR-0021)
-zenvoyd ledger reset --confirm-budget-reset   # operator-only; refuses while the daemon runs, carries an engaged pause (ADR-0021); moves old ledger aside (wallet-observed spends of the last 24 h still count, #8)
+zenvoyd ledger reset --confirm-budget-reset   # operator-only; refuses while the daemon runs, carries an engaged pause (ADR-0021); moves old ledger and pending.json aside (wallet-observed spends of the last 24 h still count, #8)
+zenvoyd pending discard --confirm-may-pay-again   # operator-only; refuses while the daemon runs; moves pending.json aside (a retry of those requests pays again; ADR-0021 amendment 2026-11-23)
 zenvoyd pause --reason "<why>" / zenvoyd resume   # kill switch (passphrase); recorded in the ledger
 sudo zenvoyd --dir /var/lib/zenvoy/testnet unlock-service   # start deploy/systemd/zenvoyd.service and hand it the passphrase once (ADR-0014)
 zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → results/*.json

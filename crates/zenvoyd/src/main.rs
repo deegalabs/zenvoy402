@@ -176,6 +176,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: LedgerCmd,
     },
+    /// Pending-payment store maintenance.
+    Pending {
+        #[command(subcommand)]
+        cmd: PendingCmd,
+    },
     /// Validate policy.toml and print a summary (no passphrase needed).
     PolicyCheck,
     /// Kill switch: deny every payment and internal operation until `resume`. Operator only.
@@ -245,6 +250,17 @@ enum LedgerCmd {
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PendingCmd {
+    /// Move the pending-payment store aside (the way out when the daemon refuses to start on
+    /// it). Payments the merchant had not accepted yet are forgotten: a retry of those requests
+    /// pays again. Requires the passphrase and an explicit flag; refused while the daemon runs.
+    Discard {
+        #[arg(long)]
+        confirm_may_pay_again: bool,
     },
 }
 
@@ -724,10 +740,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let path = dir.join(LEDGER_FILE);
-            let backup = dir.join(format!("{LEDGER_FILE}.{}.bak", unix_now()));
-            // The lock is taken before anything moves: a running daemon makes this fail.
-            let (_ledger, report) = Ledger::reset(&path, &backup, ledger_key(&seed)?, unix_now())?;
+            let pending_keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+            let (_ledger, report, pending) =
+                reset_ledger(&dir, ledger_key(&seed)?, &pending_keys, unix_now())?;
+            // The new ledger is in place whatever happened to the pending store: report it first.
             if let Some(b) = &report.backup {
                 warn!(backup = %b.display(), "previous ledger moved aside");
             }
@@ -744,6 +760,29 @@ async fn run(cli: Cli) -> Result<()> {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
             warn!("new spend ledger created by operator; budget history reset");
+            let moved = pending.context(
+                "the new ledger is in place, but the pending-payment store was not moved aside \
+                 (the daemon refuses to start on it): run `zenvoyd pending discard --confirm-may-pay-again`",
+            )?;
+            report_pending_moved(moved.as_ref());
+        }
+        Cmd::Pending {
+            cmd: PendingCmd::Discard {
+                confirm_may_pay_again,
+            },
+        } => {
+            if !confirm_may_pay_again {
+                bail!(
+                    "discarding the pending-payment store forgets payments the merchants have not accepted yet: a retry of those requests pays again; re-run with --confirm-may-pay-again"
+                );
+            }
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            drop(pass);
+            let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+            drop(seed);
+            let moved = pending::discard(&dir, &keys, unix_now())?;
+            report_pending_moved(moved.as_ref());
         }
         Cmd::Ledger {
             cmd: LedgerCmd::Repair,
@@ -1118,6 +1157,67 @@ fn unlock_service(
 /// (docs/DEPLOY-docker.md, deploy/docker/smoke-test.sh).
 const BUSYBOX_IMAGE: &str =
     "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+
+/// `ledger reset`: a new ledger, then, while its lock is still held, the pending-payment store
+/// of the old ledger moved aside. One instant names both backups. Returns the new ledger (its
+/// lock released when the caller drops it) and, apart, the outcome of the move: a failure there
+/// comes after the ledger was replaced.
+fn reset_ledger(
+    dir: &Path,
+    key: LedgerKey,
+    pending_keys: &pending::PendingKeys,
+    ts: u64,
+) -> Result<(
+    Ledger,
+    zenvoy_guard::ledger::ResetReport,
+    Result<Option<pending::MovedAside>, pending::PendingError>,
+)> {
+    let path = dir.join(LEDGER_FILE);
+    let backup = dir.join(format!("{LEDGER_FILE}.{ts}.bak"));
+    // Checked before the ledger is touched, so a taken name refuses the whole reset; checked
+    // again under the lock by `move_aside`.
+    let pending_backup = pending::backup_path(dir, ts);
+    if std::fs::symlink_metadata(&pending_backup).is_ok() {
+        return Err(pending::PendingError::BackupExists(pending_backup).into());
+    }
+    // The lock is taken before anything moves: a running daemon makes this fail.
+    let (ledger, report) = Ledger::reset(&path, &backup, key, ts)?;
+    // The old ledger's entries cite its reservations and chain: the new ledger never uses them.
+    let moved = pending::move_aside(dir, pending_keys, ts, &ledger);
+    Ok((ledger, report, moved))
+}
+
+/// The log line and the stdout notice of a moved-aside pending store.
+fn report_pending_moved(moved: Option<&pending::MovedAside>) {
+    use std::io::Write as _;
+    if let Some(m) = moved {
+        warn!(backup = %m.backup.display(), "pending-payment store moved aside by operator");
+    }
+    // Not `print!`: it panics on a closed pipe after the files moved.
+    let _ = std::io::stdout().write_all(pending_notice(moved).as_bytes());
+}
+
+/// What `pending discard` and `ledger reset` print about the pending-payment store: where it
+/// went and how many entries it held. Never its contents.
+fn pending_notice(moved: Option<&pending::MovedAside>) -> String {
+    let Some(m) = moved else {
+        return "there was no pending-payment store; nothing was moved\n".to_owned();
+    };
+    let count = match m.count {
+        pending::Count::Verified(1) => "1 entry, verified".to_owned(),
+        pending::Count::Verified(n) => format!("{n} entries, verified"),
+        pending::Count::Unverified => {
+            "entry count unverified: the file failed its integrity check or could not be read"
+                .to_owned()
+        }
+    };
+    format!(
+        "pending-payment store moved to {} ({count}); a retry of those requests pays again\n\
+         zenvoyd never reads it again and never deletes it; remove it once you no longer need \
+         it (it holds the txids and amounts of those payments)\n",
+        m.backup.display()
+    )
+}
 
 /// What `ledger reset` prints about the old ledger (I-163, ADR-0021 amendment of 2026-11-20).
 /// No payment, budget or kill-switch decision reads a file zenvoyd moved aside and zenvoyd never
@@ -2059,5 +2159,172 @@ mod reset_notice_tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(recipe.contains(&printed), "{printed}");
+    }
+}
+
+/// `pending discard` and the move-aside of `ledger reset` (#74).
+#[cfg(test)]
+mod pending_cmd_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    const T: u64 = 1_800_000_000;
+    const TXID: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn seed() -> Vec<u8> {
+        (0u8..64).collect()
+    }
+
+    fn pending_keys() -> pending::PendingKeys {
+        pending::PendingKeys::derive(&seed()).unwrap()
+    }
+
+    /// A ledger with one payment reservation and a pending store holding its entry.
+    fn ledger_and_pending(dir: &Path) {
+        let key = || LedgerKey::derive(&seed()).unwrap();
+        let mut ledger = Ledger::create(&dir.join(LEDGER_FILE), key(), T).unwrap();
+        ledger
+            .append(zenvoy_guard::Event::Reserve {
+                id: 1,
+                ts: T + 1,
+                host: "a.example".into(),
+                pay_to: "utest1x".into(),
+                amount_zats: 1_000,
+                resource: "/r".into(),
+                fee_ceiling_zats: None,
+            })
+            .unwrap();
+        let (store, _) = pending::PendingStore::load(
+            dir,
+            pending_keys(),
+            NetworkKind::Testnet,
+            &ledger,
+            120,
+            T + 2,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let id = pending_keys().entry_id("GET", "https://a.example/r", "utest1x", b"");
+        store
+            .reserve_slot()
+            .unwrap()
+            .fill(
+                pending::NewEntry {
+                    id,
+                    reservation: 1,
+                    txid: TXID,
+                    amount_zats: 1_000,
+                    created_at: T + 2,
+                    lifetime_secs: 600,
+                    tor: false,
+                    content: pending::Content::Proof(b"secret-proof-bytes"),
+                },
+                std::time::Instant::now(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ledger_reset_moves_the_pending_store_aside_and_reports_the_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let live = std::fs::read(dir.join(pending::PENDING_FILE)).unwrap();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let (ledger, report, moved) = reset_ledger(dir, key, &pending_keys(), T + 50).unwrap();
+        let moved = moved.unwrap();
+        // One instant names both backups.
+        assert_eq!(
+            report.backup.as_deref(),
+            Some(dir.join(format!("{LEDGER_FILE}.{}.bak", T + 50)).as_path())
+        );
+        let moved = moved.expect("the pending store was moved aside");
+        assert_eq!(moved.backup, pending::backup_path(dir, T + 50));
+        assert_eq!(moved.count, pending::Count::Verified(1));
+        assert!(!dir.join(pending::PENDING_FILE).exists());
+        assert_eq!(std::fs::read(&moved.backup).unwrap(), live);
+        // The new ledger's store starts empty: no entry of the old ledger is reused.
+        let (store, loaded) = pending::PendingStore::load(
+            dir,
+            pending_keys(),
+            NetworkKind::Testnet,
+            &ledger,
+            120,
+            T + 60,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert!(loaded.created);
+        assert_eq!(store.len(), 0);
+
+        let notice = pending_notice(Some(&moved));
+        assert!(notice.contains("1 entry"), "{notice}");
+        assert!(
+            notice.contains("a retry of those requests pays again"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(&moved.backup.display().to_string()),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains(TXID) && !notice.contains("secret-proof"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn ledger_reset_refuses_before_resetting_when_the_pending_backup_name_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
+        std::fs::write(pending::backup_path(dir, T + 50), b"earlier").unwrap();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        assert!(reset_ledger(dir, key, &pending_keys(), T + 50).is_err());
+        assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
+        assert!(dir.join(pending::PENDING_FILE).exists());
+        assert_eq!(
+            std::fs::read(pending::backup_path(dir, T + 50)).unwrap(),
+            b"earlier"
+        );
+    }
+
+    #[test]
+    fn the_pending_notice_never_names_contents_and_says_what_it_moved() {
+        let none = pending_notice(None);
+        assert!(none.contains("no pending-payment store"), "{none}");
+        let unverified = pending_notice(Some(&pending::MovedAside {
+            backup: PathBuf::from("/d/pending.json.1.bak"),
+            count: pending::Count::Unverified,
+        }));
+        assert!(unverified.contains("unverified"), "{unverified}");
+        assert!(
+            unverified.contains("a retry of those requests pays again"),
+            "{unverified}"
+        );
+        let two = pending_notice(Some(&pending::MovedAside {
+            backup: PathBuf::from("/d/pending.json.1.bak"),
+            count: pending::Count::Verified(2),
+        }));
+        assert!(two.contains("2 entries"), "{two}");
+    }
+
+    /// Every load refusal names a recovery command (pending::tests); that command must exist.
+    #[test]
+    fn the_load_error_names_the_discard_command() {
+        let message = pending::PendingError::Mac.to_string();
+        let named = message.split('`').nth(1).unwrap();
+        let cli = Cli::try_parse_from(named.split_whitespace())
+            .unwrap_or_else(|e| panic!("`{named}` does not parse: {e}"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Pending {
+                cmd: PendingCmd::Discard {
+                    confirm_may_pay_again: true
+                }
+            }
+        ));
     }
 }

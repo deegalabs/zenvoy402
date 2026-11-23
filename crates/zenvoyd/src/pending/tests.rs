@@ -775,6 +775,117 @@ fn every_load_refusal_names_the_discard_command() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// `pending discard` and the move-aside of `ledger reset`
+
+/// A store with two entries on disk and the ledger's lock released (no daemon running).
+fn unlocked_with_two_entries() -> (tempfile::TempDir, PathBuf) {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let Fx { _dir, dir, ledger } = fx;
+    drop(ledger);
+    (_dir, dir)
+}
+
+#[test]
+fn pending_discard_refuses_while_the_ledger_is_locked() {
+    let fx = Fx::new();
+    drop(two_entries(&fx));
+    let before = fx.raw();
+    // `fx.ledger` holds the lock, as a running daemon does.
+    let err = discard(&fx.dir, &keys(), T0 + 30).unwrap_err();
+    assert!(
+        matches!(err, PendingError::Lock(zenvoy_guard::LedgerError::Locked)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("nothing was moved"), "{err}");
+    assert_eq!(fx.raw(), before);
+    assert!(!backup_path(&fx.dir, T0 + 30).exists());
+}
+
+#[test]
+fn pending_discard_never_overwrites_a_bak() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    let bak = backup_path(&dir, T0 + 30);
+    std::fs::write(&bak, b"an earlier backup").unwrap();
+    let err = discard(&dir, &keys(), T0 + 30).unwrap_err();
+    assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
+    assert_eq!(std::fs::read(&bak).unwrap(), b"an earlier backup");
+    assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+    // A dangling link at the backup's name is not replaced either.
+    #[cfg(unix)]
+    {
+        let bak2 = backup_path(&dir, T0 + 31);
+        std::os::unix::fs::symlink(dir.join("nowhere"), &bak2).unwrap();
+        let err = discard(&dir, &keys(), T0 + 31).unwrap_err();
+        assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
+        assert!(std::fs::symlink_metadata(&bak2).unwrap().is_symlink());
+        assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+    }
+}
+
+#[test]
+fn pending_discard_counts_verified_and_unverified_files() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    let moved = discard(&dir, &keys(), T0 + 30).unwrap().unwrap();
+    assert_eq!(moved.count, Count::Verified(2));
+    assert_eq!(moved.backup, backup_path(&dir, T0 + 30));
+    assert!(!dir.join(PENDING_FILE).exists());
+    assert_eq!(std::fs::read(&moved.backup).unwrap(), live, "moved as is");
+
+    // A tampered file is reported unverified and still moved.
+    let mut tampered = live.clone();
+    tampered[10] ^= 1;
+    std::fs::write(dir.join(PENDING_FILE), &tampered).unwrap();
+    let moved = discard(&dir, &keys(), T0 + 31).unwrap().unwrap();
+    assert_eq!(moved.count, Count::Unverified);
+    assert!(!dir.join(PENDING_FILE).exists());
+    assert_eq!(std::fs::read(&moved.backup).unwrap(), tampered);
+
+    // So is a file written under another seed, and one too large to read.
+    let other = PendingKeys::derive(&[9u8; 64]).unwrap();
+    std::fs::write(dir.join(PENDING_FILE), &live).unwrap();
+    let moved = discard(&dir, &other, T0 + 32).unwrap().unwrap();
+    assert_eq!(moved.count, Count::Unverified);
+    std::fs::write(dir.join(PENDING_FILE), vec![b'x'; MAX_FILE_BYTES + 1]).unwrap();
+    let moved = discard(&dir, &keys(), T0 + 33).unwrap().unwrap();
+    assert_eq!(moved.count, Count::Unverified);
+    assert!(!dir.join(PENDING_FILE).exists());
+}
+
+#[test]
+fn pending_discard_without_a_file_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(discard(tmp.path(), &keys(), T0).unwrap().is_none());
+    // Only the ledger's lock file appears; no backup is made.
+    let names: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["ledger.lock"]);
+}
+
+#[test]
+fn after_a_discard_the_store_loads_empty() {
+    let (_d, dir) = unlocked_with_two_entries();
+    discard(&dir, &keys(), T0 + 30).unwrap().unwrap();
+    let ledger = Ledger::open(&dir.join(LEDGER_FILE), LedgerKey::derive(&seed()).unwrap()).unwrap();
+    let (s, report) = PendingStore::load(
+        &dir,
+        keys(),
+        NetworkKind::Testnet,
+        &ledger,
+        MAX_WAIT,
+        T0 + 40,
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(report.created);
+    assert_eq!(s.len(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Expiry
 
 #[test]
