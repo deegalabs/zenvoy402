@@ -174,6 +174,11 @@ pub enum PendingError {
         "a pending-payment backup already exists at {0}; nothing was moved (retry in a second)"
     )]
     BackupExists(PathBuf),
+    /// The data directory's filesystem cannot give the store a second name (no hard links).
+    #[error(
+        "the data directory's filesystem cannot create the pending-payment backup (moving the store aside needs hard links: {0}); nothing was moved; with zenvoyd stopped, move {PENDING_FILE} out of the data directory by hand (a retry of those requests pays again)"
+    )]
+    CannotLink(std::io::Error),
 }
 
 macro_rules! secret_key {
@@ -1204,12 +1209,12 @@ pub fn move_aside(
     // `backup` since the check above (another process of the same user included), so an
     // earlier backup is never replaced. The link is of the path itself (a symbolic link is
     // not followed); a directory in the store's place cannot be linked and is refused.
-    match std::fs::hard_link(&path, &backup) {
+    match hard_link(&path, &backup) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(PendingError::BackupExists(backup));
         }
-        Err(e) => return Err(PendingError::Write(e)),
+        Err(e) => return Err(PendingError::CannotLink(e)),
     }
     // Both names exist until this succeeds; if it fails or is lost to a crash, the store is
     // still in place and the next start reuses its entries, which pays nothing.
@@ -1218,6 +1223,49 @@ pub fn move_aside(
     #[cfg(unix)]
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(Some(MovedAside { backup, count }))
+}
+
+/// A second name for `path` at `to`; fails if anything is at `to`.
+fn hard_link(path: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_LINK.with(|f| f.replace(false)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    std::fs::hard_link(path, to)
+}
+
+/// Name of the empty file [`ensure_can_link`] links and removes.
+const LINK_PROBE: &str = ".pending-link-probe";
+
+/// `Ok` when there is no store in `dir`, or when `dir`'s filesystem can give a file a second
+/// name, which moving the store aside needs. Checked by `ledger reset` before the ledger is
+/// touched, so a filesystem without hard links refuses the whole reset.
+pub fn ensure_can_link(dir: &Path) -> Result<(), PendingError> {
+    match std::fs::symlink_metadata(dir.join(PENDING_FILE)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(PendingError::Inspect(e)),
+    }
+    let probe = dir.join(LINK_PROBE);
+    let linked = dir.join(format!("{LINK_PROBE}.link"));
+    // Left over by an earlier probe that crashed.
+    for p in [&probe, &linked] {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(PendingError::Inspect(e))
+            }
+            _ => {}
+        }
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(PendingError::Inspect)?;
+    let result = hard_link(&probe, &linked).map_err(PendingError::CannotLink);
+    let _ = std::fs::remove_file(&linked);
+    let _ = std::fs::remove_file(&probe);
+    result
 }
 
 /// `Ok` only when nothing at all is at `backup`, a dangling link included; an existing path
@@ -1656,6 +1704,14 @@ thread_local! {
     static FAIL_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ON_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_MOVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Makes the next hard link on this thread fail as on a filesystem without them.
+    static FAIL_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test builds: the next hard link on this thread fails as on a filesystem without them.
+#[cfg(test)]
+pub(crate) fn fail_next_link() {
+    FAIL_LINK.with(|f| f.set(true));
 }
 
 /// Test builds: makes the next write on this thread fail the way a full disk does.

@@ -247,7 +247,9 @@ enum LedgerCmd {
     Repair,
     /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
     /// still count against budgets). Also moves the pending-payment store aside: a retry of
-    /// those requests pays again. Requires the passphrase and an explicit flag.
+    /// those requests pays again. Requires the passphrase and an explicit flag. Moving the
+    /// store aside needs a data directory on a filesystem with hard links; elsewhere the reset
+    /// is refused before anything changes.
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
@@ -259,6 +261,8 @@ enum PendingCmd {
     /// Move the pending-payment store aside (the way out when the daemon refuses to start on
     /// it). Payments the merchant had not accepted yet are forgotten: a retry of those requests
     /// pays again. Requires the passphrase and an explicit flag; refused while the daemon runs.
+    /// Needs a data directory on a filesystem with hard links; elsewhere nothing is moved and
+    /// the error says how to move the file by hand with the daemon stopped.
     Discard {
         #[arg(long)]
         confirm_may_pay_again: bool,
@@ -1208,6 +1212,8 @@ fn reset_ledger(
     // Checked before the ledger is touched, so a taken name refuses the whole reset; checked
     // again under the lock by `move_aside`.
     pending::ensure_backup_free(&pending::backup_path(dir, ts))?;
+    // The move aside needs hard links; a filesystem without them refuses before the reset.
+    pending::ensure_can_link(dir)?;
     // The lock is taken before anything moves: a running daemon makes this fail.
     let (ledger, report) = Ledger::reset(&path, &backup, key, ts)?;
     // The old ledger's entries cite its reservations and chain: the new ledger never uses them.
@@ -2337,6 +2343,42 @@ mod pending_cmd_tests {
             std::fs::read(pending::backup_path(dir, T + 50)).unwrap(),
             b"earlier"
         );
+    }
+
+    #[test]
+    fn ledger_reset_refuses_before_resetting_on_a_filesystem_without_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
+        let pending_before = std::fs::read(dir.join(pending::PENDING_FILE)).unwrap();
+        pending::fail_next_link();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let Err(err) = reset_ledger(dir, key, &pending_keys(), T + 50) else {
+            panic!("the reset was expected to refuse");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<pending::PendingError>(),
+                Some(pending::PendingError::CannotLink(_))
+            ),
+            "{err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("move pending.json"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+        assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
+        assert_eq!(
+            std::fs::read(dir.join(pending::PENDING_FILE)).unwrap(),
+            pending_before
+        );
+        assert!(!dir.join(format!("{LEDGER_FILE}.{}.bak", T + 50)).exists());
+        assert!(!dir.join(".pending-link-probe").exists());
+        assert!(!dir.join(".pending-link-probe.link").exists());
+        // Without the failure the same reset goes through.
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let (_ledger, _report, moved) = reset_ledger(dir, key, &pending_keys(), T + 50).unwrap();
+        assert!(moved.unwrap().is_some());
     }
 
     #[test]

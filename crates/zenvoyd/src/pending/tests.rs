@@ -868,6 +868,23 @@ fn a_backup_that_appears_after_the_check_is_not_replaced() {
     assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
 }
 
+// Where the filesystem has no hard links nothing is moved, and the error says how to move
+// the file by hand.
+#[test]
+fn a_discard_without_hard_links_moves_nothing_and_says_what_to_do() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    fail_next_link();
+    let err = discard(&dir, &keys(), T0 + 30).unwrap_err();
+    assert!(matches!(err, PendingError::CannotLink(_)), "{err}");
+    let text = err.to_string();
+    assert!(text.contains("hard links"), "{text}");
+    assert!(text.contains("move pending.json"), "{text}");
+    assert!(text.contains("zenvoyd stopped"), "{text}");
+    assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+    assert!(!backup_path(&dir, T0 + 30).exists());
+}
+
 #[test]
 fn pending_discard_counts_verified_and_unverified_files() {
     let (_d, dir) = unlocked_with_two_entries();
