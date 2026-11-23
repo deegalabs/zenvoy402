@@ -893,19 +893,11 @@ impl PendingStore {
         }
     }
 
-    /// A slot attempt that never blocks: `None` when the store's lock is held elsewhere (by the
-    /// caller of the hook, if the check and the take are one step).
+    /// Whether the store's lock is free right now, without blocking. Inside the slot window it
+    /// is held by the caller of the hook when the check and the take are one step.
     #[cfg(test)]
-    fn try_take_slot_now(&self) -> Option<bool> {
-        let mut inner = self.inner.try_lock().ok()?;
-        if inner.degraded
-            || inner.poisoned
-            || inner.entries.len().saturating_add(inner.slots) >= self.cap
-        {
-            return Some(false);
-        }
-        inner.slots += 1;
-        Some(true)
+    fn lock_is_free(&self) -> bool {
+        self.inner.try_lock().is_ok()
     }
 
     /// Puts an entry with an arbitrary plaintext into memory, as a later format-1 writer could.

@@ -1608,8 +1608,8 @@ fn the_three_quarter_mark_fires_once_on_the_way_up_and_rearms_below() {
 
 #[test]
 fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
-    // Deterministic: a hook runs in the window between the check and the take and tries to
-    // take the last slot itself. With one step under the lock it cannot get in.
+    // Deterministic: a hook runs in the window between the check and the take and probes the
+    // store's lock. With one step under the lock nobody else can take it there.
     let fx = Fx::new();
     let s = fx.store().with_cap(2);
     add(&s, id_of(1), 2, TXID, None).unwrap();
@@ -1617,13 +1617,13 @@ fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
     let seen = std::rc::Rc::clone(&got_in);
     SLOT_WINDOW.with(|w| {
         w.set(Some(Box::new(move |store: &PendingStore| {
-            seen.set(Some(store.try_take_slot_now()));
+            seen.set(Some(store.lock_is_free()));
         })))
     });
     let slot = s.reserve_slot(Instant::now()).unwrap();
     assert_eq!(
         got_in.get(),
-        Some(None),
+        Some(false),
         "the store's lock was free inside the window"
     );
     assert!(matches!(
