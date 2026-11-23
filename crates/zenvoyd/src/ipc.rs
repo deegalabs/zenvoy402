@@ -308,7 +308,7 @@ fn ok_response(id: Value, result: Value) -> Value {
     json!({ "id": id, "ok": true, "result": result })
 }
 
-fn error_response(id: Value, e: &AgentError) -> Value {
+pub(crate) fn error_response(id: Value, e: &AgentError) -> Value {
     let mut err = json!({
         "code": e.code,
         "message": e.message,

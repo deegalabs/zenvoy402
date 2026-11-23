@@ -470,20 +470,6 @@ pub fn prepare_guard(wallet: &Wallet, guard: &Arc<Mutex<Guard>>, now: u64) -> Re
     Ok(())
 }
 
-/// Shutdown sequence (issue #22): refuse new payments, wait up to `wait` for those in flight
-/// while the wallet task keeps running (their broadcasts need it), then stop the wallet task.
-/// Returns false if the wait expired; those reservations stay open for the next start.
-#[cfg_attr(not(test), allow(dead_code))] // the daemon runs `shutdown_answering`
-pub async fn shutdown(
-    gate: &PaymentGate,
-    guard: &Mutex<Guard>,
-    wait: Duration,
-    wallet_task: tokio::task::JoinHandle<()>,
-) -> bool {
-    let settled = gate.close_and_wait(wait).await;
-    stop_wallet(gate, guard, settled, wallet_task)
-}
-
 /// The longest the daemon spends writing the answers of calls still open after the pay steps
 /// are done (ADR-0030, shutdown). Total shutdown time is at most `--shutdown-wait` plus this.
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(5);
@@ -509,6 +495,9 @@ pub async fn shutdown_answering(
     control.stop();
     gate.begin_shutdown();
     let settled = gate.close_and_wait(wait).await;
+    // Counted now: the cut below drops the calls still in their pay step, and the count after
+    // it would read zero.
+    let in_flight = gate.in_flight();
     let drain = wait.min(DRAIN_LIMIT);
     let grace = drain / 5;
     if !control.drained(drain.saturating_sub(grace)).await {
@@ -516,18 +505,9 @@ pub async fn shutdown_answering(
         gate.cut_calls();
         let _ = control.drained(grace).await;
     }
-    stop_wallet(gate, guard, settled, wallet_task)
-}
-
-fn stop_wallet(
-    gate: &PaymentGate,
-    guard: &Mutex<Guard>,
-    settled: bool,
-    wallet_task: tokio::task::JoinHandle<()>,
-) -> bool {
     if !settled {
         warn!(
-            in_flight = gate.in_flight(),
+            in_flight,
             "shutdown wait expired; their reservations stay open and are reconciled at the next start"
         );
     }

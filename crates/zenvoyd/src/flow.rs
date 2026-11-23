@@ -2796,9 +2796,19 @@ mod tests {
         payer.started.notified().await;
         assert_eq!(flow.gate.in_flight(), 1);
 
+        let (wallet_task, _stopped) = wallet_stub();
         let mut closing = tokio::spawn({
             let flow = flow.clone();
-            async move { flow.gate.close_and_wait(Duration::from_secs(5)).await }
+            async move {
+                crate::service::shutdown_answering(
+                    &flow.gate,
+                    &crate::ipc::Control::daemon(),
+                    &flow.guard,
+                    Duration::from_secs(5),
+                    wallet_task,
+                )
+                .await
+            }
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut closing)
@@ -2901,16 +2911,13 @@ mod tests {
             async move { flow.pay_and_fetch(get(URL)).await }
         });
         payer.started.notified().await;
-        let (alive, mut stopped) = tokio::sync::oneshot::channel::<()>();
-        let wallet_task = tokio::spawn(async move {
-            let _alive = alive;
-            std::future::pending::<()>().await;
-        });
+        let (wallet_task, mut stopped) = wallet_stub();
         let shutdown = tokio::spawn({
             let flow = flow.clone();
             async move {
-                crate::service::shutdown(
+                crate::service::shutdown_answering(
                     &flow.gate,
+                    &crate::ipc::Control::daemon(),
                     &flow.guard,
                     Duration::from_secs(5),
                     wallet_task,
@@ -3102,16 +3109,159 @@ mod tests {
         assert_eq!(err.contract, NEEDS_OPERATOR, "degraded store: not on disk");
     }
 
+    /// A stand-in for the wallet task: alive until aborted, and the receiver resolves (with an
+    /// error) once it is gone.
+    fn wallet_stub() -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        });
+        (task, stopped)
+    }
+
     #[tokio::test]
-    async fn a_call_reaching_the_retry_loop_after_the_signal_still_sees_it() {
-        let (_d, _payer, flow) = slow_setup(Ok(TXID.into()));
+    async fn a_signal_set_while_the_paid_send_is_out_is_seen_when_it_comes_back() {
+        // GET, so the call would poll: the merchant answers 402 (not yet) after the signal was
+        // set, and the call must see it then, not sleep a whole retry interval first.
+        let (_d, merchant, flow) = delayed_setup(
+            10_000,
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_secs(300),
+        );
+        let task = tokio::spawn({
+            let flow = flow.clone();
+            async move { flow.pay_and_fetch(get(URL)).await }
+        });
+        merchant.sent.notified().await;
+        merchant.sent.notified().await;
         flow.gate.begin_shutdown();
-        // Set before the call asks: the level is what counts, not the moment of the change.
-        tokio::time::timeout(Duration::from_millis(100), flow.gate.closed())
+        let err = tokio::time::timeout(Duration::from_secs(3), task)
             .await
-            .expect("level-triggered");
-        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
-        assert_eq!(err.code, "unavailable", "nothing paid, nothing started");
+            .expect("the level was seen, no sleep of 300 s")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(merchant.inner.paid_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_finds_a_recorded_entry_after_the_signal_sends_nothing() {
+        let (_d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let first = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(first.txid.as_deref(), Some(TXID));
+        let sent = merchant.paid_requests.load(Ordering::SeqCst);
+        flow.gate.begin_shutdown();
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "not_accepted");
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(err.contract, RETRY_REUSES_PAYMENT);
+        assert!(err.message.contains("until it expires"), "{}", err.message);
+        assert_eq!(
+            merchant.paid_requests.load(Ordering::SeqCst),
+            sent,
+            "the stored proof is not presented to the merchant once the daemon stops"
+        );
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1, "not paid again");
+    }
+
+    /// What the daemon's connection handler does with a line, for the shutdown test below.
+    struct CallHandler(Arc<Flow<Arc<FakeMerchant>, Arc<SlowPayer>>>);
+
+    impl crate::ipc::Handler for CallHandler {
+        fn handle_line(
+            &self,
+            _line: &str,
+        ) -> impl std::future::Future<Output = serde_json::Value> + Send {
+            let flow = self.0.clone();
+            async move {
+                match flow.pay_and_fetch(get(URL)).await {
+                    Ok(_) => json!({ "ok": true }),
+                    Err(e) => crate::ipc::error_response(serde_json::Value::Null, &e),
+                }
+            }
+        }
+    }
+
+    // The production sequence (`service::shutdown_answering`) on a real connection: the call in
+    // its pay step is not cut by the signal, the pay-step wait runs out, the drain runs to its
+    // last fifth, then the call is answered and only then the wallet task stops.
+    #[tokio::test]
+    async fn the_shutdown_sequence_answers_a_call_in_the_pay_step_in_the_documented_order() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (_d, payer, flow) = slow_setup(Ok(TXID.into()));
+        let control = crate::ipc::Control::daemon();
+        let gate = crate::ipc::Gate::with_control(
+            Arc::new(CallHandler(flow.clone())),
+            crate::ipc::LIMITS,
+            control.clone(),
+        );
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        gate.admit(server);
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut rd = tokio::io::BufReader::new(rd);
+        wr.write_all(b"{\"method\":\"pay_and_fetch\"}\n")
+            .await
+            .unwrap();
+        payer.started.notified().await; // in the pay step, and it never finishes
+
+        let (wallet_task, mut stopped) = wallet_stub();
+        let wait = Duration::from_millis(250); // drain 250 ms, grace 50 ms: the cut at 450 ms
+        let begun = Instant::now();
+        let shutdown = tokio::spawn({
+            let flow = flow.clone();
+            async move {
+                crate::service::shutdown_answering(
+                    &flow.gate,
+                    &control,
+                    &flow.guard,
+                    wait,
+                    wallet_task,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut stopped)
+                .await
+                .is_err(),
+            "the wallet task runs while the pay step does"
+        );
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), rd.read_line(&mut line))
+            .await
+            .expect("answered before the process exits")
+            .unwrap();
+        let answered_at = begun.elapsed();
+        let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["error"]["code"], "payment_failed");
+        assert_eq!(answer["error"]["retryable"], false);
+        assert_eq!(answer["error"]["owner_action"], true);
+        assert!(answer["error"]
+            .get("txid")
+            .is_none_or(serde_json::Value::is_null));
+        assert!(
+            answered_at >= Duration::from_millis(440),
+            "not before the pay-step wait (250 ms) and the first four fifths of the drain (200 ms): {answered_at:?}"
+        );
+        let settled = tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .expect("the sequence ends within the grace")
+            .unwrap();
+        assert!(!settled, "the pay-step wait expired");
+        let total = begun.elapsed();
+        assert!(
+            total < Duration::from_millis(1200),
+            "wait + drain, not more: {total:?}"
+        );
+        assert!(stopped.await.is_err(), "the wallet task stopped last");
     }
 
     #[tokio::test]
