@@ -630,10 +630,11 @@ impl PendingStore {
         })
     }
 
-    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry.
-    pub fn open_proof(&self, id: &EntryId) -> Result<Option<Opened>, PendingError> {
+    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry or it
+    /// has expired by `at` (the same rule as [`PendingStore::get`]).
+    pub fn open_proof(&self, id: &EntryId, at: Instant) -> Result<Option<Opened>, PendingError> {
         let inner = self.lock();
-        let Some(e) = inner.entries.get(id) else {
+        let Some(e) = inner.entries.get(id).filter(|e| e.deadline > at) else {
             return Ok(None);
         };
         if e.sealed.is_empty() {

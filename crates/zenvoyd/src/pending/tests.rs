@@ -324,19 +324,19 @@ fn every_field_round_trips_through_the_file() {
     );
     let e = s.get(&id_of(2), at).unwrap();
     assert!(!e.tor);
-    match s.open_proof(&id_of(1)).unwrap() {
+    match s.open_proof(&id_of(1), Instant::now()).unwrap() {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), max.as_slice()),
         _ => panic!("the 4096-byte proof did not round-trip"),
     }
-    match s.open_proof(&id_of(2)).unwrap() {
+    match s.open_proof(&id_of(2), Instant::now()).unwrap() {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), b"x"),
         _ => panic!("the 1-byte proof did not round-trip"),
     }
     assert!(matches!(
-        s.open_proof(&id_of(3)).unwrap(),
+        s.open_proof(&id_of(3), Instant::now()).unwrap(),
         Some(Opened::NoProof)
     ));
-    assert!(s.open_proof(&id_of(9)).unwrap().is_none());
+    assert!(s.open_proof(&id_of(9), Instant::now()).unwrap().is_none());
 }
 
 #[test]
@@ -353,7 +353,7 @@ fn a_proof_ending_in_zero_bytes_keeps_its_length() {
     }
     let s = fx.store();
     for (n, want) in [(1, &proof[..]), (2, &full_of_zeros[..]), (3, &b""[..])] {
-        match s.open_proof(&id_of(n)).unwrap() {
+        match s.open_proof(&id_of(n), Instant::now()).unwrap() {
             Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), want, "entry {n}"),
             _ => panic!("entry {n} did not open as a proof"),
         }
@@ -1186,6 +1186,22 @@ fn the_sweep_removes_expired_entries_from_the_file() {
 // Removal
 
 #[test]
+fn an_expired_entry_proof_is_not_opened() {
+    let fx = Fx::new();
+    let s = two_entries(&fx); // live 600 s
+    let at = Instant::now();
+    assert!(s.open_proof(&id_of(1), at).unwrap().is_some());
+    for later in [600, 601, 10_000] {
+        assert!(
+            s.open_proof(&id_of(1), at + Duration::from_secs(later))
+                .unwrap()
+                .is_none(),
+            "the proof of an entry expired {later} s after it was recorded was opened"
+        );
+    }
+}
+
+#[test]
 fn removal_needs_the_recorded_txid() {
     let fx = Fx::new();
     let s = two_entries(&fx);
@@ -1500,7 +1516,7 @@ fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
             .expect("the payment made was not recorded");
         assert_eq!(e.txid.as_deref(), Some(bad_txid));
         assert!(matches!(
-            s.open_proof(&id_of(3)).unwrap(),
+            s.open_proof(&id_of(3), Instant::now()).unwrap(),
             Some(Opened::Proof(p)) if p.as_slice() == b"p"
         ));
         // The file stays whole and new payments are refused until the entry is gone.
@@ -1528,14 +1544,14 @@ fn a_proof_over_the_bound_is_recorded_as_an_entry_without_a_proof() {
     .unwrap();
     assert!(s.get(&id_of(1), Instant::now()).is_some());
     assert!(matches!(
-        s.open_proof(&id_of(1)).unwrap(),
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
         Some(Opened::NoProof)
     ));
     assert!(!s.is_degraded());
     drop(s);
     let s = fx.store();
     assert!(matches!(
-        s.open_proof(&id_of(1)).unwrap(),
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
         Some(Opened::NoProof)
     ));
 }
@@ -1555,7 +1571,7 @@ fn a_payment_made_is_recorded_even_when_sealing_fails() {
         .expect("the payment made was not recorded");
     assert_eq!(e.txid.as_deref(), Some(TXID));
     assert!(matches!(
-        s.open_proof(&id_of(3)).unwrap(),
+        s.open_proof(&id_of(3), Instant::now()).unwrap(),
         Some(Opened::Unusable)
     ));
     assert_eq!(fx.raw(), before);
@@ -1886,7 +1902,7 @@ fn a_reserved_kind_is_unusable_whatever_its_layout_and_never_refuses_the_start()
     assert_eq!(s.len(), 2);
     for n in [1, 2] {
         assert!(matches!(
-            s.open_proof(&id_of(n)).unwrap(),
+            s.open_proof(&id_of(n), Instant::now()).unwrap(),
             Some(Opened::Unusable)
         ));
     }
@@ -2024,7 +2040,7 @@ proptest! {
             prop_assert_eq!(e.tor, *tor);
             let cap = Duration::from_secs((*lifetime).min(zenvoy_x402::MAX_TIMEOUT_SECS + load_max_wait));
             prop_assert_eq!(e.remaining, cap);
-            match (s.open_proof(id).unwrap().unwrap(), *kind) {
+            match (s.open_proof(id, Instant::now()).unwrap().unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
                 (Opened::Unusable, k) if k > KIND_PROOF => {}
