@@ -174,6 +174,36 @@ fn file03_pass_fail_and_not_checked() {
     assert_eq!(code(&go(&s, &o), "FILE-03"), "NC:unobservable");
 }
 
+// The pending-payment store is checked like the other data files when it exists; its absence
+// (before the first run, or after `pending discard`) is no finding.
+#[test]
+fn file03_checks_the_pending_store_only_when_it_exists() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "FILE-03"), Status::Pass);
+    assert!(!by_id(&r, "FILE-03").reason.contains("pending.json"));
+
+    let (mut s, o) = reference();
+    s.file(&data("pending.json"), 998, 998, 0o600, "");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "FILE-03"), Status::Pass);
+    assert!(by_id(&r, "FILE-03").reason.contains("pending.json"));
+
+    let (mut s, o) = reference();
+    s.file(&data("pending.json"), 998, 998, 0o644, "");
+    let r = go(&s, &o);
+    assert_eq!(code(&r, "FILE-03"), "FAIL:bad_data_file");
+    assert!(by_id(&r, "FILE-03").reason.contains("pending.json"));
+
+    let (mut s, o) = reference();
+    s.file(&data("pending.json"), 1000, 1000, 0o600, "");
+    assert_eq!(code(&go(&s, &o), "FILE-03"), "FAIL:bad_data_file");
+
+    let (mut s, o) = reference();
+    s.error(&data("pending.json"), SysError::Failed("EIO".into()));
+    assert_eq!(code(&go(&s, &o), "FILE-03"), "NC:unobservable");
+}
+
 // ---- FILE-04 ----
 
 #[test]
