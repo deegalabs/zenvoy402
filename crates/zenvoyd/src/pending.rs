@@ -76,7 +76,8 @@ pub const ENTRY_CAP: usize = 1024;
 /// whose lifetime exceeds [`MAX_LIFETIME_SECS`] refuses the load), so it never shrinks: a lower
 /// value would refuse files an earlier zenvoyd wrote. It is deliberately not an alias of the
 /// CLI's `--max-wait` bound; `main.rs` asserts at compile time that the CLI bound stays at or
-/// below it. The store clamps on its own anyway (see [`Slot::fill`] and the load).
+/// below it. The store clamps on its own anyway (see [`Slot::fill`]); the load never consults
+/// the current `--max-wait`.
 pub const MAX_ALLOWED_MAX_WAIT: u64 = 3600;
 /// The longest lifetime an entry may record: the longest `maxTimeoutSeconds` the client
 /// profile accepts plus the largest retry window.
@@ -486,12 +487,16 @@ impl PendingStore {
     /// before the wallet. `wall_now` is the wall clock in seconds; the store's clock is
     /// `max(wall_now, ledger.last_ts())`. Expired entries are dropped and the file rewritten;
     /// a failed rewrite starts the store degraded, it does not refuse the start.
+    ///
+    /// The time an entry has left is clamped to its own recorded lifetime (`expires_at -
+    /// created_at`, authenticated and at most [`MAX_LIFETIME_SECS`]): a clock that went
+    /// backwards gains an entry at most that much, and a shorter `--max-wait` in this run never
+    /// shortens an entry written under a longer one.
     pub fn load(
         dir: &Path,
         keys: PendingKeys,
         network: NetworkKind,
         ledger: &impl LedgerFacts,
-        max_wait: u64,
         wall_now: u64,
         at: Instant,
     ) -> Result<(Self, LoadReport), PendingError> {
@@ -532,8 +537,6 @@ impl PendingStore {
         };
         let body = verify_envelope(&store.keys, &raw)?;
         let parsed = store.parse_checked(body, ledger)?;
-        // The CLI bounds `--max-wait` at or below the format's bound; the store never relies on it.
-        let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
         for (id, e) in parsed {
             if e.expires_at <= now {
                 report.expired_dropped += 1;
@@ -542,7 +545,7 @@ impl PendingStore {
             if e.created_at > now.saturating_add(CLOCK_AHEAD_SECS) {
                 report.clock_ahead += 1;
             }
-            let left = (e.expires_at - now).min(max_left);
+            let left = (e.expires_at - now).min(e.expires_at - e.created_at);
             inner.entries.insert(
                 id,
                 Entry {

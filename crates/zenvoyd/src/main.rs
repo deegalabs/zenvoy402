@@ -2208,7 +2208,6 @@ mod pending_cmd_tests {
             pending_keys(),
             NetworkKind::Testnet,
             &ledger,
-            120,
             T + 2,
             std::time::Instant::now(),
         )
@@ -2258,7 +2257,6 @@ mod pending_cmd_tests {
             pending_keys(),
             NetworkKind::Testnet,
             &ledger,
-            120,
             T + 60,
             std::time::Instant::now(),
         )

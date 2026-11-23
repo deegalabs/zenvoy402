@@ -16,7 +16,6 @@ use super::*;
 const T0: u64 = 1_800_000_000;
 const TXID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const TXID2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
-const MAX_WAIT: u64 = 120;
 
 fn seed() -> Vec<u8> {
     (0u8..64).collect()
@@ -85,24 +84,19 @@ impl Fx {
         self.dir.join(PENDING_FILE)
     }
 
-    fn load_at(
-        &self,
-        wall: u64,
-        max_wait: u64,
-    ) -> Result<(PendingStore, LoadReport), PendingError> {
+    fn load_at(&self, wall: u64) -> Result<(PendingStore, LoadReport), PendingError> {
         PendingStore::load(
             &self.dir,
             keys(),
             NetworkKind::Testnet,
             &self.ledger,
-            max_wait,
             wall,
             Instant::now(),
         )
     }
 
     fn load(&self) -> Result<(PendingStore, LoadReport), PendingError> {
-        self.load_at(T0 + 20, MAX_WAIT)
+        self.load_at(T0 + 20)
     }
 
     fn store(&self) -> PendingStore {
@@ -559,7 +553,6 @@ fn a_file_written_under_another_seed_refuses() {
         other,
         NetworkKind::Testnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -641,7 +634,6 @@ fn a_file_of_another_ledger_under_the_same_seed_refuses_at_the_chain_check() {
         keys(),
         NetworkKind::Testnet,
         &other,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -659,7 +651,6 @@ fn a_file_of_the_other_network_refuses() {
         keys(),
         NetworkKind::Mainnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -963,7 +954,6 @@ fn the_load_refuses_a_store_that_is_not_a_regular_file() {
             keys(),
             NetworkKind::Testnet,
             &ledger,
-            MAX_WAIT,
             T0 + 20,
             Instant::now(),
         )
@@ -1015,7 +1005,6 @@ fn after_a_discard_the_store_loads_empty() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 + 40,
         Instant::now(),
     )
@@ -1048,7 +1037,7 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
     )
     .unwrap();
     drop(s);
-    let (s, report) = fx.load_at(T0 + 620, MAX_WAIT).unwrap();
+    let (s, report) = fx.load_at(T0 + 620).unwrap();
     assert_eq!(report.expired_dropped, 2);
     assert_eq!(s.len(), 1);
     let (body, _) = split(&fx.raw());
@@ -1065,7 +1054,6 @@ fn downtime_counts_against_the_remaining_time() {
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 220,
         at,
     )
@@ -1076,42 +1064,73 @@ fn downtime_counts_against_the_remaining_time() {
 }
 
 #[test]
-fn a_clock_that_went_backwards_is_clamped_to_the_maximum_lifetime() {
+fn a_clock_that_went_backwards_is_clamped_to_the_entry_own_lifetime() {
     let fx = Fx::new();
     let s = fx.store();
+    // Created at T0 + 20, live 600 s.
+    add(&s, id_of(1), 2, TXID, None).unwrap();
+    // The longest lifetime there is, to show the bound is the entry's own, not the format's.
     let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
-            id: id_of(1),
-            reservation: 2,
-            txid: TXID,
-            amount_zats: 1,
-            created_at: T0 + 20,
             lifetime_secs: MAX_LIFETIME_SECS,
-            tor: false,
-            content: Content::NoProof,
+            ..made(id_of(2), TXID, Content::NoProof)
         },
         Instant::now(),
     )
     .unwrap();
     drop(s);
-    // The ledger's last time (T0 + 11) is the floor; the wall clock says much earlier, and
-    // this run's max-wait is small.
+    // The ledger's last time (T0 + 11) is the floor; the wall clock says much earlier. From
+    // the floor, the first entry has 609 s left, more than its whole lifetime.
     let at = Instant::now();
     let (s, _) = PendingStore::load(
         &fx.dir,
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        10,
         T0 - 100_000,
         at,
     )
     .unwrap();
-    let e = s.get(&id_of(1), at).unwrap();
     assert_eq!(
-        e.remaining,
-        Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + 10)
+        s.get(&id_of(1), at).unwrap().remaining,
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        s.get(&id_of(2), at).unwrap().remaining,
+        Duration::from_secs(MAX_LIFETIME_SECS)
+    );
+}
+
+#[test]
+fn a_lower_max_wait_between_runs_does_not_shorten_an_entry() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    // Written under a long retry window (600 s + 3_600 s); the next run may use a shorter
+    // one, which the load does not consult: the entry keeps its own lifetime.
+    slot.fill(
+        NewEntry {
+            lifetime_secs: 4_200,
+            ..made(id_of(1), TXID, Content::NoProof)
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    let at = Instant::now();
+    let (s, _) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        T0 + 20,
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        s.get(&id_of(1), at).unwrap().remaining,
+        Duration::from_secs(4_200)
     );
 }
 
@@ -1125,7 +1144,6 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0,
         Instant::now(),
     )
@@ -1153,7 +1171,6 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 + 100,
         Instant::now(),
     )
@@ -1167,7 +1184,7 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
 fn a_creation_time_far_ahead_of_the_clock_is_reported() {
     let fx = Fx::new();
     drop(two_entries(&fx)); // created at T0 + 20
-    let (_s, report) = fx.load_at(T0 - 1_000, MAX_WAIT).unwrap();
+    let (_s, report) = fx.load_at(T0 - 1_000).unwrap();
     // The floor is the ledger's T0 + 11: 9 s ahead, not reported.
     assert_eq!(report.clock_ahead, 0);
     let tmp = tempfile::tempdir().unwrap();
@@ -1177,7 +1194,6 @@ fn a_creation_time_far_ahead_of_the_clock_is_reported() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0,
         Instant::now(),
     )
@@ -1189,7 +1205,6 @@ fn a_creation_time_far_ahead_of_the_clock_is_reported() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 - 400,
         Instant::now(),
     )
@@ -2065,7 +2080,7 @@ fn a_deadline_past_the_monotonic_clock_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn an_unbounded_max_wait_and_a_far_expiry_do_not_panic_at_load() {
+fn a_far_expiry_does_not_panic_at_load_and_keeps_the_entry_own_lifetime() {
     let fx = Fx::new();
     let s = fx.store();
     let far = u64::MAX - MAX_LIFETIME_SECS;
@@ -2088,13 +2103,12 @@ fn an_unbounded_max_wait_and_a_far_expiry_do_not_panic_at_load() {
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        u64::MAX,
         T0 + 20,
         at,
     )
     .unwrap();
     assert_eq!(report.clock_ahead, 1);
-    let bound = Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + MAX_ALLOWED_MAX_WAIT);
+    let bound = Duration::from_secs(MAX_LIFETIME_SECS);
     assert_eq!(s.get(&id_of(1), at).unwrap().remaining, bound);
     assert_eq!(
         s.get(&id_of(2), at).unwrap().remaining,
@@ -2133,7 +2147,9 @@ proptest! {
             (any::<u8>(), 1u64..=8, arb_txid(), any::<u64>(), 0u64..=MAX_LIFETIME_SECS, any::<bool>(), arb_content()),
             0..6,
         ),
-        load_max_wait in 0u64..=MAX_ALLOWED_MAX_WAIT,
+        // The next run's wall clock, from far behind the entries' creation to past the end of
+        // the longest lifetime.
+        load_shift in -(MAX_LIFETIME_SECS as i64) * 2..=MAX_LIFETIME_SECS as i64 + 10,
     ) {
         let fx = Fx::new();
         let now = T0 + 20;
@@ -2148,10 +2164,11 @@ proptest! {
         prop_assert!(!s.is_degraded());
         drop(s);
         let at = Instant::now();
-        let (s, _) = PendingStore::load(
-            &fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, load_max_wait, now, at,
-        ).unwrap();
-        let live: Vec<_> = expected.iter().filter(|(_, v)| v.3 > 0).collect();
+        let wall = now.saturating_add_signed(load_shift);
+        let (s, _) = PendingStore::load(&fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, wall, at).unwrap();
+        // The ledger's last time (T0 + 11) is the floor of the store's clock.
+        let load_now = wall.max(T0 + 11);
+        let live: Vec<_> = expected.iter().filter(|(_, v)| now + v.3 > load_now).collect();
         prop_assert_eq!(s.len(), live.len());
         for (id, (reservation, txid, amount, lifetime, tor, kind, content)) in live {
             let e = s.get(id, at).unwrap();
@@ -2160,8 +2177,9 @@ proptest! {
             prop_assert_eq!(e.amount_zats, *amount);
             prop_assert_eq!(e.expires_at, now + lifetime);
             prop_assert_eq!(e.tor, *tor);
-            let cap = Duration::from_secs((*lifetime).min(zenvoy_x402::MAX_TIMEOUT_SECS + load_max_wait));
-            prop_assert_eq!(e.remaining, cap);
+            // Never more than the entry's own lifetime, whatever the clock did.
+            let left = Duration::from_secs((now + lifetime - load_now).min(*lifetime));
+            prop_assert_eq!(e.remaining, left);
             match (s.open_proof(id, Instant::now()).unwrap().unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
