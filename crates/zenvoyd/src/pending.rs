@@ -59,6 +59,7 @@ use chacha20poly1305::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+pub use zenvoy_guard::ReservationOutcome;
 use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, ReservationId, LEDGER_FILE};
 use zenvoy_wallet::NetworkKind;
 use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
@@ -309,58 +310,77 @@ impl LedgerFacts for Guard {
     }
 }
 
-/// How the spend ledger settled a reservation, as the startup check sees it. `Debug` hides
-/// the txid.
-#[derive(Clone, PartialEq, Eq)]
-// Used by the startup check, the next step of #74.
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum ReservationOutcome {
-    /// Neither committed nor released (reconciliation could not settle it, or has not yet).
-    Open,
-    /// Committed with this txid.
-    Committed(String),
-    Released,
+/// What the startup check needs from the guard. Read-only.
+pub trait ReservationOutcomes {
+    /// How payment reservation `id` was settled; `None` when it is not one of this ledger.
+    fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome>;
+    /// The time of the ledger's latest payment commit.
+    fn last_commit_ts(&self) -> Option<u64>;
 }
 
-impl fmt::Debug for ReservationOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Open => f.write_str("Open"),
-            Self::Committed(_) => f.write_str("Committed([REDACTED])"),
-            Self::Released => f.write_str("Released"),
-        }
+impl ReservationOutcomes for Guard {
+    fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome> {
+        Guard::reservation_outcome(self, id)
+    }
+    fn last_commit_ts(&self) -> Option<u64> {
+        Guard::last_commit_ts(self)
     }
 }
 
-/// What the startup check needs from the guard besides [`LedgerFacts`]. Read-only.
-// Used by the startup check, the next step of #74.
-#[cfg_attr(not(test), allow(dead_code))]
-pub trait ReservationOutcomes {
-    fn reservation_outcome(&self, id: u64) -> ReservationOutcome;
+/// One entry in a row of the startup check: its reservation id and its txid. `Debug` hides
+/// the txid; a log line shows it as a tag only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckedEntry {
+    pub reservation: u64,
+    pub txid: Option<String>,
 }
 
-/// The startup check's rows: per row, the reservation ids of the entries in it, for the
-/// caller's warnings (the count of a row is its length). The check removes nothing.
+impl fmt::Debug for CheckedEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckedEntry")
+            .field("reservation", &self.reservation)
+            .field("txid", &self.txid.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// The startup check's rows: per row, the entries in it, for the caller's warnings (the count
+/// of a row is its length). The check removes nothing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-// Used by the startup check, the next step of #74.
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct CheckReport {
     /// Committed with the entry's own txid.
-    pub committed_same: Vec<u64>,
+    pub committed_same: Vec<CheckedEntry>,
     /// Committed with another txid, the reconciliation's unknown marker included, or the
     /// entry records no txid.
-    pub committed_other: Vec<u64>,
+    pub committed_other: Vec<CheckedEntry>,
     /// Still open.
-    pub open: Vec<u64>,
-    pub released: Vec<u64>,
+    pub open: Vec<CheckedEntry>,
+    pub released: Vec<CheckedEntry>,
     /// Not a payment reservation of this ledger (the load refuses such a file).
-    pub unknown: Vec<u64>,
+    pub unknown: Vec<CheckedEntry>,
+}
+
+/// A time on the store's clock. Only [`store_now`] issues one, so an entry's creation time
+/// never runs behind the ledger's last time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoreTime(u64);
+
+impl StoreTime {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// A store time chosen by a test.
+    #[cfg(test)]
+    pub(crate) fn at(secs: u64) -> Self {
+        Self(secs)
+    }
 }
 
 /// The store's "now": never earlier than the last time recorded in the ledger, the floor the
 /// guard already applies at commit.
-pub fn store_now(wall: u64, ledger: &impl LedgerFacts) -> u64 {
-    wall.max(ledger.last_ts())
+pub fn store_now(wall: u64, ledger: &impl LedgerFacts) -> StoreTime {
+    StoreTime(wall.max(ledger.last_ts()))
 }
 
 /// What a new entry seals.
@@ -387,7 +407,7 @@ pub struct NewEntry<'a> {
     pub txid: &'a str,
     pub amount_zats: u64,
     /// The store's now ([`store_now`]) when the payment was made.
-    pub created_at: u64,
+    pub created_at: StoreTime,
     /// `maxTimeoutSeconds` + `--max-wait`. Clamped to [`MAX_LIFETIME_SECS`].
     pub lifetime_secs: u64,
     pub tor: bool,
@@ -557,7 +577,8 @@ impl Slot<'_> {
             Content::Proof(_) | Content::NoProof => (KIND_NO_PROOF, &[][..]),
         };
         let lifetime = e.lifetime_secs.min(MAX_LIFETIME_SECS);
-        let expires_at = e.created_at.saturating_add(lifetime);
+        let created_at = e.created_at.get();
+        let expires_at = created_at.saturating_add(lifetime);
         let txid = Some(e.txid.to_string());
         // An empty blob is "no usable proof" in memory and a shape the file cannot hold.
         let sealed = seal(
@@ -571,12 +592,12 @@ impl Slot<'_> {
             reservation: e.reservation.get(),
             txid,
             amount_zats: e.amount_zats,
-            created_at: e.created_at,
+            created_at,
             expires_at,
             tor: e.tor,
             memory_only: check_txid(e.txid).is_err() || sealed.is_empty(),
             sealed,
-            deadline: saturating_deadline(at, expires_at - e.created_at),
+            deadline: saturating_deadline(at, expires_at - created_at),
         };
         let mut inner = self.store.lock();
         inner.entries.insert(e.id, entry);
@@ -633,7 +654,7 @@ impl PendingStore {
             Err(PendingError::Read(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let now = store_now(wall_now, ledger);
+        let now = store_now(wall_now, ledger).get();
         let mut inner = store.lock();
         let Some(raw) = raw else {
             report.created = true;
@@ -864,28 +885,27 @@ impl PendingStore {
         self.cap
     }
 
-    // Used by the startup check, the next step of #74.
-    #[cfg_attr(not(test), allow(dead_code))]
     /// Sorts every entry into the row of its reservation's ledger state, after startup
     /// reconciliation. Removes nothing and writes nothing: an entry leaves the store only on
     /// delivery of its own transaction, on expiry, or by the operator's command.
-    pub fn check_against(&self, ledger: &(impl LedgerFacts + ReservationOutcomes)) -> CheckReport {
+    pub fn check_against(&self, ledger: &impl ReservationOutcomes) -> CheckReport {
         let inner = self.lock();
         let mut report = CheckReport::default();
         for e in inner.entries.values() {
-            let id = e.reservation;
-            if !ledger.is_reserve(id) {
-                report.unknown.push(id);
-                continue;
-            }
-            match ledger.reservation_outcome(id) {
-                ReservationOutcome::Committed(t) if e.txid.as_deref() == Some(t.as_str()) => {
-                    report.committed_same.push(id);
+            let checked = CheckedEntry {
+                reservation: e.reservation,
+                txid: e.txid.clone(),
+            };
+            let row = match ledger.reservation_outcome(e.reservation) {
+                None => &mut report.unknown,
+                Some(ReservationOutcome::Committed(t)) if e.txid.as_deref() == Some(t.as_str()) => {
+                    &mut report.committed_same
                 }
-                ReservationOutcome::Committed(_) => report.committed_other.push(id),
-                ReservationOutcome::Open => report.open.push(id),
-                ReservationOutcome::Released => report.released.push(id),
-            }
+                Some(ReservationOutcome::Committed(_)) => &mut report.committed_other,
+                Some(ReservationOutcome::Open) => &mut report.open,
+                Some(ReservationOutcome::Released) => &mut report.released,
+            };
+            row.push(checked);
         }
         report
     }

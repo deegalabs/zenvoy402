@@ -13,11 +13,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::errors::{default_contract, Contract, NEEDS_OPERATOR, RETRY_REUSES_PAYMENT};
 use crate::pending::{
-    store_now, Content, EntryId, NewEntry, Opened, PendingError, PendingStore, Slot,
+    store_now, CheckReport, CheckedEntry, Content, EntryId, LoadReport, NewEntry, Opened,
+    PendingError, PendingStore, ReservationOutcomes, Slot, MAX_LIFETIME_SECS,
 };
 use crate::redact::{Meta, TxidTag};
 use zenvoy_guard::{Denial, Guard, ReservationId, SpendIntent};
@@ -522,6 +523,11 @@ fn report_watermark(store: &PendingStore) {
 /// store that could not write retries, and the 75 % line is asked again.
 fn sweep_round(store: &PendingStore, at: Instant) {
     let swept = store.sweep_report(at);
+    debug!(
+        dropped = swept.dropped,
+        entries = store.len(),
+        "pending-payment store swept"
+    );
     if swept.dropped > 0 {
         info!(dropped = swept.dropped, "expired pending payments dropped");
     }
@@ -535,6 +541,92 @@ fn sweep_round(store: &PendingStore, at: Instant) {
         }
     }
     report_watermark(store);
+}
+
+/// The log lines of a load of the pending-payment store (counts only), and the warning about
+/// a missing file, given here where the file is found missing: the load writes the empty file,
+/// so a start that fails after it would lose a warning left for later. `wall_now` is the wall
+/// clock in seconds. Returns whether that warning was given.
+pub(crate) fn log_pending_load(
+    store: &PendingStore,
+    report: &LoadReport,
+    ledger: &impl ReservationOutcomes,
+    wall_now: u64,
+) -> bool {
+    info!(
+        entries = store.len(),
+        expired_dropped = report.expired_dropped,
+        clock_ahead = report.clock_ahead,
+        created = report.created,
+        "pending-payment store loaded"
+    );
+    if report.write_failed {
+        warn!("could not write the pending store at load; new payments are refused until a write succeeds");
+    }
+    warn_missing_store(report, ledger, wall_now)
+}
+
+/// The one warning about a missing file: given when the load found no file and the ledger
+/// records a payment within the store's maximum lifetime. Returns whether it was given.
+fn warn_missing_store(load: &LoadReport, ledger: &impl ReservationOutcomes, wall_now: u64) -> bool {
+    let recent = ledger
+        .last_commit_ts()
+        .is_some_and(|ts| ts.saturating_add(MAX_LIFETIME_SECS) > wall_now);
+    if load.created && recent {
+        warn!(
+            max_lifetime_secs = MAX_LIFETIME_SECS,
+            "no pending-payment store was found, and the ledger records a payment within the store's maximum lifetime; if a payment made in that time was not delivered yet, a retry of its request pays again"
+        );
+        return true;
+    }
+    false
+}
+
+/// One warning per entry of a row: the reservation id and the txid tag, nothing else.
+fn warn_row(row: &[CheckedEntry], what: &str) {
+    for e in row {
+        match &e.txid {
+            Some(t) => {
+                warn!(reservation = e.reservation, txid = %TxidTag(t), "pending payment kept: {what}")
+            }
+            None => warn!(reservation = e.reservation, "pending payment kept: {what}"),
+        }
+    }
+}
+
+/// The startup check (ADR-0030): after reconciliation and before the daemon reports ready,
+/// every entry of the store is sorted by how the ledger settled its reservation, and logged.
+/// Nothing is removed and nothing is written: startup never removes an entry. `wall_now` is
+/// the wall clock in seconds; the warning about a missing file is given here only when the
+/// load did not give it (`warned_at_load`), so a recent commit the reconciliation added still
+/// counts.
+pub(crate) fn startup_check(
+    store: &PendingStore,
+    load: &LoadReport,
+    ledger: &impl ReservationOutcomes,
+    wall_now: u64,
+    warned_at_load: bool,
+) -> CheckReport {
+    let report = store.check_against(ledger);
+    info!(
+        committed_same = report.committed_same.len(),
+        committed_other = report.committed_other.len(),
+        open = report.open.len(),
+        released = report.released.len(),
+        unknown = report.unknown.len(),
+        "pending-payment startup check; no entry removed"
+    );
+    warn_row(
+        &report.committed_other,
+        "the ledger records another transaction (or none) for its reservation",
+    );
+    warn_row(&report.open, "the ledger holds its reservation open");
+    warn_row(&report.released, "the ledger released its reservation");
+    warn_row(&report.unknown, "its reservation is not one of this ledger");
+    if !warned_at_load {
+        warn_missing_store(load, ledger, wall_now);
+    }
+    report
 }
 
 /// Sweeps the pending-payment store every `interval` (at least 1 s), from one interval after
@@ -1166,6 +1258,7 @@ fn outcome(resp: HttpResponse, payment: Option<PaymentInfo>) -> FetchOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pending::ReservationOutcome;
 
     // #122, ZV-122-4: the two over-limit messages name no size: the limit is an operator
     // setting, so a number in them would be wrong for any other value. Pinned word for word.
@@ -3850,9 +3943,89 @@ mod tests {
                 now: unsure.now,
             };
             let _ = unsure.pay_and_fetch(get(secret_url)).await;
+            // The pending-payment store (ADR-0030): a record that only reached memory, the
+            // refusal while degraded, a sweep that cannot write and one that can, a load that
+            // could not write, the startup check with every warning, the 75 % line and the
+            // move aside of `pending discard`.
+            let (d, _m, _p, store) =
+                setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+            crate::pending::fail_next_write();
+            let _ = store.pay_and_fetch(get(secret_url)).await;
+            let _ = store
+                .pay_and_fetch(get("https://api.example.com/second?k=OTHERSECRET"))
+                .await;
+            crate::pending::fail_next_write();
+            sweep_round(store.pending.store(), Instant::now());
+            sweep_round(store.pending.store(), Instant::now());
+            log_pending_load(
+                store.pending.store(),
+                &LoadReport {
+                    created: true,
+                    write_failed: true,
+                    ..LoadReport::default()
+                },
+                &Settled(std::collections::BTreeMap::new(), Some(1_800_000_000)),
+                1_800_000_000,
+            );
+            let ids: Vec<u64> = store
+                .pending
+                .store()
+                .views(Instant::now())
+                .iter()
+                .map(|v| v.reservation)
+                .collect();
+            for outcome in [
+                Some(ReservationOutcome::Committed("ab".repeat(32))),
+                Some(ReservationOutcome::Open),
+                Some(ReservationOutcome::Released),
+                None,
+            ] {
+                let settled = Settled(
+                    ids.iter()
+                        .filter_map(|id| outcome.clone().map(|o| (*id, o)))
+                        .collect(),
+                    Some(1_800_000_000),
+                );
+                let _ = startup_check(
+                    store.pending.store(),
+                    &LoadReport {
+                        created: true,
+                        ..LoadReport::default()
+                    },
+                    &settled,
+                    1_800_000_000,
+                    false,
+                );
+            }
+            let (_d2, _m, _p, mut capped) =
+                setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+            capped.pending = test_pending_capped(&d.path().join("capped"), &capped.guard, 4);
+            for q in ["a", "b", "c"] {
+                let _ = capped
+                    .pay_and_fetch(get(&format!("{secret_url}&n={q}")))
+                    .await;
+            }
+            crate::report_pending_moved(Some(&crate::pending::MovedAside {
+                backup: crate::pending::backup_path(d.path(), 1_800_000_000),
+                count: crate::pending::Count::Verified(2),
+            }));
         }
         let raw = thread_logs();
         for line in [
+            "payment recorded in memory only",
+            "new payment refused before reserving",
+            "pending-payment store could not be written",
+            "pending-payment store swept",
+            "pending-payment store loaded",
+            "could not write the pending store at load",
+            "pending-payment startup check",
+            "the ledger records another transaction",
+            "the ledger holds its reservation open",
+            "the ledger released its reservation",
+            "its reservation is not one of this ledger",
+            "no pending-payment store was found",
+            "pending-payment store at 75 % of its cap",
+            "pending-payment store moved aside by operator",
             "unparseable challenge",
             "no compatible option",
             "fetch failed",
@@ -3921,13 +4094,24 @@ mod tests {
         payer: P,
         wall: u64,
     ) -> Flow<Arc<FakeMerchant>, P> {
+        reopen_with(dir, merchant, payer, wall, policy(60_000))
+    }
+
+    /// [`reopen`] under another policy: the operator changed it between the two runs.
+    fn reopen_with<P: Payer>(
+        dir: &std::path::Path,
+        merchant: Arc<FakeMerchant>,
+        payer: P,
+        wall: u64,
+        policy: Policy,
+    ) -> Flow<Arc<FakeMerchant>, P> {
         let ledger = Ledger::open(
             &dir.join(LEDGER_FILE),
             LedgerKey::derive(&[5u8; 64]).unwrap(),
         )
         .unwrap();
         let g = Arc::new(Mutex::new(
-            Guard::new(policy(60_000), ledger)
+            Guard::new(policy, ledger)
                 .with_observed_spends(vec![])
                 .with_chain_view(CHAIN_VIEW),
         ));
@@ -4302,6 +4486,108 @@ mod tests {
         assert_eq!(flow.payer.1.load(Ordering::SeqCst), 1);
     }
 
+    // Two requests paid under two transactions: delivering one removes its entry only; the
+    // other stays on disk and is still reused.
+    #[tokio::test]
+    async fn delivery_removes_only_the_entry_of_the_delivered_transaction() {
+        const OTHER: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = with_payer(
+            flow,
+            SeqPayer(Mutex::new(
+                [Ok(TXID.to_string()), Ok(OTHER.to_string())].into(),
+            )),
+        );
+        *merchant.paid_status.lock().unwrap() = Some(500);
+        let a = with_body(post(URL), Some(b"a"));
+        let b = with_body(post(URL), Some(b"b"));
+        assert_eq!(
+            flow.pay_and_fetch(a.clone())
+                .await
+                .unwrap_err()
+                .txid
+                .as_deref(),
+            Some(TXID)
+        );
+        assert_eq!(
+            flow.pay_and_fetch(b.clone())
+                .await
+                .unwrap_err()
+                .txid
+                .as_deref(),
+            Some(OTHER)
+        );
+        assert_eq!(on_disk(d.path(), &flow), 2);
+        *merchant.paid_status.lock().unwrap() = None;
+        assert_eq!(flow.pay_and_fetch(a).await.unwrap().status, 200);
+        let left: Vec<Option<String>> = flow
+            .pending
+            .store()
+            .views(Instant::now())
+            .into_iter()
+            .map(|v| v.txid)
+            .collect();
+        assert_eq!(left, vec![Some(OTHER.to_string())]);
+        assert_eq!(on_disk(d.path(), &flow), 1);
+        *merchant.paid_status.lock().unwrap() = Some(500);
+        let err = flow.pay_and_fetch(b).await.unwrap_err();
+        assert_eq!(err.txid.as_deref(), Some(OTHER), "still reused");
+    }
+
+    // A store one place below its cap, and N distinct calls released together: one takes the
+    // last place and pays, every other is refused before reserving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_place_goes_to_one_of_n_concurrent_calls() {
+        const CAP: usize = 4;
+        const N: usize = 8;
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = Flow {
+            pending: test_pending_capped(&d.path().join("capped"), &flow.guard, CAP),
+            ..flow
+        };
+        for i in 0..CAP - 1 {
+            let body = format!("fill-{i}");
+            let _ = flow
+                .pay_and_fetch(with_body(post(URL), Some(body.as_bytes())))
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(flow.pending.store().len(), CAP - 1);
+        let before = ledger_text(d.path());
+        let flow = Arc::new(with_payer(flow, Yielding(payer.clone())));
+        let barrier = Arc::new(tokio::sync::Barrier::new(N));
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let (flow, barrier) = (flow.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    let body = format!("race-{i}");
+                    barrier.wait().await;
+                    flow.pay_and_fetch(with_body(post(URL), Some(body.as_bytes())))
+                        .await
+                        .unwrap_err()
+                        .code
+                })
+            })
+            .collect();
+        let mut codes = Vec::new();
+        for t in tasks {
+            codes.push(t.await.unwrap());
+        }
+        let paid = codes.iter().filter(|c| **c == "not_accepted").count();
+        let refused = codes.iter().filter(|c| **c == "unavailable").count();
+        assert_eq!((paid, refused), (1, N - 1), "{codes:?}");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), CAP);
+        assert_eq!(flow.pending.store().len(), CAP);
+        let reserves = |t: &str| t.matches("\"kind\":\"reserve\"").count();
+        assert_eq!(
+            reserves(&ledger_text(d.path())) - reserves(&before),
+            1,
+            "one reservation"
+        );
+    }
+
     #[tokio::test]
     async fn only_a_delivery_removes_the_entry() {
         let (d, merchant, payer, flow) =
@@ -4489,6 +4775,342 @@ mod tests {
         assert_eq!(err.txid.as_deref(), Some(TXID));
         assert_eq!(err.contract, NEEDS_OPERATOR);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Startup check, and a policy changed between runs (ADR-0030)
+
+    /// A ledger's answers chosen per reservation, and the time of its latest commit.
+    struct Settled(
+        std::collections::BTreeMap<u64, ReservationOutcome>,
+        Option<u64>,
+    );
+
+    impl ReservationOutcomes for Settled {
+        fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome> {
+            self.0.get(&id).cloned()
+        }
+        fn last_commit_ts(&self) -> Option<u64> {
+            self.1
+        }
+    }
+
+    const BODIES: [&[u8]; 6] = [
+        b"same",
+        b"other",
+        b"marker",
+        b"open",
+        b"released",
+        b"unknown",
+    ];
+
+    // After a restart every entry is sorted by its reservation's ledger state and kept,
+    // whatever that state; the warnings name the reservation and a txid tag, and the same
+    // requests then reuse their payments instead of paying again.
+    #[tokio::test]
+    async fn startup_keeps_every_entry_whatever_the_ledger_state() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        crate::redact::reveal_on_this_thread(false);
+        let (d, merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        for body in BODIES {
+            let _ = flow
+                .pay_and_fetch(with_body(post(URL), Some(body)))
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(payer.calls.load(Ordering::SeqCst), BODIES.len());
+        let mut ids: Vec<u64> = flow
+            .pending
+            .store()
+            .views(Instant::now())
+            .iter()
+            .map(|v| v.reservation)
+            .collect();
+        ids.sort_unstable();
+        drop(flow);
+        let settled = Settled(
+            [
+                (ids[0], ReservationOutcome::Committed(TXID.into())),
+                (ids[1], ReservationOutcome::Committed("ab".repeat(32))),
+                (
+                    ids[2],
+                    ReservationOutcome::Committed("unknown (reconciled from wallet)".into()),
+                ),
+                (ids[3], ReservationOutcome::Open),
+                (ids[4], ReservationOutcome::Released),
+                // ids[5]: not a reservation of this ledger, as the check is told.
+            ]
+            .into_iter()
+            .collect(),
+            Some(1_800_000_000),
+        );
+        let file = d.path().join(crate::pending::PENDING_FILE);
+        let before = std::fs::read(&file).unwrap();
+
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant.clone(), again.clone(), 1_800_000_010);
+        start_logs();
+        let report = startup_check(
+            flow.pending.store(),
+            &LoadReport::default(),
+            &settled,
+            1_800_000_010,
+            false,
+        );
+        let logs = thread_logs();
+        let rows = [
+            report.committed_same.len(),
+            report.committed_other.len(),
+            report.open.len(),
+            report.released.len(),
+            report.unknown.len(),
+        ];
+        assert_eq!(rows, [1, 2, 1, 1, 1]);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "the check writes nothing"
+        );
+        assert_eq!(flow.pending.store().len(), BODIES.len(), "nothing removed");
+        for id in &ids[1..] {
+            assert!(logs.contains(&format!("reservation={id}")), "{id}: {logs}");
+        }
+        assert!(
+            !logs.contains(&format!("reservation={} ", ids[0])),
+            "an entry committed with its own txid is the normal case: {logs}"
+        );
+        assert!(logs.contains("txid=<redacted:"), "{logs}");
+        assert!(!logs.contains(TXID), "{logs}");
+        for body in BODIES {
+            let err = flow
+                .pay_and_fetch(with_body(post(URL), Some(body)))
+                .await
+                .unwrap_err();
+            assert_eq!(err.txid.as_deref(), Some(TXID));
+        }
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0, "not paid again");
+    }
+
+    // A missing store warns once when the ledger records a payment made within the store's
+    // maximum lifetime: such a payment may have had an entry. No warning otherwise.
+    #[test]
+    fn a_missing_store_warns_once_when_the_ledger_paid_within_the_maximum_lifetime() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        let (_d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let store = flow.pending.store();
+        let now = 1_800_000_000;
+        let created = LoadReport {
+            created: true,
+            ..LoadReport::default()
+        };
+        let line = "no pending-payment store was found";
+        let cases = [
+            (&created, Some(now - MAX_LIFETIME_SECS + 1), false, 1),
+            (&created, Some(now + 5), false, 1),
+            (&created, Some(now - MAX_LIFETIME_SECS), false, 0),
+            (&created, None, false, 0),
+            (&LoadReport::default(), Some(now), false, 0),
+            // Already given at load: not twice.
+            (&created, Some(now), true, 0),
+        ];
+        for (load, commit, warned_at_load, lines) in cases {
+            start_logs();
+            let _ = startup_check(
+                store,
+                load,
+                &Settled(std::collections::BTreeMap::new(), commit),
+                now,
+                warned_at_load,
+            );
+            let logs = thread_logs();
+            assert_eq!(logs.matches(line).count(), lines, "{commit:?}: {logs}");
+        }
+    }
+
+    // A start that fails after the load (at the wallet or at reconciliation) has already
+    // written the empty file, so the next start finds one: the warning about the missing file
+    // is not lost with the failed start.
+    #[tokio::test]
+    async fn a_start_that_fails_after_the_load_does_not_lose_the_missing_store_warning() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        let (d, _merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        std::fs::remove_file(d.path().join(crate::pending::PENDING_FILE)).unwrap();
+        let now = 1_800_000_010;
+        // The start steps of `zenvoyd run` that touch the store; `completes` is false for a
+        // start that fails between the load and the check.
+        let start = |completes: bool| {
+            let ledger = Ledger::open(
+                &d.path().join(LEDGER_FILE),
+                LedgerKey::derive(&[5u8; 64]).unwrap(),
+            )
+            .unwrap();
+            let g = Guard::new(policy(60_000), ledger);
+            let keys = crate::pending::PendingKeys::derive(&[5u8; 64]).unwrap();
+            let (store, report) = PendingStore::load(
+                d.path(),
+                keys,
+                zenvoy_wallet::NetworkKind::Testnet,
+                &g,
+                now,
+                Instant::now(),
+            )
+            .unwrap();
+            let warned = log_pending_load(&store, &report, &g, now);
+            if completes {
+                let _ = startup_check(&store, &report, &g, now, warned);
+            }
+        };
+        start_logs();
+        start(false);
+        start(true);
+        let logs = thread_logs();
+        assert_eq!(
+            logs.matches("no pending-payment store was found").count(),
+            1,
+            "{logs}"
+        );
+    }
+
+    // The real guard answers the check: a payment committed under its own txid.
+    #[tokio::test]
+    async fn the_startup_check_reads_the_guards_ledger() {
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        let flow = reopen(d.path(), merchant, fresh_payer(), 1_800_000_010);
+        let g = flow.guard.lock().unwrap();
+        let report = startup_check(flow.pending.store(), &LoadReport::default(), &*g, 1, false);
+        assert_eq!(report.committed_same.len(), 1, "{report:?}");
+    }
+
+    fn policy_with(domains: &str) -> Policy {
+        Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n{domains}"),
+            "testnet",
+        )
+        .unwrap()
+    }
+
+    // The operator changed the policy between two runs. An entry recorded under the old one
+    // never makes the daemon contact a host the new policy removed, or any host while paused,
+    // and no change ever pays the old payee: a pinned payee that changed is refused by the
+    // guard once the entry expires. Before that, a challenge that still names the paid payee
+    // gets the recorded proof again: no money moves, and the resend is checked against the
+    // host rule only.
+    #[tokio::test]
+    async fn a_policy_change_between_runs_never_reaches_a_removed_host_or_pays_the_old_payee() {
+        let other = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+        let removed = policy_with(
+            "[domains.\"elsewhere.example\"]\npay_to = \"utest1x\"\nmax_price_zats = 60000\n",
+        );
+        let repinned = || {
+            policy_with(&format!(
+                "[domains.\"api.example.com\"]\npay_to = \"{other}\"\nmax_price_zats = 60000\n"
+            ))
+        };
+
+        // The domain was removed: no request at all, the entry kept.
+        let (d, merchant, _p, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        let fetches = merchant.fetches.load(Ordering::SeqCst);
+        let again = fresh_payer();
+        let flow = reopen_with(
+            d.path(),
+            merchant.clone(),
+            again.clone(),
+            1_800_000_010,
+            removed,
+        );
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            fetches,
+            "removed host contacted"
+        );
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(flow.pending.store().len(), 1, "the entry is kept");
+
+        // Paused: no request either.
+        let (d, merchant, _p, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        drop(flow);
+        let fetches = merchant.fetches.load(Ordering::SeqCst);
+        let again = fresh_payer();
+        let flow = reopen(d.path(), merchant.clone(), again.clone(), 1_800_000_010);
+        flow.guard
+            .lock()
+            .unwrap()
+            .pause("operator", 1_800_000_010)
+            .unwrap();
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "paused");
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            fetches,
+            "paused host contacted"
+        );
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(flow.pending.store().len(), 1, "the entry is kept");
+
+        // The pin changed while the entry lives: the recorded proof goes to the same host
+        // again, nothing is paid.
+        let (d, merchant, _p, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        let first_proof = merchant.seen_signatures.lock().unwrap()[0].clone();
+        let proofs_before = merchant.seen_signatures.lock().unwrap().len();
+        drop(flow);
+        let again = fresh_payer();
+        let flow = reopen_with(
+            d.path(),
+            merchant.clone(),
+            again.clone(),
+            1_800_000_010,
+            repinned(),
+        );
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(
+            again.calls.load(Ordering::SeqCst),
+            0,
+            "paid on a changed pin"
+        );
+        // The merchant keeps every proof of both runs: the second run sent at least one, and
+        // only the recorded one.
+        let seen = merchant.seen_signatures.lock().unwrap().clone();
+        assert!(seen.len() > proofs_before, "the proof was not sent again");
+        assert!(
+            seen[proofs_before..].iter().all(|p| p == &first_proof),
+            "another proof was sent"
+        );
+        drop(flow);
+
+        // Once it expired, the old payee's challenge is a new purchase the new pin refuses.
+        let flow = reopen_with(
+            d.path(),
+            merchant.clone(),
+            again.clone(),
+            1_800_010_000,
+            repinned(),
+        );
+        assert_eq!(flow.pending.store().len(), 0, "expired at load");
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_ne!(err.txid.as_deref(), Some(TXID));
+        assert_eq!(
+            again.calls.load(Ordering::SeqCst),
+            0,
+            "the old payee was paid"
+        );
     }
 
     // The daemon's sweep task: a store left degraded by a failed write gets its file written

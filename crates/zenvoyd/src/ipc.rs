@@ -1524,6 +1524,27 @@ mod tests {
         server.abort();
     }
 
+    // An agent that disconnects while its request runs does not cancel it: the call runs on as
+    // if the agent were still connected, and a payment it makes is recorded like any other
+    // (ADR-0030).
+    #[tokio::test]
+    async fn a_disconnect_does_not_cancel_the_request_in_progress() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let mut client = Client::connect(&gate);
+        client.send("{\"method\":\"pay_and_fetch\"}\n").await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hold.add_permits(1);
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
     // ---- the drain before closing a refused connection (#133) ----
 
     /// A client like Node's, which loses unread input once a write fails: it writes the whole

@@ -135,7 +135,7 @@ fn add(
             reservation: ReservationId::for_tests(reservation),
             txid,
             amount_zats: 1_000 + reservation,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 600,
             tor: reservation.is_multiple_of(2),
             content: match proof {
@@ -299,7 +299,7 @@ fn an_entry_view_debug_shows_neither_txid_nor_amount() {
             reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 987_654_321,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 600,
             tor: false,
             content: Content::Proof(b"proof-one"),
@@ -1071,7 +1071,7 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
             reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 5_000,
             tor: false,
             content: Content::NoProof,
@@ -1198,7 +1198,7 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
             reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0,
+            created_at: StoreTime::at(T0),
             lifetime_secs: 500,
             tor: false,
             content: Content::NoProof,
@@ -1219,8 +1219,8 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
     )
     .unwrap();
     assert_eq!((s.len(), report.expired_dropped), (0, 1));
-    assert_eq!(store_now(T0 + 100, &ledger), T0 + 1_011);
-    assert_eq!(store_now(T0 + 5_000, &ledger), T0 + 5_000);
+    assert_eq!(store_now(T0 + 100, &ledger).get(), T0 + 1_011);
+    assert_eq!(store_now(T0 + 5_000, &ledger).get(), T0 + 5_000);
 }
 
 #[test]
@@ -1273,21 +1273,14 @@ fn the_sweep_removes_expired_entries_from_the_file() {
 /// A ledger whose reserves are 1..=8, with a chosen outcome per reservation.
 struct Outcomes(std::collections::BTreeMap<u64, ReservationOutcome>);
 
-impl LedgerFacts for Outcomes {
-    fn chain_id(&self) -> [u8; 32] {
-        [0; 32]
-    }
-    fn is_reserve(&self, id: u64) -> bool {
-        (1..=8).contains(&id)
-    }
-    fn last_ts(&self) -> u64 {
-        T0
-    }
-}
-
 impl ReservationOutcomes for Outcomes {
-    fn reservation_outcome(&self, id: u64) -> ReservationOutcome {
-        self.0.get(&id).cloned().unwrap_or(ReservationOutcome::Open)
+    fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome> {
+        (1..=8)
+            .contains(&id)
+            .then(|| self.0.get(&id).cloned().unwrap_or(ReservationOutcome::Open))
+    }
+    fn last_commit_ts(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -1316,15 +1309,21 @@ fn the_startup_check_sorts_every_entry_and_removes_none() {
     );
     let before = fx.raw();
     let report = s.check_against(&outcomes);
-    let sorted = |mut v: Vec<u64>| {
-        v.sort_unstable();
-        v
+    let ids = |v: &[CheckedEntry]| {
+        let mut ids: Vec<u64> = v.iter().map(|c| c.reservation).collect();
+        ids.sort_unstable();
+        ids
     };
-    assert_eq!(report.committed_same, vec![2]);
-    assert_eq!(sorted(report.committed_other.clone()), vec![3, 4]);
-    assert_eq!(report.open, vec![5]);
-    assert_eq!(report.released, vec![6]);
-    assert_eq!(report.unknown, vec![9]);
+    assert_eq!(ids(&report.committed_same), vec![2]);
+    assert_eq!(ids(&report.committed_other), vec![3, 4]);
+    assert_eq!(ids(&report.open), vec![5]);
+    assert_eq!(ids(&report.released), vec![6]);
+    assert_eq!(ids(&report.unknown), vec![9]);
+    // Each row carries the entry's own txid, for the warning's tag.
+    assert_eq!(report.open[0].txid.as_deref(), Some(TXID));
+    for shown in [format!("{report:?}"), format!("{report:#?}")] {
+        assert!(!shown.contains(TXID), "{shown}");
+    }
     // Nothing removed, nothing written.
     assert_eq!(s.len(), 6);
     for n in 1..=5 {
@@ -1574,7 +1573,7 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
             reservation: ReservationId::for_tests(3),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 60,
             tor: false,
             content: Content::NoProof,
@@ -1588,7 +1587,7 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
             reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 60,
             tor: false,
             content: Content::NoProof,
@@ -1828,7 +1827,7 @@ fn made<'a>(id: EntryId, txid: &'a str, content: Content<'a>) -> NewEntry<'a> {
         reservation: ReservationId::for_tests(2),
         txid,
         amount_zats: 1,
-        created_at: T0 + 20,
+        created_at: StoreTime::at(T0 + 20),
         lifetime_secs: 600,
         tor: false,
         content,
@@ -1965,7 +1964,7 @@ fn a_lifetime_beyond_the_maximum_is_clamped_not_refused() {
             reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: u64::MAX,
             tor: false,
             content: Content::NoProof,
@@ -2003,7 +2002,7 @@ fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() 
             reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
-            created_at: T0 + 20,
+            created_at: StoreTime::at(T0 + 20),
             lifetime_secs: 60,
             tor: true,
             content: Content::Proof(proof.as_bytes()),
@@ -2106,7 +2105,7 @@ fn the_maximal_entry_fits_the_read_bound() {
             reservation: ReservationId::for_tests(u64::MAX >> 1),
             txid: &txid,
             amount_zats: u64::MAX,
-            created_at: u64::MAX - MAX_LIFETIME_SECS,
+            created_at: StoreTime::at(u64::MAX - MAX_LIFETIME_SECS),
             lifetime_secs: MAX_LIFETIME_SECS,
             tor: false,
             content: Content::Proof(&max),
