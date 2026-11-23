@@ -1,4 +1,4 @@
-//! The pending-payment store (#74, plan v2 PR 1; ADR-0030 to follow with the wiring).
+//! The pending-payment store (#74, ADR-0030).
 //!
 //! A payment the merchant has not accepted yet is kept as an entry, so that the same request
 //! retried later, also after a restart, presents the same proof instead of paying again. The
@@ -36,8 +36,10 @@
 //!
 //! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
 //! the truth, the old file stays whole, and new payments are refused before reserving
-//! ([`PendingStore::reserve_slot`]). A panic while the store's lock is held leaves it refusing
-//! new payments until a restart; what is already recorded keeps working.
+//! ([`PendingStore::reserve_slot`]). An entry the file cannot hold stays in memory only, left
+//! out of every write, and keeps the store degraded until it expires. A panic while the
+//! store's lock is held leaves it refusing new payments until a restart; what is already
+//! recorded keeps working, and each sweep rewrites the file.
 
 use std::{
     collections::BTreeMap,
