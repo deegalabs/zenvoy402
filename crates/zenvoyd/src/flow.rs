@@ -5000,9 +5000,9 @@ mod tests {
     // The operator changed the policy between two runs. An entry recorded under the old one
     // never makes the daemon contact a host the new policy removed, or any host while paused,
     // and no change ever pays the old payee: a pinned payee that changed is refused by the
-    // guard once the entry expires. Before that, the same request from the same merchant
-    // presents the recorded proof again: no money moves, and the resend is checked against
-    // the host rule only.
+    // guard once the entry expires. Before that, a challenge that still names the paid payee
+    // gets the recorded proof again: no money moves, and the resend is checked against the
+    // host rule only.
     #[tokio::test]
     async fn a_policy_change_between_runs_never_reaches_a_removed_host_or_pays_the_old_payee() {
         let other = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
@@ -5029,7 +5029,8 @@ mod tests {
             1_800_000_010,
             removed,
         );
-        assert!(flow.pay_and_fetch(post(URL)).await.is_err());
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
         assert_eq!(
             merchant.fetches.load(Ordering::SeqCst),
             fetches,
@@ -5051,13 +5052,15 @@ mod tests {
             .unwrap()
             .pause("operator", 1_800_000_010)
             .unwrap();
-        assert!(flow.pay_and_fetch(post(URL)).await.is_err());
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "paused");
         assert_eq!(
             merchant.fetches.load(Ordering::SeqCst),
             fetches,
             "paused host contacted"
         );
         assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(flow.pending.store().len(), 1, "the entry is kept");
 
         // The pin changed while the entry lives: the recorded proof goes to the same host
         // again, nothing is paid.
@@ -5065,6 +5068,7 @@ mod tests {
             setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
         let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
         let first_proof = merchant.seen_signatures.lock().unwrap()[0].clone();
+        let proofs_before = merchant.seen_signatures.lock().unwrap().len();
         drop(flow);
         let again = fresh_payer();
         let flow = reopen_with(
@@ -5081,8 +5085,14 @@ mod tests {
             0,
             "paid on a changed pin"
         );
+        // The merchant keeps every proof of both runs: the second run sent at least one, and
+        // only the recorded one.
         let seen = merchant.seen_signatures.lock().unwrap().clone();
-        assert_eq!(seen.last(), Some(&first_proof));
+        assert!(seen.len() > proofs_before, "the proof was not sent again");
+        assert!(
+            seen[proofs_before..].iter().all(|p| p == &first_proof),
+            "another proof was sent"
+        );
         drop(flow);
 
         // Once it expired, the old payee's challenge is a new purchase the new pin refuses.
