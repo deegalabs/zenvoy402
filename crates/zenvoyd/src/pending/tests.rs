@@ -866,6 +866,118 @@ fn pending_discard_without_a_file_says_so() {
     assert_eq!(names, ["ledger.lock"]);
 }
 
+/// Runs `discard` on another thread and gives it `limit` to return.
+#[cfg(unix)]
+fn discard_within(
+    dir: &Path,
+    ts: u64,
+    limit: Duration,
+) -> Result<Option<MovedAside>, PendingError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(discard(&dir, &keys(), ts));
+    });
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("discard did not return within {limit:?}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_discard_counts_only_a_regular_file() {
+    use std::os::unix::fs::FileTypeExt as _;
+    // A FIFO in the store's place: moved, never opened, reported unverified.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join(PENDING_FILE))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let moved = discard_within(dir, T0 + 30, Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.count, Count::Unverified);
+    assert!(std::fs::symlink_metadata(dir.join(PENDING_FILE)).is_err());
+    assert!(std::fs::symlink_metadata(&moved.backup)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+
+    // A link to a valid store elsewhere: the target is not read, the link itself is moved.
+    let (_other, other_dir) = unlocked_with_two_entries();
+    let target = other_dir.join(PENDING_FILE);
+    let target_bytes = std::fs::read(&target).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(PENDING_FILE)).unwrap();
+    let moved = discard_within(dir, T0 + 31, Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.count, Count::Unverified);
+    assert!(std::fs::symlink_metadata(&moved.backup)
+        .unwrap()
+        .is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_load_refuses_a_store_that_is_not_a_regular_file() {
+    let fx = Fx::new();
+    let made = std::process::Command::new("mkfifo")
+        .arg(fx.file())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let Fx { _dir, dir, ledger } = fx;
+    std::thread::spawn(move || {
+        let r = PendingStore::load(
+            &dir,
+            keys(),
+            NetworkKind::Testnet,
+            &ledger,
+            MAX_WAIT,
+            T0 + 20,
+            Instant::now(),
+        )
+        .map(|_| ());
+        let _ = tx.send(r);
+        drop(_dir);
+    });
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the load did not return within 2 s")
+        .unwrap_err();
+    assert!(err.to_string().contains("pending discard"), "{err}");
+}
+
+#[test]
+fn a_failed_inspection_does_not_point_the_discard_command_at_itself() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let lock = zenvoy_guard::LedgerLock::acquire(&dir.join(LEDGER_FILE)).unwrap();
+    // A data directory that is a regular file: inspecting the store fails, not "not found".
+    let not_a_dir = dir.join(PENDING_FILE);
+    let err = move_aside(&not_a_dir, &keys(), T0 + 30, &lock).unwrap_err();
+    let text = err.to_string();
+    assert!(!text.contains("pending discard"), "{text}");
+    assert!(!text.contains("refusing to start"), "{text}");
+    assert!(text.contains("nothing was moved"), "{text}");
+    assert!(matches!(err, PendingError::Inspect(_)), "{text}");
+}
+
+#[test]
+fn a_backup_name_counts_as_free_only_when_nothing_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ensure_backup_free(&backup_path(dir, T0)).unwrap();
+    std::fs::write(backup_path(dir, T0), b"x").unwrap();
+    let err = ensure_backup_free(&backup_path(dir, T0)).unwrap_err();
+    assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
+    // A name that cannot be inspected is not free either.
+    let err = ensure_backup_free(&backup_path(&backup_path(dir, T0), T0)).unwrap_err();
+    assert!(matches!(err, PendingError::Inspect(_)), "{err}");
+}
+
 #[test]
 fn after_a_discard_the_store_loads_empty() {
     let (_d, dir) = unlocked_with_two_entries();

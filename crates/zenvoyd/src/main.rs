@@ -246,7 +246,8 @@ enum LedgerCmd {
     /// first; a line that fails verification is never repaired). Requires the passphrase.
     Repair,
     /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
-    /// still count against budgets). Requires the passphrase and an explicit flag.
+    /// still count against budgets). Also moves the pending-payment store aside: a retry of
+    /// those requests pays again. Requires the passphrase and an explicit flag.
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
@@ -735,7 +736,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             if !confirm_budget_reset {
                 bail!(
-                    "resetting the ledger erases its history (wallet-observed spends of the last 24 h still count); re-run with --confirm-budget-reset"
+                    "resetting the ledger erases its history (wallet-observed spends of the last 24 h still count) and also moves the pending-payment store aside: a retry of those requests pays again; re-run with --confirm-budget-reset"
                 );
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
@@ -760,10 +761,7 @@ async fn run(cli: Cli) -> Result<()> {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
             warn!("new spend ledger created by operator; budget history reset");
-            let moved = pending.context(
-                "the new ledger is in place, but the pending-payment store was not moved aside \
-                 (the daemon refuses to start on it): run `zenvoyd pending discard --confirm-may-pay-again`",
-            )?;
+            let moved = pending_after_reset(pending)?;
             report_pending_moved(moved.as_ref());
         }
         Cmd::Pending {
@@ -1176,15 +1174,25 @@ fn reset_ledger(
     let backup = dir.join(format!("{LEDGER_FILE}.{ts}.bak"));
     // Checked before the ledger is touched, so a taken name refuses the whole reset; checked
     // again under the lock by `move_aside`.
-    let pending_backup = pending::backup_path(dir, ts);
-    if std::fs::symlink_metadata(&pending_backup).is_ok() {
-        return Err(pending::PendingError::BackupExists(pending_backup).into());
-    }
+    pending::ensure_backup_free(&pending::backup_path(dir, ts))?;
     // The lock is taken before anything moves: a running daemon makes this fail.
     let (ledger, report) = Ledger::reset(&path, &backup, key, ts)?;
     // The old ledger's entries cite its reservations and chain: the new ledger never uses them.
     let moved = pending::move_aside(dir, pending_keys, ts, &ledger);
     Ok((ledger, report, moved))
+}
+
+/// What `ledger reset` says when the new ledger is in place but the pending-payment store was
+/// not moved aside.
+const PENDING_NOT_MOVED_AFTER_RESET: &str =
+    "the new ledger is in place, but the pending-payment store was not moved aside \
+     (the daemon refuses to start on it): run `zenvoyd pending discard --confirm-may-pay-again`";
+
+/// The move-aside result of `ledger reset`, a failure naming the command that finishes the job.
+fn pending_after_reset(
+    moved: Result<Option<pending::MovedAside>, pending::PendingError>,
+) -> Result<Option<pending::MovedAside>> {
+    moved.context(PENDING_NOT_MOVED_AFTER_RESET)
 }
 
 /// The log line and the stdout notice of a moved-aside pending store.
@@ -2282,7 +2290,16 @@ mod pending_cmd_tests {
         let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
         std::fs::write(pending::backup_path(dir, T + 50), b"earlier").unwrap();
         let key = LedgerKey::derive(&seed()).unwrap();
-        assert!(reset_ledger(dir, key, &pending_keys(), T + 50).is_err());
+        let Err(err) = reset_ledger(dir, key, &pending_keys(), T + 50) else {
+            panic!("the reset was expected to refuse");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<pending::PendingError>(),
+                Some(pending::PendingError::BackupExists(_))
+            ),
+            "{err:#}"
+        );
         assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
         assert!(dir.join(pending::PENDING_FILE).exists());
         assert_eq!(
@@ -2309,6 +2326,29 @@ mod pending_cmd_tests {
             count: pending::Count::Verified(2),
         }));
         assert!(two.contains("2 entries"), "{two}");
+    }
+
+    /// A move that fails after the reset names the command that finishes it, and that command
+    /// parses.
+    #[test]
+    fn a_failed_move_after_reset_names_the_discard_command() {
+        let err = pending_after_reset(Err(pending::PendingError::Write(std::io::Error::other(
+            "disk full",
+        ))))
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("new ledger is in place"), "{message}");
+        let named = message.split('`').nth(1).unwrap();
+        let cli = Cli::try_parse_from(named.split_whitespace())
+            .unwrap_or_else(|e| panic!("`{named}` does not parse: {e}"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Pending {
+                cmd: PendingCmd::Discard {
+                    confirm_may_pay_again: true
+                }
+            }
+        ));
     }
 
     /// Every load refusal names a recovery command (pending::tests); that command must exist.

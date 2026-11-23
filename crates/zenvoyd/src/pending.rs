@@ -152,6 +152,9 @@ pub enum PendingError {
     Degraded,
     #[error("pending-payment store write failed: {0}")]
     Write(std::io::Error),
+    /// The store's path could not be inspected before a move: nothing was moved.
+    #[error("pending-payment store could not be inspected ({0}); nothing was moved")]
+    Inspect(std::io::Error),
     #[error("pending-payment entry refused: {0}")]
     Entry(&'static str),
     /// The ledger's lock could not be taken (a running daemon holds it): nothing was moved.
@@ -869,18 +872,19 @@ pub fn move_aside(
     _held: &impl HoldsLedgerLock,
 ) -> Result<Option<MovedAside>, PendingError> {
     let path = dir.join(PENDING_FILE);
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => {}
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(PendingError::Read(e)),
-    }
+        Err(e) => return Err(PendingError::Inspect(e)),
+    };
     let backup = backup_path(dir, ts);
-    match std::fs::symlink_metadata(&backup) {
-        Ok(_) => return Err(PendingError::BackupExists(backup)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(PendingError::Write(e)),
-    }
-    let count = count_entries(&path, keys);
+    ensure_backup_free(&backup)?;
+    // Only a regular file is counted; anything else is moved without being opened.
+    let count = if meta.file_type().is_file() {
+        count_entries(&path, keys)
+    } else {
+        Count::Unverified
+    };
     // Only the lock holder creates either name, so nothing appears at `backup` in between.
     std::fs::rename(&path, &backup).map_err(PendingError::Write)?;
     // The move happened; a failed directory sync is not reported as "nothing was moved". If
@@ -889,6 +893,16 @@ pub fn move_aside(
     #[cfg(unix)]
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(Some(MovedAside { backup, count }))
+}
+
+/// `Ok` only when nothing at all is at `backup`, a dangling link included; an existing path
+/// is `BackupExists` and an error other than "not found" refuses too.
+pub fn ensure_backup_free(backup: &Path) -> Result<(), PendingError> {
+    match std::fs::symlink_metadata(backup) {
+        Ok(_) => Err(PendingError::BackupExists(backup.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PendingError::Inspect(e)),
+    }
 }
 
 /// The entry count of the file at `path` if it passes its MAC under `keys`. Nothing else is
@@ -1190,9 +1204,27 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Opens `path` for reading only if it is a regular file: a link is not followed and the open
+/// never waits (on Unix), and the type is checked on the opened handle.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
 /// Reads at most [`MAX_FILE_BYTES`]; a larger file is refused before anything is parsed.
 fn read_bounded(path: &Path) -> Result<Vec<u8>, PendingError> {
-    let f = std::fs::File::open(path).map_err(PendingError::Read)?;
+    let f = open_regular(path).map_err(PendingError::Read)?;
     let mut raw = Vec::new();
     f.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_end(&mut raw)
