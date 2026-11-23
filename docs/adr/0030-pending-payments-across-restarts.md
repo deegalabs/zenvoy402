@@ -217,7 +217,8 @@ whose payment may exist to retry as is.
   never presented with it: no send starts once the signal is set, so the content is not
   fetched, the call gets `not_accepted` with the txid, and the payment stays unused at the
   merchant until the retry after the restart presents the stored proof (that retry is not a
-  second payment). The same holds for a call that finds a recorded entry after the signal. A
+  second payment, as long as the payment has not expired; the time the daemon is stopped counts
+  towards the expiry, so a retry after it is a new purchase, within the budgets). The same holds for a call that finds a recorded entry after the signal. A
   paid request already on the wire is the only send that completes during shutdown.
 
 ## Alternatives rejected
