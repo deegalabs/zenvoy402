@@ -489,7 +489,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "pending-payment store loaded"
                 );
                 if report.write_failed {
-                    warn!("pending-payment store could not be rewritten after dropping expired entries; new payments are refused until a write succeeds");
+                    warn!("could not write the pending store at load; new payments are refused until a write succeeds");
                 }
                 Arc::new(store)
             };

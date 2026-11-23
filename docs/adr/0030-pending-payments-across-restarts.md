@@ -105,7 +105,7 @@ lifetime.
 `zenvoyd run` opens the guard, then loads the store, then opens the wallet. A store it cannot
 trust refuses the start with an error that names `zenvoyd pending discard`. A missing file loads
 as an empty store. The load logs its counts and the entries created ahead of the clock, and
-warns when the rewrite of expired entries failed. While running, the daemon sweeps the store every sync
+warns when the store could not be written at load. While running, the daemon sweeps the store every sync
 interval, dropping expired entries and rewriting the file whenever it is degraded.
 
 ### 8. Recording a payment
