@@ -123,10 +123,12 @@ as an empty store, and the load writes the empty file. The load logs its counts 
 entries created ahead of the clock, and warns when the store could not be written at load.
 When the file was missing and the ledger records a commit within the store's maximum
 lifetime, one warning says that a payment made in that time and not yet delivered is no longer
-on record, so a retry of its request pays again. It is given at load, before the wallet is
-opened: a start that fails later has already written the empty file, so the next start would
-find one and could not give it. The startup check below gives it instead only when the load did
-not, so a recent commit that reconciliation adds still counts.
+on record, so a retry of its request pays again. It looks at the ledger's latest payment
+commit only, so it also follows a recent delivered payment, an operator `send`, or `zenvoyd
+pending discard`. It is given at load, before the wallet is opened: a start that fails later has
+already written the empty file, and the next start finds one, so a warning left for later would
+be lost. The startup check below gives it only when the load did not, so a recent commit that
+reconciliation adds still counts.
 
 After the guard is reconciled with the wallet and before the daemon reports ready, every entry
 is checked against the ledger state of its reservation (committed with the entry's txid,
