@@ -510,6 +510,45 @@ fn store_refusal(e: &PendingError) -> AgentError {
     )
 }
 
+/// Logs the store's 75 % line once on the way up; asking below the mark arms it again. Asked
+/// after each record and each sweep.
+fn report_watermark(store: &PendingStore) {
+    if let Some(c) = store.crossed_watermark() {
+        warn!(entries = c.entries, cap = c.cap, "pending-payment store at 75 % of its cap; at the cap new payments are refused until entries are delivered or expire");
+    }
+}
+
+/// One sweep of the pending-payment store at `at`, logged: expired entries leave the file, a
+/// store that could not write retries, and the 75 % line is asked again.
+fn sweep_round(store: &PendingStore, at: Instant) {
+    let swept = store.sweep_report(at);
+    if swept.dropped > 0 {
+        info!(dropped = swept.dropped, "expired pending payments dropped");
+    }
+    match swept.write {
+        Ok(()) => {}
+        Err(PendingError::MemoryOnly) => {
+            warn!("pending-payment store written without an entry it cannot hold; new payments are refused until that entry expires")
+        }
+        Err(e) => {
+            warn!(error = %e, "pending-payment store could not be written; new payments are refused until a write succeeds")
+        }
+    }
+    report_watermark(store);
+}
+
+/// Sweeps the pending-payment store every `interval` (at least 1 s), from one interval after
+/// it starts. Never ends on its own; a failed write is logged and retried on the next round.
+pub(crate) async fn sweep_pending(store: Arc<PendingStore>, interval: Duration) {
+    let interval = interval.max(Duration::from_secs(1));
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        sweep_round(&store, Instant::now());
+    }
+}
+
 /// The URL as the pending key holds it (spec section 4, #109): `https://`, the host as the
 /// guard normalises it (lower case, one trailing dot removed: `normalize_host`), then the path
 /// and query byte for byte, with an empty path read as `/` and the fragment left out (neither
@@ -844,9 +883,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
         if let Err(e) = slot.fill(entry, (self.pending.clock)()) {
             warn!(error = %e, txid = %TxidTag(txid), "payment recorded in memory only; new payments are refused until the pending-payment store can be written");
         }
-        if let Some(c) = self.pending.store().crossed_watermark() {
-            warn!(entries = c.entries, cap = c.cap, "pending-payment store at 75 % of its cap; at the cap new payments are refused until entries are delivered or expire");
-        }
+        report_watermark(self.pending.store());
     }
 
     async fn pay(
@@ -4382,5 +4419,75 @@ mod tests {
         assert_eq!(err.txid.as_deref(), Some(TXID));
         assert_eq!(err.contract, NEEDS_OPERATOR);
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // The daemon's sweep task: a store left degraded by a failed write gets its file written
+    // one interval later, and new payments are accepted again.
+    #[tokio::test]
+    async fn the_sweep_task_rewrites_a_degraded_store() {
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        crate::pending::fail_next_write();
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert!(flow.pending.store().is_degraded());
+        assert_eq!(on_disk(d.path(), &flow), 0);
+        // The task's shortest interval.
+        let task = tokio::spawn(sweep_pending(flow.pending.store().clone(), Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(on_disk(d.path(), &flow), 0, "not before one interval");
+        let mut waited = 0;
+        while flow.pending.store().is_degraded() && waited < 100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited += 1;
+        }
+        assert!(!flow.pending.store().is_degraded());
+        assert_eq!(on_disk(d.path(), &flow), 1, "written by the sweep task");
+        let _ = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"another")))
+            .await
+            .unwrap_err();
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 2, "new payments again");
+        task.abort();
+    }
+
+    // A sweep asks for the 75 % mark too: entries that left by expiry arm the line again, so
+    // the next fill that reaches the mark reports it.
+    #[tokio::test]
+    async fn a_sweep_arms_the_75_percent_line_again() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        let (d, _merchant, _payer, mut flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        flow.pending = test_pending_capped(&d.path().join("capped"), &flow.guard, 4);
+        // Lives 60 s; the two after it live 1060 s.
+        flow.config.max_wait = Duration::ZERO;
+        let _ = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"one")))
+            .await
+            .unwrap_err();
+        flow.config.max_wait = Duration::from_secs(1000);
+        for body in [&b"two"[..], b"three"] {
+            let _ = flow
+                .pay_and_fetch(with_body(post(URL), Some(body)))
+                .await
+                .unwrap_err();
+        }
+        let line = "pending-payment store at 75 % of its cap";
+        assert_eq!(thread_logs().matches(line).count(), 1, "3 of 4");
+        sweep_round(
+            flow.pending.store(),
+            Instant::now() + Duration::from_secs(100),
+        );
+        assert_eq!(flow.pending.store().len(), 2);
+        let _ = flow
+            .pay_and_fetch(with_body(post(URL), Some(b"four")))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            thread_logs().matches(line).count(),
+            2,
+            "reported again after the sweep: {}",
+            thread_logs()
+        );
     }
 }

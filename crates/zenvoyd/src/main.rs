@@ -577,8 +577,10 @@ async fn run(cli: Cli) -> Result<()> {
             });
             // Expired entries leave the disk on every interval, and a store that could not
             // write retries here (it refuses new payments meanwhile).
-            let sweep_task =
-                tokio::spawn(sweep_pending(pending_store, Duration::from_secs(interval)));
+            let sweep_task = tokio::spawn(flow::sweep_pending(
+                pending_store,
+                Duration::from_secs(interval),
+            ));
             let pause_guard = guard_for_signal;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
@@ -975,23 +977,6 @@ fn approx_duration(secs: u64) -> String {
         format!("{mins} min")
     } else {
         format!("{} h {} min", mins / 60, mins % 60)
-    }
-}
-
-/// Sweeps the pending-payment store every `interval`. Never ends on its own; a failed write
-/// is logged and retried on the next round.
-async fn sweep_pending(store: Arc<pending::PendingStore>, interval: Duration) {
-    let mut tick = tokio::time::interval(interval.max(Duration::from_secs(1)));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tick.tick().await;
-        match store.sweep(std::time::Instant::now()) {
-            Ok(0) => {}
-            Ok(dropped) => info!(dropped, "expired pending payments dropped"),
-            Err(e) => {
-                warn!(error = %e, "pending-payment store could not be written; new payments are refused until a write succeeds")
-            }
-        }
     }
 }
 

@@ -32,7 +32,7 @@
 //! method, body, payee and challenge are never stored in clear.
 //!
 //! An entry leaves the store on delivery of its own transaction ([`PendingStore::remove_if`]),
-//! on expiry ([`PendingStore::sweep`] and the load), or by the operator's command.
+//! on expiry ([`PendingStore::sweep_report`] and the load), or by the operator's command.
 //!
 //! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
 //! the truth, the old file stays whole, and new payments are refused before reserving
@@ -156,6 +156,12 @@ pub enum PendingError {
     Poisoned,
     #[error("pending-payment store write failed: {0}")]
     Write(std::io::Error),
+    /// The file was written with every entry but one it cannot hold, which stays in memory
+    /// until it expires; new payments are refused meanwhile.
+    #[error(
+        "pending-payment store written without an entry it cannot hold (kept in memory until it expires); no new payment until then"
+    )]
+    MemoryOnly,
     /// The store's path could not be inspected before a move: nothing was moved.
     #[error("pending-payment store could not be inspected ({0}); nothing was moved")]
     Inspect(std::io::Error),
@@ -421,6 +427,15 @@ pub struct LoadReport {
     pub clock_ahead: usize,
     /// The rewrite at load failed: the store starts degraded.
     pub write_failed: bool,
+}
+
+/// What one sweep did. Counts only.
+#[derive(Debug)]
+pub struct Swept {
+    /// Expired entries removed.
+    pub dropped: usize,
+    /// The rewrite of the file, `Ok` when none was needed.
+    pub write: Result<(), PendingError>,
 }
 
 /// The store reached 75 % of its cap on the way up. Counts only; the caller logs it.
@@ -784,16 +799,26 @@ impl PendingStore {
     }
 
     /// Drops entries expired by `at` and rewrites the file when any were dropped or the last
-    /// write failed. Run on every sync round. Returns how many were dropped.
-    pub fn sweep(&self, at: Instant) -> Result<usize, PendingError> {
+    /// write failed. Run on every sync round. Returns how many were dropped and how the write
+    /// went (`Ok` when none was needed).
+    pub fn sweep_report(&self, at: Instant) -> Swept {
         let mut inner = self.lock();
         let before = inner.entries.len();
         inner.entries.retain(|_, e| e.live_at(at));
         let dropped = before - inner.entries.len();
-        if dropped > 0 || inner.degraded {
-            self.persist(&mut inner)?;
-        }
-        Ok(dropped)
+        let write = if dropped > 0 || inner.degraded {
+            self.persist(&mut inner)
+        } else {
+            Ok(())
+        };
+        Swept { dropped, write }
+    }
+
+    /// [`PendingStore::sweep_report`] as one result: how many were dropped, or the write error.
+    #[cfg(test)]
+    pub fn sweep(&self, at: Instant) -> Result<usize, PendingError> {
+        let swept = self.sweep_report(at);
+        swept.write.map(|()| swept.dropped)
     }
 
     /// Writes the current state to disk now (clears the degraded state on success).
@@ -877,9 +902,7 @@ impl PendingStore {
             .and_then(|bytes| write_atomically(&self.path, &bytes).map_err(PendingError::Write))
             .and_then(|()| {
                 if inner.entries.values().any(|e| e.memory_only) {
-                    Err(PendingError::Write(std::io::Error::other(
-                        "an entry is kept in memory only until it expires",
-                    )))
+                    Err(PendingError::MemoryOnly)
                 } else {
                     Ok(())
                 }

@@ -1829,7 +1829,7 @@ fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
         let err = slot
             .fill(made(id_of(3), bad_txid, Content::Proof(b"p")), at)
             .unwrap_err();
-        assert!(matches!(err, PendingError::Write(_)), "{err}");
+        assert!(matches!(err, PendingError::MemoryOnly), "{err}");
         // The payment is in memory: a retry of the same request finds it and pays nothing.
         let e = s
             .get(&id_of(3), at)
