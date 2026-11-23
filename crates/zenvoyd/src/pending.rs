@@ -3,7 +3,8 @@
 //! A payment the merchant has not accepted yet is kept as an entry, so that the same request
 //! retried later, also after a restart, presents the same proof instead of paying again. The
 //! entries live in memory and in `pending.json` in the data directory, a file the daemon
-//! rewrites whole and atomically. Nothing in this module is wired into the flow yet.
+//! rewrites whole and atomically. `zenvoyd run` loads it after the spend ledger and before the
+//! wallet; the flow records every payment it makes here (ADR-0030).
 //!
 //! File format 1 is an envelope of two lines:
 //!
@@ -37,9 +38,6 @@
 //! the truth, the old file stays whole, and new payments are refused before reserving
 //! ([`PendingStore::reserve_slot`]). A panic while the store's lock is held leaves it refusing
 //! new payments until a restart; what is already recorded keeps working.
-
-// Wired into the flow and startup in the next step of #74; until then only the tests use it.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
     collections::BTreeMap,
@@ -301,6 +299,8 @@ impl LedgerFacts for Guard {
 /// How the spend ledger settled a reservation, as the startup check sees it. `Debug` hides
 /// the txid.
 #[derive(Clone, PartialEq, Eq)]
+// Used by the startup check, the next step of #74.
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum ReservationOutcome {
     /// Neither committed nor released (reconciliation could not settle it, or has not yet).
     Open,
@@ -320,6 +320,8 @@ impl fmt::Debug for ReservationOutcome {
 }
 
 /// What the startup check needs from the guard besides [`LedgerFacts`]. Read-only.
+// Used by the startup check, the next step of #74.
+#[cfg_attr(not(test), allow(dead_code))]
 pub trait ReservationOutcomes {
     fn reservation_outcome(&self, id: u64) -> ReservationOutcome;
 }
@@ -327,6 +329,8 @@ pub trait ReservationOutcomes {
 /// The startup check's rows: per row, the reservation ids of the entries in it, for the
 /// caller's warnings (the count of a row is its length). The check removes nothing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+// Used by the startup check, the next step of #74.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct CheckReport {
     /// Committed with the entry's own txid.
     pub committed_same: Vec<u64>,
@@ -435,6 +439,10 @@ struct Entry {
     sealed: Vec<u8>,
     /// Expiry in this run (monotonic clock).
     deadline: Instant,
+    /// Recorded after a payment in a shape the file cannot hold (a txid out of shape, or no
+    /// sealed content): kept in memory until it expires, left out of every write, and the
+    /// store refuses new slots while it lives.
+    memory_only: bool,
 }
 
 impl Entry {
@@ -500,9 +508,9 @@ impl Slot<'_> {
     /// - The cap is never a reason (the slot holds the place).
     /// - A proof over the bound is recorded as an entry without a proof.
     /// - A txid out of shape, or a sealing failure (the entry then has no usable proof), is
-    ///   recorded in memory; the writer's own validation refuses to write it, so the store
-    ///   stays degraded, the file stays whole and new payments are refused until the entry
-    ///   expires and the sweep drops it.
+    ///   recorded in memory only: every write leaves it out (the other entries still reach the
+    ///   file), and the store stays degraded, refusing new payments, until the entry expires
+    ///   and the sweep drops it.
     /// - A deadline past the monotonic clock is cut to the furthest instant the clock holds.
     ///
     /// `Err` therefore never means "not recorded": it means "in memory, not on disk" (the
@@ -515,7 +523,7 @@ impl Slot<'_> {
         let lifetime = e.lifetime_secs.min(MAX_LIFETIME_SECS);
         let expires_at = e.created_at.saturating_add(lifetime);
         let txid = Some(e.txid.to_string());
-        // An empty blob is "no usable proof" in memory and a shape the writer refuses.
+        // An empty blob is "no usable proof" in memory and a shape the file cannot hold.
         let sealed = seal(
             &self.store.keys,
             &ad(&e.id, e.reservation.get(), txid.as_deref()),
@@ -530,6 +538,7 @@ impl Slot<'_> {
             created_at: e.created_at,
             expires_at,
             tor: e.tor,
+            memory_only: check_txid(e.txid).is_err() || sealed.is_empty(),
             sealed,
             deadline: saturating_deadline(at, expires_at - e.created_at),
         };
@@ -671,6 +680,7 @@ impl PendingStore {
                     tor: e.tor,
                     sealed: e.sealed,
                     deadline: Instant::now(),
+                    memory_only: false,
                 },
             ));
         }
@@ -678,11 +688,13 @@ impl PendingStore {
     }
 
     /// The store's lock. A poisoned lock is taken anyway (refusing would lose what is already
-    /// paid) and marks the store as unable to give new slots.
+    /// paid) and marks the store as unable to give new slots. The file is presumed to lag the
+    /// map from then on, so the next sweep rewrites it.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| {
             let mut inner = e.into_inner();
             inner.poisoned = true;
+            inner.degraded = true;
             inner
         })
     }
@@ -719,24 +731,43 @@ impl PendingStore {
         Ok(Slot { store: self })
     }
 
+    /// The entry id of a request under this store's id key ([`PendingKeys::entry_id`]); the
+    /// keys live in the store.
+    pub fn entry_id(&self, method: &str, url: &str, pay_to: &str, body: &[u8]) -> EntryId {
+        self.keys.entry_id(method, url, pay_to, body)
+    }
+
     /// The entry of `id`, unless it has expired by `at`.
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
     pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
         let inner = self.lock();
-        let e = inner.entries.get(id).filter(|e| e.live_at(at))?;
-        let remaining = e.deadline.duration_since(at);
-        Some(EntryView {
-            reservation: e.reservation,
-            txid: e.txid.clone(),
-            amount_zats: e.amount_zats,
-            created_at: e.created_at,
-            expires_at: e.expires_at,
-            tor: e.tor,
-            remaining,
-        })
+        let e = inner.entries.get(id)?;
+        view(e, at)
+    }
+
+    /// The entry of `id` and its opened content, in one step under the store's lock: what a
+    /// call that reuses a payment sends. `None` when there is no entry or it has expired by
+    /// `at`. Content that does not open is [`Opened::Unusable`] (no proof to send).
+    pub fn lookup(&self, id: &EntryId, at: Instant) -> Option<(EntryView, Opened)> {
+        let inner = self.lock();
+        let e = inner.entries.get(id)?;
+        let v = view(e, at)?;
+        let opened = if e.sealed.is_empty() {
+            Opened::Unusable
+        } else {
+            open(
+                &self.keys,
+                &ad(id, e.reservation, e.txid.as_deref()),
+                &e.sealed,
+            )
+            .unwrap_or(Opened::Unusable)
+        };
+        Some((v, opened))
     }
 
     /// Opens the sealed content of `id`, only to send it. `None` when there is no entry or it
     /// has expired by `at` (the same rule as [`PendingStore::get`], `Entry::live_at`).
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
     pub fn open_proof(&self, id: &EntryId, at: Instant) -> Result<Option<Opened>, PendingError> {
         let inner = self.lock();
         let Some(e) = inner.entries.get(id).filter(|e| e.live_at(at)) else {
@@ -780,6 +811,7 @@ impl PendingStore {
     }
 
     /// Writes the current state to disk now (clears the degraded state on success).
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
     pub fn retry_write(&self) -> Result<(), PendingError> {
         let mut inner = self.lock();
         self.persist(&mut inner)
@@ -791,15 +823,19 @@ impl PendingStore {
 
     /// The store refuses new slots for a reason other than the cap: a write failed, or a panic
     /// happened while it was locked.
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
     pub fn is_degraded(&self) -> bool {
         let inner = self.lock();
         inner.degraded || inner.poisoned
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon uses `lookup` and `sweep`
     pub fn cap(&self) -> usize {
         self.cap
     }
 
+    // Used by the startup check, the next step of #74.
+    #[cfg_attr(not(test), allow(dead_code))]
     /// Sorts every entry into the row of its reservation's ledger state, after startup
     /// reconciliation. Removes nothing and writes nothing: an entry leaves the store only on
     /// delivery of its own transaction, on expiry, or by the operator's command.
@@ -846,11 +882,22 @@ impl PendingStore {
 
     /// Serializes, validates shapes and bounds with the loader's own function, MACs and writes
     /// atomically. Any failure, a validation failure included (the daemon never writes a shape
-    /// or bound the load would refuse), leaves the store degraded and the old file whole.
+    /// or bound the load would refuse), leaves the store degraded and the old file whole. An
+    /// entry kept in memory only is left out of the file; while one lives the write still
+    /// happens, but the result is an error and the store stays degraded.
     fn persist(&self, inner: &mut Inner) -> Result<(), PendingError> {
         let result = self
             .encode(inner)
-            .and_then(|bytes| write_atomically(&self.path, &bytes).map_err(PendingError::Write));
+            .and_then(|bytes| write_atomically(&self.path, &bytes).map_err(PendingError::Write))
+            .and_then(|()| {
+                if inner.entries.values().any(|e| e.memory_only) {
+                    Err(PendingError::Write(std::io::Error::other(
+                        "an entry is kept in memory only until it expires",
+                    )))
+                } else {
+                    Ok(())
+                }
+            });
         inner.degraded = result.is_err();
         result
     }
@@ -864,6 +911,7 @@ impl PendingStore {
             entries: inner
                 .entries
                 .iter()
+                .filter(|(_, e)| !e.memory_only)
                 .map(|(id, e)| FileEntry {
                     id: hex::encode(id.0),
                     reservation: e.reservation,
@@ -923,12 +971,35 @@ impl PendingStore {
                 tor: false,
                 sealed,
                 deadline: Instant::now() + Duration::from_secs(600),
+                memory_only: false,
             },
         );
     }
 
+    /// Leaves the store's lock poisoned, as a bug that panics while holding it would (tests).
     #[cfg(test)]
-    fn with_cap(mut self, cap: usize) -> Self {
+    pub(crate) fn poison_for_tests(&self) {
+        let _ = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let _held = self.inner.lock();
+                panic!("injected: a bug while the store is locked");
+            })
+            .join()
+        });
+    }
+
+    /// Every live entry's clear fields, in id order (tests).
+    #[cfg(test)]
+    pub(crate) fn views(&self, at: Instant) -> Vec<EntryView> {
+        self.lock()
+            .entries
+            .values()
+            .filter_map(|e| view(e, at))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cap(mut self, cap: usize) -> Self {
         self.cap = cap;
         self
     }
@@ -948,6 +1019,7 @@ impl PendingStore {
                 tor: false,
                 sealed: vec![0; SEALED_LEN],
                 deadline: Instant::now() + Duration::from_secs(1),
+                memory_only: false,
             },
         );
     }
@@ -987,9 +1059,27 @@ impl PendingStore {
                 tor,
                 sealed,
                 deadline: Instant::now() + Duration::from_secs(expires_at - created_at),
+                memory_only: false,
             },
         );
     }
+}
+
+/// The clear fields of `e`, unless it has expired by `at`.
+fn view(e: &Entry, at: Instant) -> Option<EntryView> {
+    if !e.live_at(at) {
+        return None;
+    }
+    let remaining = e.deadline.duration_since(at);
+    Some(EntryView {
+        reservation: e.reservation,
+        txid: e.txid.clone(),
+        amount_zats: e.amount_zats,
+        created_at: e.created_at,
+        expires_at: e.expires_at,
+        tor: e.tor,
+        remaining,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1044,11 +1134,25 @@ pub fn move_aside(
     } else {
         Count::Unverified
     };
-    // Only the lock holder creates either name, so nothing appears at `backup` in between.
-    std::fs::rename(&path, &backup).map_err(PendingError::Write)?;
-    // The move happened; a failed directory sync is not reported as "nothing was moved". If
-    // the rename is lost to a crash, the store is back and the next start reuses its entries,
-    // which pays nothing.
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_MOVE.with(std::cell::Cell::take) {
+        hook();
+    }
+    // A new name, then the old one goes: creating the link fails if anything appeared at
+    // `backup` since the check above (another process of the same user included), so an
+    // earlier backup is never replaced. The link is of the path itself (a symbolic link is
+    // not followed); a directory in the store's place cannot be linked and is refused.
+    match std::fs::hard_link(&path, &backup) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(PendingError::BackupExists(backup));
+        }
+        Err(e) => return Err(PendingError::Write(e)),
+    }
+    // Both names exist until this succeeds; if it fails or is lost to a crash, the store is
+    // still in place and the next start reuses its entries, which pays nothing.
+    std::fs::remove_file(&path).map_err(PendingError::Write)?;
+    // The move happened; a failed directory sync is not reported as "nothing was moved".
     #[cfg(unix)]
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(Some(MovedAside { backup, count }))
@@ -1488,10 +1592,39 @@ thread_local! {
     static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
     /// Makes the next sealings fail the way a broken OS random source does.
     static FAIL_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ON_WRITE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_MOVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test builds: makes the next write on this thread fail the way a full disk does.
+#[cfg(test)]
+pub(crate) fn fail_next_write() {
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+}
+
+/// Test builds: makes the sealings on this thread fail (or work again).
+#[cfg(test)]
+pub(crate) fn fail_sealing(on: bool) {
+    FAIL_SEAL.with(|f| f.set(on));
+}
+
+/// Test builds: runs `hook` on this thread just before the next move aside.
+#[cfg(test)]
+pub(crate) fn before_next_move(hook: Box<dyn FnOnce()>) {
+    BEFORE_MOVE.with(|h| h.set(Some(hook)));
+}
+
+/// Test builds: runs `hook` at the start of the next write on this thread.
+#[cfg(test)]
+pub(crate) fn on_next_write(hook: Box<dyn FnOnce()>) {
+    ON_WRITE.with(|h| h.set(Some(hook)));
 }
 
 #[cfg(test)]
 fn write_and_sync(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(hook) = ON_WRITE.with(std::cell::Cell::take) {
+        hook();
+    }
     match FAIL.with(std::cell::Cell::take) {
         Some(Fail::Write) => {
             f.write_all(&bytes[..bytes.len() / 2])?;

@@ -852,6 +852,23 @@ fn pending_discard_never_overwrites_a_bak() {
 }
 
 #[test]
+fn a_backup_that_appears_after_the_check_is_not_replaced() {
+    let (_d, dir) = unlocked_with_two_entries();
+    let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
+    let bak = backup_path(&dir, T0 + 30);
+    // Another process of the same user writes a file at the backup's name between the check
+    // and the move.
+    let planted = bak.clone();
+    before_next_move(Box::new(move || {
+        std::fs::write(&planted, b"an earlier backup").unwrap();
+    }));
+    let err = discard(&dir, &keys(), T0 + 30).unwrap_err();
+    assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
+    assert_eq!(std::fs::read(&bak).unwrap(), b"an earlier backup");
+    assert_eq!(std::fs::read(dir.join(PENDING_FILE)).unwrap(), live);
+}
+
+#[test]
 fn pending_discard_counts_verified_and_unverified_files() {
     let (_d, dir) = unlocked_with_two_entries();
     let live = std::fs::read(dir.join(PENDING_FILE)).unwrap();
@@ -1465,6 +1482,56 @@ fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
     let s = fx.store();
     assert_eq!(s.len(), 2);
     assert!(s.reserve_slot(Instant::now()).is_ok());
+}
+
+#[test]
+fn a_payment_recorded_when_the_store_broke_reaches_the_disk_on_the_next_sweep() {
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, Some(b"proof-one")).unwrap();
+    // A bug strikes while the second payment is being written: it is in memory only.
+    let crashed = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            on_next_write(Box::new(|| panic!("injected: a bug while writing")));
+            let _ = add(&s, id_of(2), 3, TXID2, Some(b"proof-two"));
+        })
+        .join()
+    });
+    assert!(crashed.is_err());
+    assert!(s.get(&id_of(2), Instant::now()).is_some());
+    s.sweep(Instant::now()).unwrap();
+    drop(s);
+    // After a restart both payments are still known, so neither request is paid again.
+    let s = fx.store();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(2), Instant::now()).unwrap(),
+        Some(Opened::Proof(p)) if p.as_slice() == b"proof-two"
+    ));
+}
+
+#[test]
+fn an_entry_the_file_cannot_hold_does_not_keep_the_others_off_the_disk() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(made(id_of(3), "a b", Content::Proof(b"p")), Instant::now())
+        .unwrap_err();
+    // The delivered payment leaves the file even while the odd entry lives in memory.
+    assert!(s.remove_if(&id_of(2), TXID2).is_err());
+    assert!(s.get(&id_of(3), Instant::now()).is_some());
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
+    drop(s);
+    let s = fx.store();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(
+        s.get(&id_of(2), Instant::now()).is_none(),
+        "the delivered entry left the disk"
+    );
+    assert!(s.get(&id_of(3), Instant::now()).is_none());
 }
 
 // ---------------------------------------------------------------------------------------------
