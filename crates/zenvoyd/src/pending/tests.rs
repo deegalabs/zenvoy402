@@ -1468,49 +1468,131 @@ fn the_sealed_blob_opens_under_the_known_answer_seal_key() {
     assert_eq!(plain, layout(KIND_PROOF, b"proof").unwrap().as_slice());
 }
 
+/// A payment that was made, about to be recorded under `id` (reservation 2, live 600 s).
+fn made<'a>(id: EntryId, txid: &'a str, content: Content<'a>) -> NewEntry<'a> {
+    NewEntry {
+        id,
+        reservation: 2,
+        txid,
+        amount_zats: 1,
+        created_at: T0 + 20,
+        lifetime_secs: 600,
+        tor: false,
+        content,
+    }
+}
+
 #[test]
-fn an_invalid_new_entry_is_refused_and_returns_its_slot() {
+fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
+    for bad_txid in ["", "a b", &"a".repeat(MAX_TXID_BYTES + 1)] {
+        let fx = Fx::new();
+        let s = two_entries(&fx);
+        let before = fx.raw();
+        let at = Instant::now();
+        let slot = s.reserve_slot().unwrap();
+        let err = slot
+            .fill(made(id_of(3), bad_txid, Content::Proof(b"p")), at)
+            .unwrap_err();
+        assert!(matches!(err, PendingError::Write(_)), "{err}");
+        // The payment is in memory: a retry of the same request finds it and pays nothing.
+        let e = s
+            .get(&id_of(3), at)
+            .expect("the payment made was not recorded");
+        assert_eq!(e.txid.as_deref(), Some(bad_txid));
+        assert!(matches!(
+            s.open_proof(&id_of(3)).unwrap(),
+            Some(Opened::Proof(p)) if p.as_slice() == b"p"
+        ));
+        // The file stays whole and new payments are refused until the entry is gone.
+        assert_eq!(fx.raw(), before);
+        assert!(s.is_degraded());
+        assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+        assert!(s.retry_write().is_err());
+        // Once it expires the sweep drops it, the write succeeds and the store recovers.
+        s.sweep(at + Duration::from_secs(601)).unwrap();
+        assert!(!s.is_degraded());
+        assert!(s.reserve_slot().is_ok());
+    }
+}
+
+#[test]
+fn a_proof_over_the_bound_is_recorded_as_an_entry_without_a_proof() {
     let fx = Fx::new();
     let s = fx.store().with_cap(1);
-    let too_long = vec![0u8; MAX_PAYMENT_PROOF_BYTES + 1];
+    let too_long = vec![7u8; MAX_PAYMENT_PROOF_BYTES + 1];
     let slot = s.reserve_slot().unwrap();
-    let err = slot
-        .fill(
-            NewEntry {
-                id: id_of(1),
-                reservation: 2,
-                txid: TXID,
-                amount_zats: 1,
-                created_at: T0 + 20,
-                lifetime_secs: 60,
-                tor: false,
-                content: Content::Proof(&too_long),
-            },
-            Instant::now(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, PendingError::Entry(_)));
-    assert_eq!(s.len(), 0);
-    for bad_txid in ["", "a b", &"a".repeat(MAX_TXID_BYTES + 1)] {
-        let slot = s.reserve_slot().unwrap();
-        assert!(matches!(
-            slot.fill(
-                NewEntry {
-                    id: id_of(1),
-                    reservation: 2,
-                    txid: bad_txid,
-                    amount_zats: 1,
-                    created_at: T0 + 20,
-                    lifetime_secs: 60,
-                    tor: false,
-                    content: Content::NoProof,
-                },
-                Instant::now(),
-            ),
-            Err(PendingError::Entry(_))
-        ));
+    slot.fill(
+        made(id_of(1), TXID, Content::Proof(&too_long)),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(1)).unwrap(),
+        Some(Opened::NoProof)
+    ));
+    assert!(!s.is_degraded());
+    drop(s);
+    let s = fx.store();
+    assert!(matches!(
+        s.open_proof(&id_of(1)).unwrap(),
+        Some(Opened::NoProof)
+    ));
+}
+
+#[test]
+fn a_payment_made_is_recorded_even_when_sealing_fails() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let before = fx.raw();
+    FAIL_SEAL.with(|f| f.set(true));
+    let slot = s.reserve_slot().unwrap();
+    let result = slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now());
+    FAIL_SEAL.with(|f| f.set(false));
+    assert!(result.is_err());
+    let e = s
+        .get(&id_of(3), Instant::now())
+        .expect("the payment made was not recorded");
+    assert_eq!(e.txid.as_deref(), Some(TXID));
+    assert!(matches!(
+        s.open_proof(&id_of(3)).unwrap(),
+        Some(Opened::Unusable)
+    ));
+    assert_eq!(fx.raw(), before);
+    assert!(s.is_degraded());
+    assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+}
+
+/// An instant so late that adding `margin` to it overflows the monotonic clock.
+fn instant_near_the_end(margin: Duration) -> Instant {
+    let base = Instant::now();
+    let (mut lo, mut hi) = (0u64, u64::MAX);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if base.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    assert!(s.reserve_slot().is_ok());
+    let at = base + Duration::from_secs(lo) - margin / 2;
+    assert!(at.checked_add(margin).is_none());
+    at
+}
+
+#[test]
+fn a_payment_made_is_recorded_even_when_its_deadline_is_past_the_monotonic_clock() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let at = instant_near_the_end(Duration::from_secs(600));
+    let slot = s.reserve_slot().unwrap();
+    let result = slot.fill(made(id_of(1), TXID, Content::Proof(b"p")), at);
+    assert!(result.is_ok(), "{result:?}");
+    let e = s
+        .get(&id_of(1), at)
+        .expect("the payment made was not recorded");
+    assert!(!e.remaining.is_zero());
+    assert_eq!(fx.store().len(), 1);
 }
 
 #[test]

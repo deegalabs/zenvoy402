@@ -411,28 +411,35 @@ impl Drop for Slot<'_> {
 }
 
 impl Slot<'_> {
-    /// Records a payment that was made. Never refused because of the cap (the slot holds the
-    /// place). Refused only when the entry itself is malformed (a proof over the bound, a txid
-    /// out of shape), with the slot returned. A failed write keeps the entry in memory, leaves
-    /// the store degraded and returns [`PendingError::Write`]: the entry is then not on disk.
+    /// Records a payment that was made. Called after the money moved, so it never refuses:
+    /// whatever happens, the entry ends up in memory and a retry of the same request finds it.
+    ///
+    /// - The cap is never a reason (the slot holds the place).
+    /// - A proof over the bound is recorded as an entry without a proof.
+    /// - A txid out of shape, or a sealing failure (the entry then has no usable proof), is
+    ///   recorded in memory; the writer's own validation refuses to write it, so the store
+    ///   stays degraded, the file stays whole and new payments are refused until the entry
+    ///   expires and the sweep drops it.
+    /// - A deadline past the monotonic clock is cut to the furthest instant the clock holds.
+    ///
+    /// `Err` therefore never means "not recorded": it means "in memory, not on disk" (the
+    /// store is degraded). The caller logs it; it is never the answer to the call that paid.
     pub fn fill(self, e: NewEntry<'_>, at: Instant) -> Result<(), PendingError> {
-        check_txid(e.txid).map_err(PendingError::Entry)?;
         let (kind, content) = match e.content {
-            Content::Proof(p) => (KIND_PROOF, p),
-            Content::NoProof => (KIND_NO_PROOF, &[][..]),
+            Content::Proof(p) if p.len() <= MAX_PAYMENT_PROOF_BYTES => (KIND_PROOF, p),
+            Content::Proof(_) | Content::NoProof => (KIND_NO_PROOF, &[][..]),
         };
-        if content.len() > MAX_PAYMENT_PROOF_BYTES {
-            return Err(PendingError::Entry("proof longer than the bound"));
-        }
         let lifetime = e.lifetime_secs.min(MAX_LIFETIME_SECS);
         let expires_at = e.created_at.saturating_add(lifetime);
         let txid = Some(e.txid.to_string());
+        // An empty blob is "no usable proof" in memory and a shape the writer refuses.
         let sealed = seal(
             &self.store.keys,
             &ad(&e.id, e.reservation, txid.as_deref()),
             kind,
             content,
-        )?;
+        )
+        .unwrap_or_default();
         let entry = Entry {
             reservation: e.reservation,
             txid,
@@ -441,7 +448,7 @@ impl Slot<'_> {
             expires_at,
             tor: e.tor,
             sealed,
-            deadline: deadline_after(at, expires_at - e.created_at)?,
+            deadline: saturating_deadline(at, expires_at - e.created_at),
         };
         let mut inner = self.store.lock();
         inner.entries.insert(e.id, entry);
@@ -629,6 +636,10 @@ impl PendingStore {
         let Some(e) = inner.entries.get(id) else {
             return Ok(None);
         };
+        if e.sealed.is_empty() {
+            // Recorded after a sealing failure: there is no proof to send.
+            return Ok(Some(Opened::Unusable));
+        }
         open(
             &self.keys,
             &ad(id, e.reservation, e.txid.as_deref()),
@@ -969,6 +980,24 @@ fn deadline_after(at: Instant, secs: u64) -> Result<Instant, PendingError> {
         .ok_or(PendingError::Entry("expiry beyond the monotonic clock"))
 }
 
+/// `at` + `secs` on the monotonic clock, or the furthest instant it can hold after `at`: an
+/// entry recorded after a payment is never lost to an overflow.
+fn saturating_deadline(at: Instant, secs: u64) -> Instant {
+    if let Some(d) = at.checked_add(Duration::from_secs(secs)) {
+        return d;
+    }
+    let (mut lo, mut hi) = (0u64, secs);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if at.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    at.checked_add(Duration::from_secs(lo)).unwrap_or(at)
+}
+
 fn network_str(n: NetworkKind) -> &'static str {
     match n {
         NetworkKind::Testnet => "testnet",
@@ -1136,6 +1165,10 @@ fn layout(kind: u8, content: &[u8]) -> Result<Zeroizing<Vec<u8>>, PendingError> 
 fn seal_plain(keys: &PendingKeys, ad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PendingError> {
     if plain.len() != PLAINTEXT_LEN {
         return Err(PendingError::Entry("plaintext of the wrong length"));
+    }
+    #[cfg(test)]
+    if FAIL_SEAL.with(std::cell::Cell::get) {
+        return Err(PendingError::Entry("the OS random source failed"));
     }
     let mut nonce = [0u8; NONCE_LEN];
     OsRng
@@ -1305,6 +1338,8 @@ type SlotHook = Box<dyn FnOnce(&PendingStore)>;
 thread_local! {
     static SLOT_WINDOW: std::cell::Cell<Option<SlotHook>> = const { std::cell::Cell::new(None) };
     static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
+    /// Makes the next sealings fail the way a broken OS random source does.
+    static FAIL_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
