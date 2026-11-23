@@ -39,9 +39,9 @@ def err(code, message="m", txid=None, **extra):
 
 
 SHARED_CODES = os.path.join(os.path.dirname(__file__), "..", "..", "..", "crates", "zenvoyd", "agent-error-codes.json")
-NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it"
-REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant"
-INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant"
+NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires"
+REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant"
+INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant"
 
 
 def raised(transport):

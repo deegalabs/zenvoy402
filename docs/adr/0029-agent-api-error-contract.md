@@ -5,6 +5,8 @@
 - **Amends:** [ADR-0011](0011-agent-api-and-payment-flow.md) (the "Errors" paragraph: the error object gains two fields)
 - **Related:** [ADR-0010](0010-guard-policy-and-ledger.md) (coarse denial codes), issue #36, issue #113, PR #112 (terminal 402 refusals)
 
+**Amendment 2026-11-23 (issue #74, [ADR-0030](0030-pending-payments-across-restarts.md)):** text only. A retry with a `txid` reuses the payment until it expires, restarts included; the messages say "until it expires" instead of "while it remembers it". Codes and their `retryable`/`owner_action` pairs are unchanged.
+
 ## Context
 
 Issue #36: an agent that gets an error from `pay_and_fetch` cannot tell whether to wait and retry, to change its request, or to stop and involve the operator. `payment_failed` covers both "nothing was sent, try again later" and "the outcome is unknown and a retry may pay again". After PR #112, `not_accepted` covers both "the merchant has not accepted yet, retry and the payment is reused" and "the merchant refused the proof for good (replayed or invalid), do not retry"; only the message tells them apart, and the SDKs and the MCP adapter told the agent to retry in every case (#113). The error codes were also written down three times (daemon, Python SDK, TypeScript SDK) with nothing keeping them equal; the SDKs still listed `internal_limit`, which only the guard's internal-operation path (`authorize_internal`, note splits) returns and the agent API never sends.

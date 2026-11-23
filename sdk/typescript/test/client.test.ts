@@ -17,9 +17,9 @@ const err = (code: string, txid?: string, message = "m", extra: Json = {}) => as
 
 // #36 / #113: one list of codes shared with the daemon, retryable and owner_action.
 const SHARED = JSON.parse(readFileSync(new URL("../../../crates/zenvoyd/agent-error-codes.json", import.meta.url), "utf8")) as { codes: { code: string; sdk_class: string; fallback: { retryable: boolean; owner_action: boolean }; cases: { when: string; sdk_only?: boolean; retryable: boolean; owner_action: boolean }[] }[] };
-const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it";
-const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
-const INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
+const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires";
+const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
+const INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
 
 async function raised(t: (req: Json) => Promise<Json>): Promise<ZenvoyError> {
   try {
