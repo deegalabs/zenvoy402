@@ -298,14 +298,25 @@ impl LedgerFacts for Guard {
     }
 }
 
-/// How the spend ledger settled a reservation, as the startup check sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How the spend ledger settled a reservation, as the startup check sees it. `Debug` hides
+/// the txid.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ReservationOutcome {
     /// Neither committed nor released (reconciliation could not settle it, or has not yet).
     Open,
     /// Committed with this txid.
     Committed(String),
     Released,
+}
+
+impl fmt::Debug for ReservationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Committed(_) => f.write_str("Committed([REDACTED])"),
+            Self::Released => f.write_str("Released"),
+        }
+    }
 }
 
 /// What the startup check needs from the guard besides [`LedgerFacts`]. Read-only.

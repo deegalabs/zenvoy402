@@ -315,6 +315,15 @@ fn an_entry_view_debug_shows_neither_txid_nor_amount() {
     }
 }
 
+#[test]
+fn a_reservation_outcome_debug_does_not_show_the_txid() {
+    let outcome = ReservationOutcome::Committed(TXID.to_string());
+    for shown in [format!("{outcome:?}"), format!("{outcome:#?}")] {
+        assert!(!shown.contains(TXID), "{shown}");
+        assert!(shown.contains("Committed"), "{shown}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Round trip, load, missing file, leftovers
 
