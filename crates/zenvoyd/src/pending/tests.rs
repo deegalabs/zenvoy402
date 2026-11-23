@@ -294,6 +294,33 @@ fn key_types_and_the_store_have_redacted_debug() {
     );
 }
 
+#[test]
+fn an_entry_view_debug_shows_neither_txid_nor_amount() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot().unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: 2,
+            txid: TXID,
+            amount_zats: 987_654_321,
+            created_at: T0 + 20,
+            lifetime_secs: 600,
+            tor: false,
+            content: Content::Proof(b"proof-one"),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let view = s.get(&id_of(1), Instant::now()).unwrap();
+    for shown in [format!("{view:?}"), format!("{view:#?}")] {
+        assert!(!shown.contains(TXID), "{shown}");
+        assert!(!shown.contains("987654321"), "{shown}");
+        assert!(!shown.contains("proof-one"), "{shown}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Round trip, load, missing file, leftovers
 

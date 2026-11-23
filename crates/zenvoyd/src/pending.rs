@@ -330,8 +330,8 @@ pub struct NewEntry<'a> {
     pub content: Content<'a>,
 }
 
-/// An entry's clear fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An entry's clear fields. Its `Debug` leaves out the txid and the amount (payment metadata).
+#[derive(Clone, PartialEq, Eq)]
 pub struct EntryView {
     pub reservation: u64,
     pub txid: Option<String>,
@@ -341,6 +341,20 @@ pub struct EntryView {
     pub tor: bool,
     /// Time left before the entry expires in this run.
     pub remaining: Duration,
+}
+
+impl fmt::Debug for EntryView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryView")
+            .field("reservation", &self.reservation)
+            .field("txid", &self.txid.as_ref().map(|_| "[REDACTED]"))
+            .field("amount_zats", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("tor", &self.tor)
+            .field("remaining", &self.remaining)
+            .finish()
+    }
 }
 
 /// What the load did, for the caller's log lines (counts only).
