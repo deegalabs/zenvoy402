@@ -4461,6 +4461,108 @@ mod tests {
         assert_eq!(flow.payer.1.load(Ordering::SeqCst), 1);
     }
 
+    // Two requests paid under two transactions: delivering one removes its entry only; the
+    // other stays on disk and is still reused.
+    #[tokio::test]
+    async fn delivery_removes_only_the_entry_of_the_delivered_transaction() {
+        const OTHER: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+        let (d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        let flow = with_payer(
+            flow,
+            SeqPayer(Mutex::new(
+                [Ok(TXID.to_string()), Ok(OTHER.to_string())].into(),
+            )),
+        );
+        *merchant.paid_status.lock().unwrap() = Some(500);
+        let a = with_body(post(URL), Some(b"a"));
+        let b = with_body(post(URL), Some(b"b"));
+        assert_eq!(
+            flow.pay_and_fetch(a.clone())
+                .await
+                .unwrap_err()
+                .txid
+                .as_deref(),
+            Some(TXID)
+        );
+        assert_eq!(
+            flow.pay_and_fetch(b.clone())
+                .await
+                .unwrap_err()
+                .txid
+                .as_deref(),
+            Some(OTHER)
+        );
+        assert_eq!(on_disk(d.path(), &flow), 2);
+        *merchant.paid_status.lock().unwrap() = None;
+        assert_eq!(flow.pay_and_fetch(a).await.unwrap().status, 200);
+        let left: Vec<Option<String>> = flow
+            .pending
+            .store()
+            .views(Instant::now())
+            .into_iter()
+            .map(|v| v.txid)
+            .collect();
+        assert_eq!(left, vec![Some(OTHER.to_string())]);
+        assert_eq!(on_disk(d.path(), &flow), 1);
+        *merchant.paid_status.lock().unwrap() = Some(500);
+        let err = flow.pay_and_fetch(b).await.unwrap_err();
+        assert_eq!(err.txid.as_deref(), Some(OTHER), "still reused");
+    }
+
+    // A store one place below its cap, and N distinct calls released together: one takes the
+    // last place and pays, every other is refused before reserving.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_place_goes_to_one_of_n_concurrent_calls() {
+        const CAP: usize = 4;
+        const N: usize = 8;
+        let (d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let flow = Flow {
+            pending: test_pending_capped(&d.path().join("capped"), &flow.guard, CAP),
+            ..flow
+        };
+        for i in 0..CAP - 1 {
+            let body = format!("fill-{i}");
+            let _ = flow
+                .pay_and_fetch(with_body(post(URL), Some(body.as_bytes())))
+                .await
+                .unwrap_err();
+        }
+        assert_eq!(flow.pending.store().len(), CAP - 1);
+        let before = ledger_text(d.path());
+        let flow = Arc::new(with_payer(flow, Yielding(payer.clone())));
+        let barrier = Arc::new(tokio::sync::Barrier::new(N));
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let (flow, barrier) = (flow.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    let body = format!("race-{i}");
+                    barrier.wait().await;
+                    flow.pay_and_fetch(with_body(post(URL), Some(body.as_bytes())))
+                        .await
+                        .unwrap_err()
+                        .code
+                })
+            })
+            .collect();
+        let mut codes = Vec::new();
+        for t in tasks {
+            codes.push(t.await.unwrap());
+        }
+        let paid = codes.iter().filter(|c| **c == "not_accepted").count();
+        let refused = codes.iter().filter(|c| **c == "unavailable").count();
+        assert_eq!((paid, refused), (1, N - 1), "{codes:?}");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), CAP);
+        assert_eq!(flow.pending.store().len(), CAP);
+        let reserves = |t: &str| t.matches("\"kind\":\"reserve\"").count();
+        assert_eq!(
+            reserves(&ledger_text(d.path())) - reserves(&before),
+            1,
+            "one reservation"
+        );
+    }
+
     #[tokio::test]
     async fn only_a_delivery_removes_the_entry() {
         let (d, merchant, payer, flow) =
