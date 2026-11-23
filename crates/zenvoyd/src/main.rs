@@ -461,21 +461,17 @@ async fn run(cli: Cli) -> Result<()> {
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
             // Warnings never refuse on testnet (ADR-0023, ADR-0028); on mainnet the same
             // findings refuse unless the operator accepts them (ADR-0036).
-            let facts = doctor::warnings::gather(socket_mode, in_container());
+            let facts =
+                doctor::warnings::gather(socket_mode, in_container(), in_container_evidence());
             for w in doctor::warnings::startup_warnings(&facts) {
                 warn!("{w}");
             }
             let accepted =
                 mainnet_gate::mainnet_gate(&facts, cli.network, allow_unisolated_mainnet)?;
-            if allow_unisolated_mainnet && cli.network == NetworkKind::Mainnet {
-                warn!(
-                    "--allow-unisolated-mainnet given: no boundary between the daemon and an \
-                     agent is required on this mainnet start ({} finding(s) overridden)",
-                    accepted.len()
-                );
-                for reason in accepted {
-                    warn!("--allow-unisolated-mainnet: starting on mainnet although {reason}");
-                }
+            for line in
+                mainnet_gate::flag_log_lines(cli.network, allow_unisolated_mainnet, &accepted)
+            {
+                warn!("{line}");
             }
             // Bounded at parse time already; checked again before anything else starts.
             let max_response_bytes = response_limit.limit()?.bytes();
@@ -1412,6 +1408,21 @@ fn in_container() -> bool {
     )
 }
 
+/// The container markers the daemon's own account cannot create: the marker files (in `/` and
+/// `/run`), PID 1's cgroup and the overlay root. The `container` variable is left out because
+/// any account can set it; the mainnet gate counts only these as evidence (ADR-0036).
+fn in_container_evidence() -> bool {
+    container_evidence_markers(
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
+}
+
+fn container_evidence_markers(marker_file: bool, cgroup: &str, mountinfo: &str) -> bool {
+    container_markers(marker_file, false, cgroup, mountinfo)
+}
+
 fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: &str) -> bool {
     const RUNTIMES: [&str; 5] = ["docker", "kubepods", "containerd", "libpod", "crio"];
     let in_cgroup = cgroup.lines().any(|l| {
@@ -1592,6 +1603,23 @@ mod hygiene_tests {
             "{off}"
         );
         assert!(capture(true).contains("leakhost"));
+    }
+
+    #[test]
+    fn container_evidence_ignores_the_environment_variable_and_keeps_the_root_only_markers() {
+        // The variable can be set by anyone: a hint for warnings, not evidence for the gate.
+        assert!(container_markers(false, true, "", ""));
+        assert!(!container_evidence_markers(
+            false,
+            "0::/\n",
+            "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        ));
+        assert!(container_evidence_markers(true, "", ""));
+        assert!(container_evidence_markers(
+            false,
+            "0::/system.slice/docker-abc.scope\n",
+            ""
+        ));
     }
 
     #[test]

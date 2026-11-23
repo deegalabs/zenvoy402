@@ -51,9 +51,12 @@ pub struct StartupFacts {
     pub euid: Option<u32>,
     pub socket_mode: u32,
     pub loginuid: LoginUid,
-    /// Whether the process runs inside a container (`in_container()`); the host is then not
+    /// Whether the process looks like it runs inside a container (`in_container()`); the host is then not
     /// seen, and the result is a warning only (Docker Compose is a supported deployment).
     pub container: bool,
+    /// A container marker the daemon's account cannot forge (not the `container` variable).
+    /// Only this counts as evidence of a boundary on mainnet; `container` alone is a warning.
+    pub container_evidence: bool,
 }
 
 /// How a finding weighs on mainnet.
@@ -134,12 +137,20 @@ fn assess(f: &StartupFacts) -> Vec<Finding> {
     }
     // Positive evidence of a boundary, or none (ADR-0036): a container, or a service account
     // (system uid) with no login session. Absence of evidence is "not checked", never a pass.
-    let service_account =
-        f.loginuid == LoginUid::Unset && f.euid.is_some_and(|u| (1..=SYSTEM_UID_MAX).contains(&u));
-    if f.euid.is_some() && !no_boundary && !f.container && !service_account {
+    // A login uid that is set and differs from the daemon's system uid is a human who started the
+    // daemon under another account (`runuser -u`, ADR-0012): the stronger sign.
+    let service_account = f.euid.is_some_and(|u| {
+        (1..=SYSTEM_UID_MAX).contains(&u)
+            && match f.loginuid {
+                LoginUid::Unset => true,
+                LoginUid::Set(l) => l != u,
+                LoginUid::Unknown => false,
+            }
+    });
+    if f.euid.is_some() && !no_boundary && !f.container_evidence && !service_account {
         add(
             Weight::Unknown,
-            "no evidence of a boundary: the daemon is neither in a container nor under a service account without a login session, so nothing shows that an agent runs under another account"
+            "no evidence of a boundary: the daemon is neither in a container nor under a service account, so nothing shows that an agent runs under another account"
                 .into(),
         );
     }
@@ -167,10 +178,10 @@ pub fn blocking_reasons(f: &StartupFacts) -> Vec<String> {
         .collect()
 }
 
-/// Gathers [`StartupFacts`] for this process. Best effort: anything unreadable is left out,
-/// which can only remove a warning's input, never add a claim. (On mainnet an unreadable
-/// user id refuses the start; see [`mainnet_gate`].)
-pub fn gather(socket_mode: u32, container: bool) -> StartupFacts {
+/// Gathers [`StartupFacts`] for this process. Best effort: a value that cannot be read stays
+/// unknown. For the warnings that only drops a line; on mainnet it is not evidence of a boundary,
+/// so it refuses the start (`crate::mainnet_gate`, ADR-0036).
+pub fn gather(socket_mode: u32, container: bool, container_evidence: bool) -> StartupFacts {
     let read = |p: &str| -> Option<Vec<u8>> {
         use std::io::Read;
         let mut buf = Vec::new();
@@ -193,6 +204,7 @@ pub fn gather(socket_mode: u32, container: bool) -> StartupFacts {
         socket_mode,
         loginuid: classify_loginuid(read("/proc/self/loginuid").as_deref()),
         container,
+        container_evidence,
     }
 }
 
@@ -208,6 +220,7 @@ mod tests {
             socket_mode: 0o660,
             loginuid: LoginUid::Unset,
             container: false,
+            container_evidence: false,
         }
     }
 

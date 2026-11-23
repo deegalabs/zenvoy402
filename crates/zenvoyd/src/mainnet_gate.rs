@@ -22,7 +22,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             out,
-            "refusing to start on mainnet: this deployment is not shown to be isolated ({}). \
+            "refusing to start on mainnet: the start-up facts show no boundary between the daemon and an agent ({}). \
              Run the daemon and the agent under separate accounts or containers: see \
              docs/DEPLOY-docker.md and ADR-0012/ADR-0014. An operator who accepts that an agent \
              on this host can reach the daemon's account may pass --allow-unisolated-mainnet \
@@ -53,6 +53,28 @@ pub fn mainnet_gate(
     }
 }
 
+/// The log lines for the flag: none unless it was given on mainnet; then one line that says so,
+/// whether or not a finding was overridden, and one per overridden finding.
+pub fn flag_log_lines(
+    network: NetworkKind,
+    allow_unisolated: bool,
+    overridden: &[String],
+) -> Vec<String> {
+    if network != NetworkKind::Mainnet || !allow_unisolated {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "--allow-unisolated-mainnet given: this mainnet start does not require a boundary between the daemon and an agent ({} finding(s) overridden)",
+        overridden.len()
+    )];
+    lines.extend(
+        overridden
+            .iter()
+            .map(|r| format!("--allow-unisolated-mainnet: starting on mainnet although {r}")),
+    );
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +88,7 @@ mod tests {
             socket_mode: 0o660,
             loginuid: LoginUid::Unset,
             container: false,
+            container_evidence: false,
         }
     }
 
@@ -156,6 +179,7 @@ mod tests {
             StartupFacts {
                 euid: Some(0),
                 container: true,
+                container_evidence: true,
                 ..quiet()
             },
             StartupFacts {
@@ -191,6 +215,7 @@ mod tests {
             let compose = StartupFacts {
                 euid: Some(10499),
                 container: true,
+                container_evidence: true,
                 loginuid,
                 ..quiet()
             };
@@ -277,6 +302,7 @@ mod tests {
             socket_mode: 0o600,
             loginuid: LoginUid::Unknown,
             container: false,
+            container_evidence: false,
         };
         let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
             panic!("windows mainnet started without the flag");
@@ -284,5 +310,70 @@ mod tests {
         assert!(!r.to_string().contains("socket-mode"), "{r}");
         assert!(r.to_string().contains("--allow-unisolated-mainnet"), "{r}");
         assert!(gate(&f, NetworkKind::Mainnet, true).is_ok());
+    }
+
+    /// A marker anyone can create (the `container` variable) is a hint and a warning, never
+    /// evidence: a container with no marker the daemon's account cannot forge is refused.
+    #[test]
+    fn a_container_marker_that_needs_no_root_is_not_evidence() {
+        let f = StartupFacts {
+            euid: Some(1000),
+            loginuid: LoginUid::Unknown,
+            container: true,
+            container_evidence: false,
+            ..quiet()
+        };
+        let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
+            panic!("a forgeable marker was taken as evidence");
+        };
+        assert!(r.reasons[0].contains("no evidence of a boundary"), "{r}");
+        assert!(startup_warnings(&f).iter().any(|w| w.contains("container")));
+        let proved = StartupFacts {
+            container_evidence: true,
+            ..f
+        };
+        assert_eq!(gate(&proved, NetworkKind::Mainnet, false), Ok(vec![]));
+    }
+
+    /// The reference isolated deployment (ADR-0012, `runuser -u zenvoy` from a human login):
+    /// the login uid stays the human's, the daemon runs under a system uid.
+    #[test]
+    fn a_system_uid_launched_from_a_human_login_is_evidence() {
+        let f = StartupFacts {
+            euid: Some(998),
+            loginuid: LoginUid::Set(1000),
+            ..quiet()
+        };
+        assert_eq!(gate(&f, NetworkKind::Mainnet, false), Ok(vec![]));
+        // Same uid as the login uid: a login account, refused.
+        let same = StartupFacts {
+            euid: Some(998),
+            loginuid: LoginUid::Set(998),
+            ..quiet()
+        };
+        assert!(gate(&same, NetworkKind::Mainnet, false).is_err());
+        // A human-range uid launched from another login is not a service account.
+        let human = StartupFacts {
+            euid: Some(1001),
+            loginuid: LoginUid::Set(1000),
+            ..quiet()
+        };
+        assert!(gate(&human, NetworkKind::Mainnet, false).is_err());
+    }
+
+    /// The flag's own warning is logged whenever it is given on mainnet, with or without findings.
+    #[test]
+    fn the_flag_warning_is_logged_even_when_no_finding_was_overridden() {
+        let none = flag_log_lines(NetworkKind::Mainnet, true, &[]);
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert!(
+            none[0].contains("--allow-unisolated-mainnet given"),
+            "{none:?}"
+        );
+        assert!(none[0].contains("0 finding(s)"), "{none:?}");
+        let two = flag_log_lines(NetworkKind::Mainnet, true, &["a".into(), "b".into()]);
+        assert_eq!(two.len(), 3, "{two:?}");
+        assert!(flag_log_lines(NetworkKind::Mainnet, false, &[]).is_empty());
+        assert!(flag_log_lines(NetworkKind::Testnet, true, &["a".into()]).is_empty());
     }
 }
