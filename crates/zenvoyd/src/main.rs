@@ -2208,19 +2208,18 @@ mod pending_cmd_tests {
             pending_keys(),
             NetworkKind::Testnet,
             &ledger,
-            120,
             T + 2,
             std::time::Instant::now(),
         )
         .unwrap();
         let id = pending_keys().entry_id("GET", "https://a.example/r", "utest1x", b"");
         store
-            .reserve_slot()
+            .reserve_slot(std::time::Instant::now())
             .unwrap()
             .fill(
                 pending::NewEntry {
                     id,
-                    reservation: 1,
+                    reservation: zenvoy_guard::ReservationId::for_tests(1),
                     txid: TXID,
                     amount_zats: 1_000,
                     created_at: T + 2,
@@ -2258,7 +2257,6 @@ mod pending_cmd_tests {
             pending_keys(),
             NetworkKind::Testnet,
             &ledger,
-            120,
             T + 60,
             std::time::Instant::now(),
         )

@@ -16,9 +16,9 @@
 //! ([`validate_body`], the same function the writer runs before every write), that every
 //! reservation is a payment `Reserve` of this ledger, and that every sealed blob opens under
 //! its entry's associated data. The writer checks shapes and bounds only: it never writes a
-//! file whose shapes or bounds the load would refuse, but it does not consult the ledger, so
-//! the reservation ids it records are the caller's responsibility. Any failure refuses the start with a typed [`PendingError`]
-//! naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
+//! file whose shapes or bounds the load would refuse, but it does not consult the ledger: the
+//! reservation id of a new entry is a [`ReservationId`], which only the guard issues. Any
+//! failure refuses the start with a typed [`PendingError`] naming the recovery command. The refusal is an integrity alarm against accidents and bugs;
 //! a writer of the data directory can delete the file, which loads as an empty store.
 //!
 //! What the file holds per entry: a keyed id (HMAC of the request's method, URL, payee and
@@ -35,7 +35,8 @@
 //!
 //! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
 //! the truth, the old file stays whole, and new payments are refused before reserving
-//! ([`PendingStore::reserve_slot`]).
+//! ([`PendingStore::reserve_slot`]). A panic while the store's lock is held leaves it refusing
+//! new payments until a restart; what is already recorded keeps working.
 
 // Wired into the flow and startup in the next step of #74; until then only the tests use it.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -58,7 +59,7 @@ use chacha20poly1305::{
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
-use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, LEDGER_FILE};
+use zenvoy_guard::{Guard, HoldsLedgerLock, Ledger, LedgerLock, ReservationId, LEDGER_FILE};
 use zenvoy_wallet::NetworkKind;
 use zenvoy_x402::{MAX_PAYMENT_PROOF_BYTES, MAX_TIMEOUT_SECS};
 use zeroize::Zeroizing;
@@ -75,7 +76,8 @@ pub const ENTRY_CAP: usize = 1024;
 /// whose lifetime exceeds [`MAX_LIFETIME_SECS`] refuses the load), so it never shrinks: a lower
 /// value would refuse files an earlier zenvoyd wrote. It is deliberately not an alias of the
 /// CLI's `--max-wait` bound; `main.rs` asserts at compile time that the CLI bound stays at or
-/// below it. The store clamps on its own anyway (see [`Slot::fill`] and the load).
+/// below it. The store clamps on its own anyway (see [`Slot::fill`]); the load never consults
+/// the current `--max-wait`.
 pub const MAX_ALLOWED_MAX_WAIT: u64 = 3600;
 /// The longest lifetime an entry may record: the longest `maxTimeoutSeconds` the client
 /// profile accepts plus the largest retry window.
@@ -150,6 +152,8 @@ pub enum PendingError {
     Full { cap: usize },
     #[error("pending-payment store could not be written; no new payment until a write succeeds")]
     Degraded,
+    #[error("pending-payment store hit an internal error; no new payment until zenvoyd restarts")]
+    Poisoned,
     #[error("pending-payment store write failed: {0}")]
     Write(std::io::Error),
     /// The store's path could not be inspected before a move: nothing was moved.
@@ -294,6 +298,48 @@ impl LedgerFacts for Guard {
     }
 }
 
+/// How the spend ledger settled a reservation, as the startup check sees it. `Debug` hides
+/// the txid.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    /// Neither committed nor released (reconciliation could not settle it, or has not yet).
+    Open,
+    /// Committed with this txid.
+    Committed(String),
+    Released,
+}
+
+impl fmt::Debug for ReservationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Committed(_) => f.write_str("Committed([REDACTED])"),
+            Self::Released => f.write_str("Released"),
+        }
+    }
+}
+
+/// What the startup check needs from the guard besides [`LedgerFacts`]. Read-only.
+pub trait ReservationOutcomes {
+    fn reservation_outcome(&self, id: u64) -> ReservationOutcome;
+}
+
+/// The startup check's rows: per row, the reservation ids of the entries in it, for the
+/// caller's warnings (the count of a row is its length). The check removes nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Committed with the entry's own txid.
+    pub committed_same: Vec<u64>,
+    /// Committed with another txid, the reconciliation's unknown marker included, or the
+    /// entry records no txid.
+    pub committed_other: Vec<u64>,
+    /// Still open.
+    pub open: Vec<u64>,
+    pub released: Vec<u64>,
+    /// Not a payment reservation of this ledger (the load refuses such a file).
+    pub unknown: Vec<u64>,
+}
+
 /// The store's "now": never earlier than the last time recorded in the ledger, the floor the
 /// guard already applies at commit.
 pub fn store_now(wall: u64, ledger: &impl LedgerFacts) -> u64 {
@@ -319,7 +365,8 @@ pub enum Opened {
 /// A payment to record. This binary always records a txid.
 pub struct NewEntry<'a> {
     pub id: EntryId,
-    pub reservation: u64,
+    /// The reservation the guard issued for this payment (never a bare integer).
+    pub reservation: ReservationId,
     pub txid: &'a str,
     pub amount_zats: u64,
     /// The store's now ([`store_now`]) when the payment was made.
@@ -330,8 +377,8 @@ pub struct NewEntry<'a> {
     pub content: Content<'a>,
 }
 
-/// An entry's clear fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An entry's clear fields. Its `Debug` leaves out the txid and the amount (payment metadata).
+#[derive(Clone, PartialEq, Eq)]
 pub struct EntryView {
     pub reservation: u64,
     pub txid: Option<String>,
@@ -341,6 +388,20 @@ pub struct EntryView {
     pub tor: bool,
     /// Time left before the entry expires in this run.
     pub remaining: Duration,
+}
+
+impl fmt::Debug for EntryView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntryView")
+            .field("reservation", &self.reservation)
+            .field("txid", &self.txid.as_ref().map(|_| "[REDACTED]"))
+            .field("amount_zats", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("tor", &self.tor)
+            .field("remaining", &self.remaining)
+            .finish()
+    }
 }
 
 /// What the load did, for the caller's log lines (counts only).
@@ -356,6 +417,13 @@ pub struct LoadReport {
     pub write_failed: bool,
 }
 
+/// The store reached 75 % of its cap on the way up. Counts only; the caller logs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crossing {
+    pub entries: usize,
+    pub cap: usize,
+}
+
 struct Entry {
     reservation: u64,
     txid: Option<String>,
@@ -369,12 +437,26 @@ struct Entry {
     deadline: Instant,
 }
 
+impl Entry {
+    /// Whether the entry is still live at `at`. An entry whose deadline equals `at` has
+    /// expired. The one expiry rule of the store: reads, proofs, the sweep and the cap use it.
+    fn live_at(&self, at: Instant) -> bool {
+        self.deadline > at
+    }
+}
+
 struct Inner {
     entries: BTreeMap<EntryId, Entry>,
     /// Slots taken by payments in progress that have no entry yet.
     slots: usize,
     /// The last write failed: the file lags the map.
     degraded: bool,
+    /// A thread panicked while holding the store's lock. The map is still used (lookup,
+    /// recording, proof opening and removal keep working), but no new slot is given until a
+    /// restart: a write that succeeds does not clear this.
+    poisoned: bool,
+    /// The 75 % mark was reported and the entries have not fallen below it since.
+    watermark_fired: bool,
 }
 
 pub struct PendingStore {
@@ -393,6 +475,7 @@ impl fmt::Debug for PendingStore {
             .field("entries", &inner.entries.len())
             .field("slots", &inner.slots)
             .field("degraded", &inner.degraded)
+            .field("poisoned", &inner.poisoned)
             .finish_non_exhaustive()
     }
 }
@@ -411,37 +494,44 @@ impl Drop for Slot<'_> {
 }
 
 impl Slot<'_> {
-    /// Records a payment that was made. Never refused because of the cap (the slot holds the
-    /// place). Refused only when the entry itself is malformed (a proof over the bound, a txid
-    /// out of shape), with the slot returned. A failed write keeps the entry in memory, leaves
-    /// the store degraded and returns [`PendingError::Write`]: the entry is then not on disk.
+    /// Records a payment that was made. Called after the money moved, so it never refuses:
+    /// whatever happens, the entry ends up in memory and a retry of the same request finds it.
+    ///
+    /// - The cap is never a reason (the slot holds the place).
+    /// - A proof over the bound is recorded as an entry without a proof.
+    /// - A txid out of shape, or a sealing failure (the entry then has no usable proof), is
+    ///   recorded in memory; the writer's own validation refuses to write it, so the store
+    ///   stays degraded, the file stays whole and new payments are refused until the entry
+    ///   expires and the sweep drops it.
+    /// - A deadline past the monotonic clock is cut to the furthest instant the clock holds.
+    ///
+    /// `Err` therefore never means "not recorded": it means "in memory, not on disk" (the
+    /// store is degraded). The caller logs it; it is never the answer to the call that paid.
     pub fn fill(self, e: NewEntry<'_>, at: Instant) -> Result<(), PendingError> {
-        check_txid(e.txid).map_err(PendingError::Entry)?;
         let (kind, content) = match e.content {
-            Content::Proof(p) => (KIND_PROOF, p),
-            Content::NoProof => (KIND_NO_PROOF, &[][..]),
+            Content::Proof(p) if p.len() <= MAX_PAYMENT_PROOF_BYTES => (KIND_PROOF, p),
+            Content::Proof(_) | Content::NoProof => (KIND_NO_PROOF, &[][..]),
         };
-        if content.len() > MAX_PAYMENT_PROOF_BYTES {
-            return Err(PendingError::Entry("proof longer than the bound"));
-        }
         let lifetime = e.lifetime_secs.min(MAX_LIFETIME_SECS);
         let expires_at = e.created_at.saturating_add(lifetime);
         let txid = Some(e.txid.to_string());
+        // An empty blob is "no usable proof" in memory and a shape the writer refuses.
         let sealed = seal(
             &self.store.keys,
-            &ad(&e.id, e.reservation, txid.as_deref()),
+            &ad(&e.id, e.reservation.get(), txid.as_deref()),
             kind,
             content,
-        )?;
+        )
+        .unwrap_or_default();
         let entry = Entry {
-            reservation: e.reservation,
+            reservation: e.reservation.get(),
             txid,
             amount_zats: e.amount_zats,
             created_at: e.created_at,
             expires_at,
             tor: e.tor,
             sealed,
-            deadline: deadline_after(at, expires_at - e.created_at)?,
+            deadline: saturating_deadline(at, expires_at - e.created_at),
         };
         let mut inner = self.store.lock();
         inner.entries.insert(e.id, entry);
@@ -457,12 +547,16 @@ impl PendingStore {
     /// before the wallet. `wall_now` is the wall clock in seconds; the store's clock is
     /// `max(wall_now, ledger.last_ts())`. Expired entries are dropped and the file rewritten;
     /// a failed rewrite starts the store degraded, it does not refuse the start.
+    ///
+    /// The time an entry has left is clamped to its own recorded lifetime (`expires_at -
+    /// created_at`, authenticated and at most [`MAX_LIFETIME_SECS`]): a clock that went
+    /// backwards gains an entry at most that much, and a shorter `--max-wait` in this run never
+    /// shortens an entry written under a longer one.
     pub fn load(
         dir: &Path,
         keys: PendingKeys,
         network: NetworkKind,
         ledger: &impl LedgerFacts,
-        max_wait: u64,
         wall_now: u64,
         at: Instant,
     ) -> Result<(Self, LoadReport), PendingError> {
@@ -484,6 +578,8 @@ impl PendingStore {
                 entries: BTreeMap::new(),
                 slots: 0,
                 degraded: false,
+                poisoned: false,
+                watermark_fired: false,
             }),
         };
         let mut report = LoadReport::default();
@@ -502,8 +598,6 @@ impl PendingStore {
         };
         let body = verify_envelope(&store.keys, &raw)?;
         let parsed = store.parse_checked(body, ledger)?;
-        // The CLI bounds `--max-wait` at or below the format's bound; the store never relies on it.
-        let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
         for (id, e) in parsed {
             if e.expires_at <= now {
                 report.expired_dropped += 1;
@@ -512,7 +606,7 @@ impl PendingStore {
             if e.created_at > now.saturating_add(CLOCK_AHEAD_SECS) {
                 report.clock_ahead += 1;
             }
-            let left = (e.expires_at - now).min(max_left);
+            let left = (e.expires_at - now).min(e.expires_at - e.created_at);
             inner.entries.insert(
                 id,
                 Entry {
@@ -583,20 +677,41 @@ impl PendingStore {
         Ok(out)
     }
 
+    /// The store's lock. A poisoned lock is taken anyway (refusing would lose what is already
+    /// paid) and marks the store as unable to give new slots.
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| {
+            let mut inner = e.into_inner();
+            inner.poisoned = true;
+            inner
+        })
     }
 
     /// Takes a place for a payment about to be made, before the guard reserves. The check and
     /// the take are one step under the store's lock. Refused while the store is degraded or
-    /// full; nothing is reserved and no money moves in either case.
-    pub fn reserve_slot(&self) -> Result<Slot<'_>, PendingError> {
+    /// full, or after a panic while it was locked; nothing is reserved and no money moves.
+    ///
+    /// The count is every entry in memory plus the slots taken, the same entries the writer
+    /// validates against the cap. At the cap, entries expired by `at` are removed first (and
+    /// the file rewritten), then the count is taken again; a failed rewrite leaves the store
+    /// degraded and refuses.
+    pub fn reserve_slot(&self, at: Instant) -> Result<Slot<'_>, PendingError> {
         let mut inner = self.lock();
+        if inner.poisoned {
+            return Err(PendingError::Poisoned);
+        }
         if inner.degraded {
             return Err(PendingError::Degraded);
         }
         if inner.entries.len().saturating_add(inner.slots) >= self.cap {
-            return Err(PendingError::Full { cap: self.cap });
+            let before = inner.entries.len();
+            inner.entries.retain(|_, e| e.live_at(at));
+            if inner.entries.len() < before && self.persist(&mut inner).is_err() {
+                return Err(PendingError::Degraded);
+            }
+            if inner.entries.len().saturating_add(inner.slots) >= self.cap {
+                return Err(PendingError::Full { cap: self.cap });
+            }
         }
         #[cfg(test)]
         self.in_slot_window();
@@ -607,11 +722,8 @@ impl PendingStore {
     /// The entry of `id`, unless it has expired by `at`.
     pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
         let inner = self.lock();
-        let e = inner.entries.get(id)?;
-        let remaining = e
-            .deadline
-            .checked_duration_since(at)
-            .filter(|d| !d.is_zero())?;
+        let e = inner.entries.get(id).filter(|e| e.live_at(at))?;
+        let remaining = e.deadline.duration_since(at);
         Some(EntryView {
             reservation: e.reservation,
             txid: e.txid.clone(),
@@ -623,12 +735,17 @@ impl PendingStore {
         })
     }
 
-    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry.
-    pub fn open_proof(&self, id: &EntryId) -> Result<Option<Opened>, PendingError> {
+    /// Opens the sealed content of `id`, only to send it. `None` when there is no entry or it
+    /// has expired by `at` (the same rule as [`PendingStore::get`], `Entry::live_at`).
+    pub fn open_proof(&self, id: &EntryId, at: Instant) -> Result<Option<Opened>, PendingError> {
         let inner = self.lock();
-        let Some(e) = inner.entries.get(id) else {
+        let Some(e) = inner.entries.get(id).filter(|e| e.live_at(at)) else {
             return Ok(None);
         };
+        if e.sealed.is_empty() {
+            // Recorded after a sealing failure: there is no proof to send.
+            return Ok(Some(Opened::Unusable));
+        }
         open(
             &self.keys,
             &ad(id, e.reservation, e.txid.as_deref()),
@@ -654,7 +771,7 @@ impl PendingStore {
     pub fn sweep(&self, at: Instant) -> Result<usize, PendingError> {
         let mut inner = self.lock();
         let before = inner.entries.len();
-        inner.entries.retain(|_, e| e.deadline > at);
+        inner.entries.retain(|_, e| e.live_at(at));
         let dropped = before - inner.entries.len();
         if dropped > 0 || inner.degraded {
             self.persist(&mut inner)?;
@@ -672,12 +789,59 @@ impl PendingStore {
         self.lock().entries.len()
     }
 
+    /// The store refuses new slots for a reason other than the cap: a write failed, or a panic
+    /// happened while it was locked.
     pub fn is_degraded(&self) -> bool {
-        self.lock().degraded
+        let inner = self.lock();
+        inner.degraded || inner.poisoned
     }
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// Sorts every entry into the row of its reservation's ledger state, after startup
+    /// reconciliation. Removes nothing and writes nothing: an entry leaves the store only on
+    /// delivery of its own transaction, on expiry, or by the operator's command.
+    pub fn check_against(&self, ledger: &(impl LedgerFacts + ReservationOutcomes)) -> CheckReport {
+        let inner = self.lock();
+        let mut report = CheckReport::default();
+        for e in inner.entries.values() {
+            let id = e.reservation;
+            if !ledger.is_reserve(id) {
+                report.unknown.push(id);
+                continue;
+            }
+            match ledger.reservation_outcome(id) {
+                ReservationOutcome::Committed(t) if e.txid.as_deref() == Some(t.as_str()) => {
+                    report.committed_same.push(id);
+                }
+                ReservationOutcome::Committed(_) => report.committed_other.push(id),
+                ReservationOutcome::Open => report.open.push(id),
+                ReservationOutcome::Released => report.released.push(id),
+            }
+        }
+        report
+    }
+
+    /// `Some` once when the entries reach 75 % of the cap; quiet while they stay there, armed
+    /// again once they fall below. The caller asks after each fill and each sweep.
+    pub fn crossed_watermark(&self) -> Option<Crossing> {
+        let mut inner = self.lock();
+        let entries = inner.entries.len();
+        let above = entries.saturating_mul(4) >= self.cap.saturating_mul(3);
+        if !above {
+            inner.watermark_fired = false;
+            return None;
+        }
+        if inner.watermark_fired {
+            return None;
+        }
+        inner.watermark_fired = true;
+        Some(Crossing {
+            entries,
+            cap: self.cap,
+        })
     }
 
     /// Serializes, validates shapes and bounds with the loader's own function, MACs and writes
@@ -734,16 +898,11 @@ impl PendingStore {
         }
     }
 
-    /// A slot attempt that never blocks: `None` when the store's lock is held elsewhere (by the
-    /// caller of the hook, if the check and the take are one step).
+    /// Whether the store's lock is free right now, without blocking. Inside the slot window it
+    /// is held by the caller of the hook when the check and the take are one step.
     #[cfg(test)]
-    fn try_take_slot_now(&self) -> Option<bool> {
-        let mut inner = self.inner.try_lock().ok()?;
-        if inner.degraded || inner.entries.len().saturating_add(inner.slots) >= self.cap {
-            return Some(false);
-        }
-        inner.slots += 1;
-        Some(true)
+    fn lock_is_free(&self) -> bool {
+        self.inner.try_lock().is_ok()
     }
 
     /// Puts an entry with an arbitrary plaintext into memory, as a later format-1 writer could.
@@ -969,6 +1128,24 @@ fn deadline_after(at: Instant, secs: u64) -> Result<Instant, PendingError> {
         .ok_or(PendingError::Entry("expiry beyond the monotonic clock"))
 }
 
+/// `at` + `secs` on the monotonic clock, or the furthest instant it can hold after `at`: an
+/// entry recorded after a payment is never lost to an overflow.
+fn saturating_deadline(at: Instant, secs: u64) -> Instant {
+    if let Some(d) = at.checked_add(Duration::from_secs(secs)) {
+        return d;
+    }
+    let (mut lo, mut hi) = (0u64, secs);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if at.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    at.checked_add(Duration::from_secs(lo)).unwrap_or(at)
+}
+
 fn network_str(n: NetworkKind) -> &'static str {
     match n {
         NetworkKind::Testnet => "testnet",
@@ -1136,6 +1313,10 @@ fn layout(kind: u8, content: &[u8]) -> Result<Zeroizing<Vec<u8>>, PendingError> 
 fn seal_plain(keys: &PendingKeys, ad: &[u8], plain: &[u8]) -> Result<Vec<u8>, PendingError> {
     if plain.len() != PLAINTEXT_LEN {
         return Err(PendingError::Entry("plaintext of the wrong length"));
+    }
+    #[cfg(test)]
+    if FAIL_SEAL.with(std::cell::Cell::get) {
+        return Err(PendingError::Entry("the OS random source failed"));
     }
     let mut nonce = [0u8; NONCE_LEN];
     OsRng
@@ -1305,6 +1486,8 @@ type SlotHook = Box<dyn FnOnce(&PendingStore)>;
 thread_local! {
     static SLOT_WINDOW: std::cell::Cell<Option<SlotHook>> = const { std::cell::Cell::new(None) };
     static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
+    /// Makes the next sealings fail the way a broken OS random source does.
+    static FAIL_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

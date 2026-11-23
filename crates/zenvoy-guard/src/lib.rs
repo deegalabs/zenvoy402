@@ -245,6 +245,12 @@ impl Reservation {
         self.id
     }
 
+    /// The same id as a [`ReservationId`], the form the pending-payment store records. Copy,
+    /// so it outlives the commit or release that consumes the reservation.
+    pub fn issued_id(&self) -> ReservationId {
+        ReservationId(self.id)
+    }
+
     /// The price of the payment (what the merchant is paid).
     pub fn amount_zats(&self) -> u64 {
         self.amount_zats
@@ -253,6 +259,31 @@ impl Reservation {
     /// The fee ceiling reserved on top of the price; pass the same value to the wallet.
     pub fn fee_ceiling_zats(&self) -> u64 {
         self.fee_ceiling_zats
+    }
+}
+
+/// The ledger id of a `Reserve` entry, as issued by the guard: obtained only from a
+/// [`Reservation`] (or, in test builds of dependants, from the `test-support` feature), so a
+/// recorded payment cites a reservation the guard actually made rather than any integer.
+///
+/// ```compile_fail,E0423
+/// fn forge() -> zenvoy_guard::ReservationId {
+///     zenvoy_guard::ReservationId(1)
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReservationId(u64);
+
+impl ReservationId {
+    /// The ledger id.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Test fixture (feature `test-support`): an id for store tests that need no guard.
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(id: u64) -> Self {
+        Self(id)
     }
 }
 
@@ -1291,6 +1322,19 @@ max_price_zats = 100000
         assert!(!g.is_reserve(0), "genesis is not a Reserve");
         assert_eq!(g.ledger_last_ts(), T0 + 9);
         assert_eq!(g.ledger_chain_id(), chain);
+    }
+
+    #[test]
+    fn the_issued_id_names_the_reserve_entry_and_outlives_the_settlement() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let issued: ReservationId = r.issued_id();
+        assert_eq!(issued.get(), r.id());
+        g.commit(r, "tx", T0 + 9).unwrap();
+        // Copy: still there after the reservation was settled, for the pending store.
+        assert!(g.is_reserve(issued.get()));
     }
 
     fn intent(host: &str, pay_to: &'static str, amount: u64) -> SpendIntent<'static> {

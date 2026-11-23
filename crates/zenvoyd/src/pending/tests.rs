@@ -16,7 +16,6 @@ use super::*;
 const T0: u64 = 1_800_000_000;
 const TXID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const TXID2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
-const MAX_WAIT: u64 = 120;
 
 fn seed() -> Vec<u8> {
     (0u8..64).collect()
@@ -85,24 +84,19 @@ impl Fx {
         self.dir.join(PENDING_FILE)
     }
 
-    fn load_at(
-        &self,
-        wall: u64,
-        max_wait: u64,
-    ) -> Result<(PendingStore, LoadReport), PendingError> {
+    fn load_at(&self, wall: u64) -> Result<(PendingStore, LoadReport), PendingError> {
         PendingStore::load(
             &self.dir,
             keys(),
             NetworkKind::Testnet,
             &self.ledger,
-            max_wait,
             wall,
             Instant::now(),
         )
     }
 
     fn load(&self) -> Result<(PendingStore, LoadReport), PendingError> {
-        self.load_at(T0 + 20, MAX_WAIT)
+        self.load_at(T0 + 20)
     }
 
     fn store(&self) -> PendingStore {
@@ -134,11 +128,11 @@ fn add(
     txid: &str,
     proof: Option<&[u8]>,
 ) -> Result<(), PendingError> {
-    let slot = store.reserve_slot()?;
+    let slot = store.reserve_slot(Instant::now())?;
     slot.fill(
         NewEntry {
             id,
-            reservation,
+            reservation: ReservationId::for_tests(reservation),
             txid,
             amount_zats: 1_000 + reservation,
             created_at: T0 + 20,
@@ -294,6 +288,42 @@ fn key_types_and_the_store_have_redacted_debug() {
     );
 }
 
+#[test]
+fn an_entry_view_debug_shows_neither_txid_nor_amount() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(
+        NewEntry {
+            id: id_of(1),
+            reservation: ReservationId::for_tests(2),
+            txid: TXID,
+            amount_zats: 987_654_321,
+            created_at: T0 + 20,
+            lifetime_secs: 600,
+            tor: false,
+            content: Content::Proof(b"proof-one"),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let view = s.get(&id_of(1), Instant::now()).unwrap();
+    for shown in [format!("{view:?}"), format!("{view:#?}")] {
+        assert!(!shown.contains(TXID), "{shown}");
+        assert!(!shown.contains("987654321"), "{shown}");
+        assert!(!shown.contains("proof-one"), "{shown}");
+    }
+}
+
+#[test]
+fn a_reservation_outcome_debug_does_not_show_the_txid() {
+    let outcome = ReservationOutcome::Committed(TXID.to_string());
+    for shown in [format!("{outcome:?}"), format!("{outcome:#?}")] {
+        assert!(!shown.contains(TXID), "{shown}");
+        assert!(shown.contains("Committed"), "{shown}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Round trip, load, missing file, leftovers
 
@@ -324,19 +354,19 @@ fn every_field_round_trips_through_the_file() {
     );
     let e = s.get(&id_of(2), at).unwrap();
     assert!(!e.tor);
-    match s.open_proof(&id_of(1)).unwrap() {
+    match s.open_proof(&id_of(1), Instant::now()).unwrap() {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), max.as_slice()),
         _ => panic!("the 4096-byte proof did not round-trip"),
     }
-    match s.open_proof(&id_of(2)).unwrap() {
+    match s.open_proof(&id_of(2), Instant::now()).unwrap() {
         Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), b"x"),
         _ => panic!("the 1-byte proof did not round-trip"),
     }
     assert!(matches!(
-        s.open_proof(&id_of(3)).unwrap(),
+        s.open_proof(&id_of(3), Instant::now()).unwrap(),
         Some(Opened::NoProof)
     ));
-    assert!(s.open_proof(&id_of(9)).unwrap().is_none());
+    assert!(s.open_proof(&id_of(9), Instant::now()).unwrap().is_none());
 }
 
 #[test]
@@ -353,7 +383,7 @@ fn a_proof_ending_in_zero_bytes_keeps_its_length() {
     }
     let s = fx.store();
     for (n, want) in [(1, &proof[..]), (2, &full_of_zeros[..]), (3, &b""[..])] {
-        match s.open_proof(&id_of(n)).unwrap() {
+        match s.open_proof(&id_of(n), Instant::now()).unwrap() {
             Some(Opened::Proof(p)) => assert_eq!(p.as_slice(), want, "entry {n}"),
             _ => panic!("entry {n} did not open as a proof"),
         }
@@ -532,7 +562,6 @@ fn a_file_written_under_another_seed_refuses() {
         other,
         NetworkKind::Testnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -614,7 +643,6 @@ fn a_file_of_another_ledger_under_the_same_seed_refuses_at_the_chain_check() {
         keys(),
         NetworkKind::Testnet,
         &other,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -632,7 +660,6 @@ fn a_file_of_the_other_network_refuses() {
         keys(),
         NetworkKind::Mainnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 20,
         Instant::now(),
     )
@@ -936,7 +963,6 @@ fn the_load_refuses_a_store_that_is_not_a_regular_file() {
             keys(),
             NetworkKind::Testnet,
             &ledger,
-            MAX_WAIT,
             T0 + 20,
             Instant::now(),
         )
@@ -988,7 +1014,6 @@ fn after_a_discard_the_store_loads_empty() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 + 40,
         Instant::now(),
     )
@@ -1005,11 +1030,11 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
     let fx = Fx::new();
     drop(two_entries(&fx)); // both expire at T0 + 620
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(3),
-            reservation: 4,
+            reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1021,7 +1046,7 @@ fn an_expired_entry_is_dropped_at_load_and_the_file_rewritten() {
     )
     .unwrap();
     drop(s);
-    let (s, report) = fx.load_at(T0 + 620, MAX_WAIT).unwrap();
+    let (s, report) = fx.load_at(T0 + 620).unwrap();
     assert_eq!(report.expired_dropped, 2);
     assert_eq!(s.len(), 1);
     let (body, _) = split(&fx.raw());
@@ -1038,7 +1063,6 @@ fn downtime_counts_against_the_remaining_time() {
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        MAX_WAIT,
         T0 + 220,
         at,
     )
@@ -1049,42 +1073,73 @@ fn downtime_counts_against_the_remaining_time() {
 }
 
 #[test]
-fn a_clock_that_went_backwards_is_clamped_to_the_maximum_lifetime() {
+fn a_clock_that_went_backwards_is_clamped_to_the_entry_own_lifetime() {
     let fx = Fx::new();
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    // Created at T0 + 20, live 600 s.
+    add(&s, id_of(1), 2, TXID, None).unwrap();
+    // The longest lifetime there is, to show the bound is the entry's own, not the format's.
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
-            id: id_of(1),
-            reservation: 2,
-            txid: TXID,
-            amount_zats: 1,
-            created_at: T0 + 20,
             lifetime_secs: MAX_LIFETIME_SECS,
-            tor: false,
-            content: Content::NoProof,
+            ..made(id_of(2), TXID, Content::NoProof)
         },
         Instant::now(),
     )
     .unwrap();
     drop(s);
-    // The ledger's last time (T0 + 11) is the floor; the wall clock says much earlier, and
-    // this run's max-wait is small.
+    // The ledger's last time (T0 + 11) is the floor; the wall clock says much earlier. From
+    // the floor, the first entry has 609 s left, more than its whole lifetime.
     let at = Instant::now();
     let (s, _) = PendingStore::load(
         &fx.dir,
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        10,
         T0 - 100_000,
         at,
     )
     .unwrap();
-    let e = s.get(&id_of(1), at).unwrap();
     assert_eq!(
-        e.remaining,
-        Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + 10)
+        s.get(&id_of(1), at).unwrap().remaining,
+        Duration::from_secs(600)
+    );
+    assert_eq!(
+        s.get(&id_of(2), at).unwrap().remaining,
+        Duration::from_secs(MAX_LIFETIME_SECS)
+    );
+}
+
+#[test]
+fn a_lower_max_wait_between_runs_does_not_shorten_an_entry() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    // Written under a long retry window (600 s + 3_600 s); the next run may use a shorter
+    // one, which the load does not consult: the entry keeps its own lifetime.
+    slot.fill(
+        NewEntry {
+            lifetime_secs: 4_200,
+            ..made(id_of(1), TXID, Content::NoProof)
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    let at = Instant::now();
+    let (s, _) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        T0 + 20,
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        s.get(&id_of(1), at).unwrap().remaining,
+        Duration::from_secs(4_200)
     );
 }
 
@@ -1098,16 +1153,15 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0,
         Instant::now(),
     )
     .unwrap();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0,
@@ -1126,7 +1180,6 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 + 100,
         Instant::now(),
     )
@@ -1140,7 +1193,7 @@ fn the_store_clock_is_never_earlier_than_the_ledger_last_time() {
 fn a_creation_time_far_ahead_of_the_clock_is_reported() {
     let fx = Fx::new();
     drop(two_entries(&fx)); // created at T0 + 20
-    let (_s, report) = fx.load_at(T0 - 1_000, MAX_WAIT).unwrap();
+    let (_s, report) = fx.load_at(T0 - 1_000).unwrap();
     // The floor is the ledger's T0 + 11: 9 s ahead, not reported.
     assert_eq!(report.clock_ahead, 0);
     let tmp = tempfile::tempdir().unwrap();
@@ -1150,7 +1203,6 @@ fn a_creation_time_far_ahead_of_the_clock_is_reported() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0,
         Instant::now(),
     )
@@ -1162,7 +1214,6 @@ fn a_creation_time_far_ahead_of_the_clock_is_reported() {
         keys(),
         NetworkKind::Testnet,
         &ledger,
-        MAX_WAIT,
         T0 - 400,
         Instant::now(),
     )
@@ -1183,7 +1234,89 @@ fn the_sweep_removes_expired_entries_from_the_file() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Startup check against the ledger
+
+/// A ledger whose reserves are 1..=8, with a chosen outcome per reservation.
+struct Outcomes(std::collections::BTreeMap<u64, ReservationOutcome>);
+
+impl LedgerFacts for Outcomes {
+    fn chain_id(&self) -> [u8; 32] {
+        [0; 32]
+    }
+    fn is_reserve(&self, id: u64) -> bool {
+        (1..=8).contains(&id)
+    }
+    fn last_ts(&self) -> u64 {
+        T0
+    }
+}
+
+impl ReservationOutcomes for Outcomes {
+    fn reservation_outcome(&self, id: u64) -> ReservationOutcome {
+        self.0.get(&id).cloned().unwrap_or(ReservationOutcome::Open)
+    }
+}
+
+#[test]
+fn the_startup_check_sorts_every_entry_and_removes_none() {
+    let fx = Fx::new();
+    let s = fx.store();
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // committed, same txid
+    add(&s, id_of(2), 3, TXID, None).unwrap(); // committed, another txid
+    add(&s, id_of(3), 4, TXID, None).unwrap(); // committed, the unknown marker
+    add(&s, id_of(4), 5, TXID, None).unwrap(); // open
+    add(&s, id_of(5), 6, TXID, None).unwrap(); // released
+    s.inject_unvalidated(id_of(6), 9, Some(TXID.into())); // not a reserve
+    let outcomes = Outcomes(
+        [
+            (2, ReservationOutcome::Committed(TXID.into())),
+            (3, ReservationOutcome::Committed(TXID2.into())),
+            (
+                4,
+                ReservationOutcome::Committed("unknown (reconciled from wallet)".into()),
+            ),
+            (6, ReservationOutcome::Released),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let before = fx.raw();
+    let report = s.check_against(&outcomes);
+    let sorted = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(report.committed_same, vec![2]);
+    assert_eq!(sorted(report.committed_other.clone()), vec![3, 4]);
+    assert_eq!(report.open, vec![5]);
+    assert_eq!(report.released, vec![6]);
+    assert_eq!(report.unknown, vec![9]);
+    // Nothing removed, nothing written.
+    assert_eq!(s.len(), 6);
+    for n in 1..=5 {
+        assert!(s.get(&id_of(n), Instant::now()).is_some());
+    }
+    assert_eq!(fx.raw(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Removal
+
+#[test]
+fn an_expired_entry_proof_is_not_opened() {
+    let fx = Fx::new();
+    let s = two_entries(&fx); // live 600 s
+    let at = Instant::now();
+    assert!(s.open_proof(&id_of(1), at).unwrap().is_some());
+    for later in [600, 601, 10_000] {
+        assert!(
+            s.open_proof(&id_of(1), at + Duration::from_secs(later))
+                .unwrap()
+                .is_none(),
+            "the proof of an entry expired {later} s after it was recorded was opened"
+        );
+    }
+}
 
 #[test]
 fn removal_needs_the_recorded_txid() {
@@ -1232,11 +1365,14 @@ fn a_failed_write_degrades_the_store_keeps_the_old_file_and_recovers() {
         // The entry is kept in memory: a retry within this run reuses it.
         assert!(s.get(&id_of(3), Instant::now()).is_some());
         // New payments are refused before reserving.
-        assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+        assert!(matches!(
+            s.reserve_slot(Instant::now()),
+            Err(PendingError::Degraded)
+        ));
         // The next sweep retries the whole-file write and clears the state.
         s.sweep(Instant::now()).unwrap();
         assert!(!s.is_degraded());
-        assert!(s.reserve_slot().is_ok());
+        assert!(s.reserve_slot(Instant::now()).is_ok());
         drop(s);
         assert_eq!(fx.store().len(), 3);
     }
@@ -1281,9 +1417,54 @@ fn a_store_whose_creation_write_fails_starts_degraded() {
     let (s, report) = fx.load().unwrap();
     assert!(report.created && report.write_failed);
     assert!(s.is_degraded());
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Degraded)));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
     s.retry_write().unwrap();
     assert!(fx.file().exists());
+}
+
+#[test]
+fn a_panic_while_the_store_is_locked_leaves_it_refusing_new_slots() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let slot = s.reserve_slot(Instant::now()).unwrap(); // a payment already under way
+    let crashed = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _held = s.lock();
+            panic!("injected: a bug while the store is locked");
+        })
+        .join()
+    });
+    assert!(crashed.is_err());
+    assert!(s.is_degraded());
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Poisoned)
+    ));
+    // What is already paid keeps working: the payment under way is recorded, and lookup,
+    // proof opening and removal still answer.
+    slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now())
+        .unwrap();
+    assert!(s.get(&id_of(3), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        Some(Opened::Proof(p)) if p.as_slice() == b"proof-one"
+    ));
+    assert!(s.remove_if(&id_of(2), TXID2).unwrap());
+    // Successful writes do not clear the state: only a restart does.
+    s.retry_write().unwrap();
+    s.sweep(Instant::now()).unwrap();
+    assert!(s.is_degraded());
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Poisoned)
+    ));
+    drop(s);
+    let s = fx.store();
+    assert_eq!(s.len(), 2);
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1295,19 +1476,19 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     assert_eq!(fx.store().cap(), ENTRY_CAP);
     let s = fx.store().with_cap(3);
     add(&s, id_of(1), 2, TXID, None).unwrap();
-    let a = s.reserve_slot().unwrap();
-    let b = s.reserve_slot().unwrap();
+    let a = s.reserve_slot(Instant::now()).unwrap();
+    let b = s.reserve_slot(Instant::now()).unwrap();
     assert!(matches!(
-        s.reserve_slot(),
+        s.reserve_slot(Instant::now()),
         Err(PendingError::Full { cap: 3 })
     ));
     drop(a); // nothing was paid: the slot comes back
-    let c = s.reserve_slot().unwrap();
+    let c = s.reserve_slot(Instant::now()).unwrap();
     // Filling at the cap never fails because of the cap.
     b.fill(
         NewEntry {
             id: id_of(2),
-            reservation: 3,
+            reservation: ReservationId::for_tests(3),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1321,7 +1502,7 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     c.fill(
         NewEntry {
             id: id_of(3),
-            reservation: 4,
+            reservation: ReservationId::for_tests(4),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1333,13 +1514,102 @@ fn a_slot_is_taken_atomically_and_returned_when_unused() {
     )
     .unwrap();
     assert_eq!(s.len(), 3);
-    assert!(matches!(s.reserve_slot(), Err(PendingError::Full { .. })));
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Full { .. })
+    ));
+}
+
+#[test]
+fn a_store_at_the_cap_with_expired_entries_drops_them_and_gives_the_slot() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(3);
+    let at = Instant::now();
+    add(&s, id_of(1), 2, TXID, None).unwrap(); // live 600 s
+    for n in [2, 3] {
+        let slot = s.reserve_slot(at).unwrap();
+        slot.fill(
+            NewEntry {
+                lifetime_secs: 1,
+                ..made(id_of(n), TXID, Content::NoProof)
+            },
+            at,
+        )
+        .unwrap();
+    }
+    assert_eq!(s.len(), 3);
+    // Two of the three have expired, but no sweep ran yet.
+    let later = at + Duration::from_secs(2);
+    let slot = s
+        .reserve_slot(later)
+        .expect("a store full of expired entries refused a new slot");
+    slot.fill(made(id_of(4), TXID2, Content::NoProof), later)
+        .expect("the entry was not written");
+    assert!(!s.is_degraded());
+    assert_eq!(s.len(), 2);
+    let (body, _) = split(&fx.raw());
+    assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+    // Live entries still count: the cap holds.
+    assert!(s.reserve_slot(later).is_ok());
+    let _held = s.reserve_slot(later).unwrap();
+    assert!(matches!(
+        s.reserve_slot(later),
+        Err(PendingError::Full { cap: 3 })
+    ));
+}
+
+#[test]
+fn a_store_at_the_cap_whose_rewrite_fails_refuses_the_slot_until_the_retry() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(3);
+    let at = Instant::now();
+    for n in [1, 2, 3] {
+        let slot = s.reserve_slot(at).unwrap();
+        slot.fill(
+            NewEntry {
+                lifetime_secs: 1,
+                ..made(id_of(n), TXID, Content::NoProof)
+            },
+            at,
+        )
+        .unwrap();
+    }
+    let before = fx.raw();
+    let later = at + Duration::from_secs(2);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    assert!(matches!(s.reserve_slot(later), Err(PendingError::Degraded)));
+    assert!(s.is_degraded());
+    assert_eq!(fx.raw(), before, "the file changed after a failed rewrite");
+    s.retry_write().unwrap();
+    assert!(!s.is_degraded());
+    assert!(s.reserve_slot(later).is_ok());
+}
+
+#[test]
+fn the_three_quarter_mark_fires_once_on_the_way_up_and_rearms_below() {
+    let fx = Fx::new();
+    let s = fx.store().with_cap(8);
+    assert_eq!(s.crossed_watermark(), None);
+    for n in 1..=5 {
+        add(&s, id_of(n), 2, TXID, None).unwrap();
+        assert_eq!(s.crossed_watermark(), None, "{n} of 8");
+    }
+    add(&s, id_of(6), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), Some(Crossing { entries: 6, cap: 8 }));
+    assert_eq!(s.crossed_watermark(), None, "it fires once");
+    add(&s, id_of(7), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), None, "still above the mark");
+    assert!(s.remove_if(&id_of(7), TXID).unwrap());
+    assert!(s.remove_if(&id_of(6), TXID).unwrap());
+    assert_eq!(s.crossed_watermark(), None, "below the mark: armed again");
+    add(&s, id_of(6), 2, TXID, None).unwrap();
+    assert_eq!(s.crossed_watermark(), Some(Crossing { entries: 6, cap: 8 }));
 }
 
 #[test]
 fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
-    // Deterministic: a hook runs in the window between the check and the take and tries to
-    // take the last slot itself. With one step under the lock it cannot get in.
+    // Deterministic: a hook runs in the window between the check and the take and probes the
+    // store's lock. With one step under the lock nobody else can take it there.
     let fx = Fx::new();
     let s = fx.store().with_cap(2);
     add(&s, id_of(1), 2, TXID, None).unwrap();
@@ -1347,17 +1617,17 @@ fn nobody_takes_a_slot_between_the_room_check_and_the_take() {
     let seen = std::rc::Rc::clone(&got_in);
     SLOT_WINDOW.with(|w| {
         w.set(Some(Box::new(move |store: &PendingStore| {
-            seen.set(Some(store.try_take_slot_now()));
+            seen.set(Some(store.lock_is_free()));
         })))
     });
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     assert_eq!(
         got_in.get(),
-        Some(None),
+        Some(false),
         "the store's lock was free inside the window"
     );
     assert!(matches!(
-        s.reserve_slot(),
+        s.reserve_slot(Instant::now()),
         Err(PendingError::Full { cap: 2 })
     ));
     drop(slot);
@@ -1377,7 +1647,7 @@ fn the_cap_holds_under_concurrent_slot_requests() {
             let (s, start, tried) = (Arc::clone(&s), Arc::clone(&start), Arc::clone(&tried));
             std::thread::spawn(move || {
                 start.wait();
-                let won = match s.reserve_slot() {
+                let won = match s.reserve_slot(Instant::now()) {
                     Ok(slot) => Some(slot),
                     Err(PendingError::Full { .. }) => None,
                     Err(e) => panic!("{e}"),
@@ -1394,7 +1664,7 @@ fn the_cap_holds_under_concurrent_slot_requests() {
         .count();
     assert_eq!(won, 4);
     assert_eq!(s.len(), 1);
-    assert!(s.reserve_slot().is_ok());
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 // The next two tests are from the security review of #120 (confirmation), as written.
@@ -1420,7 +1690,7 @@ fn the_cap_is_never_exceeded_under_contention() {
             std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..20_000 {
-                    if let Ok(slot) = s.reserve_slot() {
+                    if let Ok(slot) = s.reserve_slot(Instant::now()) {
                         // Counted after the take and uncounted before the return, so the
                         // count never exceeds the slots really held.
                         let now = held.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1438,7 +1708,7 @@ fn the_cap_is_never_exceeded_under_contention() {
     }
     let worst = worst.load(Ordering::SeqCst);
     assert!(worst <= 2, "{worst} slots held at once");
-    assert!(s.reserve_slot().is_ok());
+    assert!(s.reserve_slot(Instant::now()).is_ok());
 }
 
 #[test]
@@ -1468,60 +1738,148 @@ fn the_sealed_blob_opens_under_the_known_answer_seal_key() {
     assert_eq!(plain, layout(KIND_PROOF, b"proof").unwrap().as_slice());
 }
 
+/// A payment that was made, about to be recorded under `id` (reservation 2, live 600 s).
+fn made<'a>(id: EntryId, txid: &'a str, content: Content<'a>) -> NewEntry<'a> {
+    NewEntry {
+        id,
+        reservation: ReservationId::for_tests(2),
+        txid,
+        amount_zats: 1,
+        created_at: T0 + 20,
+        lifetime_secs: 600,
+        tor: false,
+        content,
+    }
+}
+
 #[test]
-fn an_invalid_new_entry_is_refused_and_returns_its_slot() {
+fn a_payment_made_is_recorded_even_when_its_entry_cannot_be_written() {
+    for bad_txid in ["", "a b", &"a".repeat(MAX_TXID_BYTES + 1)] {
+        let fx = Fx::new();
+        let s = two_entries(&fx);
+        let before = fx.raw();
+        let at = Instant::now();
+        let slot = s.reserve_slot(Instant::now()).unwrap();
+        let err = slot
+            .fill(made(id_of(3), bad_txid, Content::Proof(b"p")), at)
+            .unwrap_err();
+        assert!(matches!(err, PendingError::Write(_)), "{err}");
+        // The payment is in memory: a retry of the same request finds it and pays nothing.
+        let e = s
+            .get(&id_of(3), at)
+            .expect("the payment made was not recorded");
+        assert_eq!(e.txid.as_deref(), Some(bad_txid));
+        assert!(matches!(
+            s.open_proof(&id_of(3), Instant::now()).unwrap(),
+            Some(Opened::Proof(p)) if p.as_slice() == b"p"
+        ));
+        // The file stays whole and new payments are refused until the entry is gone.
+        assert_eq!(fx.raw(), before);
+        assert!(s.is_degraded());
+        assert!(matches!(
+            s.reserve_slot(Instant::now()),
+            Err(PendingError::Degraded)
+        ));
+        assert!(s.retry_write().is_err());
+        // Once it expires the sweep drops it, the write succeeds and the store recovers.
+        s.sweep(at + Duration::from_secs(601)).unwrap();
+        assert!(!s.is_degraded());
+        assert!(s.reserve_slot(Instant::now()).is_ok());
+    }
+}
+
+#[test]
+fn a_proof_over_the_bound_is_recorded_as_an_entry_without_a_proof() {
     let fx = Fx::new();
     let s = fx.store().with_cap(1);
-    let too_long = vec![0u8; MAX_PAYMENT_PROOF_BYTES + 1];
-    let slot = s.reserve_slot().unwrap();
-    let err = slot
-        .fill(
-            NewEntry {
-                id: id_of(1),
-                reservation: 2,
-                txid: TXID,
-                amount_zats: 1,
-                created_at: T0 + 20,
-                lifetime_secs: 60,
-                tor: false,
-                content: Content::Proof(&too_long),
-            },
-            Instant::now(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, PendingError::Entry(_)));
-    assert_eq!(s.len(), 0);
-    for bad_txid in ["", "a b", &"a".repeat(MAX_TXID_BYTES + 1)] {
-        let slot = s.reserve_slot().unwrap();
-        assert!(matches!(
-            slot.fill(
-                NewEntry {
-                    id: id_of(1),
-                    reservation: 2,
-                    txid: bad_txid,
-                    amount_zats: 1,
-                    created_at: T0 + 20,
-                    lifetime_secs: 60,
-                    tor: false,
-                    content: Content::NoProof,
-                },
-                Instant::now(),
-            ),
-            Err(PendingError::Entry(_))
-        ));
+    let too_long = vec![7u8; MAX_PAYMENT_PROOF_BYTES + 1];
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(
+        made(id_of(1), TXID, Content::Proof(&too_long)),
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(s.get(&id_of(1), Instant::now()).is_some());
+    assert!(matches!(
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        Some(Opened::NoProof)
+    ));
+    assert!(!s.is_degraded());
+    drop(s);
+    let s = fx.store();
+    assert!(matches!(
+        s.open_proof(&id_of(1), Instant::now()).unwrap(),
+        Some(Opened::NoProof)
+    ));
+}
+
+#[test]
+fn a_payment_made_is_recorded_even_when_sealing_fails() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    let before = fx.raw();
+    FAIL_SEAL.with(|f| f.set(true));
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    let result = slot.fill(made(id_of(3), TXID, Content::Proof(b"p")), Instant::now());
+    FAIL_SEAL.with(|f| f.set(false));
+    assert!(result.is_err());
+    let e = s
+        .get(&id_of(3), Instant::now())
+        .expect("the payment made was not recorded");
+    assert_eq!(e.txid.as_deref(), Some(TXID));
+    assert!(matches!(
+        s.open_proof(&id_of(3), Instant::now()).unwrap(),
+        Some(Opened::Unusable)
+    ));
+    assert_eq!(fx.raw(), before);
+    assert!(s.is_degraded());
+    assert!(matches!(
+        s.reserve_slot(Instant::now()),
+        Err(PendingError::Degraded)
+    ));
+}
+
+/// An instant so late that adding `margin` to it overflows the monotonic clock.
+fn instant_near_the_end(margin: Duration) -> Instant {
+    let base = Instant::now();
+    let (mut lo, mut hi) = (0u64, u64::MAX);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if base.checked_add(Duration::from_secs(mid)).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    assert!(s.reserve_slot().is_ok());
+    let at = base + Duration::from_secs(lo) - margin / 2;
+    assert!(at.checked_add(margin).is_none());
+    at
+}
+
+#[test]
+fn a_payment_made_is_recorded_even_when_its_deadline_is_past_the_monotonic_clock() {
+    let fx = Fx::new();
+    let s = fx.store();
+    let at = instant_near_the_end(Duration::from_secs(600));
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    let result = slot.fill(made(id_of(1), TXID, Content::Proof(b"p")), at);
+    assert!(result.is_ok(), "{result:?}");
+    let e = s
+        .get(&id_of(1), at)
+        .expect("the payment made was not recorded");
+    assert!(!e.remaining.is_zero());
+    assert_eq!(fx.store().len(), 1);
 }
 
 #[test]
 fn a_lifetime_beyond_the_maximum_is_clamped_not_refused() {
     let fx = Fx::new();
     let s = fx.store();
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1555,11 +1913,11 @@ fn the_file_holds_no_url_body_payee_or_challenge_and_sealed_lengths_are_fixed() 
     );
     let proof = base64::engine::general_purpose::STANDARD.encode(&proof_json);
     let id = keys().entry_id("POST", url, payee, body);
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id,
-            reservation: 2,
+            reservation: ReservationId::for_tests(2),
             txid: TXID,
             amount_zats: 1,
             created_at: T0 + 20,
@@ -1658,11 +2016,11 @@ fn the_maximal_entry_fits_the_read_bound() {
     let max = vec![b'p'; MAX_PAYMENT_PROOF_BYTES];
     // A txid of escaped characters at its bound.
     let txid = "\"".repeat(MAX_TXID_BYTES);
-    let slot = s.reserve_slot().unwrap();
+    let slot = s.reserve_slot(Instant::now()).unwrap();
     slot.fill(
         NewEntry {
             id: id_of(1),
-            reservation: u64::MAX >> 1,
+            reservation: ReservationId::for_tests(u64::MAX >> 1),
             txid: &txid,
             amount_zats: u64::MAX,
             created_at: u64::MAX - MAX_LIFETIME_SECS,
@@ -1804,7 +2162,7 @@ fn a_reserved_kind_is_unusable_whatever_its_layout_and_never_refuses_the_start()
     assert_eq!(s.len(), 2);
     for n in [1, 2] {
         assert!(matches!(
-            s.open_proof(&id_of(n)).unwrap(),
+            s.open_proof(&id_of(n), Instant::now()).unwrap(),
             Some(Opened::Unusable)
         ));
     }
@@ -1845,7 +2203,7 @@ fn a_deadline_past_the_monotonic_clock_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn an_unbounded_max_wait_and_a_far_expiry_do_not_panic_at_load() {
+fn a_far_expiry_does_not_panic_at_load_and_keeps_the_entry_own_lifetime() {
     let fx = Fx::new();
     let s = fx.store();
     let far = u64::MAX - MAX_LIFETIME_SECS;
@@ -1868,13 +2226,12 @@ fn an_unbounded_max_wait_and_a_far_expiry_do_not_panic_at_load() {
         keys(),
         NetworkKind::Testnet,
         &fx.ledger,
-        u64::MAX,
         T0 + 20,
         at,
     )
     .unwrap();
     assert_eq!(report.clock_ahead, 1);
-    let bound = Duration::from_secs(zenvoy_x402::MAX_TIMEOUT_SECS + MAX_ALLOWED_MAX_WAIT);
+    let bound = Duration::from_secs(MAX_LIFETIME_SECS);
     assert_eq!(s.get(&id_of(1), at).unwrap().remaining, bound);
     assert_eq!(
         s.get(&id_of(2), at).unwrap().remaining,
@@ -1913,7 +2270,9 @@ proptest! {
             (any::<u8>(), 1u64..=8, arb_txid(), any::<u64>(), 0u64..=MAX_LIFETIME_SECS, any::<bool>(), arb_content()),
             0..6,
         ),
-        load_max_wait in 0u64..=MAX_ALLOWED_MAX_WAIT,
+        // The next run's wall clock, from far behind the entries' creation to past the end of
+        // the longest lifetime.
+        load_shift in -(MAX_LIFETIME_SECS as i64) * 2..=MAX_LIFETIME_SECS as i64 + 10,
     ) {
         let fx = Fx::new();
         let now = T0 + 20;
@@ -1928,10 +2287,11 @@ proptest! {
         prop_assert!(!s.is_degraded());
         drop(s);
         let at = Instant::now();
-        let (s, _) = PendingStore::load(
-            &fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, load_max_wait, now, at,
-        ).unwrap();
-        let live: Vec<_> = expected.iter().filter(|(_, v)| v.3 > 0).collect();
+        let wall = now.saturating_add_signed(load_shift);
+        let (s, _) = PendingStore::load(&fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, wall, at).unwrap();
+        // The ledger's last time (T0 + 11) is the floor of the store's clock.
+        let load_now = wall.max(T0 + 11);
+        let live: Vec<_> = expected.iter().filter(|(_, v)| now + v.3 > load_now).collect();
         prop_assert_eq!(s.len(), live.len());
         for (id, (reservation, txid, amount, lifetime, tor, kind, content)) in live {
             let e = s.get(id, at).unwrap();
@@ -1940,9 +2300,10 @@ proptest! {
             prop_assert_eq!(e.amount_zats, *amount);
             prop_assert_eq!(e.expires_at, now + lifetime);
             prop_assert_eq!(e.tor, *tor);
-            let cap = Duration::from_secs((*lifetime).min(zenvoy_x402::MAX_TIMEOUT_SECS + load_max_wait));
-            prop_assert_eq!(e.remaining, cap);
-            match (s.open_proof(id).unwrap().unwrap(), *kind) {
+            // Never more than the entry's own lifetime, whatever the clock did.
+            let left = Duration::from_secs((now + lifetime - load_now).min(*lifetime));
+            prop_assert_eq!(e.remaining, left);
+            match (s.open_proof(id, Instant::now()).unwrap().unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
                 (Opened::Unusable, k) if k > KIND_PROOF => {}
