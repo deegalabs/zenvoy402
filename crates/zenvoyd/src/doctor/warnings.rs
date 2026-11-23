@@ -1,8 +1,11 @@
-//! Start-up warnings for `zenvoyd run` (ADR-0028, #34).
+//! Start-up warnings for `zenvoyd run` (ADR-0028, #34) and the mainnet gate (ADR-0036).
 //!
 //! Negative only: a warning names a condition under which there is no boundary between the
 //! daemon and an agent, or the isolation claim is not made. When no condition matches, nothing about isolation is logged; silence
-//! is not a claim. The daemon never refuses to start because of these (ADR-0023).
+//! is not a claim. On testnet the daemon never refuses to start because of these (ADR-0023).
+//! On mainnet the conditions that mean "no boundary" refuse the start, and so does a fact the
+//! rule needs and could not read, unless the operator passes `--allow-unisolated-mainnet`
+//! (ADR-0036). Warnings and refusal come from the one function [`assess`], so they cannot drift.
 
 use super::{operator::parse_loginuid, platform::osrelease_is_wsl};
 
@@ -14,43 +17,107 @@ pub struct StartupFacts {
     pub euid: Option<u32>,
     pub socket_mode: u32,
     pub loginuid: Option<u32>,
+    /// Whether the process runs inside a container (`in_container()`); the host is then not
+    /// seen, and the result is a warning only (Docker Compose is a supported deployment).
+    pub container: bool,
 }
 
-/// Pure: one line per matching condition, in a fixed order.
-pub fn startup_warnings(f: &StartupFacts) -> Vec<String> {
+/// How a finding weighs on mainnet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Weight {
+    /// A warning only.
+    Warn,
+    /// No boundary between the daemon and an agent: a warning, and a refusal on mainnet.
+    NoBoundary,
+    /// A fact the rule needs could not be read: no warning, a refusal on mainnet.
+    Unknown,
+}
+
+struct Finding {
+    weight: Weight,
+    text: String,
+}
+
+/// The one evaluation behind both the warnings and the mainnet gate, in a fixed order.
+fn assess(f: &StartupFacts) -> Vec<Finding> {
     let mut w = Vec::new();
+    let mut add = |weight, text: String| w.push(Finding { weight, text });
     if f.os != "linux" {
-        w.push(format!(
-            "the claim is not made here: no isolation checks exist for {}; run `zenvoyd doctor`",
-            f.os
-        ));
+        add(
+            Weight::Warn,
+            format!(
+                "the claim is not made here: no isolation checks exist for {}; run `zenvoyd doctor`",
+                f.os
+            ),
+        );
     }
     if f.osrelease.as_deref().is_some_and(osrelease_is_wsl) {
-        w.push("the claim is not made here: this is WSL (#32); run `zenvoyd doctor`".into());
+        add(
+            Weight::Warn,
+            "the claim is not made here: this is WSL (#32); run `zenvoyd doctor`".into(),
+        );
     }
     if f.euid == Some(0) {
-        w.push(
+        add(
+            Weight::Warn,
             "outside the tested deployment: the daemon runs as root; run `zenvoyd doctor`".into(),
         );
     }
+    if f.container {
+        add(
+            Weight::Warn,
+            "inside a container: the host was not checked; run `zenvoyd doctor` on the host".into(),
+        );
+    }
     if f.socket_mode == 0o600 {
-        w.push(
+        add(
+            Weight::NoBoundary,
             "no isolation: --socket-mode 600 lets only this account use the agent API, so an agent would run under the daemon's account; run `zenvoyd doctor`"
                 .into(),
         );
     }
     if f.loginuid.is_some() && f.loginuid == f.euid {
-        w.push(
+        add(
+            Weight::NoBoundary,
             "this daemon runs under a login account; if the agent also runs under this account, there is no boundary; run `zenvoyd doctor`"
+                .into(),
+        );
+    }
+    if f.euid.is_none() {
+        add(
+            Weight::Unknown,
+            "cannot tell whether the agent runs under another account: the daemon's user id could not be read"
                 .into(),
         );
     }
     w
 }
 
+/// Pure: one line per matching condition, in a fixed order.
+pub fn startup_warnings(f: &StartupFacts) -> Vec<String> {
+    assess(f)
+        .into_iter()
+        .filter(|x| x.weight != Weight::Unknown)
+        .map(|x| x.text)
+        .collect()
+}
+
+/// The findings that weigh on mainnet: "no boundary" conditions and unknown facts, each as the
+/// line a warning prints (or the unknown-fact line). Empty when nothing blocks. The gate that
+/// uses them is `crate::mainnet_gate` (ADR-0036); it lives outside the doctor files, whose
+/// wording rule (no verdict words) its flag name would break.
+pub fn blocking_reasons(f: &StartupFacts) -> Vec<String> {
+    assess(f)
+        .into_iter()
+        .filter(|x| x.weight != Weight::Warn)
+        .map(|x| x.text)
+        .collect()
+}
+
 /// Gathers [`StartupFacts`] for this process. Best effort: anything unreadable is left out,
-/// which can only remove a warning's input, never add a claim.
-pub fn gather(socket_mode: u32) -> StartupFacts {
+/// which can only remove a warning's input, never add a claim. (On mainnet an unreadable
+/// user id refuses the start; see [`mainnet_gate`].)
+pub fn gather(socket_mode: u32, container: bool) -> StartupFacts {
     let read = |p: &str| -> Option<Vec<u8>> {
         use std::io::Read;
         let mut buf = Vec::new();
@@ -72,6 +139,7 @@ pub fn gather(socket_mode: u32) -> StartupFacts {
         euid,
         socket_mode,
         loginuid: read("/proc/self/loginuid").and_then(|b| parse_loginuid(&b)),
+        container,
     }
 }
 
@@ -86,6 +154,7 @@ mod tests {
             euid: Some(998),
             socket_mode: 0o660,
             loginuid: None,
+            container: false,
         }
     }
 

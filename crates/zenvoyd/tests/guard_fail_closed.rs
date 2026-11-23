@@ -1038,3 +1038,21 @@ fn stdin_feed_panics_on_a_write_error_other_than_a_broken_pipe() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// ADR-0036: `run` on mainnet with the default socket mode (600: no isolation) is refused before
+/// the passphrase is read, and the refusal names the flag. Testnet with the same mode is not
+/// refused for this reason (it goes on to read the passphrase and fails on the empty one).
+#[cfg(unix)]
+#[test]
+fn mainnet_run_with_socket_mode_600_is_refused_without_the_unisolated_flag() {
+    let d = support::data_tempdir();
+    let out = zenvoyd(
+        d.path(),
+        &["--network", "mainnet", "--allow-mainnet", "run"],
+        "",
+    );
+    assert_refused(&out, "--allow-unisolated-mainnet");
+    let out = zenvoyd(d.path(), &["run"], "");
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!text.contains("--allow-unisolated-mainnet"), "{text}");
+}

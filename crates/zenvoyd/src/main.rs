@@ -27,6 +27,7 @@ mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod mainnet_gate;
 mod merchant_addr;
 mod pending;
 mod redact;
@@ -123,6 +124,13 @@ enum Cmd {
         /// put the socket in a setgid directory owned by that group). World access is refused.
         #[arg(long, default_value = "600")]
         socket_mode: String,
+        /// Mainnet only: start although the deployment is not shown to be isolated from the
+        /// agent (socket mode 600, the daemon under a login account, or a fact that could not
+        /// be read). Without it `run` refuses on mainnet in those cases (ADR-0036). Operator
+        /// setting: no environment variable and no agent API call sets it; using it logs a
+        /// warning. Testnet ignores it.
+        #[arg(long)]
+        allow_unisolated_mainnet: bool,
         /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
         /// exiting, 0 to 3600. Unsettled reservations are reconciled at the next start (issue #22).
         #[arg(long, default_value_t = 30, value_parser = u64_within(SHUTDOWN_WAIT_BOUNDS))]
@@ -445,14 +453,22 @@ async fn run(cli: Cli) -> Result<()> {
             max_wait,
             extra_root_ca,
             socket_mode,
+            allow_unisolated_mainnet,
             shutdown_wait,
             response_limit,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
-            // Negative only; never refuses to start (ADR-0023, ADR-0028).
-            for w in doctor::warnings::startup_warnings(&doctor::warnings::gather(socket_mode)) {
+            // Warnings never refuse on testnet (ADR-0023, ADR-0028); on mainnet the same
+            // findings refuse unless the operator accepts them (ADR-0036).
+            let facts = doctor::warnings::gather(socket_mode, in_container());
+            for w in doctor::warnings::startup_warnings(&facts) {
                 warn!("{w}");
+            }
+            let accepted =
+                mainnet_gate::mainnet_gate(&facts, cli.network, allow_unisolated_mainnet)?;
+            for reason in accepted {
+                warn!("--allow-unisolated-mainnet: starting on mainnet although {reason}");
             }
             // Bounded at parse time already; checked again before anything else starts.
             let max_response_bytes = response_limit.limit()?.bytes();
