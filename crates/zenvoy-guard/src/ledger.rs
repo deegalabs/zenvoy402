@@ -270,6 +270,36 @@ fn acquire_lock(path: &Path) -> Result<LockFile, LedgerError> {
     }
 }
 
+/// The ledger's exclusive lock without the ledger: for operator commands on files that only a
+/// holder of the lock may touch (the pending-payment store) and that need no intact ledger.
+/// Taking it fails with [`LedgerError::Locked`] while any other process, a running daemon
+/// included, holds the ledger. Nothing is read or written besides `<ledger>.lock`.
+pub struct LedgerLock {
+    _lock: LockFile,
+}
+
+impl LedgerLock {
+    /// Takes the exclusive lock of the ledger at `path` (which need not exist).
+    pub fn acquire(path: &Path) -> Result<Self, LedgerError> {
+        Ok(Self {
+            _lock: acquire_lock(path)?,
+        })
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Ledger {}
+    impl Sealed for super::LedgerLock {}
+}
+
+/// A value that holds the ledger's exclusive lock for as long as it lives: an open [`Ledger`]
+/// or a [`LedgerLock`]. Functions that touch files guarded by the lock take one as proof that
+/// the caller took the lock first. Sealed: no other type can claim it.
+pub trait HoldsLedgerLock: sealed::Sealed {}
+impl HoldsLedgerLock for Ledger {}
+impl HoldsLedgerLock for LedgerLock {}
+
 /// What `Ledger::reset` did, for the operator's log.
 #[derive(Debug)]
 pub struct ResetReport {
@@ -808,6 +838,37 @@ mod tests {
             Ledger::open(&path, key()),
             Err(LedgerError::Tampered { line: 5, .. })
         ));
+    }
+
+    #[test]
+    fn the_lock_only_handle_and_an_open_ledger_exclude_each_other() {
+        let (_d, path) = setup();
+        let ledger = Ledger::open(&path, key()).unwrap();
+        assert!(matches!(
+            LedgerLock::acquire(&path),
+            Err(LedgerError::Locked)
+        ));
+        drop(ledger);
+        let lock = LedgerLock::acquire(&path).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Locked)
+        ));
+        assert!(matches!(
+            LedgerLock::acquire(&path),
+            Err(LedgerError::Locked)
+        ));
+        drop(lock);
+        assert!(Ledger::open(&path, key()).is_ok());
+        // No ledger needed: the lock of a ledger that does not exist is still exclusive.
+        let absent = path.with_file_name("absent.jsonl");
+        let first = LedgerLock::acquire(&absent).unwrap();
+        assert!(matches!(
+            LedgerLock::acquire(&absent),
+            Err(LedgerError::Locked)
+        ));
+        assert!(!absent.exists());
+        drop(first);
     }
 
     #[test]
