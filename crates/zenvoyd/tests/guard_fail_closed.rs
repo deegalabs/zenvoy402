@@ -799,6 +799,53 @@ fn tor_refuses_a_private_merchant_ca_before_unlocking() {
     );
 }
 
+/// #146: an out-of-range note flag is refused by the argument parser (exit code 2), before the
+/// passphrase is read; stdin is empty, so a check moved after the prompt fails this test. The
+/// edges of each range parse and reach the prompt (and fail there, on the empty stdin).
+#[test]
+fn note_flags_out_of_range_are_refused_before_the_passphrase() {
+    const EXIT_USAGE: i32 = 2;
+    let d = support::data_tempdir();
+    init_unsynced(d.path());
+    for args in [
+        &["run", "--once", "--target-notes", "0"][..],
+        &["run", "--once", "--target-notes", "1001"],
+        &["run", "--once", "--min-note-zats", "2100000000000001"],
+        &["split", "--notes", "0"],
+        &["split", "--notes", "1001"],
+        &["split", "--min-note-zats", "2100000000000001"],
+        &["status", "--min-note-zats", "2100000000000001"],
+    ] {
+        let out = zenvoyd(d.path(), args, "");
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(EXIT_USAGE), "{args:?}: {err}");
+        assert!(err.contains(args[args.len() - 2]), "{args:?}: {err}");
+        assert!(!err.contains("passphrase"), "{args:?}: {err}");
+    }
+    for args in [
+        &[
+            "run",
+            "--once",
+            "--target-notes",
+            "1",
+            "--min-note-zats",
+            "0",
+        ][..],
+        &["run", "--once", "--min-note-zats", "2100000000000000"],
+        &["run", "--once", "--target-notes", "1000"],
+        &[
+            "split",
+            "--notes",
+            "1",
+            "--min-note-zats",
+            "2100000000000000",
+        ],
+    ] {
+        let out = zenvoyd(d.path(), args, "");
+        assert_refused(&out, "passphrase");
+    }
+}
+
 #[test]
 fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     let d = support::data_tempdir();

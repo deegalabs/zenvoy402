@@ -224,13 +224,14 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
       };
       conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
       conn.on("connect", () => {
-        // zenvoyd answers and closes without reading when it refuses a connection (`busy`),
+        // zenvoyd answers before reading the request when it refuses a connection (`busy`),
         // and Node discards what is unread once a write fails, so the client waits
-        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Residual: a refusal
-        // sent later than that (a daemon not scheduled within 25 ms of the connect), or one
-        // sent while a large request is being written (an oversized request, answered after
-        // the daemon read 1 MiB), can still be reported as a lost answer: the cautious side.
-        // Closing that gap for every client needs the daemon to drain before it closes.
+        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Since #133 the daemon
+        // reads and discards a refused request (up to the end of its line, 8 MiB or 1 s)
+        // before it closes, so the write no longer fails; the wait stays as defence in depth
+        // for a daemon without that drain, a refused request over 8 MiB or still being
+        // written after 1 s, and a `busy` sent while every drain slot is in use. There a
+        // refusal can still be reported as a lost answer: the cautious side.
         setTimeout(() => {
           if (done) return;
           // Before the write, not in its callback: the SDK cannot tell how much of a failed
