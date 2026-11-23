@@ -53,8 +53,9 @@ export interface ErrorContract {
 /**
  * Base error. `code` is the stable API error code; `txid` is set when money moved or may have
  * moved. `retryable`: retrying the same request later can succeed with nobody changing anything.
- * With a `txid`, a retry reuses the payment until it expires (the challenge's timeout plus its
- * retry window, a few minutes from the payment; a daemon restart does not end it); after that a
+ * With a `txid`, a retry reuses the payment until it expires (the challenge's `maxTimeoutSeconds`
+ * plus the daemon's `--max-wait`, counted from the payment: as little as about 1 s with
+ * `--max-wait 0`, 121 s or more at the default; a daemon restart does not end it); after that a
  * retry pays again, within the operator's budgets. Retry soon, not on a long backoff.
  * `ownerAction`: the operator has to act (or at least look) before it can succeed. Both come from
  * the daemon; from an older daemon that omits them, from the code's entry in `ERROR_CODES` (an

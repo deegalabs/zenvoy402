@@ -4110,8 +4110,7 @@ mod tests {
     }
 
     // Between the payer returning and the entry being stored the call never yields: a call
-    // dropped at its first suspension after paying (an agent that disconnects) still leaves the
-    // payment on record.
+    // dropped at its first suspension after paying still leaves the payment on record.
     #[tokio::test]
     async fn a_call_dropped_right_after_paying_still_leaves_the_payment_on_record() {
         let (d, _merchant, payer, mut flow) =

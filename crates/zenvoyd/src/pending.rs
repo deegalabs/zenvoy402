@@ -69,8 +69,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub const PENDING_FILE: &str = "pending.json";
 /// The format this binary writes and the newest it reads.
 pub const PENDING_FORMAT: u32 = 1;
-/// The most entries the store holds. Candidate value, to be confirmed by the founders against
-/// the measured rewrite cost (results/20261120T*-pending-store-write-cost.md).
+/// The most entries the store holds. Confirmed by the founders on 2026-11-23 against the
+/// measured rewrite cost (results/20261120T1038Z-pending-store-write-cost.md).
 pub const ENTRY_CAP: usize = 1024;
 /// The largest `--max-wait` an entry's lifetime may include. Part of file format 1 (an entry
 /// whose lifetime exceeds [`MAX_LIFETIME_SECS`] refuses the load), so it never shrinks: a lower

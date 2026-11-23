@@ -74,8 +74,8 @@ The store holds at most 1,024 entries (rewrite cost measured, results/20261120T*
 write-cost.md; confirmed 2026-11-23). A place in the store is taken before the guard reserves:
 a store that is full, one whose last write failed (degraded), or one that hit an internal error
 answers `unavailable` before any money moves, so a payment is never made that could not be
-recorded. Expired entries are dropped to make room first. The daemon warns once when the store
-reaches 75 % of its cap.
+recorded. Expired entries are dropped to make room first. The daemon warns each time the store
+rises to 75 % of its cap.
 
 ### 5. When an entry leaves the store
 
@@ -91,9 +91,9 @@ An entry's expiry is absolute (wall seconds) and covered by the MAC; downtime co
 lifetime is the challenge's `maxTimeoutSeconds` plus `--max-wait` rounded up to whole seconds,
 clamped to the format's maximum (7,200 s). Its creation time is read once per payment, before
 the store's lock, and never runs behind the ledger's last time, so a clock set back does not
-create entries that outlive their window. A live entry is reused byte for byte (txid and proof)
-without calling the payer; an expired one is gone, and the same request is then a new purchase
-through the guard.
+create entries that outlive their window. A live entry is reused as recorded: the txid always,
+and the proof byte for byte when one was recorded. It is reused without calling the payer; an
+expired one is gone, and the same request is then a new purchase through the guard.
 
 At load, and at every later look, the time an entry has left is bounded by the entry's own
 recorded lifetime, not by the current `--max-wait`. So a lower `--max-wait` between runs never
@@ -104,20 +104,21 @@ lifetime.
 
 `zenvoyd run` opens the guard, then loads the store, then opens the wallet. A store it cannot
 trust refuses the start with an error that names `zenvoyd pending discard`. A missing file loads
-as an empty store. The load reports counts, entries created ahead of the clock, and a failed
-rewrite of expired entries as warnings. While running, the daemon sweeps the store every sync
+as an empty store. The load logs its counts and the entries created ahead of the clock, and
+warns when the rewrite of expired entries failed. While running, the daemon sweeps the store every sync
 interval, dropping expired entries and rewriting the file whenever it is degraded.
 
 ### 8. Recording a payment
 
 The payment is recorded on the paying task with no suspension point between the payer
 returning and the record, while the shutdown gate still counts the call. A payment whose
-outcome the wallet could not confirm, but whose txid is known, is recorded too. A payment made
-is always recorded: when the file cannot be written the entry stays in memory, the store is
-degraded and new payments are refused until a write succeeds. An entry the file cannot hold (a
+outcome the wallet could not confirm, but whose txid is known, is recorded too. A payment whose
+txid is known is recorded as soon as the payer returns: when the file cannot be written the
+entry stays in memory, the store is degraded and new payments are refused until a write
+succeeds. An entry the file cannot hold (a
 txid of a shape the format refuses, or content that could not be sealed) stays in memory only
 and is left out of the file; the other entries still reach the disk, and the store stays
-degraded, refusing new payments, until that entry expires. A recorded proof that cannot be
+degraded, refusing new payments, until that entry is delivered or expires. A recorded proof that cannot be
 opened is `payment_failed` with the txid for the operator, never a new payment.
 
 A call keeps presenting the proof it holds: it never reads the store again after paying or
@@ -125,8 +126,8 @@ finding the entry, so an entry that leaves the store meanwhile never leads to a 
 in the same call. One lock per request identity is held from the lookup until the payment is
 recorded, so identical concurrent calls pay once.
 
-What shutdown does with a call still in the pay step is decided separately and will be recorded
-as an amendment.
+Shutdown behaviour for calls in progress is decided separately and will be recorded as an
+amendment.
 
 ### 9. Fail-closed load and recovery
 
