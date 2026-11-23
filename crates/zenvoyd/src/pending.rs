@@ -437,6 +437,14 @@ struct Entry {
     deadline: Instant,
 }
 
+impl Entry {
+    /// Whether the entry is still live at `at`. An entry whose deadline equals `at` has
+    /// expired. The one expiry rule of the store: reads, proofs, the sweep and the cap use it.
+    fn live_at(&self, at: Instant) -> bool {
+        self.deadline > at
+    }
+}
+
 struct Inner {
     entries: BTreeMap<EntryId, Entry>,
     /// Slots taken by payments in progress that have no entry yet.
@@ -697,7 +705,7 @@ impl PendingStore {
         }
         if inner.entries.len().saturating_add(inner.slots) >= self.cap {
             let before = inner.entries.len();
-            inner.entries.retain(|_, e| e.deadline > at);
+            inner.entries.retain(|_, e| e.live_at(at));
             if inner.entries.len() < before && self.persist(&mut inner).is_err() {
                 return Err(PendingError::Degraded);
             }
@@ -714,11 +722,8 @@ impl PendingStore {
     /// The entry of `id`, unless it has expired by `at`.
     pub fn get(&self, id: &EntryId, at: Instant) -> Option<EntryView> {
         let inner = self.lock();
-        let e = inner.entries.get(id)?;
-        let remaining = e
-            .deadline
-            .checked_duration_since(at)
-            .filter(|d| !d.is_zero())?;
+        let e = inner.entries.get(id).filter(|e| e.live_at(at))?;
+        let remaining = e.deadline.duration_since(at);
         Some(EntryView {
             reservation: e.reservation,
             txid: e.txid.clone(),
@@ -731,10 +736,10 @@ impl PendingStore {
     }
 
     /// Opens the sealed content of `id`, only to send it. `None` when there is no entry or it
-    /// has expired by `at` (the same rule as [`PendingStore::get`]).
+    /// has expired by `at` (the same rule as [`PendingStore::get`], `Entry::live_at`).
     pub fn open_proof(&self, id: &EntryId, at: Instant) -> Result<Option<Opened>, PendingError> {
         let inner = self.lock();
-        let Some(e) = inner.entries.get(id).filter(|e| e.deadline > at) else {
+        let Some(e) = inner.entries.get(id).filter(|e| e.live_at(at)) else {
             return Ok(None);
         };
         if e.sealed.is_empty() {
@@ -766,7 +771,7 @@ impl PendingStore {
     pub fn sweep(&self, at: Instant) -> Result<usize, PendingError> {
         let mut inner = self.lock();
         let before = inner.entries.len();
-        inner.entries.retain(|_, e| e.deadline > at);
+        inner.entries.retain(|_, e| e.live_at(at));
         let dropped = before - inner.entries.len();
         if dropped > 0 || inner.degraded {
             self.persist(&mut inner)?;
