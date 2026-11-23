@@ -71,8 +71,11 @@ pub const PENDING_FORMAT: u32 = 1;
 /// The most entries the store holds. Candidate value, to be confirmed by the founders against
 /// the measured rewrite cost (results/20261120T*-pending-store-write-cost.md).
 pub const ENTRY_CAP: usize = 1024;
-/// The largest `--max-wait` an entry's lifetime may include. The CLI bound that enforces it
-/// comes with the wiring; until then a longer lifetime is clamped (see [`Slot::fill`]).
+/// The largest `--max-wait` an entry's lifetime may include. Part of file format 1 (an entry
+/// whose lifetime exceeds [`MAX_LIFETIME_SECS`] refuses the load), so it never shrinks: a lower
+/// value would refuse files an earlier zenvoyd wrote. It is deliberately not an alias of the
+/// CLI's `--max-wait` bound; `main.rs` asserts at compile time that the CLI bound stays at or
+/// below it. The store clamps on its own anyway (see [`Slot::fill`] and the load).
 pub const MAX_ALLOWED_MAX_WAIT: u64 = 3600;
 /// The longest lifetime an entry may record: the longest `maxTimeoutSeconds` the client
 /// profile accepts plus the largest retry window.
@@ -489,7 +492,7 @@ impl PendingStore {
         };
         let body = store.verify_envelope(&raw)?;
         let parsed = store.parse_checked(body, ledger)?;
-        // The CLI bound on `--max-wait` comes with the wiring; the store never relies on it.
+        // The CLI bounds `--max-wait` at or below the format's bound; the store never relies on it.
         let max_left = MAX_TIMEOUT_SECS + max_wait.min(MAX_ALLOWED_MAX_WAIT);
         for (id, e) in parsed {
             if e.expires_at <= now {

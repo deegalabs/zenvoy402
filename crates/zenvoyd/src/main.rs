@@ -262,6 +262,9 @@ const AGENT_TIMEOUT_MAX_SECS: u64 = 7200;
 /// is capped by the challenge's value anyway), so the pending entry's expiry fits the clock; 0
 /// sends the proof once, without polling (#141).
 const MAX_WAIT_BOUNDS: (u64, u64) = (0, zenvoy_x402::MAX_TIMEOUT_SECS);
+// A pending entry's lifetime includes `--max-wait`; file format 1 bounds it with its own
+// constant, which never shrinks. Raising the CLI bound past it needs a new format first.
+const _: () = assert!(MAX_WAIT_BOUNDS.1 <= pending::MAX_ALLOWED_MAX_WAIT);
 
 /// `run --interval`, in seconds: 0 would make the wallet task's timer panic, and the guard's
 /// chain view, refreshed each round, must stay within its clock tolerance (ZV-141-1).
