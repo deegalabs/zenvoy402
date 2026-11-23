@@ -15,6 +15,10 @@ zenvoy-x402.workspace = true
 async-trait.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 serde_json = "1"
+# Deserialize trait for the request parser's repeated-key check (wire.rs), and the pending
+# store's strict file parse (deny_unknown_fields, `derive`). Already in the tree through
+# serde_json and zenvoy-guard; no new crate.
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
 base64 = "0.22"
 # The request-body digest in the pending-payment key. Already in the tree through zenvoy-guard.
 sha2 = "0.10"
@@ -23,8 +27,6 @@ sha2 = "0.10"
 hmac = "0.12"
 # Hex for the store's ids, chain id and MAC. Already in the tree through zenvoy-guard.
 hex = "0.4"
-# The store's strict file parse (deny_unknown_fields). Already in the tree through zenvoy-guard.
-serde = { version = "1", features = ["derive"] }
 # Seals each pending entry (XChaCha20-Poly1305, random 24-byte nonces from the OS through the
 # `getrandom` feature). Already in the tree, same version and features, through age (keystore).
 # The store's typed errors (PendingError). A workspace dependency, already used by the libraries.
@@ -47,8 +49,11 @@ http-body-util = "0.1"
 # without procfs (macOS has none). Already in the tree through tempfile; `process` adds no crate.
 # `thread` and `fs`: the doctor's probe child (per-thread credential calls, access checks and a
 # no-follow open; ADR-0028). They add no crate either.
+# `net`: unlock-service sets the unlock socket's mode on the descriptor before bind (no process
+# umask change) and reads the connecting peer's credentials (SO_PEERCRED); ADR-0014, #111. A
+# feature of the same crate, no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "termios", "thread", "fs", "net"] }
 
 [dev-dependencies]
 zenvoy-wallet = { workspace = true, features = ["test-support"] }

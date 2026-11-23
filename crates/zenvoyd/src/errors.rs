@@ -44,6 +44,7 @@ const CODES: &[(&str, Contract)] = &[
     ("payment_failed", c(true, true)),
     ("not_accepted", c(true, false)),
     ("fetch_failed", c(true, false)),
+    ("response_too_large", c(false, true)),
     ("unavailable", c(true, true)),
     ("busy", c(true, false)),
     ("too_many_requests", c(true, false)),
@@ -80,6 +81,7 @@ mod tests {
         v["codes"].as_array().unwrap().clone()
     }
 
+    /// The pairs the daemon may send for `code`: the shared file's cases, SDK-only ones left out.
     fn cases(code: &str) -> Vec<Contract> {
         let entry = shared()
             .into_iter()
@@ -89,6 +91,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|k| k["sdk_only"] != true)
             .map(|k| {
                 c(
                     k["retryable"].as_bool().unwrap(),
@@ -98,11 +101,19 @@ mod tests {
             .collect()
     }
 
+    /// The pairs the daemon sends are the shared file's cases without the SDK-only ones: an SDK
+    /// may raise `invalid_request` with (false, true) for a dry run a daemon does not offer, the
+    /// daemon never does (#79).
+    #[test]
+    fn sdk_only_cases_are_not_daemon_pairs() {
+        assert_eq!(cases("invalid_request"), vec![c(false, false)]);
+        assert_eq!(cases("unavailable"), vec![c(true, true)]);
+    }
+
     #[test]
     fn the_table_is_the_shared_list_of_error_codes() {
         let file: BTreeSet<String> = shared()
             .iter()
-            .filter(|e| e["sdk_class"] != "check_only")
             .map(|e| e["code"].as_str().unwrap().to_string())
             .collect();
         let table: BTreeSet<String> = CODES.iter().map(|(k, _)| k.to_string()).collect();
@@ -165,7 +176,7 @@ mod tests {
 
     /// ZV-36-3: where money may have moved and the daemon has a case that must not be retried,
     /// the fallback for an older daemon is that case (`not_accepted` excepted: the SDKs read its
-    /// message). Pins `payment_failed` at (false, true).
+    /// message). Pins `payment_failed` and `response_too_large` (#116) at (false, true).
     #[test]
     fn a_fallback_where_money_may_have_moved_is_the_cautious_case() {
         let mut checked = Vec::new();
@@ -187,7 +198,7 @@ mod tests {
             assert_eq!(e["fallback"]["owner_action"], true, "{code}");
             checked.push(code.to_string());
         }
-        assert_eq!(checked, ["payment_failed"]);
+        assert_eq!(checked, ["payment_failed", "response_too_large"]);
     }
 
     /// The fallback an SDK uses for a daemon that omits the fields is one of the code's cases.

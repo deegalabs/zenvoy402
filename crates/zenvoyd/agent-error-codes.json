@@ -8,7 +8,8 @@
       "money_moved": "no",
       "fallback": { "retryable": false, "owner_action": false },
       "cases": [
-        { "when": "always: the request itself has to change", "retryable": false, "owner_action": false }
+        { "when": "sent by the daemon: the request itself has to change", "retryable": false, "owner_action": false },
+        { "when": "raised by an SDK only, never sent by the daemon: a dry run was asked of a daemon whose status does not list the dry_run feature, so nothing was sent (an older daemon would ignore dry_run and pay); fixed message 'the daemon does not offer dry runs; nothing was sent; ...'", "sdk_only": true, "retryable": false, "owner_action": true }
       ]
     },
     {
@@ -36,15 +37,6 @@
       "fallback": { "retryable": false, "owner_action": true },
       "cases": [
         { "when": "always", "retryable": false, "owner_action": true }
-      ]
-    },
-    {
-      "code": "no_challenge",
-      "sdk_class": "check_only",
-      "money_moved": "no",
-      "fallback": { "retryable": false, "owner_action": false },
-      "cases": [
-        { "when": "check result only, never an error", "retryable": false, "owner_action": false }
       ]
     },
     {
@@ -121,6 +113,15 @@
       "fallback": { "retryable": true, "owner_action": false },
       "cases": [
         { "when": "always; with a txid a retry reuses the payment", "retryable": true, "owner_action": false }
+      ]
+    },
+    {
+      "code": "response_too_large",
+      "sdk_class": "MerchantError",
+      "money_moved": "maybe",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always: the merchant's response is over the daemon's response size limit (operator setting, 10 MiB by default) and a retry meets the same limit; with a txid the payment was made and stays pending (not paid again while the daemon remembers it), without one this call paid nothing (a payment an earlier call made for the same request, if any, stays pending)", "retryable": false, "owner_action": true }
       ]
     },
     {

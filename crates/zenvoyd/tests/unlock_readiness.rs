@@ -6,8 +6,9 @@
 // Test-only helpers: panicking on setup failure is the desired behavior.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::{
-    io::Write,
     net::TcpListener,
     os::unix::{fs::FileExt, net::UnixDatagram},
     path::Path,
@@ -26,12 +27,7 @@ fn init(dir: &Path, pass: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{pass}\n{pass}\n").as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n{pass}\n").as_bytes());
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
@@ -50,12 +46,7 @@ fn run(dir: &Path, server: &str, notify: &Path, pass: &str) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{pass}\n").as_bytes())
-        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n").as_bytes());
     child
 }
 
@@ -113,7 +104,7 @@ fn count_in_memory(pid: u32, needle: &[u8]) -> usize {
 
 #[test]
 fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     let pass = "readiness test passphrase";
     init(d.path(), pass);
     // A wallet database that cannot be opened: the daemon must stop before it says READY.
@@ -122,11 +113,11 @@ fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
     let rx = UnixDatagram::bind(&sock).unwrap();
     rx.set_nonblocking(true).unwrap();
     let out = wait_exit(run(d.path(), "https://127.0.0.1:9", &sock, pass));
-    assert!(
-        !out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    // The stop is the wallet's, after the unlock: a daemon that never read the passphrase
+    // also exits without READY and would prove nothing.
+    assert!(err.contains("wallet database error"), "{err}");
     let mut buf = [0u8; 64];
     match rx.recv(&mut buf) {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -139,7 +130,7 @@ fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
 
 #[test]
 fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
-    let d = tempfile::tempdir().unwrap();
+    let d = support::data_tempdir();
     // Unique, so a match can only be this run's passphrase.
     let pass = format!(
         "memscan-{}-{}",
@@ -150,6 +141,13 @@ fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
             .as_nanos()
     );
     init(d.path(), &pass);
+    // The keystore opens with the piped passphrase, checked without the binary: an unlocked
+    // daemon below then had to read it, so a count of zero is not a passphrase never read.
+    zenvoy_keystore::reveal_mnemonic(
+        &d.path().join(zenvoy_keystore::KEYSTORE_FILE),
+        &zenvoy_keystore::Passphrase::new(pass.clone()),
+    )
+    .expect("the keystore does not open with the piped passphrase");
     let sock = d.path().join("notify");
     let rx = UnixDatagram::bind(&sock).unwrap();
     rx.set_read_timeout(Some(WAIT)).unwrap();

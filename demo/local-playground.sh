@@ -81,6 +81,7 @@ max_internal_per_day = 24
 [domains."$HOST"]
 pay_to = "$pay_to"                # the ONLY address this domain may be paid at
 max_price_zats = 60000            # the demo charges 50000; /pricey asks 10x and is refused
+allow_private_addresses = true    # the demo merchant listens on 127.0.0.1 (testnet only, ADR-0034)
 EOF
   )
 }

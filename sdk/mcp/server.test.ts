@@ -2,10 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { createServer } from "node:net";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as server from "./server.ts";
 import { TOOLS, handle, makeClient, serve } from "./server.ts";
 
 type Json = Record<string, unknown>;
@@ -20,12 +23,75 @@ test("initialize negotiates a supported protocol version", async () => {
   assert.equal((r2.result as Json).protocolVersion, "2025-11-25");
 });
 
-test("exposes exactly the three allowed tools and nothing that controls the wallet", () => {
-  assert.deepEqual(TOOLS.map((t) => t.name).sort(), ["check_payment", "pay_and_fetch", "zenvoy_status"]);
+test("exposes exactly the two allowed tools and nothing that controls the wallet", () => {
+  // #79: check_payment is gone; a dry run is pay_and_fetch with dry_run.
+  assert.deepEqual(TOOLS.map((t) => t.name).sort(), ["pay_and_fetch", "zenvoy_status"]);
   const forbidden = /unlock|pause|resume|policy|ledger|key|seed|send|transfer|address|export|backup/i;
   for (const t of TOOLS) assert.ok(!forbidden.test(t.name), `forbidden tool ${t.name}`);
   const payProps = Object.keys((TOOLS[0].inputSchema as Json).properties as Json);
   assert.ok(!payProps.includes("pay_to") && !payProps.includes("amount"), "the agent must not choose payee or amount");
+});
+
+test("a dry run sends dry_run, reports the verdict and the price, and says nothing was paid (#79)", async () => {
+  const sent: Json[] = [];
+  const z = makeClient("x", async (req) => {
+    sent.push(req);
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", features: ["dry_run"] } };
+    return { id: req.id, ok: true, result: { status: 402, content_type: null, body_base64: "", payment: null, verdict: { allowed: false, code: "payee_mismatch", amount_zats: 50000 } } };
+  });
+  const schema = (TOOLS[0].inputSchema as Json).properties as Json;
+  assert.equal((schema.dry_run as Json).type, "boolean");
+  const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run: true } } })) as Json;
+  assert.deepEqual(sent.map((q) => q.method), ["status", "pay_and_fetch"]);
+  assert.equal((sent[1].params as Json).dry_run, true);
+  const res = r.result as Json;
+  assert.match((res.content as Json[])[0].text as string, /dry run, nothing paid.*50000 zats: not allowed: payee_mismatch/);
+  const structured = res.structuredContent as Json;
+  assert.deepEqual([structured.paid, structured.verdict], [false, { allowed: false, code: "payee_mismatch", amountZats: 50000 }]);
+});
+
+test("an old daemon without the feature never receives a dry_run call", async () => {
+  // An older daemon ignores dry_run and pays; the client refuses locally (#79).
+  const sent: Json[] = [];
+  const z = makeClient("x", async (req) => {
+    sent.push(req);
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", paused: false } };
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } } };
+  });
+  const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run: true } } })) as Json;
+  const res = r.result as Json;
+  assert.equal(res.isError, true);
+  assert.match((res.content as Json[])[0].text as string, /does not offer dry runs; nothing was sent/);
+  assert.deepEqual((res.structuredContent as Json).error, { code: "invalid_request", retryable: false, ownerAction: true, txid: null });
+  assert.deepEqual(sent.map((q) => q.method), ["status"], "the daemon never received pay_and_fetch");
+});
+
+test("the dry run flag is parsed strictly: an argument the tool does not declare is refused before the daemon is called", async () => {
+  let calls = 0;
+  const z = makeClient("x", async (req) => {
+    calls++;
+    if (req.method === "status") return { id: req.id, ok: true, result: { api_version: "1", features: ["dry_run"] } };
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: { txid: "ab".repeat(32), amount_zats: 1 } } };
+  });
+  for (const extra of [{ dryRun: true }, { "dry-run": true }, { DRY_RUN: true }, { dry_run: true, extra: 1 }] as Json[]) {
+    const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", ...extra } } })) as Json;
+    assert.equal((r.result as Json).isError, true, JSON.stringify(extra));
+    assert.doesNotMatch(JSON.stringify(r.result), /paid \d+ zats/);
+  }
+  assert.equal(calls, 0, "the daemon received nothing");
+});
+
+test("a dry_run that is not a boolean is refused before the daemon is called", async () => {
+  let calls = 0;
+  const z = makeClient("x", async (req) => {
+    calls++;
+    return { id: req.id, ok: true, result: { status: 200, content_type: null, body_base64: "", payment: null } };
+  });
+  for (const dry_run of ["true", 1, null]) {
+    const r = (await handle(z, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/", dry_run } } })) as Json;
+    assert.equal((r.result as Json).isError, true, String(dry_run));
+  }
+  assert.equal(calls, 0, "never sent as a real payment");
 });
 
 test("pay_and_fetch returns status and payment in metadata and the body as its own text item", async () => {
@@ -119,6 +185,28 @@ test("a lost answer to pay_and_fetch tells the model not to retry and that a pay
   }
 });
 
+// #118: zenvoyd refused the connection (`busy`) and closed without reading the request; its
+// answer reaches the model, not "a payment may have been made".
+test("a busy refusal sent before the request was read tells the model to retry later", async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-busy-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const busy = { id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } };
+  const server = createServer((conn) => {
+    conn.on("error", () => {});
+    conn.write(JSON.stringify(busy) + "\n", () => conn.destroy());
+  });
+  await new Promise<void>((r) => server.listen(endpoint, r));
+  try {
+    const r = await payCall(makeClient(endpoint));
+    assert.equal(r.isError, true);
+    const t = (r.content as Json[])[0].text as string;
+    assert.doesNotMatch(t, /a payment may have been made/);
+    assert.match(t, /You may retry later/);
+    assert.deepEqual(r.structuredContent, { error: { code: "busy", retryable: true, ownerAction: false, txid: null } });
+  } finally {
+    server.close();
+  }
+});
+
 test("unknown methods error, notifications get no reply", async () => {
   const r = (await handle(stub({}), { jsonrpc: "2.0", id: 6, method: "wallet/unlock" })) as Json;
   assert.equal((r.error as Json).code, -32601);
@@ -138,7 +226,7 @@ test("stdio framing: one JSON-RPC message per line", async () => {
   input.end();
   await done;
   const parsed = lines.map((l) => JSON.parse(l));
-  assert.equal(parsed.find((m) => m.id === 1).result.tools.length, 3);
+  assert.equal(parsed.find((m) => m.id === 1).result.tools.length, 2);
   assert.equal(parsed.find((m) => m.id === null).error.code, -32700);
   assert.match(parsed.find((m) => m.id === 2).result.content[0].text, /spendable_notes/);
 });
@@ -352,4 +440,65 @@ test("non-object JSON-RPC messages get -32600 and do not kill the adapter", asyn
   const parsed = lines.map((l) => JSON.parse(l));
   assert.equal(parsed[0].error.code, -32600);
   assert.deepEqual(parsed.find((m) => m.id === 2).result, {});
+});
+
+// #118: --socket and --timeout <seconds>; the SDK's default when --timeout is absent.
+// ZV-118-7: the `--flag=value` form, sub-second timeouts, repeated or unknown arguments.
+test("command line: --socket and --timeout, refusing a timeout that is not at least one second", () => {
+  const parseArgs = (server as Record<string, unknown>).parseArgs as (argv: string[]) => { endpoint?: string; timeoutMs?: number };
+  assert.equal(typeof parseArgs, "function");
+  assert.deepEqual(parseArgs([]), { endpoint: undefined, timeoutMs: undefined });
+  assert.deepEqual(parseArgs(["--socket", "/run/z.sock", "--timeout", "1200"]), { endpoint: "/run/z.sock", timeoutMs: 1_200_000 });
+  assert.deepEqual(parseArgs(["--timeout=1200", "--socket=/run/z.sock"]), { endpoint: "/run/z.sock", timeoutMs: 1_200_000 });
+  assert.deepEqual(parseArgs(["--timeout", "1"]), { endpoint: undefined, timeoutMs: 1000 });
+  assert.deepEqual(parseArgs(["--timeout", "2147483"]), { endpoint: undefined, timeoutMs: 2_147_483_000 });
+  for (const bad of ["0", "-5", "abc", "", "1e400", "3000000", "0.5", "0.0004", "Infinity", "NaN"]) {
+    assert.throws(() => parseArgs(["--timeout", bad]), /--timeout/, bad);
+    assert.throws(() => parseArgs([`--timeout=${bad}`]), /--timeout/, `=${bad}`);
+  }
+  assert.throws(() => parseArgs(["--timeout"]), /--timeout/);
+  assert.throws(() => parseArgs(["--timeout", "5", "--timeout", "abc"]), /more than once/);
+  assert.throws(() => parseArgs(["--socket", "--timeout", "5"]), /--socket/);
+  assert.throws(() => parseArgs(["--socket"]), /--socket/);
+  assert.throws(() => parseArgs(["--timeuot", "5"]), /unknown argument/);
+  assert.throws(() => parseArgs(["extra"]), /unknown argument/);
+});
+
+// ZV-118-7: the parsed --timeout reaches the transport. The adapter runs as its own process,
+// as an MCP client starts it, against a daemon that reads the request and never answers.
+test("the adapter's --timeout is the wait it applies to the daemon", { timeout: 60_000 }, async () => {
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-wire-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const held: import("node:net").Socket[] = [];
+  const daemon = createServer((conn) => {
+    held.push(conn);
+    conn.on("error", () => {});
+    conn.on("data", () => {});
+  });
+  await new Promise<void>((r) => daemon.listen(endpoint, r));
+  const adapter = spawn(process.execPath, [fileURLToPath(new URL("./server.ts", import.meta.url)), "--socket", endpoint, "--timeout", "1"], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const started = Date.now();
+    // Its own limit, not only the test's, so that the adapter is stopped when it ignores the flag.
+    let limit: NodeJS.Timeout | undefined;
+    const reply = new Promise<Json>((resolve, reject) => {
+      let out = "";
+      adapter.stdout.on("data", (d) => {
+        out += d.toString();
+        const nl = out.indexOf("\n");
+        if (nl >= 0) resolve(JSON.parse(out.slice(0, nl)) as Json);
+      });
+      adapter.once("exit", (code) => reject(new Error(`adapter exited with ${code}`)));
+      limit = setTimeout(() => reject(new Error("no answer within 15 s with --timeout 1")), 15_000);
+    }).finally(() => clearTimeout(limit));
+    adapter.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } }) + "\n");
+    const r = (await reply).result as Json;
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 900 && elapsed < 10_000, `answered after ${elapsed} ms with --timeout 1`);
+    assert.deepEqual(r.structuredContent, { error: { code: "unavailable", retryable: false, ownerAction: true, txid: null } });
+  } finally {
+    adapter.removeAllListeners("exit");
+    adapter.kill();
+    for (const c of held) c.destroy();
+    daemon.close();
+  }
 });

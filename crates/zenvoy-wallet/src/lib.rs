@@ -146,7 +146,24 @@ pub struct NoteSplit {
 }
 
 impl NoteSplit {
+    /// The largest note count `new` accepts. The same `NoteSplit` shapes the change of every
+    /// payment, and zcash_client_backend's `SplitPolicy::split_count` counts down from the
+    /// target one by one on every proposal (about 4 ns a step), while the fee for that many
+    /// actions overflows `Zatoshis` above about 4.2 × 10^11; 1,000 notes cost about 5,000,000
+    /// zats of ZIP 317 fee and a negligible countdown (#146 review I-1).
+    pub const MAX_TARGET_NOTES: usize = 1_000;
+    /// The note counts `new` accepts, inclusive: 1 to `MAX_TARGET_NOTES`.
+    /// `zenvoyd` parses `--target-notes` / `--notes` with these bounds (#146).
+    pub const TARGET_NOTES_BOUNDS: (u64, u64) = (1, Self::MAX_TARGET_NOTES as u64);
+    /// The minimum note values `new` accepts, inclusive, in zatoshis: 0 to `MAX_MONEY`
+    /// (21,000,000 ZEC), the range of `Zatoshis`. `zenvoyd` parses `--min-note-zats` with these
+    /// bounds (#146).
+    pub const MIN_NOTE_ZATS_BOUNDS: (u64, u64) = (0, zcash_protocol::value::MAX_MONEY);
+
     pub fn new(target_notes: usize, min_note_zats: u64) -> Result<Self, WalletError> {
+        if target_notes > Self::MAX_TARGET_NOTES {
+            return Err(WalletError::InvalidSplit("target_notes must be <= 1000"));
+        }
         Ok(Self {
             target_notes: NonZeroUsize::new(target_notes)
                 .ok_or(WalletError::InvalidSplit("target_notes must be >= 1"))?,
@@ -370,6 +387,19 @@ impl Wallet {
         Ok(!self.db.get_account_ids().map_err(db_err)?.is_empty())
     }
 
+    /// The identity of this wallet database (ADR-0032): the random id the database gave its
+    /// account when the account was created (a v4 UUID, never derived from the seed), so a
+    /// database recreated from the same seed has another one. `None` unless the database
+    /// holds exactly one account: zenvoyd creates one, so anything else is not shown.
+    pub fn database_id(&self) -> Result<Option<String>, WalletError> {
+        Ok(
+            match self.db.get_account_ids().map_err(db_err)?.as_slice() {
+                [account] => Some(account.expose_uuid().to_string()),
+                _ => None,
+            },
+        )
+    }
+
     /// Creates the wallet account from the seed with a birthday near the current chain tip.
     /// NOTE: fetching the tree state reveals the approximate birthday to the server.
     pub async fn create_account(
@@ -526,6 +556,44 @@ impl Wallet {
             });
         }
         Ok(out)
+    }
+
+    /// The wallet's chain view (ADR-0031): the header time (unix seconds) of the highest block
+    /// its sync has scanned, as lightwalletd served it, or `None` when it has scanned none. The
+    /// sync stores every block it scans (`blocks`), so this moves only when the sync does.
+    pub fn chain_time(&self) -> Result<Option<u64>, WalletError> {
+        use rusqlite::OptionalExtension;
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(db_err)?;
+        let time: Option<i64> = conn
+            .query_row(
+                "SELECT time FROM blocks ORDER BY height DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        // A negative time is not a time: no chain view (the guard then refuses, fail closed).
+        Ok(time.and_then(|t| u64::try_from(t).ok()))
+    }
+
+    /// Test fixture (feature `test-support`): records a block at `height` with header time
+    /// `time` as the sync would after scanning it (the chain view's source).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_scanned_block(&self, height: u32, time: u64) -> Result<(), WalletError> {
+        let conn = rusqlite::Connection::open(&self.path).map_err(db_err)?;
+        conn.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                sapling_output_count, orchard_action_count, ironwood_action_count)
+             VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![height, height.to_le_bytes().repeat(8), time as i64],
+        )
+        .map_err(db_err)?;
+        Ok(())
     }
 
     pub fn status(&self, min_note_value: Zatoshis) -> Result<WalletStatus, WalletError> {
@@ -836,6 +904,35 @@ fn db_path(dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// #146: the bounds `zenvoyd` parses the note flags with are exactly what `new` accepts.
+    #[test]
+    fn note_split_bounds_are_what_new_accepts() {
+        let (min_n, max_n) = NoteSplit::TARGET_NOTES_BOUNDS;
+        let (min_z, max_z) = NoteSplit::MIN_NOTE_ZATS_BOUNDS;
+        let n = |v: u64| usize::try_from(v).unwrap();
+        assert!(NoteSplit::new(n(min_n), min_z).is_ok());
+        assert!(NoteSplit::new(n(max_n), max_z).is_ok());
+        assert!(NoteSplit::new(n(min_n) - 1, min_z).is_err());
+        assert!(NoteSplit::new(n(min_n), max_z + 1).is_err());
+        assert!(NoteSplit::new(n(max_n) + 1, min_z).is_err());
+        assert_eq!(min_z, 0);
+    }
+
+    /// #146 review I-1: the note count has a real maximum, 1,000, enforced by `new` itself, so
+    /// the change of every payment is shaped with a bounded count (the split countdown walks
+    /// down one by one; huge counts overflow the fee).
+    #[test]
+    fn note_split_refuses_more_than_max_target_notes() {
+        assert_eq!(NoteSplit::MAX_TARGET_NOTES, 1_000);
+        assert_eq!(NoteSplit::TARGET_NOTES_BOUNDS, (1, 1_000));
+        assert!(NoteSplit::new(1_000, 1_000_000).is_ok());
+        assert!(matches!(
+            NoteSplit::new(1_001, 1_000_000),
+            Err(WalletError::InvalidSplit(_))
+        ));
+        assert!(NoteSplit::new(usize::MAX, 0).is_err());
+    }
+
     #[test]
     fn network_parsing_requires_explicit_name() {
         assert_eq!(
@@ -1037,6 +1134,46 @@ mod tests {
         }
     }
 
+    /// ADR-0031: the chain view is the time of the highest scanned block, `None` before any.
+    #[test]
+    fn the_chain_view_is_the_time_of_the_highest_scanned_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(w.chain_time().unwrap(), None);
+        let conn = rusqlite::Connection::open(db_path(dir.path())).unwrap();
+        // Out of order, and with a time that does not grow with the height: the height decides.
+        for (height, time) in [(4_600_002u32, 1_800_000_100i64), (4_600_001, 1_800_000_200)] {
+            conn.execute(
+                "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                    orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                    sapling_output_count, orchard_action_count,
+                                    ironwood_action_count)
+                 VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+                rusqlite::params![height, [height as u8; 32].to_vec(), time],
+            )
+            .unwrap();
+        }
+        assert_eq!(w.chain_time().unwrap(), Some(1_800_000_100));
+    }
+
+    /// A negative block time is not a time: no chain view (never an unbounded one).
+    #[test]
+    fn a_negative_block_time_is_no_chain_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let conn = rusqlite::Connection::open(db_path(dir.path())).unwrap();
+        conn.execute(
+            "INSERT INTO blocks (height, hash, time, sapling_tree, sapling_commitment_tree_size,
+                                orchard_commitment_tree_size, ironwood_commitment_tree_size,
+                                sapling_output_count, orchard_action_count,
+                                ironwood_action_count)
+             VALUES (?1, ?2, ?3, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![4_600_001u32, [1u8; 32].to_vec(), -1i64],
+        )
+        .unwrap();
+        assert_eq!(w.chain_time().unwrap(), None);
+    }
+
     #[test]
     fn outgoing_query_matches_the_migrated_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -1140,6 +1277,68 @@ mod tests {
             }
         }
         assert!(scanned > 0, "wallet DB files were scanned");
+    }
+
+    // ADR-0032: the identity stays with one database file and is never derived from the
+    // seed, so a database recreated from the same seed is told apart from the earlier one.
+    #[test]
+    fn a_database_recreated_from_the_same_seed_has_another_identity() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let keys = tempfile::tempdir().unwrap();
+        let seed = test_seed(keys.path());
+        let birthday = || {
+            AccountBirthday::from_parts(
+                ChainState::empty(
+                    zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                    zcash_primitives::block::BlockHash([0u8; 32]),
+                ),
+                None,
+            )
+        };
+        let first = tempfile::tempdir().unwrap();
+        let id = {
+            let mut w = Wallet::open(first.path(), NetworkKind::Testnet).unwrap();
+            assert_eq!(w.database_id().unwrap(), None, "no account, nothing shown");
+            w.db.create_account("t", seed.as_secret(), &birthday(), None)
+                .unwrap();
+            w.database_id().unwrap().unwrap()
+        };
+        let reopened = Wallet::open(first.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(
+            reopened.database_id().unwrap().as_deref(),
+            Some(id.as_str())
+        );
+
+        let second = tempfile::tempdir().unwrap();
+        let mut w = Wallet::open(second.path(), NetworkKind::Testnet).unwrap();
+        w.db.create_account("t", seed.as_secret(), &birthday(), None)
+            .unwrap();
+        let other = w.database_id().unwrap().unwrap();
+        assert_ne!(other, id, "same seed, same birthday, another database");
+    }
+
+    // ADR-0032 decision 2: a database with more than one account shows no identity.
+    #[test]
+    fn a_database_with_several_accounts_shows_no_identity() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        let (k1, k2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (s1, s2) = (test_seed(k1.path()), test_seed(k2.path()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        w.db.create_account("a", s1.as_secret(), &birthday, None)
+            .unwrap();
+        assert!(w.database_id().unwrap().is_some());
+        w.db.create_account("b", s2.as_secret(), &birthday, None)
+            .unwrap();
+        assert_eq!(w.database_id().unwrap(), None);
+        assert!(w.has_account().unwrap());
     }
 
     #[test]
