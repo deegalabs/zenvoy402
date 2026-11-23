@@ -213,9 +213,12 @@ whose payment may exist to retry as is.
 - **Rejected:** cancelling the pay step on the signal (a reservation would open with no answer
   and no record); an edge-triggered notify (a late arrival misses it); answering only from the
   connection layer (it does not know which step a call is in).
-- **Trade-off.** A call that paid during the wait gets `not_accepted` instead of the content
-  even if the merchant would have delivered at once: the daemon starts no new send once it is
-  stopping. The payment is kept, so the retry after the restart is not a second payment.
+- **Trade-off.** A payment made during the shutdown wait is recorded, and the merchant is
+  never presented with it: no send starts once the signal is set, so the content is not
+  fetched, the call gets `not_accepted` with the txid, and the payment stays unused at the
+  merchant until the retry after the restart presents the stored proof (that retry is not a
+  second payment). The same holds for a call that finds a recorded entry after the signal. A
+  paid request already on the wire is the only send that completes during shutdown.
 
 ## Alternatives rejected
 
