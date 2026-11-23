@@ -467,8 +467,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let accepted =
                 mainnet_gate::mainnet_gate(&facts, cli.network, allow_unisolated_mainnet)?;
-            for reason in accepted {
-                warn!("--allow-unisolated-mainnet: starting on mainnet although {reason}");
+            if allow_unisolated_mainnet && cli.network == NetworkKind::Mainnet {
+                warn!(
+                    "--allow-unisolated-mainnet given: no boundary between the daemon and an \
+                     agent is required on this mainnet start ({} finding(s) overridden)",
+                    accepted.len()
+                );
+                for reason in accepted {
+                    warn!("--allow-unisolated-mainnet: starting on mainnet although {reason}");
+                }
             }
             // Bounded at parse time already; checked again before anything else starts.
             let max_response_bytes = response_limit.limit()?.bytes();

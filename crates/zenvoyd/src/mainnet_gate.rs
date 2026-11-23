@@ -56,7 +56,7 @@ pub fn mainnet_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doctor::warnings::startup_warnings;
+    use crate::doctor::warnings::{startup_warnings, LoginUid};
 
     fn quiet() -> StartupFacts {
         StartupFacts {
@@ -64,7 +64,7 @@ mod tests {
             osrelease: Some("6.8.0-45-generic".into()),
             euid: Some(998),
             socket_mode: 0o660,
-            loginuid: None,
+            loginuid: LoginUid::Unset,
             container: false,
         }
     }
@@ -86,7 +86,7 @@ mod tests {
                 ..quiet()
             },
             StartupFacts {
-                loginuid: Some(998),
+                loginuid: LoginUid::Set(998),
                 ..quiet()
             },
         ];
@@ -108,7 +108,7 @@ mod tests {
     fn the_flag_lets_an_unisolated_mainnet_start_and_returns_the_reasons_to_log() {
         let f = StartupFacts {
             socket_mode: 0o600,
-            loginuid: Some(998),
+            loginuid: LoginUid::Set(998),
             ..quiet()
         };
         let Ok(reasons) = gate(&f, NetworkKind::Mainnet, true) else {
@@ -121,7 +121,7 @@ mod tests {
     fn testnet_is_never_refused_and_has_no_reasons() {
         let f = StartupFacts {
             socket_mode: 0o600,
-            loginuid: Some(998),
+            loginuid: LoginUid::Set(998),
             euid: None,
             ..quiet()
         };
@@ -155,6 +155,7 @@ mod tests {
             },
             StartupFacts {
                 euid: Some(0),
+                container: true,
                 ..quiet()
             },
             StartupFacts {
@@ -173,5 +174,115 @@ mod tests {
             w[0].contains("container") && w[0].contains("host was not checked"),
             "{w:?}"
         );
+    }
+
+    /// A deployment is shown to have a boundary only by positive evidence: a service account
+    /// with no login session (what the bundled systemd unit gives) or a container (Compose).
+    #[test]
+    fn the_bundled_deployments_keep_starting_on_mainnet() {
+        // systemd: User=zenvoy (a system uid), started by PID 1, loginuid unset.
+        let systemd = StartupFacts {
+            euid: Some(998),
+            ..quiet()
+        };
+        assert_eq!(gate(&systemd, NetworkKind::Mainnet, false), Ok(vec![]));
+        // Compose: uid 10499 inside a container; the login uid there is unset or unreadable.
+        for loginuid in [LoginUid::Unset, LoginUid::Unknown] {
+            let compose = StartupFacts {
+                euid: Some(10499),
+                container: true,
+                loginuid,
+                ..quiet()
+            };
+            assert_eq!(gate(&compose, NetworkKind::Mainnet, false), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn no_evidence_of_a_boundary_is_refused_on_mainnet_and_silent_in_warnings() {
+        let cases = [
+            // The login uid could not be read, or is not there (no audit, macOS, masked /proc).
+            StartupFacts {
+                loginuid: LoginUid::Unknown,
+                ..quiet()
+            },
+            StartupFacts {
+                os: "macos".into(),
+                osrelease: None,
+                loginuid: LoginUid::Unknown,
+                ..quiet()
+            },
+            StartupFacts {
+                osrelease: Some("6.18-microsoft-standard-WSL2".into()),
+                loginuid: LoginUid::Unknown,
+                ..quiet()
+            },
+            // No login session, but an ordinary (human range) or root account.
+            StartupFacts {
+                euid: Some(1000),
+                ..quiet()
+            },
+            StartupFacts {
+                euid: Some(0),
+                ..quiet()
+            },
+        ];
+        for f in cases {
+            let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
+                panic!("started without evidence of a boundary: {f:?}");
+            };
+            assert!(r.reasons[0].contains("no evidence of a boundary"), "{r}");
+            assert!(gate(&f, NetworkKind::Mainnet, true).is_ok());
+            assert_eq!(gate(&f, NetworkKind::Testnet, false), Ok(vec![]));
+            assert!(!startup_warnings(&f)
+                .iter()
+                .any(|w| w.contains("no evidence")));
+        }
+    }
+
+    #[test]
+    fn every_socket_mode_that_leaves_the_owner_alone_is_refused() {
+        for mode in [0o600, 0o700, 0o640, 0o200, 0o400, 0o1600, 0o4600, 0o10600] {
+            let f = StartupFacts {
+                socket_mode: mode,
+                ..quiet()
+            };
+            let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
+                panic!("mode {mode:o} was not refused");
+            };
+            assert!(
+                r.reasons[0].contains(&format!("--socket-mode {mode:o}")),
+                "{r}"
+            );
+        }
+        for mode in [0o660, 0o620, 0o770, 0o2660] {
+            let f = StartupFacts {
+                socket_mode: mode,
+                ..quiet()
+            };
+            assert_eq!(
+                gate(&f, NetworkKind::Mainnet, false),
+                Ok(vec![]),
+                "{mode:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn on_windows_the_refusal_does_not_suggest_a_socket_mode() {
+        let f = StartupFacts {
+            os: "windows".into(),
+            osrelease: None,
+            euid: None,
+            socket_mode: 0o600,
+            loginuid: LoginUid::Unknown,
+            container: false,
+        };
+        let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
+            panic!("windows mainnet started without the flag");
+        };
+        assert!(!r.to_string().contains("socket-mode"), "{r}");
+        assert!(r.to_string().contains("--allow-unisolated-mainnet"), "{r}");
+        assert!(gate(&f, NetworkKind::Mainnet, true).is_ok());
     }
 }

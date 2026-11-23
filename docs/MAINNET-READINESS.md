@@ -2,7 +2,7 @@
 
 **Status (2026-11-13): NOT READY.** zenvoyd is pre-alpha, unaudited software. Every claim in this repository is backed by testnet evidence only ([PROOF.md](PROOF.md)).
 
-`zenvoyd --network mainnet` refuses to run unless `--allow-mainnet` is also passed (I-042). `zenvoyd run` on mainnet also refuses to start when the daemon's own start-up facts say the deployment is not isolated (`--socket-mode 600`, the daemon under a login account) or cannot be read, unless `--allow-unisolated-mainnet` is passed (ADR-0036, I-189); a container is warned about, not refused. The flags acknowledge the risk; they do not make the software ready. Use it only with an amount you are prepared to lose.
+`zenvoyd --network mainnet` refuses to run unless `--allow-mainnet` is also passed (I-042). `zenvoyd run` on mainnet also refuses to start unless its own start-up facts show a boundary hint: a container, or a service account (system uid) with no login session, and a socket the group can connect to (`--socket-mode 660`). It refuses an owner-only socket, a daemon under a login account, and any start with no such evidence (an absent or unreadable login uid is not evidence; only a value that reads as unset is), unless `--allow-unisolated-mainnet` is passed (ADR-0036, I-189). This is a hint, not proof of isolation: it cannot see which account the agent uses. The flags acknowledge the risk; they do not make the software ready. Use it only with an amount you are prepared to lose.
 
 ## Blockers
 
