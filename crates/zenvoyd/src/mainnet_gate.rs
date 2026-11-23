@@ -89,6 +89,7 @@ mod tests {
             loginuid: LoginUid::Unset,
             container: false,
             container_evidence: false,
+            init_userns: true,
         }
     }
 
@@ -210,6 +211,13 @@ mod tests {
             ..quiet()
         };
         assert_eq!(gate(&systemd, NetworkKind::Mainnet, false), Ok(vec![]));
+        // The reference isolated deployment (ADR-0012): `runuser -u zenvoy` from a human login.
+        let runuser = StartupFacts {
+            euid: Some(998),
+            loginuid: LoginUid::Set(1000),
+            ..quiet()
+        };
+        assert_eq!(gate(&runuser, NetworkKind::Mainnet, false), Ok(vec![]));
         // Compose: uid 10499 inside a container; the login uid there is unset or unreadable.
         for loginuid in [LoginUid::Unset, LoginUid::Unknown] {
             let compose = StartupFacts {
@@ -303,6 +311,7 @@ mod tests {
             loginuid: LoginUid::Unknown,
             container: false,
             container_evidence: false,
+            init_userns: false,
         };
         let Err(r) = gate(&f, NetworkKind::Mainnet, false) else {
             panic!("windows mainnet started without the flag");
@@ -375,5 +384,54 @@ mod tests {
         assert_eq!(two.len(), 3, "{two:?}");
         assert!(flag_log_lines(NetworkKind::Mainnet, false, &[]).is_empty());
         assert!(flag_log_lines(NetworkKind::Testnet, true, &["a".into()]).is_empty());
+    }
+
+    /// The uid and container evidence is read in the daemon's own namespaces, and an account that
+    /// starts the daemon can map itself any uid in a user namespace it creates without root. So
+    /// the evidence counts only in the host's user namespace; elsewhere the flag is needed.
+    #[test]
+    fn evidence_read_outside_the_hosts_user_namespace_is_not_evidence() {
+        let shapes = [
+            StartupFacts {
+                euid: Some(998),
+                loginuid: LoginUid::Unset,
+                ..quiet()
+            },
+            StartupFacts {
+                euid: Some(998),
+                loginuid: LoginUid::Set(0),
+                ..quiet()
+            },
+            StartupFacts {
+                euid: Some(10499),
+                container: true,
+                container_evidence: true,
+                ..quiet()
+            },
+        ];
+        for f in shapes {
+            let host = StartupFacts {
+                init_userns: true,
+                ..f.clone()
+            };
+            assert_eq!(
+                gate(&host, NetworkKind::Mainnet, false),
+                Ok(vec![]),
+                "{host:?}"
+            );
+            let inner = StartupFacts {
+                init_userns: false,
+                ..f
+            };
+            let Err(r) = gate(&inner, NetworkKind::Mainnet, false) else {
+                panic!("started from a user namespace of its own: {inner:?}");
+            };
+            assert!(r.reasons[0].contains("no evidence of a boundary"), "{r}");
+            assert!(gate(&inner, NetworkKind::Mainnet, true).is_ok());
+            assert_eq!(gate(&inner, NetworkKind::Testnet, false), Ok(vec![]));
+            assert!(!startup_warnings(&inner)
+                .iter()
+                .any(|w| w.contains("no evidence")));
+        }
     }
 }

@@ -39,6 +39,19 @@ pub fn classify_loginuid(content: Option<&[u8]>) -> LoginUid {
     }
 }
 
+/// Pure: whether the content of `/proc/self/uid_map` is the one line `0 0 4294967295`, the
+/// identity map of the host's user namespace. Anything else, or unreadable, is false.
+pub fn classify_init_userns(content: Option<&[u8]>) -> bool {
+    let Some(text) = content.and_then(|b| std::str::from_utf8(b).ok()) else {
+        return false;
+    };
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let first = lines
+        .next()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>());
+    lines.next().is_none() && first.as_deref() == Some(&["0", "0", "4294967295"][..])
+}
+
 /// The highest uid of a system (service) account on the usual Linux defaults (`useradd --system`,
 /// `SYS_UID_MAX` of login.defs). An account above it is an ordinary, human-range account.
 const SYSTEM_UID_MAX: u32 = 999;
@@ -57,6 +70,11 @@ pub struct StartupFacts {
     /// A container marker the daemon's account cannot forge (not the `container` variable).
     /// Only this counts as evidence of a boundary on mainnet; `container` alone is a warning.
     pub container_evidence: bool,
+    /// The daemon runs in the host's own user namespace (its `uid_map` is the identity map of
+    /// every uid). The uid and container evidence is read in the daemon's namespaces, and any
+    /// account can create a user namespace in which it is mapped to a uid it chooses; so that
+    /// evidence counts only here (ADR-0036).
+    pub init_userns: bool,
 }
 
 /// How a finding weighs on mainnet.
@@ -137,20 +155,19 @@ fn assess(f: &StartupFacts) -> Vec<Finding> {
     }
     // Positive evidence of a boundary, or none (ADR-0036): a container, or a service account
     // (system uid) with no login session. Absence of evidence is "not checked", never a pass.
-    // A login uid that is set and differs from the daemon's system uid is a human who started the
-    // daemon under another account (`runuser -u`, ADR-0012): the stronger sign.
-    let service_account = f.euid.is_some_and(|u| {
-        (1..=SYSTEM_UID_MAX).contains(&u)
-            && match f.loginuid {
-                LoginUid::Unset => true,
-                LoginUid::Set(l) => l != u,
-                LoginUid::Unknown => false,
-            }
-    });
-    if f.euid.is_some() && !no_boundary && !f.container_evidence && !service_account {
+    // Evidence counts only in the host's user namespace. A login uid that is set is a human who
+    // started the daemon under another account (`runuser -u`, ADR-0012): the case where it equals
+    // the daemon's uid is already `no_boundary` above and never reaches this line.
+    let service_account = f.init_userns
+        && f.euid.is_some_and(|u| {
+            (1..=SYSTEM_UID_MAX).contains(&u)
+                && matches!(f.loginuid, LoginUid::Unset | LoginUid::Set(_))
+        });
+    let container_shown = f.init_userns && f.container_evidence;
+    if f.euid.is_some() && !no_boundary && !container_shown && !service_account {
         add(
             Weight::Unknown,
-            "no evidence of a boundary: the daemon is neither in a container nor under a service account, so nothing shows that an agent runs under another account"
+            "no evidence of a boundary: the daemon is neither in a container nor under a service account in the host's own user namespace, so nothing shows that an agent runs under another account"
                 .into(),
         );
     }
@@ -205,6 +222,7 @@ pub fn gather(socket_mode: u32, container: bool, container_evidence: bool) -> St
         loginuid: classify_loginuid(read("/proc/self/loginuid").as_deref()),
         container,
         container_evidence,
+        init_userns: classify_init_userns(read("/proc/self/uid_map").as_deref()),
     }
 }
 
@@ -221,6 +239,7 @@ mod tests {
             loginuid: LoginUid::Unset,
             container: false,
             container_evidence: false,
+            init_userns: true,
         }
     }
 
@@ -280,6 +299,24 @@ mod tests {
             assert_eq!(w.len(), 1, "{needle}: {w:?}");
             assert!(w[0].contains(needle), "{w:?}");
             assert!(w[0].contains("run `zenvoyd doctor`"), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_identity_uid_map_is_the_hosts_user_namespace() {
+        assert!(classify_init_userns(Some(
+            b"         0          0 4294967295\n"
+        )));
+        assert!(classify_init_userns(Some(b"0 0 4294967295")));
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(&b"998 1000 1\n"[..]),
+            Some(&b"0 100000 65536\n"[..]),
+            Some(&b"0 0 1\n"[..]),
+            Some(&b"0 0 4294967295\n1 5 1\n"[..]),
+        ] {
+            assert!(!classify_init_userns(bad), "{bad:?}");
         }
     }
 
