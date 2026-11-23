@@ -64,7 +64,9 @@ pub struct ResponseLimitArg {
     /// Largest merchant response body delivered to the agent, in bytes: 65536 (64 KiB) to
     /// 33554432 (32 MiB), default 10485760 (10 MiB). A larger answer is `response_too_large`.
     /// Operator setting only; the largest value fits the bundled 3 GiB memory limit with margin
-    /// for 16 agent connections (#122).
+    /// for 16 agent connections (#122). The fetch time limits do not grow with it (#144): at
+    /// 10 MiB a merchant must send at least 2.8 Mbit/s clearnet, 1.4 over Tor; at 32 MiB, 9.0
+    /// and 4.5 (the whole clearnet fetch has 30 s, the Tor body 60 s).
     #[arg(long, default_value_t = ResponseLimit::DEFAULT_BYTES, value_parser = response_limit_parser())]
     pub max_response_bytes: u64,
 }
@@ -82,6 +84,21 @@ impl ResponseLimitArg {
         Ok(MerchantFetcher::new(transport, self.limit()?))
     }
 }
+/// Clearnet merchant fetch: time to connect (TCP and TLS).
+pub const CLEARNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Clearnet merchant fetch: the whole request, connect and headers and body (reqwest's
+/// `timeout`). It does not grow with the response limit (#144, ADR-0029 amendment 2026-11-23):
+/// the per-step limits are what docs/API.md "How long a call can take" adds up.
+pub const CLEARNET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tor merchant fetch: time to read the response body once its headers arrived. Not set here:
+/// it is `zcash_client_backend` 0.25 `tor::Timeouts::default()`'s `response_body`, which the
+/// Tor client is created with; a test fails if the crate's value differs from this one. Only
+/// the tests read it (the help text and the docs quote it), hence test-only.
+#[cfg(test)]
+pub const TOR_RESPONSE_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The only request headers an agent may pass to a merchant (case-insensitive); everything else
 /// is dropped. A merchant API needs these; the rest identifies or fingerprints the agent's stack
 /// (ADR-0013 amendment, 2026-11-13). The agent's `user-agent`, `cookie`, `referer`, `origin`, `from`, `via`,
@@ -247,8 +264,8 @@ impl HttpsFetcher {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(CLEARNET_CONNECT_TIMEOUT)
+            .timeout(CLEARNET_FETCH_TIMEOUT)
             // No proxy from the environment: a proxy would be the address connected to and
             // would resolve the merchant's name itself, outside the address check (ADR-0034).
             .no_proxy()
@@ -1093,6 +1110,57 @@ mod tests {
     struct RunFlag {
         #[command(flatten)]
         arg: ResponseLimitArg,
+    }
+
+    /// The bandwidth, in tenths of a Mbit/s (10^6 bit/s) rounded up, that delivers `bytes`
+    /// within `window`.
+    fn min_tenths_mbit(bytes: u64, window: Duration) -> u64 {
+        (bytes * 8 * 10).div_ceil(window.as_secs() * 1_000_000)
+    }
+
+    fn mbit(tenths: u64) -> String {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    }
+
+    // #144: the flag's help states the minimum merchant bandwidth at the default and the largest
+    // limit; the figures are derived here from the limits and the timeouts the fetchers use, so
+    // a changed constant fails this test instead of leaving the help wrong.
+    #[test]
+    fn the_response_limit_help_states_the_bandwidth_the_timeouts_require() {
+        use clap::CommandFactory;
+        let help = RunFlag::command().render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mib = |b: u64| b / (1024 * 1024);
+        let at = |bytes: u64| {
+            (
+                mbit(min_tenths_mbit(bytes, CLEARNET_FETCH_TIMEOUT)),
+                mbit(min_tenths_mbit(bytes, TOR_RESPONSE_BODY_TIMEOUT)),
+            )
+        };
+        let (clear_default, tor_default) = at(ResponseLimit::DEFAULT_BYTES);
+        let (clear_max, tor_max) = at(ResponseLimit::MAX_BYTES);
+        let expected = format!(
+            "at {} MiB a merchant must send at least {clear_default} Mbit/s clearnet, \
+             {tor_default} over Tor; at {} MiB, {clear_max} and {tor_max} (the whole clearnet \
+             fetch has {} s, the Tor body {} s)",
+            mib(ResponseLimit::DEFAULT_BYTES),
+            mib(ResponseLimit::MAX_BYTES),
+            CLEARNET_FETCH_TIMEOUT.as_secs(),
+            TOR_RESPONSE_BODY_TIMEOUT.as_secs(),
+        );
+        assert!(
+            help.contains(&expected),
+            "help: {help}\nexpected: {expected}"
+        );
+    }
+
+    // #144: the Tor body timeout the help and docs quote is the one the Tor client applies:
+    // `zcash_client_backend`'s default, which has no getter, so its Debug form is compared.
+    #[test]
+    fn the_quoted_tor_body_timeout_is_the_crates_default() {
+        let timeouts = format!("{:?}", zcash_client_backend::tor::Timeouts::default());
+        let quoted = format!("response_body: {:?}", TOR_RESPONSE_BODY_TIMEOUT);
+        assert!(timeouts.contains(&quoted), "{timeouts} lacks {quoted}");
     }
 
     // #122, ZV-122-3: the value parsed from `--max-response-bytes` is the value the merchant
