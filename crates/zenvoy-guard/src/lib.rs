@@ -49,6 +49,27 @@ pub enum ClockState {
     LedgerAhead,
 }
 
+/// How the ledger settled a payment reservation ([`Guard::reservation_outcome`]). `Debug`
+/// hides the txid.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    /// Neither committed nor released.
+    Open,
+    /// Committed with this txid (or the reconciliation's unknown marker).
+    Committed(String),
+    Released,
+}
+
+impl fmt::Debug for ReservationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Committed(_) => f.write_str("Committed([REDACTED])"),
+            Self::Released => f.write_str("Released"),
+        }
+    }
+}
+
 /// What the caller wants to pay for. Fields come from the 402 challenge and the request URL.
 #[derive(Debug, Clone)]
 pub struct SpendIntent<'a> {
@@ -569,6 +590,42 @@ impl Guard {
     /// True when ledger entry `id` is a payment `Reserve` ([`Ledger::is_reserve`]).
     pub fn is_reserve(&self, id: u64) -> bool {
         self.ledger.is_reserve(id)
+    }
+
+    /// How the ledger settled payment reservation `id`; `None` when `id` is not a payment
+    /// `Reserve` of this ledger. Read-only. A commit or release always follows its reserve, so
+    /// the search starts after it.
+    pub fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome> {
+        if !self.ledger.is_reserve(id) {
+            return None;
+        }
+        let after = usize::try_from(id).ok()?.saturating_add(1);
+        let settled = self
+            .ledger
+            .events()
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|e| match e {
+                Event::Commit { id: i, txid, .. } if *i == id => {
+                    Some(ReservationOutcome::Committed(txid.clone()))
+                }
+                Event::Release { id: i, .. } if *i == id => Some(ReservationOutcome::Released),
+                _ => None,
+            });
+        Some(settled.unwrap_or(ReservationOutcome::Open))
+    }
+
+    /// The time of the ledger's latest payment commit, the reconciliation's included. Read-only.
+    pub fn last_commit_ts(&self) -> Option<u64> {
+        self.ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Commit { ts, .. } => Some(*ts),
+                _ => None,
+            })
+            .max()
     }
 
     /// True while the operator kill switch is engaged (last pause/resume event is a pause).
@@ -1322,6 +1379,47 @@ max_price_zats = 100000
         assert!(!g.is_reserve(0), "genesis is not a Reserve");
         assert_eq!(g.ledger_last_ts(), T0 + 9);
         assert_eq!(g.ledger_chain_id(), chain);
+    }
+
+    #[test]
+    fn the_guard_answers_how_each_reservation_was_settled() {
+        let (_d, mut g) = guard();
+        let committed = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let released = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 6)
+            .unwrap();
+        let open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 7)
+            .unwrap();
+        let (c, r, o) = (committed.id(), released.id(), open.id());
+        assert_eq!(g.reservation_outcome(o), Some(ReservationOutcome::Open));
+        g.commit(committed, "aa11", T0 + 8).unwrap();
+        g.release(released, "not sent", T0 + 9).unwrap();
+        assert_eq!(
+            g.reservation_outcome(c),
+            Some(ReservationOutcome::Committed("aa11".into()))
+        );
+        assert_eq!(g.reservation_outcome(r), Some(ReservationOutcome::Released));
+        assert_eq!(g.reservation_outcome(o), Some(ReservationOutcome::Open));
+        // Not a payment reservation: genesis, a commit entry, an id past the end.
+        for id in [0, c + 3, u64::MAX] {
+            assert_eq!(g.reservation_outcome(id), None, "id {id}");
+        }
+        assert_eq!(g.last_commit_ts(), Some(T0 + 8));
+        let shown = format!("{:?}", ReservationOutcome::Committed("aa11".into()));
+        assert!(!shown.contains("aa11"), "{shown}");
+    }
+
+    #[test]
+    fn no_commit_means_no_last_commit_time() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        g.release(r, "not sent", T0 + 6).unwrap();
+        assert_eq!(g.last_commit_ts(), None);
     }
 
     #[test]
