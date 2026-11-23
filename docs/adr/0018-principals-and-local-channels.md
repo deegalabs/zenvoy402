@@ -1,6 +1,6 @@
 # ADR-0018: Principals and local channels (agent, operator, service user)
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-23, founders' decision). Accepted together with [ADR-0035](0035-no-remote-operator-access-before-mvp.md); where the text below calls ADR-0035 Proposed, read Accepted (2026-11-23).
 - **Update 2026-11-18:** the Compose daemon now runs as uid and gid 10499, with group 10500 owning only the setgid socket directory, and the compose.yaml line numbers changed ([ADR-0020](0020-compose-hardening.md)). Where this text says uid 65532 or cites `compose.yaml:32/37/44/48`, read the current file; the own-uid follow-up is done.
 - **Update 2026-11-20 (issue #79):** the agent socket carries `pay_and_fetch` (with an optional dry run) and `status`; `check` was removed ([ADR-0011](0011-agent-api-and-payment-flow.md) amendment of that date). Where section 2 lists `check`, read this. Nothing else in this ADR changes.
 - **Update 2026-11-21 (issue #44):** rule 12, section 4 and the follow-up list point to [ADR-0035](0035-no-remote-operator-access-before-mvp.md) (Proposed) for remote operator access. The line numbers this text cites in other ADRs are those of `69ba067`; amendments have moved them since. Read `0012:19` as `0012:21`, `0012:33` as `0012:35`, `0012:37` as `0012:39`, `0011:19` as `0011:27` and `0003:13-14` as `0003:17-18`. Nothing else in this ADR changes.

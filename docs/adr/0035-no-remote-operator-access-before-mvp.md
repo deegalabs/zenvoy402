@@ -1,6 +1,6 @@
 # ADR-0035: No remote operator access before MVP
 
-- **Status:** Proposed. Acceptance is the founders' decision. Depends on [ADR-0018](0018-principals-and-local-channels.md) (Proposed): it is accepted with ADR-0018 or after it, not before.
+- **Status:** Accepted (2026-11-23, founders' decision). Depends on [ADR-0018](0018-principals-and-local-channels.md), accepted together with it on 2026-11-23. Where the text below says ADR-0018 is still Proposed, that its rules bind once it is accepted, or that it would require something, read that ADR-0018 was accepted on 2026-11-23 and its rules bind.
 - **Date:** 2026-11-21
 
 ## Context
