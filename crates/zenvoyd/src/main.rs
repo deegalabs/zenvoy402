@@ -27,6 +27,7 @@ mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod mainnet_gate;
 mod merchant_addr;
 mod pending;
 mod redact;
@@ -123,6 +124,13 @@ enum Cmd {
         /// put the socket in a setgid directory owned by that group). World access is refused.
         #[arg(long, default_value = "600")]
         socket_mode: String,
+        /// Mainnet only: start although the deployment is not shown to be isolated from the
+        /// agent (socket mode 600, the daemon under a login account, or a fact that could not
+        /// be read). Without it `run` refuses on mainnet in those cases (ADR-0036). Operator
+        /// setting: no environment variable and no agent API call sets it; using it logs a
+        /// warning. Testnet ignores it.
+        #[arg(long)]
+        allow_unisolated_mainnet: bool,
         /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
         /// exiting, 0 to 3600. Unsettled reservations are reconciled at the next start (issue #22).
         #[arg(long, default_value_t = 30, value_parser = u64_within(SHUTDOWN_WAIT_BOUNDS))]
@@ -445,14 +453,25 @@ async fn run(cli: Cli) -> Result<()> {
             max_wait,
             extra_root_ca,
             socket_mode,
+            allow_unisolated_mainnet,
             shutdown_wait,
             response_limit,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
-            // Negative only; never refuses to start (ADR-0023, ADR-0028).
-            for w in doctor::warnings::startup_warnings(&doctor::warnings::gather(socket_mode)) {
+            // Warnings never refuse on testnet (ADR-0023, ADR-0028); on mainnet the same
+            // findings refuse unless the operator accepts them (ADR-0036).
+            let facts =
+                doctor::warnings::gather(socket_mode, in_container(), in_container_evidence());
+            for w in doctor::warnings::startup_warnings(&facts) {
                 warn!("{w}");
+            }
+            let accepted =
+                mainnet_gate::mainnet_gate(&facts, cli.network, allow_unisolated_mainnet)?;
+            for line in
+                mainnet_gate::flag_log_lines(cli.network, allow_unisolated_mainnet, &accepted)
+            {
+                warn!("{line}");
             }
             // Bounded at parse time already; checked again before anything else starts.
             let max_response_bytes = response_limit.limit()?.bytes();
@@ -1389,6 +1408,21 @@ fn in_container() -> bool {
     )
 }
 
+/// The container markers the daemon's own account cannot create: the marker files (in `/` and
+/// `/run`), PID 1's cgroup and the overlay root. The `container` variable is left out because
+/// any account can set it; the mainnet gate counts only these as evidence (ADR-0036).
+fn in_container_evidence() -> bool {
+    container_evidence_markers(
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
+}
+
+fn container_evidence_markers(marker_file: bool, cgroup: &str, mountinfo: &str) -> bool {
+    container_markers(marker_file, false, cgroup, mountinfo)
+}
+
 fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: &str) -> bool {
     const RUNTIMES: [&str; 5] = ["docker", "kubepods", "containerd", "libpod", "crio"];
     let in_cgroup = cgroup.lines().any(|l| {
@@ -1569,6 +1603,23 @@ mod hygiene_tests {
             "{off}"
         );
         assert!(capture(true).contains("leakhost"));
+    }
+
+    #[test]
+    fn container_evidence_ignores_the_environment_variable_and_keeps_the_root_only_markers() {
+        // The variable can be set by anyone: a hint for warnings, not evidence for the gate.
+        assert!(container_markers(false, true, "", ""));
+        assert!(!container_evidence_markers(
+            false,
+            "0::/\n",
+            "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        ));
+        assert!(container_evidence_markers(true, "", ""));
+        assert!(container_evidence_markers(
+            false,
+            "0::/system.slice/docker-abc.scope\n",
+            ""
+        ));
     }
 
     #[test]
