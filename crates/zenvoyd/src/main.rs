@@ -28,6 +28,7 @@ mod flow;
 mod http;
 mod ipc;
 mod merchant_addr;
+mod pending;
 mod redact;
 mod sd_notify;
 mod service;

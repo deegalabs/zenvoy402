@@ -163,6 +163,9 @@ pub trait Payer: Send + Sync {
 /// A payment [`reserve_pay_settle`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paid {
+    /// The reservation the payment was made under: the pending-payment store records it
+    /// with the entry (#74).
+    pub id: u64,
     pub txid: String,
     /// False when the ledger could not record the commit: the reservation then stays open
     /// and counting, and startup reconciliation records it later.
@@ -249,7 +252,7 @@ pub async fn reserve_pay_settle<P: Payer + ?Sized>(
                 }
             };
             info!(txid = %TxidTag(clip(&txid)), zats = %Meta(intent.amount_zats), host = %Meta(clip(intent.host)), "payment broadcast");
-            Ok(Paid { txid, recorded })
+            Ok(Paid { id, txid, recorded })
         }
         Err(PayError::NotSent(detail)) => {
             warn!(detail = %Meta(clip(&detail)), id, "payment failed; releasing reservation");
@@ -2578,9 +2581,17 @@ mod tests {
         let g = guard(dir.path(), 60_000);
 
         let paid = FixedPayer::new(Ok(TXID.into()));
+        let result =
+            reserve_pay_settle(&g, &paid, &operator_intent(10_000), Some("m".into()), now).await;
+        let id = result.as_ref().map(|p| p.id).unwrap();
+        assert!(
+            g.lock().unwrap().is_reserve(id),
+            "Paid carries the id of the reservation it was made under"
+        );
         assert_eq!(
-            reserve_pay_settle(&g, &paid, &operator_intent(10_000), Some("m".into()), now).await,
+            result,
             Ok(Paid {
+                id,
                 txid: TXID.to_string(),
                 recorded: true
             })
