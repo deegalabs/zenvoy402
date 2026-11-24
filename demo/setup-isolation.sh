@@ -68,16 +68,8 @@ setup_checks_passed
 install_trusted "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd || exit 1
 install_trusted "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant || exit 1
 
-install -d -m 0700 -o zenvoy -g zenvoy /var/lib/zenvoy
 install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
-
-if [ -n "$WALLET_SRC" ] && [ ! -e "$DATA" ]; then
-  echo "WARNING: WALLET_SRC copies an existing wallet into the demo. Use a throwaway testnet wallet only, never one with real value." >&2
-  cp -a "$WALLET_SRC" "$DATA"
-  rm -f "$DATA/zenvoyd.sock" "$DATA/ledger.lock"
-fi
-chown -R zenvoy:zenvoy /var/lib/zenvoy
-chmod 0700 /var/lib/zenvoy "$DATA"
+setup_data_dir /var/lib/zenvoy "$DATA" "$WALLET_SRC" zenvoy zenvoy || exit 1
 
 install -d -m 0700 "$MERCHANT"
 [ -e "$MERCHANT/merchant.ufvk" ] || /usr/local/bin/zenvoy-demo-merchant --dir "$MERCHANT" init >/dev/null
