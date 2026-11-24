@@ -347,11 +347,13 @@ setup_data_dir() {
   if [ ! -e "$data" ]; then
     if [ -n "$src" ]; then
       echo "WARNING: WALLET_SRC copies an existing wallet into the demo. Use a throwaway testnet wallet only, never one with real value." >&2
-      cp -a -- "$src" "$data" || return 1
+      cp -a -- "$src" "$data" || { rm -rf -- "$data"; return 1; }  # never leave a partial copy a rerun would keep
       rm -f -- "$data/zenvoyd.sock" "$data/ledger.lock" || return 1
     else
       install -d -m 0700 -o "$owner" -g "$group" "$data" || return 1
     fi
+  elif [ -n "$src" ]; then
+    echo "NOTE: $data already exists; WALLET_SRC is not copied over it." >&2
   fi
   chown -R -- "$owner:$group" "$base" || return 1
   chmod 0700 -- "$base" "$data"

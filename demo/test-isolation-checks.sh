@@ -295,6 +295,13 @@ expect_ok "setup_data_dir over an existing data dir succeeds" setup_data_dir "$B
 [ "$(cat "$B/testnet/keystore.age")" = mine ] && [ "$(mode "$B")" = 700 ] && [ "$(mode "$B/testnet")" = 700 ] \
   && ok "setup_data_dir keeps an existing data dir (WALLET_SRC not copied over it) and tightens it to 0700" \
   || bad "setup_data_dir over an existing data dir: overwritten or not 0700"
+B="$T/sd4/zenvoy"; mkdir -p "$T/sd4"
+expect_fail "setup_data_dir with a missing WALLET_SRC fails" setup_data_dir "$B" "$B/testnet" "$T/no-such-wallet" "$U" "$G"
+W5="$T/sd-wallet5"; mkdir -p "$W5"; echo k > "$W5/keystore.age"; echo x > "$W5/unreadable"; chmod 000 "$W5/unreadable"
+B="$T/sd5/zenvoy"; mkdir -p "$T/sd5"
+expect_fail "setup_data_dir with an unreadable file in WALLET_SRC fails" setup_data_dir "$B" "$B/testnet" "$W5" "$U" "$G"
+[ ! -e "$B/testnet" ] && ok "setup_data_dir leaves no partial data dir after a failed copy" \
+  || bad "setup_data_dir left a data dir after a failed copy"
 
 if [ "$F" -eq 0 ]; then echo "ALL OK"; else echo "$F FAILED"; fi
 exit "$F"
