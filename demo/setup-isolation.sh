@@ -29,7 +29,7 @@ done
 . "$_HERE/lib-isolation-checks.sh"
 [ "$(id -u)" = 0 ] || { echo "refusing: run as root" >&2; exit 1; }
 if is_wsl; then
-  echo "WARNING: WSL detected. This demo was recorded on WSL2, where the isolation claim is not made (#32); do not read a PASS here as evidence for a deployment." >&2
+  echo "WARNING: WSL detected. The isolation claim is not made for WSL (ADR-0023); do not read a PASS here as evidence for a deployment." >&2
 fi
 
 : "${SRC_TARGET:?set SRC_TARGET to the cargo release directory}"
