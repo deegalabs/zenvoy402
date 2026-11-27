@@ -2,13 +2,13 @@
 
 A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with shielded Zcash (Ironwood pool) — designed so that a hijacked agent, even with shell access, cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments.
 
-> **Status:** pre-alpha. Paid x402 works end to end on testnet, and the isolation attack demo passed on WSL2 Ubuntu (recorded before the precondition checks; a native-Linux run is open, #32). Nothing here is audited or ready for real funds; mainnet needs an explicit `--allow-mainnet` ([readiness](docs/MAINNET-READINESS.md)).
+> **Status:** pre-alpha. Paid x402 works end to end on testnet, and the isolation attack demo passed on native Linux (20/20 checks, recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33, #32; [transcript](results/20261124T1326Z-native-linux-demo-transcript.txt); root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget); an earlier run on WSL2 is outside the claim. Nothing here is audited or ready for real funds; mainnet needs an explicit `--allow-mainnet` ([readiness](docs/MAINNET-READINESS.md)).
 
 ## Platform support
 
 | Platform | Builds and tests (CI) | OS-level isolation |
 |---|---|---|
-| Linux | yes | **Demonstrated on WSL2 only** (not covered by the claim; native Linux not yet recorded, #32): attack demo against a separate service user (20 checks, [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)); hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (container hardening checks in CI, no attack demo yet; holds only if the agent cannot reach Docker, [guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
+| Linux | yes | Attack demo against a separate service user on native Linux (20 checks, [transcript](results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33; root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget; an earlier WSL2 run, outside the claim: [transcript](results/20261111T1407Z-phase4-demo-transcript.txt)). **Demonstrated on WSL2 only** (not covered by the claim): hardened systemd unit (17 checks, [ADR-0014](docs/adr/0014-systemd-unlock.md)); Docker Compose (container hardening checks in CI, no attack demo yet; holds only if the agent cannot reach Docker, [guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
 | macOS | yes | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
 | Windows | yes | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
 
