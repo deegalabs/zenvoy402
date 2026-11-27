@@ -2,6 +2,8 @@
 # zenvoy-agents(1500). The account database also holds "agentalias" (uid 1001) and the group
 # "agentsalias" (gid 1500); looking up "remotename" fails. Identities are compared by id.
 # Columns: file <TAB> expected (mention|none|unparsed|unknown).
+# demo/test-isolation-checks.sh runs the shell doas reader over the same files; the verdict
+# mapping is written there, and no vector is read differently by the two on purpose.
 permit-user.conf	mention
 permit-group.conf	mention
 other-accounts.conf	none
