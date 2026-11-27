@@ -466,8 +466,18 @@ const ARGS: &[ArgDef] = &[
         true,
         Rule::Within(crate::SYNC_INTERVAL_BOUNDS),
     ),
-    arg("--target-notes", true, true, Rule::Choice),
-    arg("--min-note-zats", true, true, Rule::Choice),
+    arg(
+        "--target-notes",
+        true,
+        true,
+        Rule::Within(crate::TARGET_NOTES_BOUNDS),
+    ),
+    arg(
+        "--min-note-zats",
+        true,
+        true,
+        Rule::Within(crate::MIN_NOTE_ZATS_BOUNDS),
+    ),
     arg(
         "--max-wait",
         true,

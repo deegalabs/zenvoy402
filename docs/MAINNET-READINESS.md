@@ -2,7 +2,7 @@
 
 **Status (2026-11-13): NOT READY.** zenvoyd is pre-alpha, unaudited software. Every claim in this repository is backed by testnet evidence only ([PROOF.md](PROOF.md)).
 
-`zenvoyd --network mainnet` refuses to run unless `--allow-mainnet` is also passed (I-042). The flag acknowledges the risk; it does not make the software ready. Use it only with an amount you are prepared to lose.
+`zenvoyd --network mainnet` refuses to run unless `--allow-mainnet` is also passed (I-042). `zenvoyd run` on mainnet also refuses to start unless its own start-up facts show a boundary hint: a container (a marker file, PID 1's cgroup or an overlay root) or a service account (system uid) with a login uid that is unset or another uid, both read in the host's own user namespace (rootless and remapped containers need the flag), and a socket the group can connect to (`--socket-mode 660`). It refuses an owner-only socket, a daemon under a login account, and any start with no such evidence (an absent or unreadable login uid is not evidence; only a value that reads as unset is), unless `--allow-unisolated-mainnet` is passed (ADR-0036, I-189). This is a hint, not proof of isolation: it cannot see which account the agent uses. The flags acknowledge the risk; they do not make the software ready. Use it only with an amount you are prepared to lose.
 
 ## Blockers
 
@@ -30,7 +30,7 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 
 ## Before you pass `--allow-mainnet`
 
-1. Run the isolated deployment ([ADR-0012](adr/0012-isolated-reference-deployment.md)). Without OS separation, a compromised agent can read the keystore. The deployment must also meet the requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md).
+1. Run the isolated deployment ([ADR-0012](adr/0012-isolated-reference-deployment.md)); `run` needs `--socket-mode 660` on mainnet, and `--allow-unisolated-mainnet` is for an operator who knowingly accepts no boundary ([ADR-0036](adr/0036-refuse-mainnet-without-isolation.md)). Without OS separation, a compromised agent can read the keystore. The deployment must also meet the requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md).
 2. Keep `policy.toml` caps and the daily budget at amounts you can afford to lose. The budget counts each payment at its price plus `max_fee_zats` (default 25000, ADR-0019); set the ceiling deliberately and check it with `zenvoyd policy-check`. Whether the network changes its fee rule near block 3,590,000 is UNVERIFIED.
 3. Fund the wallet with only what the policy can spend.
 4. Back up the mnemonic (`zenvoyd backup`) on a terminal, offline.

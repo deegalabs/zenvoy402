@@ -1,6 +1,6 @@
 # ADR-0012: Isolated reference deployment and demo merchant
 
-- **Status:** Accepted. ADR-0018 (Proposed) would supersede it in part: the operator principal and the rejected control socket.
+- **Status:** Accepted. ADR-0018 (accepted 2026-11-23) supersedes it in part: the operator principal and the rejected control socket. ADR-0018 and ADR-0035 were both accepted on 2026-11-23; read the 2026-11-21 pointer under the rejected remote control socket accordingly.
 - **Date:** 2026-11-11
 
 **Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). The decision above is otherwise unchanged.
@@ -32,7 +32,7 @@ ADR-0003 promised that a hijacked agent with shell access cannot reach the key, 
 
 - Docker Compose as the only demo: same property, extra moving parts, and not runnable on the dev machine today. Kept as a packaging follow-up (issue).
 - Running the agent as the same user with "careful code": the competitor failure mode this project exists to fix.
-- A remote control socket for pause/resume: more attack surface than a signal for one bit of state.
+- A remote control socket for pause/resume: more attack surface than a signal for one bit of state. Pointer added 2026-11-21: ADR-0018 (Proposed) would narrow this rejection to remote channels; [ADR-0035](0035-no-remote-operator-access-before-mvp.md) (Proposed) would record that no remote operator channel exists before MVP and when one could be considered.
 
 ## Security and privacy trade-offs
 

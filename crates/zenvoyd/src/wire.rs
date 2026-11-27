@@ -458,4 +458,93 @@ mod tests {
             Value::Null
         );
     }
+
+    /// Name of a call, by an exhaustive match: a new `Call` variant does not compile here until
+    /// it is named, which sends the author to the lists below and to docs/API.md (I-188).
+    fn method_name(call: &Call) -> &'static str {
+        match call {
+            Call::PayAndFetch(_) => "pay_and_fetch",
+            Call::Status => "status",
+        }
+    }
+
+    /// The agent surface is exactly these methods (invariant 2: nothing on it changes policy).
+    /// `agent check` of the reference client is a `pay_and_fetch` with `dry_run: true`, not a
+    /// method; the `check` method was removed in #79 (docs/API.md, Versioning).
+    const AGENT_METHODS: &[&str] = &["pay_and_fetch", "status"];
+
+    /// Names the agent must never reach: operator commands of `zenvoyd`, the removed `check`,
+    /// and near spellings of the two real methods.
+    const NOT_AGENT_METHODS: &[&str] = &[
+        "check",
+        "pause",
+        "resume",
+        "send",
+        "split",
+        "ledger",
+        "policy",
+        "policy-check",
+        "reset",
+        "unlock",
+        "backup",
+        "init",
+        "run",
+        "address",
+        "set_policy",
+        "set_limit",
+        "reload",
+        "shutdown",
+        "PAY_AND_FETCH",
+        "Status",
+        "status ",
+        "pay-and-fetch",
+        "",
+    ];
+
+    #[test]
+    fn the_agent_surface_is_exactly_the_listed_methods_and_nothing_an_operator_does() {
+        for m in AGENT_METHODS {
+            let line = if *m == "status" {
+                r#"{"id":1,"method":"status"}"#.to_string()
+            } else {
+                format!(r#"{{"id":1,"method":"{m}","params":{{"url":"https://a.example"}}}}"#)
+            };
+            let req = parse_request(&line).expect("a listed method parses");
+            assert_eq!(method_name(&req.call), *m);
+        }
+        for m in NOT_AGENT_METHODS {
+            for params in [
+                "",
+                r#","params":{}"#,
+                r#","params":{"url":"https://a.example"}"#,
+            ] {
+                let line = format!(r#"{{"id":9,"method":"{m}"{params}}}"#);
+                let rej = parse_request(&line).expect_err("an operator name is not a method");
+                assert_eq!(rej.message, "unknown method", "{line}");
+                assert_eq!(rej.id, json!(9));
+            }
+        }
+    }
+
+    #[test]
+    fn every_agent_method_is_documented_and_no_other_is() {
+        let api = include_str!("../../../docs/API.md");
+        let methods = api
+            .split("\n## Methods\n")
+            .nth(1)
+            .expect("API.md has Methods");
+        let methods = methods.split("\n## ").next().unwrap_or("");
+        for m in AGENT_METHODS {
+            assert!(
+                methods.contains(&format!("\n### `{m}`\n")),
+                "{m} undocumented"
+            );
+        }
+        for m in NOT_AGENT_METHODS.iter().filter(|m| !m.is_empty()) {
+            assert!(
+                !methods.contains(&format!("\n### `{m}`\n")),
+                "{m} documented as a method"
+            );
+        }
+    }
 }

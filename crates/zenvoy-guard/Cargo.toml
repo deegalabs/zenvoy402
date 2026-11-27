@@ -19,6 +19,10 @@ thiserror.workspace = true
 # The parser the HTTP client (reqwest) uses; the guard checks that it reads the same host (ADR-0025).
 url = "2"
 
+[features]
+# Test fixtures for dependants' tests (ReservationId::for_tests). Never enabled by a build.
+test-support = []
+
 [dev-dependencies]
 tempfile.workspace = true
 proptest = { version = "1", default-features = false, features = ["std"] }

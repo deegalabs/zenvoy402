@@ -6,7 +6,9 @@
 //! bounded in size, requests are rate-limited per connection and across all connections, and a
 //! connection is closed when it goes `io_timeout` without a non-empty request or cannot take a
 //! response within `io_timeout`. The limits are daemon constants ([`LIMITS`]); no agent-API
-//! method reads or changes them (invariant 2).
+//! method reads or changes them (invariant 2). Before closing a connection it refused early
+//! (`busy`, an oversized line) the daemon reads and discards the rest of the refused request,
+//! bounded in bytes and time, so a client still writing it reads the refusal (#133).
 
 use std::{
     future::Future,
@@ -22,7 +24,10 @@ use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+        BufReader,
+    },
     sync::Semaphore,
     time::{timeout, timeout_at, Instant},
 };
@@ -33,6 +38,7 @@ use zenvoy_x402::ZcashNetwork;
 use crate::{
     flow::{AgentError, DryRunOutcome, FetchOutcome, Fetcher, Flow, HttpRequest, Payer},
     http::{MerchantFetcher, ResponseLimit},
+    level::Level,
     service::WalletHandle,
     wire::{self, Call},
 };
@@ -61,6 +67,12 @@ pub(crate) struct Limits {
     /// A connection is closed when this long passes without a non-empty request (blank lines
     /// and partial lines do not extend it), or when one response cannot be written in time.
     pub io_timeout: Duration,
+    /// After an early refusal (`busy`, an oversized request line), at most this many bytes of
+    /// the rest of the refused request are read and discarded before the close, so a client
+    /// still writing it reads the refusal instead of a reset (#133).
+    pub refusal_drain_bytes: usize,
+    /// ... and for at most this long.
+    pub refusal_drain_timeout: Duration,
 }
 
 pub(crate) const LIMITS: Limits = Limits {
@@ -72,6 +84,8 @@ pub(crate) const LIMITS: Limits = Limits {
     global_requests_per_second: 50,
     global_burst: 50,
     io_timeout: Duration::from_secs(30),
+    refusal_drain_bytes: 8 * 1024 * 1024,
+    refusal_drain_timeout: Duration::from_secs(1),
 };
 
 /// Longest answer line the bundled agent clients read: 64 MiB (`zenvoyd agent`, and
@@ -294,7 +308,7 @@ fn ok_response(id: Value, result: Value) -> Value {
     json!({ "id": id, "ok": true, "result": result })
 }
 
-fn error_response(id: Value, e: &AgentError) -> Value {
+pub(crate) fn error_response(id: Value, e: &AgentError) -> Value {
     let mut err = json!({
         "code": e.code,
         "message": e.message,
@@ -307,7 +321,20 @@ fn error_response(id: Value, e: &AgentError) -> Value {
     json!({ "id": id, "ok": false, "error": err })
 }
 
-/// Reads one line of at most `max` bytes; `Ok(None)` on EOF.
+/// A request line longer than the limit; the rest of it is still unread.
+#[derive(Debug)]
+struct LineTooLong(usize);
+
+impl std::fmt::Display for LineTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line exceeds {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for LineTooLong {}
+
+/// Reads one line of at most `max` bytes; `Ok(None)` on EOF. A longer line is [`LineTooLong`]
+/// and is left partly unread.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     r: &mut R,
     max: usize,
@@ -327,7 +354,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             None => (available, None),
         };
         if buf.len() + chunk.len() > max {
-            return Err(anyhow!("line exceeds {max} bytes"));
+            return Err(LineTooLong(max).into());
         }
         buf.extend_from_slice(chunk);
         let consumed = done.unwrap_or(available.len());
@@ -418,6 +445,35 @@ impl Shared {
     }
 }
 
+/// Reads and discards what the peer still sends of a request refused before it was read
+/// whole, so that closing does not reset a connection with unread input and the peer, still
+/// writing, reads the refusal (#133). Stops at the end of that request line, at EOF, after
+/// `max_bytes` or after `limit`, whichever comes first; the bytes go into one fixed buffer and
+/// are never parsed or handled. Called with the connection's slot (oversized line) or a drain
+/// slot (`busy`) held, so the number of drains is bounded.
+async fn drain_refused<R: AsyncRead + Unpin>(rd: &mut R, max_bytes: usize, limit: Duration) {
+    let mut buf = vec![0u8; 8192];
+    let mut left = max_bytes;
+    let _ = timeout(limit, async {
+        while left > 0 {
+            let want = buf.len().min(left);
+            let Some(window) = buf.get_mut(..want) else {
+                return;
+            };
+            match rd.read(window).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    left = left.saturating_sub(n);
+                    if window.get(..n).is_some_and(|got| got.contains(&b'\n')) {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
 /// Writes one JSON line within `limit`; false if the peer is gone or not reading.
 async fn write_line<W: AsyncWrite + Unpin>(wr: &mut W, v: &Value, limit: Duration) -> bool {
     matches!(
@@ -431,6 +487,7 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     limits: Limits,
     shared: Arc<Shared>,
+    stop: Arc<Level>,
 ) {
     let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = BufReader::new(rd);
@@ -439,11 +496,19 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     // line cannot keep a connection (and its slot) alive.
     let mut idle_deadline = Instant::now() + limits.io_timeout;
     loop {
-        let read = timeout_at(
-            idle_deadline,
-            read_bounded_line(&mut rd, limits.max_request_bytes),
-        )
-        .await;
+        // After the shutdown signal no further request is read: an idle connection closes at
+        // once, one with an answer in progress closes after writing it (ADR-0030).
+        if stop.is_set() {
+            break;
+        }
+        let read = tokio::select! {
+            biased;
+            () = stop.wait() => break,
+            r = timeout_at(
+                idle_deadline,
+                read_bounded_line(&mut rd, limits.max_request_bytes),
+            ) => r,
+        };
         let line = match read {
             Ok(Ok(Some(l))) => l,
             Ok(Ok(None)) => break,
@@ -454,7 +519,17 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
                     Value::Null,
                     &AgentError::coarse("invalid_request", "request too large or not UTF-8"),
                 );
-                let _ = write_line(&mut wr, &resp, limits.io_timeout).await;
+                // Only an oversized line is left partly unread; a line that is not UTF-8 was
+                // read to its end.
+                if write_line(&mut wr, &resp, limits.io_timeout).await && e.is::<LineTooLong>() {
+                    let _ = timeout(REFUSAL_WRITE_TIMEOUT, wr.shutdown()).await;
+                    drain_refused(
+                        &mut rd,
+                        limits.refusal_drain_bytes,
+                        limits.refusal_drain_timeout,
+                    )
+                    .await;
+                }
                 break;
             }
             Err(_) => {
@@ -484,21 +559,74 @@ async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// How the daemon's shutdown reaches the agent API (ADR-0030, shutdown): stops the accept loop
+/// and the connection loops, and waits until every answer in progress is written. Cheap to
+/// clone; the clone held by the shutdown path shares the listener's connection slots.
+#[derive(Clone)]
+pub struct Control {
+    stop: Arc<Level>,
+    connections: Arc<Semaphore>,
+    max_connections: usize,
+}
+
+impl Control {
+    /// The daemon's own: sized by [`LIMITS`].
+    pub fn daemon() -> Self {
+        Self::new(&LIMITS)
+    }
+
+    pub(crate) fn new(limits: &Limits) -> Self {
+        Control {
+            stop: Arc::new(Level::default()),
+            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            max_connections: limits.max_connections,
+        }
+    }
+
+    /// Sets the signal: no connection is accepted and no further request is read. Never
+    /// cleared. An answer being written is not cut.
+    pub fn stop(&self) {
+        self.stop.set();
+    }
+
+    /// Waits until every connection slot is back, which means every answer in progress is
+    /// written (a write is bounded by `io_timeout`) and every idle connection is closed, or
+    /// until `limit`. True if all slots came back.
+    pub async fn drained(&self, limit: Duration) -> bool {
+        let all = u32::try_from(self.max_connections).unwrap_or(u32::MAX);
+        matches!(
+            timeout(limit, self.connections.acquire_many(all)).await,
+            Ok(Ok(_))
+        )
+    }
+}
+
 /// Admission control shared by the Unix-socket and named-pipe accept loops.
 pub(crate) struct Gate<H> {
     handler: Arc<H>,
+    control: Control,
     connections: Arc<Semaphore>,
     refusals: Arc<Semaphore>,
+    /// Drains after a written `busy`, separate from `refusals` so a drain never delays the
+    /// next refusal; when none is free the refused connection is closed at once.
+    drains: Arc<Semaphore>,
     limits: Limits,
     shared: Arc<Shared>,
 }
 
 impl<H: Handler> Gate<H> {
+    #[cfg_attr(not(test), allow(dead_code))] // the daemon builds its gate with `with_control`
     pub(crate) fn new(handler: Arc<H>, limits: Limits) -> Self {
+        Self::with_control(handler, limits, Control::new(&limits))
+    }
+
+    pub(crate) fn with_control(handler: Arc<H>, limits: Limits, control: Control) -> Self {
         Gate {
             handler,
-            connections: Arc::new(Semaphore::new(limits.max_connections)),
+            connections: control.connections.clone(),
+            control,
             refusals: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
+            drains: Arc::new(Semaphore::new(limits.max_refusals_in_flight)),
             limits,
             shared: Arc::new(Shared {
                 global: Mutex::new(TokenBucket::new(
@@ -519,8 +647,9 @@ impl<H: Handler> Gate<H> {
                 let handler = self.handler.clone();
                 let limits = self.limits;
                 let shared = self.shared.clone();
+                let stop = self.control.stop.clone();
                 tokio::spawn(async move {
-                    serve_connection(handler, stream, limits, shared).await;
+                    serve_connection(handler, stream, limits, shared, stop).await;
                     drop(permit);
                 });
             }
@@ -529,6 +658,8 @@ impl<H: Handler> Gate<H> {
                 let Ok(permit) = self.refusals.clone().try_acquire_owned() else {
                     return; // dropping the stream closes it without a reply
                 };
+                let limits = self.limits;
+                let drains = self.drains.clone();
                 tokio::spawn(async move {
                     let mut stream = stream;
                     let resp = error_response(
@@ -537,8 +668,19 @@ impl<H: Handler> Gate<H> {
                     );
                     if write_line(&mut stream, &resp, REFUSAL_WRITE_TIMEOUT).await {
                         let _ = timeout(REFUSAL_WRITE_TIMEOUT, stream.shutdown()).await;
+                        // The refusal slot covers only the write: the next caller can still be
+                        // told `busy` while this connection drains. The drain takes a slot of
+                        // its own, and without one the connection is closed now.
+                        drop(permit);
+                        if let Ok(_drain) = drains.try_acquire_owned() {
+                            drain_refused(
+                                &mut stream,
+                                limits.refusal_drain_bytes,
+                                limits.refusal_drain_timeout,
+                            )
+                            .await;
+                        }
                     }
-                    drop(permit);
                 });
             }
         }
@@ -546,18 +688,27 @@ impl<H: Handler> Gate<H> {
 }
 
 #[cfg(unix)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, mode: u32, control: Control) -> Result<()> {
     let listener = bind_unix(endpoint, mode)?;
     info!(socket = %endpoint.display(), mode = %format!("{mode:o}"), "agent API listening");
-    accept_unix(listener, Gate::new(api, LIMITS)).await
+    accept_unix(listener, Gate::with_control(api, LIMITS, control)).await
 }
 
 /// Accept errors (e.g. EMFILE) are transient: back off and keep serving instead of stopping
 /// the daemon.
 #[cfg(unix)]
 async fn accept_unix<H: Handler>(listener: tokio::net::UnixListener, gate: Gate<H>) -> Result<()> {
+    let stop = gate.control.stop.clone();
     loop {
-        match listener.accept().await {
+        if stop.is_set() {
+            return Ok(());
+        }
+        let accepted = tokio::select! {
+            biased;
+            () = stop.wait() => return Ok(()),
+            a = listener.accept() => a,
+        };
+        match accepted {
             Ok((stream, _)) => gate.admit(stream),
             Err(e) => {
                 warn!(error = %e, "agent API accept failed; retrying");
@@ -593,7 +744,7 @@ pub(crate) fn bind_unix(endpoint: &Path, mode: u32) -> Result<tokio::net::UnixLi
 }
 
 #[cfg(windows)]
-pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
+pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32, control: Control) -> Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
     let name = endpoint.to_string_lossy().to_string();
     // Only the first instance may fail the call: it proves no other process owns the name.
@@ -602,9 +753,14 @@ pub async fn serve(api: Arc<Api>, endpoint: &Path, _mode: u32) -> Result<()> {
         .reject_remote_clients(true)
         .create(&name)?;
     info!(pipe = %name, "agent API listening");
-    let gate = Gate::new(api, LIMITS);
+    let gate = Gate::with_control(api, LIMITS, control);
+    let stop = gate.control.stop.clone();
     loop {
-        let connected = server.connect().await;
+        let connected = tokio::select! {
+            biased;
+            () = stop.wait() => return Ok(()),
+            c = server.connect() => c,
+        };
         // Always have the next instance listening before handing this one off. Errors here
         // (a client that vanished, resource exhaustion) are transient: back off and retry
         // instead of stopping the agent API.
@@ -1014,6 +1170,8 @@ mod tests {
             global_requests_per_second: 1000,
             global_burst: 1000,
             io_timeout: Duration::from_secs(5),
+            refusal_drain_bytes: LIMITS.refusal_drain_bytes,
+            refusal_drain_timeout: Duration::from_secs(2),
         }
     }
 
@@ -1031,6 +1189,109 @@ mod tests {
         })
         .await
         .expect("condition not reached within 5 s");
+    }
+
+    // ---- shutdown (ADR-0030) ----
+
+    #[tokio::test]
+    async fn the_shutdown_answer_is_written_before_the_drain_ends() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+
+        control.stop();
+        assert!(
+            !control.drained(Duration::from_millis(100)).await,
+            "an answer in progress holds the drain"
+        );
+        hold.add_permits(1);
+        assert!(control.drained(Duration::from_secs(2)).await);
+        // The slot came back only after the answer was written: it is there to read now.
+        let resp = timeout(Duration::from_millis(500), c.recv())
+            .await
+            .expect("written before the drain ended")
+            .expect("an answer, not a close");
+        assert_eq!(resp["ok"], true);
+        assert!(c.recv().await.is_none(), "closed after the answer");
+    }
+
+    #[tokio::test]
+    async fn an_idle_kept_open_connection_does_not_hold_up_shutdown() {
+        let fake = Arc::new(Fake::default());
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        assert_eq!(c.recv().await.expect("answer")["ok"], true);
+        // The client keeps the connection open and says nothing.
+        let start = Instant::now();
+        control.stop();
+        assert!(control.drained(Duration::from_secs(3)).await);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "closed at once, not after the idle timeout"
+        );
+        assert!(c.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_request_is_read_after_the_signal() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let control = gate.control.clone();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        control.stop();
+        // A second line is already on the wire when the first answer is written.
+        c.send(STATUS).await;
+        hold.add_permits(2);
+        assert_eq!(c.recv().await.expect("the answer in progress")["ok"], true);
+        assert!(
+            c.recv().await.is_none(),
+            "closed without handling the second"
+        );
+        assert!(control.drained(Duration::from_secs(2)).await);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_made_after_the_signal_is_closed_unread() {
+        let fake = Arc::new(Fake::default());
+        let gate = Gate::new(fake.clone(), test_limits());
+        gate.control.stop();
+        let mut c = Client::connect(&gate);
+        c.send(STATUS).await;
+        assert!(c.recv().await.is_none());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_accept_loop_ends_on_the_signal_and_the_socket_refuses_new_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let gate = Gate::new(Arc::new(Fake::default()), test_limits());
+        let control = gate.control.clone();
+        let server = tokio::spawn(accept_unix(bind_unix(&path, 0o600).unwrap(), gate));
+        control.stop();
+        let ended = timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the accept loop ends")
+            .unwrap();
+        assert!(ended.is_ok());
+        assert!(tokio::net::UnixStream::connect(&path).await.is_err());
     }
 
     #[tokio::test]
@@ -1345,6 +1606,37 @@ mod tests {
         assert!(garbage.recv().await.is_none());
 
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+
+        // A line that is not UTF-8 was read to its end: nothing is drained after it, so the
+        // connection is closed at once though the client stays connected and the drain
+        // deadline is long.
+        let gate = Gate::new(
+            fake.clone(),
+            Limits {
+                max_connections: 1,
+                refusal_drain_timeout: Duration::from_secs(30),
+                ..test_limits()
+            },
+        );
+        let mut garbage = Client::connect(&gate);
+        garbage.send_bytes(&[0xff, 0xfe, b'\n']).await;
+        assert_eq!(code(&garbage.recv().await.unwrap()), "invalid_request");
+        wait_for_close(&mut garbage).await;
+        wait_until(|| gate.connections.available_permits() == 1).await;
+    }
+
+    #[test]
+    fn the_production_refusal_drain_bounds() {
+        assert_eq!(LIMITS.refusal_drain_bytes, 8 * 1024 * 1024);
+        assert_eq!(LIMITS.refusal_drain_timeout, Duration::from_secs(1));
+        // One drain slot per refusal slot.
+        let gate = Gate::new(Arc::new(Fake::default()), LIMITS);
+        assert_eq!(
+            gate.drains.available_permits(),
+            gate.refusals.available_permits()
+        );
+        assert_eq!(gate.refusals.available_permits(), 64);
+        assert_eq!(gate.connections.available_permits(), 16);
     }
 
     #[test]
@@ -1409,9 +1701,387 @@ mod tests {
         server.abort();
     }
 
+    // An agent that disconnects while its request runs does not cancel it: the call runs on as
+    // if the agent were still connected, and a payment it makes is recorded like any other
+    // (ADR-0030).
+    #[tokio::test]
+    async fn a_disconnect_does_not_cancel_the_request_in_progress() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let gate = Gate::new(fake.clone(), test_limits());
+        let mut client = Client::connect(&gate);
+        client.send("{\"method\":\"pay_and_fetch\"}\n").await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hold.add_permits(1);
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- the drain before closing a refused connection (#133) ----
+
+    /// A client like Node's, which loses unread input once a write fails: it writes the whole
+    /// request and only then reads, with no wait before the write. Without the daemon's drain
+    /// a refused connection makes the write fail.
+    #[cfg(unix)]
+    async fn write_whole_then_read(path: &Path, payload: &[u8]) -> Result<Value, String> {
+        let mut conn = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        timeout(Duration::from_secs(10), conn.write_all(payload))
+            .await
+            .map_err(|_| "write timed out".to_string())?
+            .map_err(|e| format!("write failed: {e}"))?;
+        let mut rd = BufReader::new(conn);
+        let mut line = String::new();
+        timeout(Duration::from_secs(10), rd.read_line(&mut line))
+            .await
+            .map_err(|_| "read timed out".to_string())?
+            .map_err(|e| format!("read failed: {e}"))?;
+        serde_json::from_str(&line).map_err(|e| format!("no answer line ({e}): {line:?}"))
+    }
+
+    /// Runs `runs` large requests against `path`; the errors of those that did not read
+    /// `expected`.
+    #[cfg(unix)]
+    async fn refusal_misses(path: &Path, runs: usize, expected: &str) -> Vec<String> {
+        // 4 MiB of request line, far above the socket buffer, and above the 1 MiB line limit.
+        let payload = format!(
+            "{{\"method\":\"status\",\"pad\":\"{}\"}}\n",
+            "a".repeat(4 * 1024 * 1024)
+        );
+        let mut misses = Vec::new();
+        for _ in 0..runs {
+            match write_whole_then_read(path, payload.as_bytes()).await {
+                Ok(v) if code(&v) == expected => {}
+                Ok(v) => misses.push(format!("answer {v}")),
+                Err(e) => misses.push(e),
+            }
+        }
+        misses
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_writing_a_large_request_reads_the_refusal_without_waiting() {
+        const RUNS: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+
+        // `busy`: the only slot is held, so every large request is refused unread.
+        let busy_path = dir.path().join("busy.sock");
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let limits = Limits {
+            max_connections: 1,
+            max_request_bytes: LIMITS.max_request_bytes,
+            ..test_limits()
+        };
+        let busy_server = tokio::spawn(accept_unix(
+            bind_unix(&busy_path, 0o600).unwrap(),
+            Gate::new(fake.clone(), limits),
+        ));
+        let mut holder = tokio::net::UnixStream::connect(&busy_path).await.unwrap();
+        holder.write_all(STATUS.as_bytes()).await.unwrap();
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        let misses = refusal_misses(&busy_path, RUNS, "busy").await;
+        assert!(
+            misses.is_empty(),
+            "{} of {RUNS} lost: {misses:?}",
+            misses.len()
+        );
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "only the holder handled"
+        );
+        hold.add_permits(1);
+        busy_server.abort();
+
+        // An oversized line: refused after 1 MiB, while the client is still writing.
+        let big_path = dir.path().join("big.sock");
+        let fake = Arc::new(Fake::default());
+        let limits = Limits {
+            max_connections: 16,
+            max_request_bytes: LIMITS.max_request_bytes,
+            ..test_limits()
+        };
+        let big_server = tokio::spawn(accept_unix(
+            bind_unix(&big_path, 0o600).unwrap(),
+            Gate::new(fake.clone(), limits),
+        ));
+        let misses = refusal_misses(&big_path, RUNS, "invalid_request").await;
+        assert!(
+            misses.is_empty(),
+            "{} of {RUNS} lost: {misses:?}",
+            misses.len()
+        );
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            0,
+            "drained bytes are never handled"
+        );
+        big_server.abort();
+    }
+
+    /// Writes `a` without a newline until the daemon closes; the bytes written.
+    async fn write_until_closed(c: &mut Client, within: Duration) -> usize {
+        let chunk = [b'a'; 4096];
+        let mut written = 0;
+        timeout(within, async {
+            while c.wr.write_all(&chunk).await.is_ok() {
+                written += chunk.len();
+            }
+        })
+        .await
+        .expect("the daemon kept reading past its drain cap");
+        written
+    }
+
+    #[tokio::test]
+    async fn the_refusal_drain_stops_at_the_end_of_the_line_or_its_byte_cap() {
+        const CAP: usize = 64 * 1024;
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let limits = Limits {
+            max_connections: 1,
+            refusal_drain_bytes: CAP,
+            // Long, so only the cap can end these drains within the test's wait.
+            refusal_drain_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        let gate = Gate::new(fake.clone(), limits);
+
+        // An oversized line that never ends: refused after 1 KiB, then drained up to the cap.
+        let mut big = Client::connect_with_buffer(&gate, 4096);
+        let n = write_until_closed(&mut big, Duration::from_secs(5)).await;
+        assert!(n >= CAP, "closed after {n} bytes, before draining {CAP}");
+        // Line limit, the read buffer, the cap, the pipe and one chunk.
+        assert!(n <= 1024 + 8192 + CAP + 4096 + 4096, "{n} bytes read");
+        assert_eq!(code(&big.recv().await.unwrap()), "invalid_request");
+        assert!(big.recv().await.is_none());
+        wait_until(|| gate.connections.available_permits() == 1).await;
+
+        // `busy`, with a client that writes forever.
+        let mut holder = Client::connect(&gate);
+        holder.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+        let mut refused = Client::connect_with_buffer(&gate, 4096);
+        let n = write_until_closed(&mut refused, Duration::from_secs(5)).await;
+        assert!(n >= CAP, "closed after {n} bytes, before draining {CAP}");
+        assert!(n <= CAP + 4096 + 4096, "{n} bytes read");
+        assert_eq!(code(&refused.recv().await.unwrap()), "busy");
+        assert!(refused.recv().await.is_none());
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
+
+        // A refused request that ends its line is closed at once, though the client stays
+        // connected: the drain stops at the newline, not at its 30 s deadline. (Reading EOF
+        // shows only the shutdown of the daemon's side; the freed slot shows the close.)
+        let mut whole = Client::connect(&gate);
+        whole.send(STATUS).await;
+        assert_eq!(code(&whole.recv().await.unwrap()), "busy");
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
+        let mut big = Client::connect(&gate);
+        big.send(&format!("{}\n", "a".repeat(2000))).await;
+        assert_eq!(code(&big.recv().await.unwrap()), "busy");
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
+        hold.add_permits(1);
+        assert_eq!(holder.recv().await.unwrap()["ok"], true);
+        drop(holder);
+        wait_until(|| gate.connections.available_permits() == 1).await;
+        let mut over = Client::connect(&gate);
+        over.send(&format!("{}\n", "a".repeat(2000))).await;
+        assert_eq!(code(&over.recv().await.unwrap()), "invalid_request");
+        wait_until(|| gate.connections.available_permits() == 1).await;
+        drop((whole, big, over));
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "only the holder handled"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_refusal_drain_stops_at_its_deadline() {
+        const DEADLINE: Duration = Duration::from_millis(300);
+        // Well past the deadline, well short of the I/O timeout (5 s).
+        const BOUND: Duration = Duration::from_millis(1500);
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let limits = Limits {
+            max_connections: 1,
+            refusal_drain_timeout: DEADLINE,
+            ..test_limits()
+        };
+        let gate = Gate::new(fake.clone(), limits);
+
+        // An oversized line, then a stall with the connection open.
+        let start = Instant::now();
+        let mut big = Client::connect(&gate);
+        big.send(&"a".repeat(2000)).await;
+        assert_eq!(code(&big.recv().await.unwrap()), "invalid_request");
+        // EOF shows the shutdown of the daemon's side; the freed slot shows the close.
+        wait_until(|| gate.connections.available_permits() == 1).await;
+        assert!(start.elapsed() < BOUND, "held {:?}", start.elapsed());
+        drop(big);
+
+        let mut holder = Client::connect(&gate);
+        holder.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+
+        // `busy`, then a stall.
+        let start = Instant::now();
+        let mut stalled = Client::connect(&gate);
+        stalled.send("{\"method\"").await;
+        assert_eq!(code(&stalled.recv().await.unwrap()), "busy");
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
+        assert!(start.elapsed() < BOUND, "held {:?}", start.elapsed());
+        drop(stalled);
+
+        // `busy`, with a client that keeps dripping bytes and never ends the line.
+        let start = Instant::now();
+        let mut drip = Client::connect(&gate);
+        let dripping = async {
+            while drip.wr.write_all(b"a").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), dripping)
+            .await
+            .expect("the daemon kept a dripping refused client past its deadline");
+        assert!(start.elapsed() < BOUND, "held {:?}", start.elapsed());
+        assert_eq!(code(&drip.recv().await.unwrap()), "busy");
+        wait_until(|| gate.drains.available_permits() == limits.max_refusals_in_flight).await;
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "only the holder handled"
+        );
+        hold.add_permits(1);
+    }
+
+    #[tokio::test]
+    async fn refused_clients_that_stay_connected_do_not_cost_the_next_caller_its_busy() {
+        let hold = Arc::new(Semaphore::new(0));
+        let fake = Arc::new(Fake {
+            hold: Some(hold.clone()),
+            ..Fake::default()
+        });
+        let limits = Limits {
+            max_connections: 1,
+            max_refusals_in_flight: 2,
+            refusal_drain_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        let gate = Gate::new(fake.clone(), limits);
+        let mut holder = Client::connect(&gate);
+        holder.send(STATUS).await;
+        wait_until(|| fake.in_flight.load(Ordering::SeqCst) == 1).await;
+
+        // As many refused clients as there are refusal slots, each told `busy` and then
+        // connected without writing anything.
+        let mut quiet = Vec::new();
+        for _ in 0..limits.max_refusals_in_flight {
+            let mut c = Client::connect(&gate);
+            assert_eq!(code(&c.recv().await.unwrap()), "busy");
+            quiet.push(c);
+        }
+        // The next caller is still told `busy`, not closed without a reply.
+        let mut next = Client::connect(&gate);
+        next.send(STATUS).await;
+        assert_eq!(
+            code(&next.recv().await.expect("a refusal, not a silent close")),
+            "busy"
+        );
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            1,
+            "only the holder handled"
+        );
+        hold.add_permits(1);
+        drop(quiet);
+    }
+
+    /// Writes one byte at a time until the daemon has closed the connection (a write fails),
+    /// which a shutdown of its side alone does not cause. Fails the test after 5 s.
+    async fn wait_for_close(c: &mut Client) {
+        timeout(Duration::from_secs(5), async {
+            while c.wr.write_all(b"a").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the daemon did not close the connection within 5 s");
+    }
+
+    #[tokio::test]
+    async fn refusal_drains_are_bounded_by_their_own_slots() {
+        let fake = Arc::new(Fake::default());
+        let limits = Limits {
+            max_connections: 1,
+            max_refusals_in_flight: 1,
+            refusal_drain_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        let gate = Gate::new(fake.clone(), limits);
+
+        // An oversized line whose client stalls: the daemon shuts down its side, and its
+        // drain keeps the only connection slot.
+        let mut big = Client::connect(&gate);
+        big.send(&"a".repeat(2000)).await;
+        assert_eq!(code(&big.recv().await.unwrap()), "invalid_request");
+        assert!(big.recv().await.is_none(), "the daemon's side is shut down");
+        assert_eq!(gate.connections.available_permits(), 0);
+        let mut refused = Client::connect(&gate);
+        refused.send("{\"method\"").await;
+        assert_eq!(
+            code(&refused.recv().await.unwrap()),
+            "busy",
+            "a draining connection still holds its slot"
+        );
+        assert!(
+            refused.recv().await.is_none(),
+            "the daemon's side is shut down"
+        );
+        // That refusal's drain keeps the only drain slot and frees its refusal slot.
+        wait_until(|| gate.refusals.available_permits() == 1).await;
+        assert_eq!(gate.drains.available_permits(), 0);
+
+        // The next one is still told `busy`, and with no drain slot free it is closed at once.
+        let mut next = Client::connect(&gate);
+        next.send("{\"method\"").await;
+        assert_eq!(code(&next.recv().await.unwrap()), "busy");
+        wait_for_close(&mut next).await;
+        wait_until(|| gate.refusals.available_permits() == 1).await;
+        assert_eq!(gate.drains.available_permits(), 0, "still the first drain");
+
+        // The clients leave; the slots come back and a normal client is served.
+        drop(big);
+        drop(refused);
+        wait_until(|| gate.connections.available_permits() == 1).await;
+        wait_until(|| gate.drains.available_permits() == 1).await;
+        let mut normal = Client::connect(&gate);
+        normal.send(STATUS).await;
+        assert_eq!(normal.recv().await.unwrap()["ok"], true);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
     /// #118: a daemon that reads at most `read_bytes` of the request, writes `answer` (or
-    /// nothing) and closes with the rest unread, as zenvoyd does for an oversized request
-    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+    /// nothing) and closes with the rest unread, as zenvoyd did for an oversized request
+    /// (`invalid_request`) or a connection over its cap (`busy`, nothing read) before #133, and
+    /// still does past its drain bounds (8 MiB, 1 s) or with a daemon older than that.
     #[cfg(unix)]
     async fn early_close(answer: Option<Value>, read_bytes: usize, method: &str) -> Result<Value> {
         early_close_raw(answer.map(|a| format!("{a}\n")), read_bytes, method).await

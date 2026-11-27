@@ -1,7 +1,9 @@
 # ADR-0011: Agent API over a local socket and the pay_and_fetch flow
 
-- **Status:** Accepted. ADR-0018 (Proposed) would scope the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
+- **Status:** Accepted. ADR-0018 (accepted 2026-11-23) scopes the "operator CLI commands requiring the passphrase" clause; the agent API's method list is unaffected.
 - **Date:** 2026-11-11
+
+**Amendment 2026-11-23 (issue #74, [ADR-0030](0030-pending-payments-across-restarts.md)):** pending payments are no longer held in memory only. They are kept in an authenticated store in the data directory and survive a restart until they expire (the challenge's `maxTimeoutSeconds` plus `--max-wait`, downtime included); only a delivery of the entry's own transaction, its expiry or an operator command removes one. A store that is full, cannot be written or hit an internal error answers `unavailable` before any money moves. The "Pending payments live in memory" consequence of the 2026-11-18 amendment no longer holds.
 
 **Amendment 2026-11-20 (ADR-0029, Proposed):** every error also carries `retryable` and `owner_action`, booleans fixed by the code, its fixed message and whether a txid is attached; the codes are listed once in `crates/zenvoyd/agent-error-codes.json`. See [ADR-0029](0029-agent-api-error-contract.md).
 

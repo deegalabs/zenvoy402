@@ -113,8 +113,8 @@ test("policy denials become tool errors with the code, and txid when money moved
 
 // #113 / #36: the adapter tells the model whether to retry, from the daemon's retryable and
 // owner_action, or, from an older daemon, from the not_accepted message category.
-const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
-const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it";
+const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
+const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires";
 const errWith = (error: Json) => makeClient("x", async (req) => ({ id: req.id, ok: false, error }));
 const payCall = async (z: ReturnType<typeof makeClient>) =>
   ((await handle(z, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "pay_and_fetch", arguments: { url: "https://x/" } } })) as Json).result as Json;
@@ -132,6 +132,16 @@ test("a not_accepted refused for good tells the model not to retry and to involv
     assert.doesNotMatch(t, /reuses it/);
     assert.deepEqual(r.structuredContent, { error: { code: "not_accepted", retryable: false, ownerAction: true, txid } });
   }
+});
+
+test("a shutdown not_accepted that is not on disk is not described as a merchant refusal", async () => {
+  const txid = "cd".repeat(32);
+  const message = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase";
+  const r = await payCall(errWith({ code: "not_accepted", message, txid, retryable: false, owner_action: true }));
+  const t = (r.content as Json[])[0].text as string;
+  assert.match(t, /do not retry/i);
+  assert.match(t, /operator/);
+  assert.doesNotMatch(t, /refused it for good/);
 });
 
 test("a not_accepted not yet accepted tells the model to retry the same request later", async () => {

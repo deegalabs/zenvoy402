@@ -613,13 +613,15 @@ fn entries_word(n: usize) -> &'static str {
     }
 }
 
-/// The data directory's files FILE-05 probes.
-fn data_files() -> [&'static str; 4] {
+/// The data directory's files FILE-05 probes: FILE-03's files, the pending-payment store
+/// included, without the ledger's lock file.
+fn data_files() -> [&'static str; 5] {
     [
         zenvoy_keystore::KEYSTORE_FILE,
         zenvoy_guard::policy::POLICY_FILE,
         zenvoy_guard::ledger::LEDGER_FILE,
         zenvoy_wallet::WALLET_DB_FILE,
+        crate::pending::PENDING_FILE,
     ]
 }
 
@@ -659,7 +661,8 @@ fn plan_file05(pl: &mut Planner, opts: &Options) -> Part {
     let plan = pl.push(dir, Access::Read);
     p.items.push(pl.mk(dir, Access::Read, plan));
     // Without a keystore or a policy the directory is not shown to be the daemon's; the ledger
-    // and the wallet DB may not exist before the first run (ADR-0028, decision 28).
+    // and the wallet DB may not exist before the first run (ADR-0028, decision 28), nor the
+    // pending-payment store before the first start or after an operator moved it aside.
     let required = [
         zenvoy_keystore::KEYSTORE_FILE,
         zenvoy_guard::policy::POLICY_FILE,
