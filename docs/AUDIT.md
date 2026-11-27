@@ -23,7 +23,8 @@ The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](I
 | Daemon | `crates/zenvoyd` | ~20,200 (of which `doctor` ~13,900, tests included) | **Yes** | Agent API (socket), payment flow, merchant fetchers, wallet-owner task, CLI, `unlock-service`, `doctor` (deployment self-test; runs as root and reads account data, rule files, unit files, `systemctl show` and `/proc`; its probe child is the only code that changes privilege; ADR-0028) |
 | Deployment | `deploy/systemd`, `deploy/docker` | config | **Yes** | The isolation boundary in practice |
 | SDKs / MCP adapter | `sdk/` | ~800 (Py/TS) | Light | Thin clients of the socket API. They hold no secrets and are part of the untrusted side |
-| Benchmarks, demo merchant, spikes | `crates/zenvoy-bench`, `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |
+| Demo isolation scripts | `demo/setup-isolation.sh`, `demo/run-demo.sh`, `demo/lib-isolation-checks.sh`, `demo/test-isolation-checks.sh` | shell | **Yes** | They enforce the checkable parts of the ADR-0023 precondition in the reference deployment |
+| Benchmarks, demo merchant, other demo code, spikes | `crates/zenvoy-bench`, `demo/merchant`, `demo/gate2-cipherpay` and the rest of `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |
 
 Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the six reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
 
@@ -119,4 +120,4 @@ These are stated so reviewers can confirm, refute, or rate them.
 
 ## 8. Contact and reporting
 
-Report findings privately to the maintainers through the GitHub repository (`deegalabs/zenvoy402`, private during pre-alpha). Please do not open public issues for unfixed vulnerabilities.
+See [SECURITY.md](../SECURITY.md) for the private reporting channel and the scope. Please do not open public issues for unfixed vulnerabilities.

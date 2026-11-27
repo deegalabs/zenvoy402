@@ -27,6 +27,7 @@ AI agents are untrusted actors: prompt injection and hallucination can turn them
 ## Design
 
 - [Threat model](docs/threat-model.md)
+- [Security policy and private reporting](SECURITY.md)
 - [Architecture decisions](docs/adr/)
 - [Roadmap](docs/roadmap.md)
 - [Invariants and their tests](docs/INVARIANTS.md) · [On-chain proof](docs/PROOF.md) · [Agent API](docs/API.md)
