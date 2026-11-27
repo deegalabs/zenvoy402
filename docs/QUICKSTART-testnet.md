@@ -61,8 +61,10 @@ This does four things:
 
    ```
    policy OK: per-call 100000 zats, 24h budget 300000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
-     api.zenvoy-demo.test -> utest1… (max 60000 zats)
+     api.zenvoy-demo.test -> utest1… (max 60000 zats; private addresses allowed (ADR-0034))
    ```
+
+   The demo merchant runs on this machine (127.0.0.1), so the policy sets `allow_private_addresses = true` on its domain. Without that key zenvoyd refuses to connect to a merchant name that resolves to a loopback, private, link-local or other non-public address: the agent gets `fetch_failed` and the daemon's log says "fetch refused: the merchant's address is not publicly routable". Set the key only for your own local or private test merchant; it is refused on mainnet ([ADR-0034](adr/0034-merchant-address-policy.md)).
 
 Everything lives in `~/.zenvoy-playground`. Your normal wallet in `~/.zenvoy`, if you have one, is not touched.
 
@@ -139,7 +141,7 @@ In the daemon terminal, step 2 shows the payment being proven (about 2 s), broad
 
 ## 6. Use Claude Code as the agent
 
-The MCP adapter ([sdk/mcp](../sdk/mcp)) gives Claude Code three tools: `pay_and_fetch`, `check_payment` and `zenvoy_status`. It holds no secrets, and it has no tool to pay an arbitrary address or to change the policy.
+The MCP adapter ([sdk/mcp](../sdk/mcp)) gives Claude Code two tools: `pay_and_fetch` (with an optional `dry_run` that shows the price and the policy's verdict without paying) and `zenvoy_status`. It holds no secrets, and it has no tool to pay an arbitrary address or to change the policy.
 
 ```sh
 bash demo/local-playground.sh mcp
@@ -183,7 +185,7 @@ PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh
 
 The script logs go to a fresh 0700 directory under `/var/log` (printed at the start). Do not copy a wallet that holds real value into the demo (`WALLET_SRC`). Do not run the isolation demo on WSL expecting evidence for the claim.
 
-`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every attack check prints PASS or FAIL (20 in the reference run; the precondition lines print CHECK or NOT CHECKED and are not counted); the reference run is in [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
+`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every attack check prints PASS or FAIL (20 in the reference run; the precondition lines print CHECK or NOT CHECKED and are not counted); the reference run is in [results/20261124T1326Z-native-linux-demo-transcript.txt](../results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33 (root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget). The earlier WSL2 run is [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
 
 ## Troubleshooting
 

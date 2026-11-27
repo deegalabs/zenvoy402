@@ -464,6 +464,27 @@ install_trusted() {
   install -m 0755 -o root -g root "$real" "$2"
 }
 
+# setup_data_dir BASE DATA WALLET_SRC OWNER GROUP : BASE and DATA end up owned by OWNER:GROUP and
+# 0700. A missing DATA is copied from WALLET_SRC when one is given (without its socket and lock),
+# and created empty otherwise; an existing DATA is kept and WALLET_SRC is not copied over it.
+setup_data_dir() {
+  local base="$1" data="$2" src="$3" owner="$4" group="$5"
+  install -d -m 0700 -o "$owner" -g "$group" "$base" || return 1
+  if [ ! -e "$data" ]; then
+    if [ -n "$src" ]; then
+      echo "WARNING: WALLET_SRC copies an existing wallet into the demo. Use a throwaway testnet wallet only, never one with real value." >&2
+      cp -a -- "$src" "$data" || { rm -rf -- "$data"; return 1; }  # never leave a partial copy a rerun would keep
+      rm -f -- "$data/zenvoyd.sock" "$data/ledger.lock" || return 1
+    else
+      install -d -m 0700 -o "$owner" -g "$group" "$data" || return 1
+    fi
+  elif [ -n "$src" ]; then
+    echo "NOTE: $data already exists; WALLET_SRC is not copied over it." >&2
+  fi
+  chown -R -- "$owner:$group" "$base" || return 1
+  chmod 0700 -- "$base" "$data"
+}
+
 # preconditions_report AGENT : runs the account checks and prints one line per check. Lines that
 # passed start with "CHECK", lines that could not run with "NOT CHECKED"; neither is a PASS line,
 # so the PASS count of the attack demo stays the count of attack checks. Returns 1 if refused.

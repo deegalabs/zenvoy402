@@ -29,7 +29,7 @@ done
 . "$_HERE/lib-isolation-checks.sh"
 [ "$(id -u)" = 0 ] || { echo "refusing: run as root" >&2; exit 1; }
 if is_wsl; then
-  echo "WARNING: WSL detected. This demo was recorded on WSL2, where the isolation claim is not made (#32); do not read a PASS here as evidence for a deployment." >&2
+  echo "WARNING: WSL detected. The isolation claim is not made for WSL (ADR-0023); do not read a PASS here as evidence for a deployment." >&2
 fi
 
 : "${SRC_TARGET:?set SRC_TARGET to the cargo release directory}"
@@ -68,16 +68,8 @@ setup_checks_passed
 install_trusted "$SRC_TARGET/zenvoyd" /usr/local/bin/zenvoyd || exit 1
 install_trusted "$SRC_TARGET/zenvoy-demo-merchant" /usr/local/bin/zenvoy-demo-merchant || exit 1
 
-install -d -m 0700 -o zenvoy -g zenvoy /var/lib/zenvoy
 install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
-
-if [ -n "$WALLET_SRC" ] && [ ! -e "$DATA" ]; then
-  echo "WARNING: WALLET_SRC copies an existing wallet into the demo. Use a throwaway testnet wallet only, never one with real value." >&2
-  cp -a "$WALLET_SRC" "$DATA"
-  rm -f "$DATA/zenvoyd.sock" "$DATA/ledger.lock"
-fi
-chown -R zenvoy:zenvoy /var/lib/zenvoy
-chmod 0700 /var/lib/zenvoy "$DATA"
+setup_data_dir /var/lib/zenvoy "$DATA" "$WALLET_SRC" zenvoy zenvoy || exit 1
 
 install -d -m 0700 "$MERCHANT"
 [ -e "$MERCHANT/merchant.ufvk" ] || /usr/local/bin/zenvoy-demo-merchant --dir "$MERCHANT" init >/dev/null
@@ -100,6 +92,7 @@ max_internal_per_day = 24
 [domains."$HOST"]
 pay_to = "$PAY_TO"
 max_price_zats = 60000
+allow_private_addresses = true      # the demo merchant listens on 127.0.0.1 (testnet only, ADR-0034)
 EOF
 chown zenvoy:zenvoy "$DATA/policy.toml"
 chmod 0600 "$DATA/policy.toml"

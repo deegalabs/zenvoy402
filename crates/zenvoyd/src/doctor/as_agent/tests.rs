@@ -7,7 +7,7 @@ use crate::doctor::{
     probe::Target,
     run,
     sys::FakeSys,
-    tests::{by_id, reference, DATA_DIR, DATA_FILES, SOCKET},
+    tests::{by_id, reference, DATA_DIR, DATA_FILES, EACCES, SOCKET},
     Options, Report, Status,
 };
 
@@ -573,6 +573,34 @@ fn file05_needs_the_keystore_and_policy_and_names_what_is_absent() {
     assert_eq!(st(&r, "FILE-05"), Status::Pass);
     assert!(by_id(&r, "FILE-05").reason.contains("ledger.jsonl absent"));
     assert!(by_id(&r, "FILE-05").reason.contains("wallet.sqlite absent"));
+}
+
+// ---- FILE-05 and the pending-payment store ----
+
+#[test]
+fn file05_probes_the_pending_store_when_it_exists() {
+    let pending = format!("{DATA_DIR}/{}", crate::pending::PENDING_FILE);
+    // Absent (before the first run, or moved aside by an operator command): PASS, named.
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "FILE-05"), Status::Pass);
+    assert!(by_id(&r, "FILE-05").reason.contains("pending.json absent"));
+
+    let with_store = || {
+        let (mut s, o) = reference();
+        s.file(&pending, 998, 998, 0o600, "");
+        for a in [Access::Read, Access::Write, Access::OpenRead] {
+            s.probe(&pending, a, EACCES);
+        }
+        (s, o)
+    };
+    let (s, o) = with_store();
+    assert_eq!(st(&go(&s, &o), "FILE-05"), Status::Pass);
+    for access in [Access::Read, Access::Write, Access::OpenRead] {
+        let (mut s, o) = with_store();
+        s.probe(&pending, access, Ok(()));
+        assert_eq!(st(&go(&s, &o), "FILE-05"), Status::Fail, "{access:?}");
+    }
 }
 
 // ---- nothing in a journal directory is skipped without a record ----

@@ -71,7 +71,16 @@ fn owner_text(owners: &[u32]) -> String {
     }
 }
 
-fn controlled(sys: &dyn Sys, path: &Path, owners: &[u32]) -> Result<Kind, Walk> {
+/// Who may own a step of a walk.
+#[derive(Clone, Copy)]
+enum Owners<'a> {
+    Listed(&'a [u32]),
+    /// Any owner; only the group and other write bits are judged. Used to find where a path
+    /// leads before its owner is known, never as a verdict on its own.
+    Any,
+}
+
+fn controlled(sys: &dyn Sys, path: &Path, owners: Owners) -> Result<Kind, Walk> {
     let meta = match sys.lstat(path) {
         Ok(m) => m,
         Err(SysError::NotFound) => {
@@ -88,13 +97,15 @@ fn controlled(sys: &dyn Sys, path: &Path, owners: &[u32]) -> Result<Kind, Walk> 
     if meta.kind == Kind::Symlink {
         return Ok(Kind::Symlink);
     }
-    if !owners.contains(&meta.uid) {
-        return Err(Walk::Untrusted(format!(
-            "{} is owned by uid {}, not {}",
-            path.display(),
-            meta.uid,
-            owner_text(owners)
-        )));
+    if let Owners::Listed(owners) = owners {
+        if !owners.contains(&meta.uid) {
+            return Err(Walk::Untrusted(format!(
+                "{} is owned by uid {}, not {}",
+                path.display(),
+                meta.uid,
+                owner_text(owners)
+            )));
+        }
     }
     if meta.mode & 0o022 != 0 {
         return Err(Walk::Untrusted(format!(
@@ -124,6 +135,10 @@ pub struct WalkOut {
 
 /// The same walk with a set of allowed owners.
 pub fn walk_owned(sys: &dyn Sys, path: &Path, owners: &[u32]) -> WalkOut {
+    walk_by(sys, path, Owners::Listed(owners))
+}
+
+fn walk_by(sys: &dyn Sys, path: &Path, owners: Owners) -> WalkOut {
     let mut out = WalkOut {
         walk: Walk::Trusted,
         dirs: Vec::new(),
@@ -271,6 +286,114 @@ pub fn unlock_socket(sys: &dyn Sys, socket: &Path) -> Result<(), String> {
             m.uid, m.mode
         )),
         Ok(_) => Ok(()),
+    }
+}
+
+/// The data directory as `unlock-service` judges it before it opens anything in it (#127).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataDir {
+    /// A directory (not a link) with no group or other bits, and every directory above it,
+    /// walked as consumed, owned by root or by the directory's owner with no group or other
+    /// write. `meta` is the directory's `lstat`.
+    Trusted(Meta),
+    /// The directory does not exist (`lstat`).
+    Missing,
+    /// The path's last component is a symlink.
+    Symlink,
+    /// The path's last component is not a directory.
+    NotADirectory,
+    /// The directory has group or other bits.
+    BadMode { uid: u32, mode: u32 },
+    /// A directory above it is not root's or the directory owner's, or is writable by group
+    /// or other; the string says which and why.
+    UntrustedAncestor(String),
+    /// The rule could not be applied (not absolute, unreadable step, missing ancestor, a step
+    /// that changed while it was judged).
+    NotChecked(String),
+}
+
+impl DataDir {
+    pub fn describe(&self, dir: &Path) -> String {
+        let d = dir.display();
+        match self {
+            DataDir::Trusted(m) => {
+                format!(
+                    "{d}: a directory owned by uid {}, mode {:04o}",
+                    m.uid, m.mode
+                )
+            }
+            DataDir::Missing => format!("{d} does not exist"),
+            DataDir::Symlink => format!("{d} is a symlink; name the directory itself"),
+            DataDir::NotADirectory => format!("{d} is not a directory"),
+            DataDir::BadMode { uid, mode } => {
+                format!("{d}: owner uid {uid}, mode {mode:04o} has group or other bits")
+            }
+            DataDir::UntrustedAncestor(s) => format!("above {d}: {s}"),
+            DataDir::NotChecked(s) => s.clone(),
+        }
+    }
+}
+
+/// Judges the data directory `dir` without creating, opening or changing anything: `dir`
+/// itself by `lstat`, never through a link, must be a directory with no group or other bits,
+/// and every directory above it, walked as consumed, must be owned by root or by `dir`'s owner
+/// with no group or other write (the doctor's FILE-01 and FILE-02, with the directory's owner
+/// as the service account).
+pub fn unlock_data_dir(sys: &dyn Sys, dir: &Path) -> DataDir {
+    if !dir.is_absolute() {
+        return DataDir::NotChecked(format!(
+            "{} is not an absolute path; pass --dir with the data directory's absolute path",
+            dir.display()
+        ));
+    }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return DataDir::NotChecked(format!("{} has no parent directory", dir.display()));
+    };
+    let ancestors = |w: Walk| match w {
+        Walk::Trusted => None,
+        Walk::Untrusted(s) => Some(DataDir::UntrustedAncestor(s)),
+        Walk::Missing(s) | Walk::NotChecked(s) => Some(DataDir::NotChecked(s)),
+    };
+    // Where the parent leads (group and other write judged), before the owner is known.
+    let lead = walk_by(sys, parent, Owners::Any);
+    if let Some(v) = ancestors(lead.walk) {
+        return v;
+    }
+    let first = match sys.lstat(&lead.end.join(name)) {
+        Ok(m) => m,
+        Err(SysError::NotFound) => return DataDir::Missing,
+        Err(e) => return DataDir::NotChecked(format!("{}: {}", dir.display(), e.describe())),
+    };
+    match first.kind {
+        Kind::Dir => {}
+        Kind::Symlink => return DataDir::Symlink,
+        _ => return DataDir::NotADirectory,
+    }
+    // The same walk again, every step owned by root or by the directory's owner.
+    let above = walk_owned(sys, parent, &[0, first.uid]);
+    if let Some(v) = ancestors(above.walk) {
+        return v;
+    }
+    match sys.lstat(&above.end.join(name)) {
+        Ok(m)
+            if m.kind == Kind::Dir
+                && m.dev == first.dev
+                && m.ino == first.ino
+                && m.uid == first.uid =>
+        {
+            if m.mode & 0o077 != 0 {
+                DataDir::BadMode {
+                    uid: m.uid,
+                    mode: m.mode,
+                }
+            } else {
+                DataDir::Trusted(m)
+            }
+        }
+        Ok(_) | Err(SysError::NotFound) => {
+            DataDir::NotChecked(format!("{} changed while it was judged", dir.display()))
+        }
+        Err(e) => DataDir::NotChecked(format!("{}: {}", dir.display(), e.describe())),
     }
 }
 
@@ -466,6 +589,176 @@ pub(crate) mod tests {
             unlock_dir(&sys, Path::new("/run/u")),
             UnlockDir::NotChecked(_)
         ));
+    }
+
+    /// The data directory rule of `unlock-service` (#127).
+    #[test]
+    fn the_unlock_data_dir_rule_judges_the_directory_and_every_step_above_it() {
+        let base = "var:d:0:755;var/lib:d:0:755";
+        let name = |v: &DataDir| match v {
+            DataDir::Trusted(_) => "trusted",
+            DataDir::Missing => "missing",
+            DataDir::Symlink => "symlink",
+            DataDir::NotADirectory => "not_dir",
+            DataDir::BadMode { .. } => "bad_mode",
+            DataDir::UntrustedAncestor(_) => "ancestor",
+            DataDir::NotChecked(_) => "not_checked",
+        };
+        let cases: &[(&str, &str, &str)] = &[
+            // The reference deployment: the service account owns the parent and the directory.
+            ("var/lib/z:d:998:700;var/lib/z/t:d:998:700", "/var/lib/z/t", "trusted"),
+            ("var/lib/z:d:0:755;var/lib/z/t:d:0:700", "/var/lib/z/t", "trusted"),
+            ("var/lib/z:d:998:700;var/lib/z/t:l:998:777:@srv/other;srv:d:0:755;srv/other:d:0:755", "/var/lib/z/t", "symlink"),
+            ("var/lib/z:d:998:700", "/var/lib/z/t", "missing"),
+            ("var/lib/z:d:998:700;var/lib/z/t:f:998:600", "/var/lib/z/t", "not_dir"),
+            ("var/lib/z:d:998:700;var/lib/z/t:d:998:750", "/var/lib/z/t", "bad_mode"),
+            ("var/lib/z:d:998:700;var/lib/z/t:d:998:701", "/var/lib/z/t", "bad_mode"),
+            // A step owned by a third account, or writable by group or other.
+            ("var/lib/z:d:1000:700;var/lib/z/t:d:998:700", "/var/lib/z/t", "ancestor"),
+            ("var/lib/z:d:998:770;var/lib/z/t:d:998:700", "/var/lib/z/t", "ancestor"),
+            ("var/lib/z:d:0:1777;var/lib/z/t:d:998:700", "/var/lib/z/t", "ancestor"),
+            // A missing ancestor is never "missing": nothing above may be created either.
+            ("", "/var/lib/z/t", "not_checked"),
+            // A root-owned link above, into a trusted chain, is walked through.
+            (
+                "var/lib/z:d:998:700;var/lib/z/t:d:998:700;lnk:l:0:777:@var/lib/z",
+                "/lnk/t",
+                "trusted",
+            ),
+            // A link above, owned by the directory's owner, into a directory it does not own.
+            (
+                "home:d:0:755;home/me:d:1000:755;home/me/t:d:998:700;var/lib/z:d:998:700;var/lib/z/l:l:998:777:@home/me",
+                "/var/lib/z/l/t",
+                "ancestor",
+            ),
+        ];
+        for (extra, dir, want) in cases {
+            let sys = fake_tree(&format!("{base};{extra}"));
+            let got = unlock_data_dir(&sys, Path::new(dir));
+            assert_eq!(name(&got), *want, "{extra} {dir}: {got:?}");
+        }
+        let sys = fake_tree(base);
+        for p in ["var/lib/z/t", "/", "z"] {
+            assert_eq!(
+                name(&unlock_data_dir(&sys, Path::new(p))),
+                "not_checked",
+                "{p}"
+            );
+        }
+        let mut sys = fake_tree(&format!("{base};var/lib/z:d:998:700;var/lib/z/t:d:998:700"));
+        sys.error("/var/lib/z/t", SysError::Denied);
+        assert_eq!(
+            name(&unlock_data_dir(&sys, Path::new("/var/lib/z/t"))),
+            "not_checked"
+        );
+        let sys = FakeSys {
+            fail_everything: true,
+            ..FakeSys::default()
+        };
+        assert_eq!(
+            name(&unlock_data_dir(&sys, Path::new("/var/lib/z/t"))),
+            "not_checked"
+        );
+    }
+
+    /// A view whose `lstat` of `path` answers from `first` on the first call and from
+    /// `second` afterwards; every other observation comes from `first`.
+    struct Changes {
+        first: FakeSys,
+        second: FakeSys,
+        path: PathBuf,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl Sys for Changes {
+        fn euid(&self) -> u32 {
+            self.first.euid()
+        }
+        fn lstat(&self, path: &Path) -> Result<Meta, SysError> {
+            if path != self.path {
+                return self.first.lstat(path);
+            }
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 1 {
+                self.first.lstat(path)
+            } else {
+                self.second.lstat(path)
+            }
+        }
+        fn stat(&self, path: &Path) -> Result<Meta, SysError> {
+            self.first.stat(path)
+        }
+        fn read_link(&self, path: &Path) -> Result<PathBuf, SysError> {
+            self.first.read_link(path)
+        }
+        fn read_file(&self, path: &Path, max: usize) -> Result<Vec<u8>, SysError> {
+            self.first.read_file(path, max)
+        }
+        fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
+            self.first.read_dir(path, max)
+        }
+        fn run(
+            &self,
+            program: &Path,
+            args: &[&str],
+            max: usize,
+            timeout: std::time::Duration,
+        ) -> Result<crate::doctor::sys::Output, SysError> {
+            self.first.run(program, args, max, timeout)
+        }
+        fn operator_env(&self, var: crate::doctor::sys::OperatorVar) -> Option<String> {
+            self.first.operator_env(var)
+        }
+        fn probe_as(
+            &self,
+            target: &crate::doctor::probe::Target,
+            probes: &[crate::doctor::probe::Probe],
+        ) -> Result<Vec<crate::doctor::probe::Answer>, String> {
+            self.first.probe_as(target, probes)
+        }
+    }
+
+    /// The directory the second pass sees must be the one the first pass judged (#127).
+    #[test]
+    fn the_unlock_data_dir_rule_refuses_a_directory_that_changed_between_its_passes() {
+        let base = "var:d:0:755;var/lib:d:0:755;var/lib/z:d:998:700";
+        let tree = || fake_tree(&format!("{base};var/lib/z/t:d:998:700"));
+        let t = PathBuf::from("/var/lib/z/t");
+        let view = |second| Changes {
+            first: tree(),
+            second,
+            path: t.clone(),
+            calls: Default::default(),
+        };
+        assert!(matches!(
+            unlock_data_dir(&view(tree()), &t),
+            DataDir::Trusted(_)
+        ));
+        let m = tree().lstat(&t).unwrap();
+        let mut other_inode = tree();
+        other_inode.identity("/var/lib/z/t", m.dev, m.ino + 1_000);
+        let mut other_dev = tree();
+        other_dev.identity("/var/lib/z/t", m.dev + 1, m.ino);
+        let mut other_owner = tree();
+        other_owner.dir("/var/lib/z/t", 0, 0, 0o700);
+        other_owner.identity("/var/lib/z/t", m.dev, m.ino);
+        let mut a_link = tree();
+        a_link.link("/var/lib/z/t", 998, "/srv/other");
+        a_link.identity("/var/lib/z/t", m.dev, m.ino);
+        for (what, second) in [
+            ("another inode", other_inode),
+            ("another device", other_dev),
+            ("another owner", other_owner),
+            ("a link", a_link),
+        ] {
+            let view = view(second);
+            let got = unlock_data_dir(&view, &t);
+            assert!(
+                matches!(&got, DataDir::NotChecked(s) if s.contains("changed while it was judged")),
+                "{what}: {got:?}"
+            );
+            assert_eq!(view.calls.get(), 2, "{what}: both passes looked");
+        }
     }
 
     #[test]

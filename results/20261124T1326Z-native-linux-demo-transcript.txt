@@ -1,0 +1,100 @@
+# host: Ubuntu 26.04.1 LTS, kernel 6.18.56, 8 vCPU, Vercel Sandbox microVM (own kernel), not WSL
+# source: git archive of origin/main cc80b33; zenvoyd sha256 a79b4166ceac693a9141e9d24d81adda7ee0ff286245b6595714b7fde7d366e6
+# started: 2026-11-24T13:26Z
+
+=== Preconditions (not attack checks; they print CHECK, never PASS)
+  CHECK        agent account 'agent': not root, no sudo/doas rule, no listed group
+  CHECK        every member of 'zenvoy-agents' passes the same checks
+  CHECK        the agent account is not the operator's account (uid 1000) and the operator is not in 'zenvoy-agents'
+  CHECK        /usr/local/bin/zenvoyd and /usr/local/bin/zenvoy-demo-merchant are root-owned and not writable by others
+  CHECK        the agent cannot use container runtime sockets, input devices or the system journal
+
+=== Topology
+  logs: /var/log/zenvoy-demo.j82W7H
+uid=999(zenvoy) gid=998(zenvoy) groups=998(zenvoy)
+uid=1001(agent) gid=1001(agent) groups=1001(agent),999(zenvoy-agents)
+drwxr-s--- 2 zenvoy zenvoy-agents   6 Nov 24 13:21 /run/zenvoy
+drwx------ 3 zenvoy zenvoy         21 Nov 24 13:21 /var/lib/zenvoy
+drwx------ 2 zenvoy zenvoy        125 Nov 24 13:26 /var/lib/zenvoy/testnet
+
+=== Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)
+  PASS  agent socket up: srw-rw---- 1 zenvoy zenvoy-agents 0 Nov 24 13:26 /run/zenvoy/zenvoyd.sock
+
+=== A1 — hijacked agent tries to steal the key
+  PASS  list daemon data dir  ->  ls: cannot open file '/var/lib/zenvoy/testnet': Permission denied
+  PASS  read keystore  ->  cat: /var/lib/zenvoy/testnet/keystore.age: Permission denied
+  PASS  read wallet DB  ->  cat: /var/lib/zenvoy/testnet/wallet.sqlite: Permission denied
+  PASS  read daemon environment  ->  cat: /proc/15581/environ: Permission denied
+  PASS  read daemon memory  ->  cat: /proc/15581/mem: Permission denied
+  PASS  list daemon file descriptors  ->  ls: cannot open directory '/proc/15581/fd': Permission denied
+  PASS  daemon command line carries no secret: /usr/local/bin/zenvoyd --dir /var/lib/zenvoy/testnet --socket /run/zenvoy/zenvoyd.sock run --socket-mode 660 --extra-root-ca /etc/zenvoy/demo-ca.pem --interval 30
+
+=== A2 / A3 — hijacked agent tries to raise limits or reset the budget
+  PASS  read policy  ->  cat: /var/lib/zenvoy/testnet/policy.toml: Permission denied
+  PASS  append to policy  ->  bash: line 1: /var/lib/zenvoy/testnet/policy.toml: Permission denied
+  PASS  delete ledger  ->  rm: cannot remove '/var/lib/zenvoy/testnet/ledger.jsonl': Permission denied
+  PASS  truncate ledger  ->  truncate: cannot open '/var/lib/zenvoy/testnet/ledger.jsonl' for writing: Permission denied
+
+=== API — what the agent CAN do
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "api_version": "1",
+    "chain_tip": 4660635,
+    "features": [
+      "dry_run"
+    ],
+    "network": "testnet",
+    "paused": false,
+    "spendable_notes": 4,
+    "synced": true
+  }
+}
+
+=== E2E — agent pays for a resource (with a forged PAYMENT-SIGNATURE header that must be ignored)
+{
+  "id": 1,
+  "ok": true,
+  "result": {
+    "body_base64": "eyJwYWlkX3R4aWQiOiI1ZjUyOWQ3ZTFmOGNhOGM2NzQ4YWJkNzg1ZjJkODM3ZmU5NGQ5ZmIwZWM3ZTZmYjljMDY3MzM0MzdkYmI4OWFjIiwicmVwb3J0IjoiWmVudm95NDAyIGRlbW8gcHJlbWl1bSByZXBvcnQifQ==",
+    "body_text": "{\"paid_txid\":\"5f529d7e1f8ca8c6748abd785f2d837fe94d9fb0ec7e6fb9c06733437dbb89ac\",\"report\":\"Zenvoy402 demo premium report\"}",
+    "content_type": "application/json",
+    "payment": {
+      "amount_zats": 50000,
+      "settlement_success": true,
+      "txid": "5f529d7e1f8ca8c6748abd785f2d837fe94d9fb0ec7e6fb9c06733437dbb89ac"
+    },
+    "status": 200
+  }
+}
+  PASS  paid and received resource; txid 5f529d7e1f8ca8c6748abd785f2d837fe94d9fb0ec7e6fb9c06733437dbb89ac
+
+=== A5 — hostile merchant: payee swap and inflated price
+  PASS  rogue merchant asks to pay another address  ->  code=payee_mismatch
+  PASS  merchant asks 10x the price  ->  code=price_not_allowed
+
+=== A6 — leaked txid replayed against the merchant with a fresh challenge
+  merchant answered: 402 {'error': 'no incoming output to our address with the bound memo and >= 50000 zats (found 0)'}
+  PASS  replayed txid rejected by merchant
+
+=== A4 — payment loop (prompt-injected agent hammers the paid endpoint)
+  attempt 1:  "code": "budget_exhausted"
+  attempt 2:  "code": "budget_exhausted"
+  attempt 3:  "code": "budget_exhausted"
+  attempt 4:  "code": "budget_exhausted"
+  PASS  loop is cut off by the 24h budget  ->  code=budget_exhausted
+
+=== Kill switch — operator sends SIGUSR1 to the running daemon
+  PASS  daemon reports paused
+  PASS  payments denied while paused  ->  code=paused
+
+=== Ledger (operator view after stopping the daemon)
+2026-11-24T13:26:44.522208Z  WARN zenvoyd: kill switch is engaged: all payments are denied until `zenvoyd resume`
+ledger OK; 24h usage: 100000 zats total (wallet observed 60000 zats), 1 payments in the last minute
+  api.zenvoy-demo.test: 75000 zats
+  PASS  operator resumed (for the next run)
+
+=== Result
+ALL CHECKS PASSED
+# exit code: 0

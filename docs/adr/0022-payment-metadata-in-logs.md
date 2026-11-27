@@ -5,6 +5,8 @@
 
 **Amendment 2026-11-20 (issue #88):** host, amount, payee, URL, refusal and error texts and balances now print a fixed marker `<redacted>`; only the txid keeps the per-process tag. See the amendment at the end. The decision below is otherwise unchanged.
 
+**Amendment 2026-11-23 (issue #74, [ADR-0030](0030-pending-payments-across-restarts.md)):** the pending-payment store (`pending.json`) is a new file that holds payment data: per entry a keyed id, the reservation id, the txid, the amount, the creation and expiry times, the Tor flag and a sealed proof. It never holds the URL, host, path, query, method, body or payee in clear. Its log lines follow this ADR: counts and the txid tag only.
+
 ## Context
 
 CLAUDE.md asks for "structured logs with secrets and payment metadata redacted by type, not by convention". Until now the daemon logged, at `info`, the host paid, the amount, the txid (twice per payment), refusal texts with their caps, the clipped request URL (query string included) on failures, and the wallet balance every sync round. The systemd unit sends that to the journal (readable by `adm` and `systemd-journal`) and the container image to the Docker log driver. The ledger stored the request's path **and query string** for every reservation. Issue #38; findings ZV-SEC-L6, ZV-REV-1, PV-M4, RT2-M8, ZV-A14-4.
@@ -30,7 +32,8 @@ CLAUDE.md asks for "structured logs with secrets and payment metadata redacted b
 
 - A tag still shows that two lines are about the same host or amount within one run. That is the cost of being able to follow a payment; it reveals no value. *(Amended 2026-11-20, #88: host and amount no longer carry a tag; a txid tag shows only that two lines are about the same payment.)*
 - Messages returned to the agent (error codes and text on the agent API) are a separate surface and unchanged here (I-056).
-- Not done here: a retention rule for old ledgers and for backups `ledger reset` moves aside (they keep the old, query-bearing entries); the journal group check in `doctor`; the prompt reprint for a late `docker attach` (it needs a poll on stdin around the prompt, a separate change). Compose `logging:` rotation exists (ADR-0020).
+- Retention of old ledgers and of the backups `ledger reset` moves aside (they keep the old, query-bearing entries): see the ADR-0021 amendment of 2026-11-20 "files moved aside and their retention" (#83, I-163). *(Amended 2026-11-20, #83: this was listed under "Not done here".)*
+- Not done here: the journal group check in `doctor`; the prompt reprint for a late `docker attach` (it needs a poll on stdin around the prompt, a separate change). Compose `logging:` rotation exists (ADR-0020).
 - The unit and Compose file are unchanged: with `--log-payment-detail` absent, `StandardOutput=journal` carries tags only. *(Amended 2026-11-20, #88: fixed markers, and a tag for the txid.)*
 
 ## Amendment 2026-11-20: a fixed marker except for the txid (issue #88)

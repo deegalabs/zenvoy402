@@ -20,11 +20,17 @@ use secrecy::ExposeSecret;
 use tracing::{info, warn};
 use zeroize::Zeroize;
 
+#[cfg(unix)]
+mod data_dir;
 mod doctor;
 mod errors;
 mod flow;
 mod http;
 mod ipc;
+mod level;
+mod mainnet_gate;
+mod merchant_addr;
+mod pending;
 mod redact;
 mod sd_notify;
 mod service;
@@ -35,7 +41,7 @@ mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
-    Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
+    ClockState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
@@ -94,20 +100,23 @@ enum Cmd {
     },
     /// Unlock and run the daemon: create the account if needed, sync, manage notes.
     Run {
-        /// Seconds between sync rounds.
-        #[arg(long, default_value_t = 15)]
+        /// Seconds between sync rounds, 1 to 3600.
+        #[arg(long, default_value_t = 15, value_parser = u64_within(SYNC_INTERVAL_BOUNDS))]
         interval: u64,
-        /// Target number of spendable Ironwood notes to maintain.
-        #[arg(long, default_value_t = 4)]
-        target_notes: usize,
-        /// Minimum value (zatoshis) of a note counted towards the target.
-        #[arg(long, default_value_t = 1_000_000)]
+        /// Target number of spendable Ironwood notes to maintain, 1 to 1000.
+        #[arg(long, default_value_t = 4, value_parser = u64_within(TARGET_NOTES_BOUNDS))]
+        target_notes: u64,
+        /// Minimum value (zatoshis) of a note counted towards the target, 0 to
+        /// 2,100,000,000,000,000 (21,000,000 ZEC).
+        #[arg(long, default_value_t = 1_000_000, value_parser = u64_within(MIN_NOTE_ZATS_BOUNDS))]
         min_note_zats: u64,
         /// Exit after one sync + note-management round (for scripted checks; no agent API).
         #[arg(long)]
         once: bool,
-        /// Max seconds to keep retrying a merchant after paying (also capped by the challenge).
-        #[arg(long, default_value_t = 120)]
+        /// Max seconds to keep retrying a merchant after paying, 0 to 3600 (the x402 profile's
+        /// largest `maxTimeoutSeconds`; the wait is also capped by the challenge's value; 0
+        /// sends the proof once, without polling).
+        #[arg(long, default_value_t = 120, value_parser = u64_within(MAX_WAIT_BOUNDS))]
         max_wait: u64,
         /// Additional trusted root CA (PEM) for private merchants. Operator setting only.
         #[arg(long)]
@@ -116,28 +125,46 @@ enum Cmd {
         /// put the socket in a setgid directory owned by that group). World access is refused.
         #[arg(long, default_value = "600")]
         socket_mode: String,
+        /// Mainnet only: start although the deployment is not shown to be isolated from the
+        /// agent (socket mode 600, the daemon under a login account, or a fact that could not
+        /// be read). Without it `run` refuses on mainnet in those cases (ADR-0036). Operator
+        /// setting: no environment variable and no agent API call sets it; using it logs a
+        /// warning. Testnet ignores it.
+        #[arg(long)]
+        allow_unisolated_mainnet: bool,
         /// On SIGINT/SIGTERM, max seconds to wait for payments in flight to settle before
-        /// exiting. Unsettled reservations are reconciled at the next start (issue #22).
-        #[arg(long, default_value_t = 30)]
+        /// exiting, 0 to 3600. Unsettled reservations are reconciled at the next start (issue #22).
+        #[arg(long, default_value_t = 30, value_parser = u64_within(SHUTDOWN_WAIT_BOUNDS))]
         shutdown_wait: u64,
+        #[command(flatten)]
+        response_limit: http::ResponseLimitArg,
     },
     /// Agent-side client for the local API (what an agent SDK does). Needs `zenvoyd run`.
     Agent {
+        /// Seconds to wait for the daemon's answer, 1 to 7200 (default 1200, above a paid call's
+        /// worst case under `--tor` with the daemon's defaults, docs/API.md; raise it when
+        /// `--max-wait` is raised). Exit code 3: a `fetch` whose answer was lost (a payment may
+        /// have been made); 2: the daemon answered with an error; 1: anything else.
+        #[arg(long, default_value_t = ipc::DEFAULT_AGENT_TIMEOUT.as_secs(), value_parser = timeout_secs_up_to(AGENT_TIMEOUT_MAX_SECS))]
+        timeout: u64,
         #[command(subcommand)]
         cmd: AgentCmd,
     },
     /// Print sync state, balances and note counts (no passphrase needed).
     Status {
-        #[arg(long, default_value_t = 1_000_000)]
+        /// Minimum value (zatoshis) of a note counted, 0 to 2,100,000,000,000,000.
+        #[arg(long, default_value_t = 1_000_000, value_parser = u64_within(MIN_NOTE_ZATS_BOUNDS))]
         min_note_zats: u64,
     },
     /// Print a fresh receiving address (no passphrase needed).
     Address,
     /// Operator: split the spendable balance into N notes now.
     Split {
-        #[arg(long, default_value_t = 4)]
-        notes: usize,
-        #[arg(long, default_value_t = 1_000_000)]
+        /// Number of notes, 1 to 1000.
+        #[arg(long, default_value_t = 4, value_parser = u64_within(TARGET_NOTES_BOUNDS))]
+        notes: u64,
+        /// Minimum value (zatoshis) of each note, 0 to 2,100,000,000,000,000.
+        #[arg(long, default_value_t = 1_000_000, value_parser = u64_within(MIN_NOTE_ZATS_BOUNDS))]
         min_note_zats: u64,
     },
     /// Operator test command until the agent API exists (Phase 3): pay for a URL.
@@ -157,6 +184,11 @@ enum Cmd {
     Ledger {
         #[command(subcommand)]
         cmd: LedgerCmd,
+    },
+    /// Pending-payment store maintenance.
+    Pending {
+        #[command(subcommand)]
+        cmd: PendingCmd,
     },
     /// Validate policy.toml and print a summary (no passphrase needed).
     PolicyCheck,
@@ -178,12 +210,12 @@ enum Cmd {
         #[arg(long, default_value = doctor::UNLOCK_SOCKET)]
         unlock_socket: PathBuf,
         /// Seconds to wait for systemd to connect (1 to 3600).
-        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, default_value_t = 90, value_parser = timeout_secs_up_to(UNLOCK_TIMEOUT_MAX_SECS))]
         timeout: u64,
         /// Seconds to wait, after the hand-over, for the unit to report unlocked or failed
         /// (above the unit's TimeoutStartSec=120, so systemd's own verdict is the one shown;
         /// 1 to 3600).
-        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, default_value_t = 180, value_parser = timeout_secs_up_to(UNLOCK_TIMEOUT_MAX_SECS))]
         ready_timeout: u64,
     },
     /// Per-check deployment self-test; writes nothing (ADR-0028). Run as root by absolute path
@@ -200,23 +232,16 @@ enum AgentCmd {
         url: String,
         #[arg(long, default_value = "GET")]
         method: String,
-        /// Extra request header, "Name: value" (repeatable).
+        /// Extra request header, "Name: value" (repeatable; each name once, without regard to case).
         #[arg(long = "header")]
         headers: Vec<String>,
         /// Request body (sent as-is).
         #[arg(long)]
         data: Option<String>,
-    },
-    /// Ask whether the payment a merchant just asked for would be allowed (no payment, nothing
-    /// reserved). Answers only for a host, payee and amount from a challenge the daemon saw in
-    /// the last ten minutes; anything else is `no_challenge`.
-    Check {
+        /// Send the unpaid request only: on a 402, print the policy's verdict for that
+        /// challenge and the merchant's price, and never pay (#79).
         #[arg(long)]
-        url: String,
-        #[arg(long)]
-        pay_to: String,
-        #[arg(long)]
-        zats: u64,
+        dry_run: bool,
     },
     /// Coarse daemon status: paused, synced, spendable notes.
     Status,
@@ -230,12 +255,79 @@ enum LedgerCmd {
     /// first; a line that fails verification is never repaired). Requires the passphrase.
     Repair,
     /// Start a new ledger (resets ledger history; payments the wallet observed in the last 24 h
-    /// still count against budgets). Requires the passphrase and an explicit flag.
+    /// still count against budgets). Also moves the pending-payment store aside: a retry of
+    /// those requests pays again. Requires the passphrase and an explicit flag. Moving the
+    /// store aside needs a data directory on a filesystem with hard links; elsewhere the reset
+    /// is refused before anything changes.
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
     },
 }
+
+#[derive(Subcommand)]
+enum PendingCmd {
+    /// Move the pending-payment store aside (the way out when the daemon refuses to start on
+    /// it). Payments the merchant had not accepted yet are forgotten: a retry of those requests
+    /// pays again. Requires the passphrase and an explicit flag; refused while the daemon runs.
+    /// Needs a data directory on a filesystem with hard links; elsewhere nothing is moved and
+    /// the error says how to move the file by hand with the daemon stopped.
+    Discard {
+        #[arg(long)]
+        confirm_may_pay_again: bool,
+    },
+}
+
+/// The upper bound of `unlock-service --timeout` and `--ready-timeout`, in seconds.
+const UNLOCK_TIMEOUT_MAX_SECS: u64 = 3600;
+
+/// The upper bound of `agent --timeout`, in seconds: above a paid call's worst-case floor when a
+/// challenge asks for the x402 profile's largest `maxTimeoutSeconds` (3600 s, 4357 s in all,
+/// docs/API.md "How long a call can take"), so a raised `--max-wait` stays reachable (#132).
+/// `--max-wait` itself is bounded by that same `zenvoy_x402::MAX_TIMEOUT_SECS` (#141); a test
+/// ties this bound to it (#142).
+const AGENT_TIMEOUT_MAX_SECS: u64 = 7200;
+
+/// `run --max-wait`, in seconds: up to the x402 profile's largest `maxTimeoutSeconds` (the wait
+/// is capped by the challenge's value anyway), so the pending entry's expiry fits the clock; 0
+/// sends the proof once, without polling (#141).
+const MAX_WAIT_BOUNDS: (u64, u64) = (0, zenvoy_x402::MAX_TIMEOUT_SECS);
+// A pending entry's lifetime includes `--max-wait`; file format 1 bounds it with its own
+// constant, which never shrinks. Raising the CLI bound past it needs a new format first.
+const _: () = assert!(MAX_WAIT_BOUNDS.1 <= pending::MAX_ALLOWED_MAX_WAIT);
+
+/// `run --interval`, in seconds: 0 would make the wallet task's timer panic, and the guard's
+/// chain view, refreshed each round, must stay within its clock tolerance (ZV-141-1).
+const SYNC_INTERVAL_BOUNDS: (u64, u64) = (1, 3600);
+const _: () = assert!(SYNC_INTERVAL_BOUNDS.1 < zenvoy_guard::CLOCK_TOLERANCE_SECS);
+
+/// `run --shutdown-wait`, in seconds; 0 does not wait (#141).
+const SHUTDOWN_WAIT_BOUNDS: (u64, u64) = (0, 3600);
+
+/// `run --target-notes` and `split --notes`: what the wallet's `NoteSplit` accepts, 1 to
+/// `NoteSplit::MAX_TARGET_NOTES` (1,000) notes (#146).
+const TARGET_NOTES_BOUNDS: (u64, u64) = NoteSplit::TARGET_NOTES_BOUNDS;
+
+/// `--min-note-zats` of `run`, `split` and `status`, in zatoshis: what the wallet's `NoteSplit`
+/// accepts, 0 to `MAX_MONEY` (21,000,000 ZEC) (#146).
+const MIN_NOTE_ZATS_BOUNDS: (u64, u64) = NoteSplit::MIN_NOTE_ZATS_BOUNDS;
+
+/// The parser of every bounded number flag of the daemon: a whole number within `bounds`
+/// (inclusive). `zenvoyd doctor` judges a unit's `ExecStart` values with it too, so the two
+/// cannot disagree (ZV-141-3).
+fn u64_within(bounds: (u64, u64)) -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(bounds.0..=bounds.1)
+}
+
+/// The parser of every `--timeout`-style flag: whole seconds from 1 to `max`, so a deadline
+/// computed from it cannot overflow the clock (ZV-118-3).
+fn timeout_secs_up_to(max: u64) -> clap::builder::RangedU64ValueParser<u64> {
+    u64_within((1, max))
+}
+
+/// `zenvoyd agent`'s exit code for a `pay_and_fetch` whose answer was lost (ADR-0029): not 1,
+/// which also means "could not reach the daemon, nothing was sent" (ZV-118-6).
+const EXIT_LOST_ANSWER: i32 = 3;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -300,6 +392,8 @@ async fn run(cli: Cli) -> Result<()> {
     // that has none, which is exactly the isolated deployment).
     let dir = match (&cli.cmd, &cli.socket) {
         (Cmd::Agent { .. }, Some(_)) => PathBuf::new(),
+        // Judged in its own branch, never created or changed (#127).
+        (Cmd::UnlockService { .. }, _) => data_dir_path(&cli)?,
         _ => data_dir(&cli)?,
     };
     let server = cli
@@ -360,14 +454,30 @@ async fn run(cli: Cli) -> Result<()> {
             max_wait,
             extra_root_ca,
             socket_mode,
+            allow_unisolated_mainnet,
             shutdown_wait,
+            response_limit,
         } => {
             let socket_mode = u32::from_str_radix(&socket_mode, 8)
                 .map_err(|_| anyhow!("--socket-mode must be octal, e.g. 600 or 660"))?;
-            // Negative only; never refuses to start (ADR-0023, ADR-0028).
-            for w in doctor::warnings::startup_warnings(&doctor::warnings::gather(socket_mode)) {
+            // Warnings never refuse on testnet (ADR-0023, ADR-0028); on mainnet the same
+            // findings refuse unless the operator accepts them (ADR-0036).
+            let facts =
+                doctor::warnings::gather(socket_mode, in_container(), in_container_evidence());
+            for w in doctor::warnings::startup_warnings(&facts) {
                 warn!("{w}");
             }
+            let accepted =
+                mainnet_gate::mainnet_gate(&facts, cli.network, allow_unisolated_mainnet)?;
+            for line in
+                mainnet_gate::flag_log_lines(cli.network, allow_unisolated_mainnet, &accepted)
+            {
+                warn!("{line}");
+            }
+            // Bounded at parse time already; checked again before anything else starts.
+            let max_response_bytes = response_limit.limit()?.bytes();
+            // Bounded at parse time already (#146); checked again before the passphrase.
+            let split = note_split(target_notes, min_note_zats)?;
             if cli.tor && extra_root_ca.is_some() {
                 bail!("--extra-root-ca cannot be combined with --tor: a private CA means a private merchant Tor cannot reach");
             }
@@ -378,13 +488,47 @@ async fn run(cli: Cli) -> Result<()> {
             announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
             let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
-            let split = NoteSplit::new(target_notes, min_note_zats)?;
+            // Fail closed as well: payments made and not yet delivered are known before the
+            // agent API exists, so a retry after a restart reuses them (ADR-0030).
+            let (pending_store, pending_load, missing_warned) = {
+                let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+                let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                let (store, report) = pending::PendingStore::load(
+                    &dir,
+                    keys,
+                    cli.network,
+                    &*g,
+                    unix_now(),
+                    std::time::Instant::now(),
+                )?;
+                let warned = flow::log_pending_load(&store, &report, &*g, unix_now());
+                (Arc::new(store), report, warned)
+            };
             // Pre-warm the proving key in the background so no payment pays its ~2 s build cost.
             let warm = tokio::task::spawn_blocking(zenvoy_wallet::warm_proving_key);
             let mut wallet = Wallet::open(&dir, cli.network)?;
             // Load the wallet's view of recent spends and settle reservations a previous
             // process left open, before any payment can be evaluated (issues #8, #22).
             service::prepare_guard(&wallet, &guard, unix_now())?;
+            // After reconciliation: every pending entry against its reservation's ledger state,
+            // logged; nothing is removed (ADR-0030).
+            {
+                let g = guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                flow::startup_check(
+                    &pending_store,
+                    &pending_load,
+                    &*g,
+                    unix_now(),
+                    missing_warned,
+                );
+            }
+            // Expired entries leave the disk on every interval, and a store that could not
+            // write retries here (it refuses new payments meanwhile). Watched below: the daemon
+            // stops if it ends.
+            let mut sweep_task = tokio::spawn(flow::sweep_pending(
+                pending_store.clone(),
+                Duration::from_secs(interval),
+            ));
             // Every local start step passed; only the network ones follow (ADR-0027).
             sd_notify::ready();
             let transport = base_transport(cli.tor, &dir).await?;
@@ -400,7 +544,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(w.create_account(&mut client, &seed).await?)
             })
             .await?;
-            info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, "daemon started");
+            info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, max_response_bytes, "daemon started");
             match warm.await {
                 Ok(took) => info!(ms = took.as_millis() as u64, "proving key warmed"),
                 Err(e) => {
@@ -409,6 +553,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
 
             if once {
+                sweep_task.abort();
                 if let Err(e) = service::round(&mut wallet, &guard, &lwd, &seed, split).await {
                     service::log_round_failure(&e, "round failed");
                 }
@@ -430,22 +575,29 @@ async fn run(cli: Cli) -> Result<()> {
             let guard_for_shutdown = guard.clone();
             let api = Arc::new(ipc::Api {
                 flow: flow::Flow {
-                    fetcher: match &transport {
+                    fetcher: response_limit.fetcher(match &transport {
                         Transport::Tor(tor) => {
-                            http::MerchantFetcher::Tor(http::TorFetcher::new(tor.clone()))
+                            http::MerchantTransport::Tor(http::TorFetcher::new(tor.clone()))
                         }
-                        Transport::Direct => http::MerchantFetcher::Direct(
-                            http::HttpsFetcher::new(extra_root_ca.as_deref())?,
+                        // Which listed domains may resolve to non-public addresses, from
+                        // the policy the guard loaded and the ledger recorded (ADR-0034).
+                        Transport::Direct => http::MerchantTransport::Direct(
+                            http::HttpsFetcher::new(extra_root_ca.as_deref(), {
+                                let g =
+                                    guard.lock().map_err(|_| anyhow!("guard state poisoned"))?;
+                                merchant_addr::AddressPolicy::from_policy(g.policy())
+                            })?,
                         ),
-                    },
+                    })?,
                     payer: handle.clone(),
                     guard: guard.clone(),
-                    pending: flow::PendingPayments::default(),
+                    pending: flow::PendingPayments::new(pending_store.clone()),
                     gate: flow::PaymentGate::default(),
                     config: flow::FlowConfig {
                         network: x402_network(cli.network),
                         max_wait: Duration::from_secs(max_wait),
                         retry_interval: Duration::from_secs(5),
+                        tor: cli.tor,
                     },
                     now: unix_now,
                 },
@@ -454,62 +606,46 @@ async fn run(cli: Cli) -> Result<()> {
             });
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
             let api_for_shutdown = api.clone();
+            let api_control = ipc::Control::daemon();
             let server_task = tokio::spawn({
                 let endpoint = endpoint.clone();
-                async move { ipc::serve(api, &endpoint, socket_mode).await }
+                let control = api_control.clone();
+                async move { ipc::serve(api, &endpoint, socket_mode, control).await }
             });
             let pause_guard = guard_for_signal;
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
-                _ = sigterm() => info!("SIGTERM received; shutting down"),
-                r = server_task => warn!(result = ?r, "agent API stopped"),
-                _ = pause_on_sigusr1(pause_guard) => {}
-            }
-            service::shutdown(
+            let requested = async {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => info!("shutdown requested"),
+                    _ = sigterm() => info!("SIGTERM received; shutting down"),
+                    _ = pause_on_sigusr1(pause_guard) => {}
+                }
+            };
+            let stop = until_stop(requested, server_task, &mut sweep_task).await;
+            service::shutdown_answering(
                 &api_for_shutdown.flow.gate,
+                &api_control,
                 &guard_for_shutdown,
                 Duration::from_secs(shutdown_wait),
                 wallet_task,
             )
             .await;
+            sweep_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
+            stop.exit()?;
         }
-        Cmd::Agent { cmd } => {
+        Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
-            let req = match cmd {
-                AgentCmd::Fetch {
-                    url,
-                    method,
-                    headers,
-                    data,
-                } => {
-                    let mut map = serde_json::Map::new();
-                    for h in headers {
-                        let (k, v) = h
-                            .split_once(':')
-                            .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
-                        map.insert(
-                            k.trim().to_string(),
-                            serde_json::Value::String(v.trim().to_string()),
-                        );
-                    }
-                    let mut params =
-                        serde_json::json!({ "url": url, "method": method, "headers": map });
-                    if let Some(d) = data {
-                        params["body_base64"] = serde_json::Value::String(
-                            base64::engine::general_purpose::STANDARD.encode(d),
-                        );
-                    }
-                    serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
+            let req = agent_request(cmd)?;
+            let mut resp = match ipc::request(&endpoint, &req, Duration::from_secs(timeout)).await {
+                Ok(resp) => resp,
+                Err(e) if e.is::<ipc::LostAnswer>() => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(EXIT_LOST_ANSWER);
                 }
-                AgentCmd::Check { url, pay_to, zats } => serde_json::json!({
-                    "id": 1, "method": "check", "params": { "url": url, "pay_to": pay_to, "amount_zats": zats }
-                }),
-                AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+                Err(e) => return Err(e),
             };
-            let mut resp = ipc::request(&endpoint, &req).await?;
             // Show text bodies inline for humans; keep base64 for binary.
             if let Some(b64) = resp.pointer("/result/body_base64").and_then(|v| v.as_str()) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -552,12 +688,14 @@ async fn run(cli: Cli) -> Result<()> {
             notes,
             min_note_zats,
         } => {
+            // Bounded at parse time already (#146); checked again before the passphrase.
+            let split = note_split(notes, min_note_zats)?;
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
-            let max_fee_zats = guard.policy().max_fee_zats;
-            guard.set_observed_spends(service::observed_spends(&wallet, unix_now(), max_fee_zats)?);
+            // Cross-check and chain view (ADR-0031) as the wallet holds them before this sync.
+            service::load_wallet_view(&mut guard, &wallet, unix_now())?;
             let lwd = service::Lightwalletd {
                 server: server.clone(),
                 transport: base_transport(cli.tor, &dir).await?,
@@ -572,11 +710,7 @@ async fn run(cli: Cli) -> Result<()> {
                 async |max_fee_zats| {
                     let mut client = lwd.connect().await?;
                     wallet.sync(&mut client).await?;
-                    let txs = wallet.build_split(
-                        &seed,
-                        NoteSplit::new(notes, min_note_zats)?,
-                        max_fee_zats,
-                    )?;
+                    let txs = wallet.build_split(&seed, split, max_fee_zats)?;
                     Ok((client, txs))
                 },
                 async |client, tx| {
@@ -639,12 +773,22 @@ async fn run(cli: Cli) -> Result<()> {
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             let mut guard = open_guard(&dir, cli.network, &seed)?;
             let wallet = Wallet::open(&dir, cli.network)?;
-            guard.set_observed_spends(service::observed_spends(
-                &wallet,
-                unix_now(),
-                guard.policy().max_fee_zats,
-            )?);
-            let u = guard.usage(unix_now());
+            let now = unix_now();
+            service::load_wallet_view(&mut guard, &wallet, now)?;
+            match guard.clock_state(now) {
+                Some(ClockState::ClockAhead) => println!("the system clock is more than 2 h ahead of the wallet's chain view: payments are refused until the wallet syncs or the clock is corrected; usage below is counted at the chain view plus 2 h"),
+                Some(ClockState::ClockBehind) => println!("the system clock is more than 2 h behind the wallet's chain view: payments are refused until the clock is corrected, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server"),
+                Some(ClockState::LedgerAhead) => {
+                    let lead = guard.ledger_lead(now).unwrap_or(0);
+                    println!(
+                        "the ledger's last entry is dated {} after the wallet's chain view while the clock agrees with it (it was written while the clock, or the block times lightwalletd served, ran ahead): payments are refused until the chain has moved about {} more, or start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`; usage below is counted at the ledger's last entry",
+                        approx_duration(lead),
+                        approx_duration(lead.saturating_sub(zenvoy_guard::CLOCK_TOLERANCE_SECS)),
+                    );
+                }
+                Some(ClockState::Agrees) | None => {}
+            }
+            let u = guard.usage(now);
             println!(
                 "ledger OK; 24h usage: {} zats total (wallet observed {} zats), {} payments in the last minute",
                 u.total, u.wallet_total, u.payments_last_minute
@@ -660,22 +804,51 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             if !confirm_budget_reset {
                 bail!(
-                    "resetting the ledger erases its history (wallet-observed spends of the last 24 h still count); re-run with --confirm-budget-reset"
+                    "resetting the ledger erases its history (wallet-observed spends of the last 24 h still count) and also moves the pending-payment store aside: a retry of those requests pays again; re-run with --confirm-budget-reset"
                 );
             }
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let path = dir.join(LEDGER_FILE);
-            let backup = dir.join(format!("{LEDGER_FILE}.{}.bak", unix_now()));
-            // The lock is taken before anything moves: a running daemon makes this fail.
-            let (_ledger, report) = Ledger::reset(&path, &backup, ledger_key(&seed)?, unix_now())?;
+            let pending_keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+            let (_ledger, report, pending) =
+                reset_ledger(&dir, ledger_key(&seed)?, &pending_keys, unix_now())?;
+            // The new ledger is in place whatever happened to the pending store: report it first.
             if let Some(b) = &report.backup {
                 warn!(backup = %b.display(), "previous ledger moved aside");
+            }
+            // stdout, not only the log: the operator must learn where the old file went and how
+            // to remove it (I-163, ADR-0021 amendment of 2026-11-20).
+            {
+                use std::io::Write as _;
+                // Not `print!`: it panics on a closed pipe, after the ledger was replaced and
+                // before the lines below; the log line above already names the backup.
+                let _ = std::io::stdout()
+                    .write_all(reset_backup_notice(report.backup.as_deref()).as_bytes());
             }
             if let Some(reason) = &report.carried_pause {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
             warn!("new spend ledger created by operator; budget history reset");
+            let moved = pending_after_reset(pending)?;
+            report_pending_moved(moved.as_ref());
+        }
+        Cmd::Pending {
+            cmd: PendingCmd::Discard {
+                confirm_may_pay_again,
+            },
+        } => {
+            if !confirm_may_pay_again {
+                bail!(
+                    "discarding the pending-payment store forgets payments the merchants have not accepted yet: a retry of those requests pays again; re-run with --confirm-may-pay-again"
+                );
+            }
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            drop(pass);
+            let keys = pending::PendingKeys::derive(seed.as_secret().expose_secret())?;
+            drop(seed);
+            let moved = pending::discard(&dir, &keys, unix_now())?;
+            report_pending_moved(moved.as_ref());
         }
         Cmd::Ledger {
             cmd: LedgerCmd::Repair,
@@ -721,11 +894,14 @@ async fn run(cli: Cli) -> Result<()> {
             timeout,
             ready_timeout,
         } => {
-            // Judge and pin the socket's directory before the passphrase is typed (#111).
+            // Judge and pin the data directory before anything is created or opened, then the
+            // socket's directory, both before the passphrase is typed (#127, #111).
+            let data = prepare_data_dir(&dir)?;
             let pinned = prepare_unlock_socket(&unlock_socket)?;
             let pass = read_passphrase("Keystore passphrase: ")?;
-            // Catch typos before starting anything: the passphrase must open this keystore.
-            drop(zenvoy_keystore::unlock(&keystore, &pass)?);
+            // Catch typos before starting anything: the passphrase must open this keystore,
+            // read through the pinned data directory.
+            check_keystore(&data, &pass)?;
             unlock_service(&pass, &unit, pinned, Duration::from_secs(timeout))?;
             drop(pass);
             println!("passphrase handed to {unit}; waiting for it to unlock");
@@ -746,8 +922,14 @@ async fn run(cli: Cli) -> Result<()> {
             );
             for (host, rule) in &p.domains {
                 println!(
-                    "  {host} -> {} (max {} zats)",
-                    rule.pay_to, rule.max_price_zats
+                    "  {host} -> {} (max {} zats{})",
+                    rule.pay_to,
+                    rule.max_price_zats,
+                    if rule.allow_private_addresses {
+                        "; private addresses allowed (ADR-0034)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -764,9 +946,51 @@ fn network_name(n: NetworkKind) -> &'static str {
     }
 }
 
-/// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
-/// stopping the process. Only the daemon's OS user or root can send it — not the agent.
-/// Never returns on Unix; resolves immediately-pending forever on other platforms.
+/// Why `zenvoyd run` stopped serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// A signal asked for it.
+    Requested,
+    /// The agent API's task ended.
+    ApiStopped,
+    /// The pending-payment sweep task ended: expired entries would stay on disk and a store
+    /// that could not write might never recover, so the daemon stops (ADR-0030).
+    SweepStopped,
+}
+
+impl Stop {
+    /// How `zenvoyd run` ends after this stop: with an error when the sweep task stopped, so a
+    /// supervisor sees the failure.
+    fn exit(self) -> Result<()> {
+        if self == Self::SweepStopped {
+            bail!(
+                "the pending-payment sweep stopped, so the daemon stopped with it; start it again"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Serves until a stop is requested, the agent API ends, or the sweep task ends.
+async fn until_stop(
+    requested: impl std::future::Future<Output = ()>,
+    server_task: tokio::task::JoinHandle<Result<()>>,
+    sweep_task: &mut tokio::task::JoinHandle<()>,
+) -> Stop {
+    tokio::select! {
+        () = requested => Stop::Requested,
+        r = server_task => {
+            warn!(result = ?r, "agent API stopped");
+            Stop::ApiStopped
+        }
+        r = sweep_task => {
+            let how = if r.is_err() { "failed" } else { "ended" };
+            tracing::error!(how, "the pending-payment sweep task stopped; the daemon stops with it");
+            Stop::SweepStopped
+        }
+    }
+}
+
 /// Resolves on SIGTERM (systemctl stop, docker stop) so shutdown runs the same cleanup as
 /// Ctrl-C. Never resolves where SIGTERM does not exist.
 async fn sigterm() {
@@ -784,6 +1008,9 @@ async fn sigterm() {
     std::future::pending::<()>().await
 }
 
+/// Kill switch for a running daemon: SIGUSR1 engages pause (persisted in the ledger) without
+/// stopping the process. Only the daemon's OS user or root can send it, not the agent.
+/// Never returns on Unix; resolves immediately-pending forever on other platforms.
 async fn pause_on_sigusr1(guard: Arc<Mutex<Guard>>) {
     #[cfg(unix)]
     {
@@ -820,6 +1047,16 @@ fn x402_network(n: NetworkKind) -> zenvoy_x402::ZcashNetwork {
     match n {
         NetworkKind::Testnet => zenvoy_x402::ZcashNetwork::Testnet,
         NetworkKind::Mainnet => zenvoy_x402::ZcashNetwork::Mainnet,
+    }
+}
+
+/// A duration for an operator line, rounded up: minutes below 2 h, else hours and minutes.
+fn approx_duration(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    if mins < 120 {
+        format!("{mins} min")
+    } else {
+        format!("{} h {} min", mins / 60, mins % 60)
     }
 }
 
@@ -883,8 +1120,10 @@ fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
     }
 }
 
-fn data_dir(cli: &Cli) -> Result<PathBuf> {
-    let dir = match &cli.dir {
+/// The data directory's path, from `--dir` or the default under `$HOME`; nothing is checked,
+/// created or changed.
+fn data_dir_path(cli: &Cli) -> Result<PathBuf> {
+    Ok(match &cli.dir {
         Some(d) => d.clone(),
         None => {
             let home = std::env::var_os("HOME")
@@ -896,46 +1135,58 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
             };
             PathBuf::from(home).join(".zenvoy").join(net)
         }
-    };
-    // `unlock-service` runs as root over the service user's directory by design (ADR-0014).
-    let owner_must_match = !matches!(cli.cmd, Cmd::UnlockService { .. });
-    create_private_dir(&dir, owner_must_match)
-        .with_context(|| format!("creating data dir {}", dir.display()))?;
+    })
+}
+
+/// The data directory, created (0700) when absent; it must be the directory itself (not a
+/// link) and the caller's, and as root it must pass `unlock-service`'s rule (`data_dir::prepare`,
+/// issue #136). Not used by `unlock-service`, which runs as root over the service user's
+/// directory and only judges it (`prepare_data_dir`, ADR-0014).
+fn data_dir(cli: &Cli) -> Result<PathBuf> {
+    let dir = data_dir_path(cli)?;
+    create_private_dir(&dir).with_context(|| format!("preparing data dir {}", dir.display()))?;
     Ok(dir)
 }
 
 #[cfg(unix)]
-/// Operator commands act as the data directory's owner: another uid (root included) could read
-/// the keystore it unlocks or rewrite the directory's mode, and would leave files the service
-/// user cannot open. Run them as the service user (`sudo -u zenvoy zenvoyd ...`).
-fn check_dir_owner(dir: &Path, dir_uid: u32, my_uid: u32) -> std::io::Result<()> {
-    if dir_uid == my_uid {
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        format!(
-            "{} is owned by another user (uid {dir_uid}, you are uid {my_uid}); run operator commands as the data directory's owner, e.g. `sudo -u zenvoy zenvoyd ...`",
-            dir.display()
-        ),
-    ))
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
+    #[cfg(target_os = "linux")]
+    let root_view: Option<&dyn doctor::sys::Sys> = Some(&doctor::sys::LinuxSys);
+    #[cfg(not(target_os = "linux"))]
+    let root_view: Option<&dyn doctor::sys::Sys> = None;
+    data_dir::prepare(dir, me, root_view)
 }
 
-fn create_private_dir(dir: &std::path::Path, owner_must_match: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if owner_must_match {
-            let uid = std::fs::metadata(dir)?.uid();
-            let me = current_uid().map_err(|e| std::io::Error::other(e.to_string()))?;
-            check_dir_owner(dir, uid, me)?;
-        }
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    let _ = owner_must_match;
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+/// Judges and pins the data directory for `unlock-service` before anything is created or
+/// opened (`unlock_socket::prepare_data_dir`, issue #127).
+#[cfg(target_os = "linux")]
+fn prepare_data_dir(dir: &Path) -> Result<unlock_socket::PinnedDataDir> {
+    unlock_socket::prepare_data_dir(&doctor::sys::LinuxSys, dir)
+}
+
+/// The passphrase must open the keystore, read through the pinned data directory without
+/// following a link.
+#[cfg(target_os = "linux")]
+fn check_keystore(data: &unlock_socket::PinnedDataDir, pass: &Passphrase) -> Result<()> {
+    let file = data.open_file(KEYSTORE_FILE)?;
+    drop(zenvoy_keystore::unlock(&file.path(), pass)?);
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_keystore(data: &std::convert::Infallible, _: &Passphrase) -> Result<()> {
+    match *data {}
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_data_dir(_: &Path) -> Result<std::convert::Infallible> {
+    bail!("unlock-service is only available on Linux with systemd")
 }
 
 /// Judges the unlock socket's directory with the doctor's SOCK-04 rule and pins it
@@ -1013,6 +1264,139 @@ fn unlock_service(
     match dir {}
 }
 
+/// The busybox image the Docker recipes use for one-off containers on the data volume
+/// (docs/DEPLOY-docker.md, deploy/docker/smoke-test.sh).
+const BUSYBOX_IMAGE: &str =
+    "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
+
+/// `ledger reset`: a new ledger, then, while its lock is still held, the pending-payment store
+/// of the old ledger moved aside. One instant names both backups. Returns the new ledger (its
+/// lock released when the caller drops it) and, apart, the outcome of the move: a failure there
+/// comes after the ledger was replaced.
+fn reset_ledger(
+    dir: &Path,
+    key: LedgerKey,
+    pending_keys: &pending::PendingKeys,
+    ts: u64,
+) -> Result<(
+    Ledger,
+    zenvoy_guard::ledger::ResetReport,
+    Result<Option<pending::MovedAside>, pending::PendingError>,
+)> {
+    let path = dir.join(LEDGER_FILE);
+    let backup = dir.join(format!("{LEDGER_FILE}.{ts}.bak"));
+    // Checked before the ledger is touched, so a taken name refuses the whole reset; checked
+    // again under the lock by `move_aside`.
+    pending::ensure_backup_free(&pending::backup_path(dir, ts))?;
+    // The move aside needs hard links; a filesystem without them refuses before the reset.
+    pending::ensure_can_link(dir)?;
+    // The lock is taken before anything moves: a running daemon makes this fail.
+    let (ledger, report) = Ledger::reset(&path, &backup, key, ts)?;
+    // The old ledger's entries cite its reservations and chain: the new ledger never uses them.
+    let moved = pending::move_aside(dir, pending_keys, ts, &ledger);
+    Ok((ledger, report, moved))
+}
+
+/// What `ledger reset` says when the new ledger is in place but the pending-payment store was
+/// not moved aside.
+const PENDING_NOT_MOVED_AFTER_RESET: &str =
+    "the new ledger is in place, but the pending-payment store was not moved aside \
+     (the daemon refuses to start on it): run `zenvoyd pending discard --confirm-may-pay-again`";
+
+/// The move-aside result of `ledger reset`, a failure naming the command that finishes the job.
+fn pending_after_reset(
+    moved: Result<Option<pending::MovedAside>, pending::PendingError>,
+) -> Result<Option<pending::MovedAside>> {
+    moved.context(PENDING_NOT_MOVED_AFTER_RESET)
+}
+
+/// The log line and the stdout notice of a moved-aside pending store.
+fn report_pending_moved(moved: Option<&pending::MovedAside>) {
+    use std::io::Write as _;
+    if let Some(m) = moved {
+        warn!(backup = %m.backup.display(), "pending-payment store moved aside by operator");
+    }
+    // Not `print!`: it panics on a closed pipe after the files moved.
+    let _ = std::io::stdout().write_all(pending_notice(moved).as_bytes());
+}
+
+/// What `pending discard` and `ledger reset` print about the pending-payment store: where it
+/// went and how many entries it held. Never its contents.
+fn pending_notice(moved: Option<&pending::MovedAside>) -> String {
+    let Some(m) = moved else {
+        return "there was no pending-payment store; nothing was moved\n".to_owned();
+    };
+    let count = match m.count {
+        pending::Count::Verified(1) => "1 entry, verified".to_owned(),
+        pending::Count::Verified(n) => format!("{n} entries, verified"),
+        pending::Count::Unverified => {
+            "entry count unverified: the file failed its integrity check or could not be read"
+                .to_owned()
+        }
+    };
+    format!(
+        "pending-payment store moved to {} ({count}); a retry of those requests pays again\n\
+         zenvoyd never reads it again and never deletes it; remove it once you no longer need \
+         it (it holds the txids and amounts of those payments)\n",
+        m.backup.display()
+    )
+}
+
+/// What `ledger reset` prints about the old ledger (I-163, ADR-0021 amendment of 2026-11-20).
+/// No payment, budget or kill-switch decision reads a file zenvoyd moved aside and zenvoyd never
+/// deletes one (today no code path opens a reset backup); the operator removes it. The
+/// removal commands name the two reference deployments: the systemd unit (service user
+/// `zenvoy`, ADR-0014) and Docker Compose (project `zenvoy402`, data in `/data/testnet` as uid
+/// 10499, ADR-0016); the Compose image has no shell, so removal is a one-off busybox container.
+fn reset_backup_notice(backup: Option<&Path>) -> String {
+    let lock = Path::new(LEDGER_FILE).with_extension("lock");
+    let keep = format!(
+        "never remove {LEDGER_FILE} or {}: they are the live ledger and its lock\n",
+        lock.display()
+    );
+    let Some(backup) = backup else {
+        return format!("there was no previous ledger; no backup was made\n{keep}");
+    };
+    let full = std::path::absolute(backup).unwrap_or_else(|_| backup.to_path_buf());
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Inside the reference container the data directory is under `/data`, so the path this
+    // process sees is the path the one-off container sees (whatever `--dir` is); anywhere else
+    // the line names the reference layout.
+    let in_volume = if full.starts_with("/data") {
+        full.to_string_lossy().into_owned()
+    } else {
+        format!("/data/testnet/{name}")
+    };
+    format!(
+        "previous ledger moved to {shown}\n\
+         zenvoyd never reads it again and never deletes it; remove it once you no longer need \
+         its records (it may hold resource query strings, I-121). Removal is safe while the \
+         daemon runs:\n  \
+         systemd:  sudo -u zenvoy rm -- {full}\n  \
+         Compose:  docker run --rm --log-driver none --network none --cap-drop ALL --user 10499:10499 \
+         -v zenvoy402_zenvoy-data:/data {BUSYBOX_IMAGE} rm -- {in_volume}\n\
+         {keep}",
+        shown = full.display(),
+        full = shell_quote(&full.to_string_lossy()),
+        in_volume = shell_quote(&in_volume),
+    )
+}
+
+/// Quotes `s` for a POSIX shell when it holds anything outside a plain path alphabet.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:,@=".contains(c));
+    if plain {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 /// True when the process looks like it runs in a container. Markers: the files Docker and
 /// Podman create, the `container` variable (Podman, systemd-nspawn, LXC), a container runtime
 /// in PID 1's cgroup (Docker, containerd and Kubernetes, CRI-O, Podman) and an overlay root
@@ -1026,6 +1410,21 @@ fn in_container() -> bool {
         &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
         &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
     )
+}
+
+/// The container markers the daemon's own account cannot create: the marker files (in `/` and
+/// `/run`), PID 1's cgroup and the overlay root. The `container` variable is left out because
+/// any account can set it; the mainnet gate counts only these as evidence (ADR-0036).
+fn in_container_evidence() -> bool {
+    container_evidence_markers(
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        &std::fs::read_to_string("/proc/1/cgroup").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
+}
+
+fn container_evidence_markers(marker_file: bool, cgroup: &str, mountinfo: &str) -> bool {
+    container_markers(marker_file, false, cgroup, mountinfo)
 }
 
 fn container_markers(marker_file: bool, env_var: bool, cgroup: &str, mountinfo: &str) -> bool {
@@ -1122,6 +1521,14 @@ fn quiet_terminal() -> EchoOff {
 #[cfg(not(unix))]
 fn announce_unlocked(_: &EchoOff) {}
 
+/// The wallet's `NoteSplit` from the note flags: the parser bounds them already (#146), and this
+/// refuses again what the wallet does not accept, before anything is unlocked.
+fn note_split(target_notes: u64, min_note_zats: u64) -> Result<NoteSplit> {
+    let target_notes =
+        usize::try_from(target_notes).map_err(|_| anyhow!("note count out of range"))?;
+    Ok(NoteSplit::new(target_notes, min_note_zats)?)
+}
+
 fn read_passphrase(prompt: &str) -> Result<Passphrase> {
     let mut value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(prompt)?
@@ -1145,6 +1552,17 @@ fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
 #[cfg(test)]
 mod hygiene_tests {
     use super::*;
+
+    // ADR-0031: `ledger verify` says how far the ledger runs ahead, so the operator can wait
+    // for a small lead instead of resetting the ledger.
+    #[test]
+    fn approx_duration_rounds_up_for_the_operator() {
+        assert_eq!(approx_duration(0), "0 min");
+        assert_eq!(approx_duration(61), "2 min");
+        assert_eq!(approx_duration(7_199), "2 h 0 min");
+        assert_eq!(approx_duration(7_140), "119 min");
+        assert_eq!(approx_duration(30 * 3_600 + 1), "30 h 1 min");
+    }
     use tracing_subscriber::{layer::SubscriberExt, Layer};
 
     /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
@@ -1189,6 +1607,23 @@ mod hygiene_tests {
             "{off}"
         );
         assert!(capture(true).contains("leakhost"));
+    }
+
+    #[test]
+    fn container_evidence_ignores_the_environment_variable_and_keeps_the_root_only_markers() {
+        // The variable can be set by anyone: a hint for warnings, not evidence for the gate.
+        assert!(container_markers(false, true, "", ""));
+        assert!(!container_evidence_markers(
+            false,
+            "0::/\n",
+            "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        ));
+        assert!(container_evidence_markers(true, "", ""));
+        assert!(container_evidence_markers(
+            false,
+            "0::/system.slice/docker-abc.scope\n",
+            ""
+        ));
     }
 
     #[test]
@@ -1343,9 +1778,152 @@ mod tty_tests {
     }
 }
 
+/// The request line the agent client sends for `cmd`. `fetch --dry-run` is the only way it sets
+/// `dry_run`, and it sets it to `true` (#79).
+fn agent_request(cmd: AgentCmd) -> Result<serde_json::Value> {
+    Ok(match cmd {
+        AgentCmd::Fetch {
+            url,
+            method,
+            headers,
+            data,
+            dry_run,
+        } => {
+            let mut map = serde_json::Map::new();
+            for h in headers {
+                let (k, v) = h
+                    .split_once(':')
+                    .ok_or_else(|| anyhow!("header must be \"Name: value\""))?;
+                let name = k.trim();
+                if map.keys().any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(anyhow!(
+                        "header {name:?} is given more than once; join its values with \", \" in one --header"
+                    ));
+                }
+                map.insert(
+                    name.to_string(),
+                    serde_json::Value::String(v.trim().to_string()),
+                );
+            }
+            let mut params = serde_json::json!({ "url": url, "method": method, "headers": map });
+            if let Some(d) = data {
+                params["body_base64"] =
+                    serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(d));
+            }
+            if dry_run {
+                params["dry_run"] = serde_json::Value::Bool(true);
+            }
+            serde_json::json!({ "id": 1, "method": "pay_and_fetch", "params": params })
+        }
+        AgentCmd::Status => serde_json::json!({ "id": 1, "method": "status" }),
+    })
+}
+
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+
+    fn request(args: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.cmd {
+            Cmd::Agent { cmd, .. } => agent_request(cmd).unwrap(),
+            _ => panic!("not an agent command"),
+        }
+    }
+
+    // A header name is given once (names compared without case), as the daemon reads a request
+    // line: two `--header` with one name are refused instead of keeping one of them.
+    #[test]
+    fn fetch_refuses_a_header_name_given_twice() {
+        for second in ["Accept: b", "accept: b"] {
+            let cli = Cli::try_parse_from([
+                "zenvoyd",
+                "agent",
+                "fetch",
+                "https://x.example/r",
+                "--header",
+                "Accept: a",
+                "--header",
+                second,
+            ])
+            .unwrap();
+            let Cmd::Agent { cmd, .. } = cli.cmd else {
+                panic!("not an agent command")
+            };
+            let err = agent_request(cmd).unwrap_err().to_string();
+            assert!(err.contains("given more than once"), "{err}");
+        }
+        let one = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--header",
+            "Accept: a",
+            "--header",
+            "Accept-Language: en",
+        ]);
+        assert_eq!(one["params"]["headers"]["Accept"], "a");
+    }
+
+    // ZV-79-1: the CLI sends the flag it was given, and only then.
+    #[test]
+    fn fetch_dry_run_sends_dry_run_true_and_a_plain_fetch_sends_no_flag() {
+        let dry = request(&[
+            "zenvoyd",
+            "agent",
+            "fetch",
+            "https://x.example/r",
+            "--dry-run",
+        ]);
+        assert_eq!(dry["method"], "pay_and_fetch");
+        assert_eq!(dry["params"]["dry_run"], serde_json::Value::Bool(true));
+        assert_eq!(dry["params"]["url"], "https://x.example/r");
+        let plain = request(&["zenvoyd", "agent", "fetch", "https://x.example/r"]);
+        assert_eq!(plain["method"], "pay_and_fetch");
+        assert!(plain["params"].get("dry_run").is_none(), "{plain}");
+        // The daemon's parser reads both lines as the CLI meant them.
+        for (line, want) in [(dry, true), (plain, false)] {
+            match wire::parse_request(&line.to_string()).unwrap().call {
+                wire::Call::PayAndFetch(p) => assert_eq!(p.dry_run, want),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// ZV-127-3: the passphrase is checked against the keystore of the pinned data directory,
+    /// whatever its path names afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unlock_service_reads_the_keystore_through_the_pinned_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let elsewhere = t.path().join("elsewhere");
+        for d in [&a, &elsewhere] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pass_a = Passphrase::new("pinned keystore passphrase".into());
+        let pass_b = Passphrase::new("other keystore passphrase".into());
+        zenvoy_keystore::create(&a.join(KEYSTORE_FILE), &pass_a).unwrap();
+        zenvoy_keystore::create(&elsewhere.join(KEYSTORE_FILE), &pass_b).unwrap();
+        let view = unlock_socket::tests::real_trusted_view(&a);
+        let data = unlock_socket::prepare_data_dir(&view, &a).unwrap();
+        // After the check, the path names another directory with another keystore.
+        std::fs::rename(&a, t.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &a).unwrap();
+        check_keystore(&data, &pass_a).unwrap();
+        assert!(
+            check_keystore(&data, &pass_b).is_err(),
+            "the keystore at the path's new target was read"
+        );
+    }
 
     #[test]
     fn unlock_service_timeouts_are_bounded_at_parse_time() {
@@ -1360,11 +1938,673 @@ mod tests {
         }
     }
 
+    /// ZV-118-3: `agent --timeout` is bounded at parse time, so the deadline computed from it
+    /// cannot overflow (it panicked at 18446744073709551615).
+    /// ZV-118-8: the flag reaches the command, and the default is the SDKs' 1200 s.
+    /// #132: its bound is 7200 s, above a paid call's worst-case floor with the x402 profile's
+    /// largest `maxTimeoutSeconds` (3600 s, 4357 s in all, docs/API.md).
+    #[test]
+    fn the_agent_timeout_is_bounded_at_parse_time_and_defaults_to_1200_s() {
+        for bad in ["0", "7201", "9223372036854775807", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["zenvoyd", "agent", "--timeout", bad, "status"]).is_err(),
+                "--timeout {bad} was accepted"
+            );
+        }
+        let timeout_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd {
+            Cmd::Agent { timeout, .. } => timeout,
+            _ => panic!("not the agent command"),
+        };
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "7", "status"]),
+            7
+        );
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "3600", "status"]),
+            3600
+        );
+        assert_eq!(
+            timeout_of(&["zenvoyd", "agent", "--timeout", "7200", "status"]),
+            7200
+        );
+        assert_eq!(timeout_of(&["zenvoyd", "agent", "status"]), 1200);
+    }
+
+    /// #142: the agent bound stays above the floor docs/API.md derives ("How long a call can
+    /// take") for the x402 profile's largest `maxTimeoutSeconds`; fails when that cap is raised.
+    #[test]
+    fn the_agent_timeout_bound_is_above_the_floor_for_the_profiles_largest_max_timeout() {
+        // First fetch 150 s, wallet step 452 s, the wait, one 5 s retry interval, one more fetch.
+        let floor = 150 + 452 + zenvoy_x402::MAX_TIMEOUT_SECS + 5 + 150;
+        assert_eq!(floor, 4357, "docs/API.md and ADR-0029 quote this figure");
+        assert!(AGENT_TIMEOUT_MAX_SECS > floor);
+    }
+
+    /// #141: `run --max-wait` is bounded at parse time by the x402 profile's largest
+    /// `maxTimeoutSeconds` (the wait is capped by the challenge's value anyway), so the pending
+    /// entry's expiry computed from it cannot overflow the clock; 0 stays valid (the proof is
+    /// sent once, no polling) and 120 s stays the default.
+    #[test]
+    fn run_max_wait_is_bounded_at_parse_time_by_the_profiles_largest_max_timeout() {
+        let max_wait_of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Run { max_wait, .. }) => Ok(max_wait),
+            Ok(_) => panic!("not the run command"),
+            Err(e) => Err(e),
+        };
+        let above = (zenvoy_x402::MAX_TIMEOUT_SECS + 1).to_string();
+        for bad in ["3601", above.as_str(), "18446744073709551615", "-1"] {
+            assert!(
+                max_wait_of(&["zenvoyd", "run", "--max-wait", bad]).is_err(),
+                "--max-wait {bad} was accepted"
+            );
+        }
+        let cap = zenvoy_x402::MAX_TIMEOUT_SECS.to_string();
+        assert_eq!(
+            max_wait_of(&["zenvoyd", "run", "--max-wait", cap.as_str()]).ok(),
+            Some(zenvoy_x402::MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            max_wait_of(&["zenvoyd", "run", "--max-wait", "0"]).ok(),
+            Some(0),
+            "--max-wait 0 (send the proof once) was refused"
+        );
+        assert_eq!(max_wait_of(&["zenvoyd", "run"]).ok(), Some(120));
+    }
+
+    /// #141, ZV-141-1: `run --interval` takes 1 to 3600 s (0 made the wallet task's timer
+    /// panic; above the guard's clock tolerance payments would be refused between rounds) and
+    /// `--shutdown-wait` 0 to 3600 s (0: do not wait); defaults 15 s and 30 s.
+    #[test]
+    fn run_interval_and_shutdown_wait_are_bounded_at_parse_time() {
+        let of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Run {
+                interval,
+                shutdown_wait,
+                ..
+            }) => Ok((interval, shutdown_wait)),
+            Ok(_) => panic!("not the run command"),
+            Err(e) => Err(e),
+        };
+        for bad in ["0", "3601", "18446744073709551615", "-1"] {
+            assert!(
+                of(&["zenvoyd", "run", "--interval", bad]).is_err(),
+                "--interval {bad} was accepted"
+            );
+        }
+        for bad in ["3601", "18446744073709551615", "-1"] {
+            assert!(
+                of(&["zenvoyd", "run", "--shutdown-wait", bad]).is_err(),
+                "--shutdown-wait {bad} was accepted"
+            );
+        }
+        assert_eq!(
+            of(&["zenvoyd", "run", "--interval", "1"]).ok(),
+            Some((1, 30))
+        );
+        assert_eq!(
+            of(&[
+                "zenvoyd",
+                "run",
+                "--interval",
+                "3600",
+                "--shutdown-wait",
+                "3600"
+            ])
+            .ok(),
+            Some((3600, 3600))
+        );
+        assert_eq!(
+            of(&["zenvoyd", "run", "--shutdown-wait", "0"]).ok(),
+            Some((15, 0))
+        );
+        assert_eq!(of(&["zenvoyd", "run"]).ok(), Some((15, 30)));
+    }
+
+    /// #146: the note flags are bounded at parse time by what the wallet's `NoteSplit` accepts:
+    /// a note count of 1 to 1,000 and a minimum note value of at most 21,000,000 ZEC in
+    /// zatoshis (`MAX_MONEY`), on `run`, `split` and `status` alike; defaults 4 and 1,000,000.
+    #[test]
+    fn note_flags_are_bounded_at_parse_time_on_run_split_and_status() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.cmd);
+        let run = |args: &[&str]| match parse(args) {
+            Ok(Cmd::Run {
+                target_notes,
+                min_note_zats,
+                ..
+            }) => Ok((target_notes, min_note_zats)),
+            Ok(_) => panic!("not the run command"),
+            Err(e) => Err(e),
+        };
+        let split = |args: &[&str]| match parse(args) {
+            Ok(Cmd::Split {
+                notes,
+                min_note_zats,
+            }) => Ok((notes, min_note_zats)),
+            Ok(_) => panic!("not the split command"),
+            Err(e) => Err(e),
+        };
+        let status = |args: &[&str]| match parse(args) {
+            Ok(Cmd::Status { min_note_zats }) => Ok(min_note_zats),
+            Ok(_) => panic!("not the status command"),
+            Err(e) => Err(e),
+        };
+        let max_money = "2100000000000000";
+        for bad in [
+            "0",
+            "1001",
+            "18446744073709551615",
+            "-1",
+            "18446744073709551616",
+            "abc",
+        ] {
+            assert!(
+                run(&["zenvoyd", "run", "--target-notes", bad]).is_err(),
+                "run --target-notes {bad} was accepted"
+            );
+            assert!(
+                split(&["zenvoyd", "split", "--notes", bad]).is_err(),
+                "split --notes {bad} was accepted"
+            );
+        }
+        for bad in ["2100000000000001", "18446744073709551615", "-1", "abc"] {
+            assert!(
+                run(&["zenvoyd", "run", "--min-note-zats", bad]).is_err(),
+                "run --min-note-zats {bad} was accepted"
+            );
+            assert!(
+                split(&["zenvoyd", "split", "--min-note-zats", bad]).is_err(),
+                "split --min-note-zats {bad} was accepted"
+            );
+            assert!(
+                status(&["zenvoyd", "status", "--min-note-zats", bad]).is_err(),
+                "status --min-note-zats {bad} was accepted"
+            );
+        }
+        assert_eq!(
+            run(&[
+                "zenvoyd",
+                "run",
+                "--target-notes",
+                "1",
+                "--min-note-zats",
+                "0"
+            ])
+            .ok(),
+            Some((1, 0))
+        );
+        assert_eq!(
+            run(&["zenvoyd", "run", "--min-note-zats", max_money]).ok(),
+            Some((4, 2_100_000_000_000_000))
+        );
+        assert_eq!(run(&["zenvoyd", "run"]).ok(), Some((4, 1_000_000)));
+        assert_eq!(
+            split(&[
+                "zenvoyd",
+                "split",
+                "--notes",
+                "1",
+                "--min-note-zats",
+                max_money
+            ])
+            .ok(),
+            Some((1, 2_100_000_000_000_000))
+        );
+        assert_eq!(split(&["zenvoyd", "split"]).ok(), Some((4, 1_000_000)));
+        assert_eq!(
+            run(&["zenvoyd", "run", "--target-notes", "1000"]).ok(),
+            Some((1_000, 1_000_000))
+        );
+        assert_eq!(
+            split(&["zenvoyd", "split", "--notes", "1000"]).ok(),
+            Some((1_000, 1_000_000))
+        );
+        assert_eq!(
+            status(&["zenvoyd", "status", "--min-note-zats", max_money]).ok(),
+            Some(2_100_000_000_000_000)
+        );
+        assert_eq!(status(&["zenvoyd", "status"]).ok(), Some(1_000_000));
+    }
+
+    /// #146 review M-1: the second check `run` and `split` make before the passphrase refuses
+    /// what the wallet refuses. This pins the function; its place before the prompt cannot be
+    /// observed while the parser holds the same bounds.
+    #[test]
+    fn note_split_refuses_what_the_wallet_refuses() {
+        let max_money = 2_100_000_000_000_000_u64;
+        assert!(note_split(0, 0).is_err());
+        assert!(note_split(1_001, 0).is_err());
+        assert!(note_split(u64::MAX, 0).is_err());
+        assert!(note_split(1, max_money + 1).is_err());
+        assert!(note_split(1, 0).is_ok());
+        assert!(note_split(1_000, max_money).is_ok());
+    }
+
+    /// #122: `run --max-response-bytes` takes 64 KiB to 32 MiB, whole bytes, and defaults to
+    /// the 10 MiB of before.
+    #[test]
+    fn the_response_limit_flag_is_bounded_at_parse_time_and_defaults_to_10_mib() {
+        let limit_of = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Run { response_limit, .. }) => Some(response_limit.max_response_bytes),
+            Ok(_) => panic!("not the run command"),
+            Err(_) => None,
+        };
+        // 63 KiB, one byte under 64 KiB, one byte over 32 MiB, 33 MiB, 64 MiB, beyond u64, not
+        // a number.
+        for bad in [
+            "0",
+            "64512",
+            "65535",
+            "33554433",
+            "34603008",
+            "67108864",
+            "18446744073709551616",
+            "-1",
+            "10MiB",
+        ] {
+            assert_eq!(
+                limit_of(&["zenvoyd", "run", "--max-response-bytes", bad]),
+                None,
+                "--max-response-bytes {bad} was accepted"
+            );
+        }
+        for good in [65_536_u64, 1_000_000, 33_554_432] {
+            let arg = good.to_string();
+            assert_eq!(
+                limit_of(&["zenvoyd", "run", "--max-response-bytes", &arg]),
+                Some(good)
+            );
+            assert!(http::ResponseLimit::new(good).is_some());
+        }
+        assert_eq!(limit_of(&["zenvoyd", "run"]), Some(10 * 1024 * 1024));
+    }
+
     #[test]
     fn a_data_dir_owned_by_another_uid_is_refused_with_the_way_out() {
-        let err = check_dir_owner(Path::new("/var/lib/zenvoy/testnet"), 998, 0).unwrap_err();
+        let err =
+            data_dir::check_dir_owner(Path::new("/var/lib/zenvoy/testnet"), 998, 0).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("sudo -u zenvoy"), "{err}");
-        assert!(check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+        assert!(data_dir::check_dir_owner(Path::new("/x"), 998, 998).is_ok());
+    }
+}
+
+// The removal commands are POSIX shell text with POSIX paths (the two deployments are Linux).
+#[cfg(all(test, unix))]
+mod reset_notice_tests {
+    use super::*;
+
+    #[test]
+    fn removal_commands_quote_a_path_the_shell_would_split() {
+        let notice = reset_backup_notice(Some(Path::new("/srv/my data/ledger.jsonl.1.bak")));
+        assert!(
+            notice.contains("previous ledger moved to /srv/my data/ledger.jsonl.1.bak\n"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("sudo -u zenvoy rm -- '/srv/my data/ledger.jsonl.1.bak'\n"),
+            "{notice}"
+        );
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(
+            shell_quote("/var/lib/zenvoy/x.bak"),
+            "/var/lib/zenvoy/x.bak"
+        );
+    }
+
+    #[test]
+    fn everything_a_shell_would_expand_or_split_is_quoted() {
+        for s in [
+            "a b", "a$b", "a`b`", "$(x)", "a\nb", "a\tb", "a;b", "a&b", "a|b", "a*b", "a?b", "a[b",
+            "~a", "a\"b", "a\\b", "a#b", "a!b", "a<b", "a>b", "a(b", "a{b", "",
+        ] {
+            assert_eq!(shell_quote(s), format!("'{s}'"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn the_compose_command_names_the_real_path_inside_the_data_volume() {
+        // The Compose line alone: the systemd line names the same path when it is under /data.
+        fn compose_line(notice: &str) -> &str {
+            notice.lines().find(|l| l.contains("Compose:")).unwrap()
+        }
+        let mainnet = reset_backup_notice(Some(Path::new("/data/mainnet/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&mainnet).ends_with(" rm -- /data/mainnet/ledger.jsonl.1.bak"),
+            "{mainnet}"
+        );
+        let host = reset_backup_notice(Some(Path::new("/var/lib/zenvoy/x/ledger.jsonl.1.bak")));
+        assert!(
+            compose_line(&host).ends_with(" rm -- /data/testnet/ledger.jsonl.1.bak"),
+            "{host}"
+        );
+    }
+
+    /// The names in the notice are copies of deploy/ and of the documented recipe: a change
+    /// there (a new uid, volume, image digest or flag) must fail here.
+    #[test]
+    fn removal_commands_name_what_deploy_and_the_docs_name() {
+        let compose = include_str!("../../../deploy/docker/compose.yaml");
+        let dockerfile = include_str!("../../../deploy/docker/Dockerfile");
+        let unit = include_str!("../../../deploy/systemd/zenvoyd.service");
+        let smoke = include_str!("../../../deploy/docker/smoke-test.sh");
+        let doc = include_str!("../../../docs/DEPLOY-docker.md");
+        assert!(compose.lines().any(|l| l == "name: zenvoy402"));
+        assert!(compose.lines().any(|l| l == "  zenvoy-data: {}"));
+        assert!(compose.contains("user: \"10499:10499\""));
+        assert!(dockerfile.contains("USER 10499:10499"));
+        assert!(dockerfile.contains("\"--dir\", \"/data/testnet\""));
+        assert!(unit.lines().any(|l| l == "User=zenvoy"));
+        assert!(smoke.contains(&format!("BUSYBOX={BUSYBOX_IMAGE}\n")));
+
+        let notice =
+            reset_backup_notice(Some(Path::new("/data/testnet/ledger.jsonl.<unix-ts>.bak")));
+        let printed = notice
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("Compose:"))
+            .map(str::trim)
+            .unwrap();
+        // `<unix-ts>` is quoted in the printed form; the recipe shows the placeholder bare.
+        let printed = printed.replace(
+            "'/data/testnet/ledger.jsonl.<unix-ts>.bak'",
+            "/data/testnet/ledger.jsonl.<unix-ts>.bak",
+        );
+        let recipe = doc
+            .replace("\\\n", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(recipe.contains(&printed), "{printed}");
+    }
+}
+
+/// `pending discard` and the move-aside of `ledger reset` (#74).
+#[cfg(test)]
+mod pending_cmd_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    const T: u64 = 1_800_000_000;
+    const TXID: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    fn seed() -> Vec<u8> {
+        (0u8..64).collect()
+    }
+
+    fn pending_keys() -> pending::PendingKeys {
+        pending::PendingKeys::derive(&seed()).unwrap()
+    }
+
+    /// A ledger with one payment reservation and a pending store holding its entry.
+    fn ledger_and_pending(dir: &Path) {
+        let key = || LedgerKey::derive(&seed()).unwrap();
+        let mut ledger = Ledger::create(&dir.join(LEDGER_FILE), key(), T).unwrap();
+        ledger
+            .append(zenvoy_guard::Event::Reserve {
+                id: 1,
+                ts: T + 1,
+                host: "a.example".into(),
+                pay_to: "utest1x".into(),
+                amount_zats: 1_000,
+                resource: "/r".into(),
+                fee_ceiling_zats: None,
+            })
+            .unwrap();
+        let (store, _) = pending::PendingStore::load(
+            dir,
+            pending_keys(),
+            NetworkKind::Testnet,
+            &ledger,
+            T + 2,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        let id = pending_keys().entry_id("GET", "https://a.example/r", "utest1x", b"");
+        store
+            .reserve_slot(std::time::Instant::now())
+            .unwrap()
+            .fill(
+                pending::NewEntry {
+                    id,
+                    reservation: zenvoy_guard::ReservationId::for_tests(1),
+                    txid: TXID,
+                    amount_zats: 1_000,
+                    created_at: pending::StoreTime::at(T + 2),
+                    lifetime_secs: 600,
+                    tor: false,
+                    content: pending::Content::Proof(b"secret-proof-bytes"),
+                },
+                std::time::Instant::now(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ledger_reset_moves_the_pending_store_aside_and_reports_the_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let live = std::fs::read(dir.join(pending::PENDING_FILE)).unwrap();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let (ledger, report, moved) = reset_ledger(dir, key, &pending_keys(), T + 50).unwrap();
+        let moved = moved.unwrap();
+        // One instant names both backups.
+        assert_eq!(
+            report.backup.as_deref(),
+            Some(dir.join(format!("{LEDGER_FILE}.{}.bak", T + 50)).as_path())
+        );
+        let moved = moved.expect("the pending store was moved aside");
+        assert_eq!(moved.backup, pending::backup_path(dir, T + 50));
+        assert_eq!(moved.count, pending::Count::Verified(1));
+        assert!(!dir.join(pending::PENDING_FILE).exists());
+        assert_eq!(std::fs::read(&moved.backup).unwrap(), live);
+        // The new ledger's store starts empty: no entry of the old ledger is reused.
+        let (store, loaded) = pending::PendingStore::load(
+            dir,
+            pending_keys(),
+            NetworkKind::Testnet,
+            &ledger,
+            T + 60,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+        assert!(loaded.created);
+        assert_eq!(store.len(), 0);
+
+        let notice = pending_notice(Some(&moved));
+        assert!(notice.contains("1 entry"), "{notice}");
+        assert!(
+            notice.contains("a retry of those requests pays again"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains(&moved.backup.display().to_string()),
+            "{notice}"
+        );
+        assert!(
+            !notice.contains(TXID) && !notice.contains("secret-proof"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn ledger_reset_refuses_before_resetting_when_the_pending_backup_name_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
+        std::fs::write(pending::backup_path(dir, T + 50), b"earlier").unwrap();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let Err(err) = reset_ledger(dir, key, &pending_keys(), T + 50) else {
+            panic!("the reset was expected to refuse");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<pending::PendingError>(),
+                Some(pending::PendingError::BackupExists(_))
+            ),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
+        assert!(dir.join(pending::PENDING_FILE).exists());
+        assert_eq!(
+            std::fs::read(pending::backup_path(dir, T + 50)).unwrap(),
+            b"earlier"
+        );
+    }
+
+    #[test]
+    fn ledger_reset_refuses_before_resetting_on_a_filesystem_without_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        ledger_and_pending(dir);
+        let ledger_before = std::fs::read(dir.join(LEDGER_FILE)).unwrap();
+        let pending_before = std::fs::read(dir.join(pending::PENDING_FILE)).unwrap();
+        pending::fail_next_link();
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let Err(err) = reset_ledger(dir, key, &pending_keys(), T + 50) else {
+            panic!("the reset was expected to refuse");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<pending::PendingError>(),
+                Some(pending::PendingError::CannotLink(_))
+            ),
+            "{err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("move pending.json"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+        assert_eq!(std::fs::read(dir.join(LEDGER_FILE)).unwrap(), ledger_before);
+        assert_eq!(
+            std::fs::read(dir.join(pending::PENDING_FILE)).unwrap(),
+            pending_before
+        );
+        assert!(!dir.join(format!("{LEDGER_FILE}.{}.bak", T + 50)).exists());
+        assert!(!dir.join(".pending-link-probe").exists());
+        assert!(!dir.join(".pending-link-probe.link").exists());
+        // Without the failure the same reset goes through.
+        let key = LedgerKey::derive(&seed()).unwrap();
+        let (_ledger, _report, moved) = reset_ledger(dir, key, &pending_keys(), T + 50).unwrap();
+        assert!(moved.unwrap().is_some());
+    }
+
+    #[test]
+    fn the_pending_notice_never_names_contents_and_says_what_it_moved() {
+        let none = pending_notice(None);
+        assert!(none.contains("no pending-payment store"), "{none}");
+        let unverified = pending_notice(Some(&pending::MovedAside {
+            backup: PathBuf::from("/d/pending.json.1.bak"),
+            count: pending::Count::Unverified,
+        }));
+        assert!(unverified.contains("unverified"), "{unverified}");
+        assert!(
+            unverified.contains("a retry of those requests pays again"),
+            "{unverified}"
+        );
+        let two = pending_notice(Some(&pending::MovedAside {
+            backup: PathBuf::from("/d/pending.json.1.bak"),
+            count: pending::Count::Verified(2),
+        }));
+        assert!(two.contains("2 entries"), "{two}");
+    }
+
+    /// A move that fails after the reset names the command that finishes it, and that command
+    /// parses.
+    #[test]
+    fn a_failed_move_after_reset_names_the_discard_command() {
+        let err = pending_after_reset(Err(pending::PendingError::Write(std::io::Error::other(
+            "disk full",
+        ))))
+        .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("new ledger is in place"), "{message}");
+        let named = message.split('`').nth(1).unwrap();
+        let cli = Cli::try_parse_from(named.split_whitespace())
+            .unwrap_or_else(|e| panic!("`{named}` does not parse: {e}"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Pending {
+                cmd: PendingCmd::Discard {
+                    confirm_may_pay_again: true
+                }
+            }
+        ));
+    }
+
+    /// Every load refusal names a recovery command (pending::tests); that command must exist.
+    #[test]
+    fn the_load_error_names_the_discard_command() {
+        let message = pending::PendingError::Mac.to_string();
+        let named = message.split('`').nth(1).unwrap();
+        let cli = Cli::try_parse_from(named.split_whitespace())
+            .unwrap_or_else(|e| panic!("`{named}` does not parse: {e}"));
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Pending {
+                cmd: PendingCmd::Discard {
+                    confirm_may_pay_again: true
+                }
+            }
+        ));
+    }
+}
+
+/// What stops `zenvoyd run` once it serves.
+#[cfg(test)]
+mod stop_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn serving() -> tokio::task::JoinHandle<Result<()>> {
+        tokio::spawn(std::future::pending())
+    }
+
+    // The sweep task is watched: if it ends, for any reason, the daemon stops serving and
+    // reports it, instead of running on with a store that is never swept again.
+    #[tokio::test]
+    async fn a_sweep_task_that_ends_stops_the_daemon() {
+        let mut ended = tokio::spawn(async {});
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            until_stop(std::future::pending(), serving(), &mut ended),
+        )
+        .await
+        .expect("a daemon whose sweep task ended kept serving");
+        assert_eq!(stop, Stop::SweepStopped);
+
+        #[allow(unreachable_code)]
+        let mut panicked = tokio::spawn(async { panic!("sweep failed") });
+        let stop = tokio::time::timeout(
+            Duration::from_secs(5),
+            until_stop(std::future::pending(), serving(), &mut panicked),
+        )
+        .await
+        .expect("a daemon whose sweep task panicked kept serving");
+        assert_eq!(stop, Stop::SweepStopped);
+    }
+
+    // `zenvoyd run` ends with an error only when the sweep task stopped; the other stops end
+    // it with success. The call at the end of `run` is by reading.
+    #[test]
+    fn only_a_stopped_sweep_ends_the_run_with_an_error() {
+        let err = Stop::SweepStopped.exit().unwrap_err();
+        assert!(err.to_string().contains("sweep stopped"), "{err}");
+        assert!(Stop::Requested.exit().is_ok());
+        assert!(Stop::ApiStopped.exit().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_requested_stop_and_a_stopped_api_are_told_apart() {
+        let mut sweeping = tokio::spawn(std::future::pending::<()>());
+        let stop = until_stop(async {}, serving(), &mut sweeping).await;
+        assert_eq!(stop, Stop::Requested);
+        let api = tokio::spawn(async { Ok(()) });
+        assert_eq!(
+            until_stop(std::future::pending(), api, &mut sweeping).await,
+            Stop::ApiStopped
+        );
+        sweeping.abort();
     }
 }
