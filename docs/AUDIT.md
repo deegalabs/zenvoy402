@@ -119,4 +119,4 @@ These are stated so reviewers can confirm, refute, or rate them.
 
 ## 8. Contact and reporting
 
-Report findings privately to the maintainers through the GitHub repository (`deegalabs/zenvoy402`, private during pre-alpha). Please do not open public issues for unfixed vulnerabilities.
+See [SECURITY.md](../SECURITY.md) for the private reporting channel and the scope. Please do not open public issues for unfixed vulnerabilities.
