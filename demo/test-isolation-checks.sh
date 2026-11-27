@@ -273,5 +273,35 @@ while IFS=$'\t' read -r name entries path shell_exp _doctor_exp; do
   [ "$got" = "$shell_exp" ] && ok "paths.tsv $name: shell rule gives $shell_exp" || bad "paths.tsv $name: shell rule gave $got, want $shell_exp"
 done < "$VEC/paths.tsv"
 
+# #32: setup_data_dir creates the data dir when there is no WALLET_SRC (the native run failed
+# there: chmod of a dir that did not exist), copies WALLET_SRC only into a missing data dir, and
+# leaves both dirs 0700. Owner and group are the test user's (a non-root test cannot chown).
+U="$(id -un)"; G="$(id -gn)"
+mode() { stat -c %a -- "$1"; }
+B="$T/sd1/zenvoy"; mkdir -p "$T/sd1"
+expect_ok "setup_data_dir without WALLET_SRC succeeds" setup_data_dir "$B" "$B/testnet" "" "$U" "$G"
+[ -d "$B/testnet" ] && [ "$(mode "$B")" = 700 ] && [ "$(mode "$B/testnet")" = 700 ] \
+  && ok "setup_data_dir without WALLET_SRC creates the data dir, both 0700" \
+  || bad "setup_data_dir without WALLET_SRC: data dir missing or not 0700"
+W="$T/sd-wallet"; mkdir -p "$W"; echo k > "$W/keystore.age"; : > "$W/zenvoyd.sock"; : > "$W/ledger.lock"
+B="$T/sd2/zenvoy"; mkdir -p "$T/sd2"
+expect_ok "setup_data_dir with WALLET_SRC succeeds" setup_data_dir "$B" "$B/testnet" "$W" "$U" "$G"
+[ -f "$B/testnet/keystore.age" ] && [ ! -e "$B/testnet/zenvoyd.sock" ] && [ ! -e "$B/testnet/ledger.lock" ] \
+  && [ "$(mode "$B/testnet")" = 700 ] \
+  && ok "setup_data_dir copies WALLET_SRC without its socket and lock, 0700" \
+  || bad "setup_data_dir with WALLET_SRC: copy wrong or not 0700"
+B="$T/sd3/zenvoy"; mkdir -p "$B/testnet"; chmod 0755 "$B" "$B/testnet"; echo mine > "$B/testnet/keystore.age"
+expect_ok "setup_data_dir over an existing data dir succeeds" setup_data_dir "$B" "$B/testnet" "$W" "$U" "$G"
+[ "$(cat "$B/testnet/keystore.age")" = mine ] && [ "$(mode "$B")" = 700 ] && [ "$(mode "$B/testnet")" = 700 ] \
+  && ok "setup_data_dir keeps an existing data dir (WALLET_SRC not copied over it) and tightens it to 0700" \
+  || bad "setup_data_dir over an existing data dir: overwritten or not 0700"
+B="$T/sd4/zenvoy"; mkdir -p "$T/sd4"
+expect_fail "setup_data_dir with a missing WALLET_SRC fails" setup_data_dir "$B" "$B/testnet" "$T/no-such-wallet" "$U" "$G"
+W5="$T/sd-wallet5"; mkdir -p "$W5"; echo k > "$W5/keystore.age"; echo x > "$W5/unreadable"; chmod 000 "$W5/unreadable"
+B="$T/sd5/zenvoy"; mkdir -p "$T/sd5"
+expect_fail "setup_data_dir with an unreadable file in WALLET_SRC fails" setup_data_dir "$B" "$B/testnet" "$W5" "$U" "$G"
+[ ! -e "$B/testnet" ] && ok "setup_data_dir leaves no partial data dir after a failed copy" \
+  || bad "setup_data_dir left a data dir after a failed copy"
+
 if [ "$F" -eq 0 ]; then echo "ALL OK"; else echo "$F FAILED"; fi
 exit "$F"

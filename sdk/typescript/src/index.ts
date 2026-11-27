@@ -53,9 +53,10 @@ export interface ErrorContract {
 /**
  * Base error. `code` is the stable API error code; `txid` is set when money moved or may have
  * moved. `retryable`: retrying the same request later can succeed with nobody changing anything.
- * With a `txid`, a retry reuses the payment only while the daemon remembers it (the challenge's
- * timeout plus its retry window, a few minutes; forgotten on a restart); after that a retry pays
- * again, within the operator's budgets. Retry soon, not on a long backoff.
+ * With a `txid`, a retry reuses the payment until it expires (the challenge's `maxTimeoutSeconds`
+ * plus the daemon's `--max-wait`, counted from the payment: as little as about 1 s with
+ * `--max-wait 0`, 121 s or more at the default; a daemon restart does not end it); after that a
+ * retry pays again, within the operator's budgets. Retry soon, not on a long backoff.
  * `ownerAction`: the operator has to act (or at least look) before it can succeed. Both come from
  * the daemon; from an older daemon that omits them, from the code's entry in `ERROR_CODES` (an
  * unknown code: not retryable, needs the owner). Neither says which policy rule refused.
@@ -80,15 +81,18 @@ export class PolicyDenied extends ZenvoyError {}
 /**
  * Paid (`txid` set), but the merchant has not delivered the content. Two cases:
  * - not yet (`retryable` true): retry the same request (same method, URL and body bytes) later;
- *   the daemon reuses the payment while it remembers it (in memory, until its timeout or a restart).
+ *   the daemon reuses the payment until it expires (its timeout plus the retry window, restarts
+ *   included).
  * - refused for good (`refusedForGood` true, `retryable` false, `ownerAction` true): the merchant
- *   refused the proof as replayed or invalid and will not accept it. Do not retry: while the daemon
- *   remembers the payment a retry gets the same refusal, and after that a retry pays again. Ask the
+ *   refused the proof as replayed or invalid and will not accept it. Do not retry: until the
+ *   payment expires a retry gets the same refusal, and after that a retry pays again. Ask the
  *   operator to reconcile the txid with the merchant.
  */
 export class NotAccepted extends ZenvoyError {
   get refusedForGood(): boolean {
-    return !this.retryable;
+    // Not just "not retryable": a payment kept while the daemon shuts down that is not on disk
+    // is also (false, true) and is not a refusal by the merchant.
+    return !this.retryable && this.message.includes(REFUSED_FOR_GOOD);
   }
 }
 /**
@@ -159,8 +163,8 @@ export function defaultEndpoint(network = "testnet"): string {
 
 /**
  * A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
- * unreadable answer). The daemon may have paid, and after a restart it no longer remembers the
- * payment, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+ * unreadable answer). The daemon may have paid, and a payment it could not record (a crash right
+ * after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ADR-0029).
  */
 export const LOST_ANSWER_MESSAGE =
   "the request reached zenvoyd but its answer was lost; a payment may have been made; do not retry, ask the operator to check the daemon's log and ledger";
@@ -224,13 +228,14 @@ export function socketTransport(endpoint: string, timeoutMs: number = DEFAULT_TI
       };
       conn.setTimeout(timeoutMs, () => finish(() => reject(lost("timed out waiting for zenvoyd"))));
       conn.on("connect", () => {
-        // zenvoyd answers and closes without reading when it refuses a connection (`busy`),
+        // zenvoyd answers before reading the request when it refuses a connection (`busy`),
         // and Node discards what is unread once a write fails, so the client waits
-        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Residual: a refusal
-        // sent later than that (a daemon not scheduled within 25 ms of the connect), or one
-        // sent while a large request is being written (an oversized request, answered after
-        // the daemon read 1 MiB), can still be reported as a lost answer: the cautious side.
-        // Closing that gap for every client needs the daemon to drain before it closes.
+        // EARLY_ANSWER_WAIT_MS for such an answer before writing (#118). Since #133 the daemon
+        // reads and discards a refused request (up to the end of its line, 8 MiB or 1 s)
+        // before it closes, so the write no longer fails; the wait stays as defence in depth
+        // for a daemon without that drain, a refused request over 8 MiB or still being
+        // written after 1 s, and a `busy` sent while every drain slot is in use. There a
+        // refusal can still be reported as a lost answer: the cautious side.
         setTimeout(() => {
           if (done) return;
           // Before the write, not in its callback: the SDK cannot tell how much of a failed

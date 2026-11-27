@@ -55,7 +55,9 @@ services:
     pull_policy: build
     # Own uid and own primary gid. Group 10500 (the agents) owns only the socket directory, via setgid.
     user: "10499:10499"
-    # Longer than zenvoyd's --shutdown-wait (30 s): payments in flight settle before SIGKILL (#22).
+    # Longer than zenvoyd's --shutdown-wait (30 s) plus the 5 s answer drain: payments in flight
+    # settle and the calls still open are answered before SIGKILL (#22, ADR-0030). A
+    # --shutdown-wait above about 40 s needs a larger stop_grace_period.
     stop_grace_period: 45s
     stdin_open: true
     tty: true

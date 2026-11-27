@@ -216,6 +216,8 @@ pub struct Ledger {
     key: LedgerKey,
     events: Vec<Event>,
     last_mac: [u8; 32],
+    /// The MAC of entry 0 (see [`Ledger::chain_id`]).
+    genesis_mac: [u8; 32],
     /// Set when an append failed part-way: the file may hold bytes this value does not know
     /// about, so no later append may land after them (ZV-B4R-2).
     poisoned: bool,
@@ -267,6 +269,36 @@ fn acquire_lock(path: &Path) -> Result<LockFile, LedgerError> {
         Err(std::fs::TryLockError::Error(e)) => Err(LedgerError::Io(e)),
     }
 }
+
+/// The ledger's exclusive lock without the ledger: for operator commands on files that only a
+/// holder of the lock may touch (the pending-payment store) and that need no intact ledger.
+/// Taking it fails with [`LedgerError::Locked`] while any other process, a running daemon
+/// included, holds the ledger. Nothing is read or written besides `<ledger>.lock`.
+pub struct LedgerLock {
+    _lock: LockFile,
+}
+
+impl LedgerLock {
+    /// Takes the exclusive lock of the ledger at `path` (which need not exist).
+    pub fn acquire(path: &Path) -> Result<Self, LedgerError> {
+        Ok(Self {
+            _lock: acquire_lock(path)?,
+        })
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Ledger {}
+    impl Sealed for super::LedgerLock {}
+}
+
+/// A value that holds the ledger's exclusive lock for as long as it lives: an open [`Ledger`]
+/// or a [`LedgerLock`]. Functions that touch files guarded by the lock take one as proof that
+/// the caller took the lock first. Sealed: no other type can claim it.
+pub trait HoldsLedgerLock: sealed::Sealed {}
+impl HoldsLedgerLock for Ledger {}
+impl HoldsLedgerLock for LedgerLock {}
 
 /// What `Ledger::reset` did, for the operator's log.
 #[derive(Debug)]
@@ -334,6 +366,7 @@ impl Ledger {
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            genesis_mac: [0u8; 32],
             poisoned: false,
             _lock: lock,
         };
@@ -483,6 +516,7 @@ impl Ledger {
             key,
             events: Vec::new(),
             last_mac: [0u8; 32],
+            genesis_mac: [0u8; 32],
             poisoned: false,
             _lock: lock,
         };
@@ -507,6 +541,9 @@ impl Ledger {
                         supported: LEDGER_FORMAT,
                     });
                 }
+            }
+            if i == 0 {
+                ledger.genesis_mac = mac;
             }
             ledger.last_mac = mac;
             ledger.events.push(event);
@@ -568,6 +605,22 @@ impl Ledger {
         self.events.iter().map(Event::ts).max().unwrap_or(0)
     }
 
+    /// The MAC of the genesis entry: names this chain. Another ledger, even one under the same
+    /// seed, has another genesis MAC unless it was created in the same second with the same
+    /// format. Files that belong to one ledger (the pending-payment store, ADR-0030) record it.
+    pub fn chain_id(&self) -> [u8; 32] {
+        self.genesis_mac
+    }
+
+    /// True when entry `id` exists and is a payment `Reserve` with that id. Reservation ids are
+    /// positions in the chain, so this is one lookup.
+    pub fn is_reserve(&self, id: u64) -> bool {
+        usize::try_from(id)
+            .ok()
+            .and_then(|i| self.events.get(i))
+            .is_some_and(|e| matches!(e, Event::Reserve { id: r, .. } if *r == id))
+    }
+
     /// Appends one event, fsyncing before returning.
     pub fn append(&mut self, event: Event) -> Result<(), LedgerError> {
         if self.poisoned {
@@ -606,6 +659,9 @@ impl Ledger {
             }
             self.poisoned = true;
             return Err(LedgerError::Io(e));
+        }
+        if seq == 0 {
+            self.genesis_mac = mac;
         }
         self.last_mac = mac;
         self.events.push(event);
@@ -782,6 +838,37 @@ mod tests {
             Ledger::open(&path, key()),
             Err(LedgerError::Tampered { line: 5, .. })
         ));
+    }
+
+    #[test]
+    fn the_lock_only_handle_and_an_open_ledger_exclude_each_other() {
+        let (_d, path) = setup();
+        let ledger = Ledger::open(&path, key()).unwrap();
+        assert!(matches!(
+            LedgerLock::acquire(&path),
+            Err(LedgerError::Locked)
+        ));
+        drop(ledger);
+        let lock = LedgerLock::acquire(&path).unwrap();
+        assert!(matches!(
+            Ledger::open(&path, key()),
+            Err(LedgerError::Locked)
+        ));
+        assert!(matches!(
+            LedgerLock::acquire(&path),
+            Err(LedgerError::Locked)
+        ));
+        drop(lock);
+        assert!(Ledger::open(&path, key()).is_ok());
+        // No ledger needed: the lock of a ledger that does not exist is still exclusive.
+        let absent = path.with_file_name("absent.jsonl");
+        let first = LedgerLock::acquire(&absent).unwrap();
+        assert!(matches!(
+            LedgerLock::acquire(&absent),
+            Err(LedgerError::Locked)
+        ));
+        assert!(!absent.exists());
+        drop(first);
     }
 
     #[test]
@@ -1270,6 +1357,64 @@ mod tests {
             LedgerKey::derive(&[1u8; 8]),
             Err(LedgerError::Key)
         ));
+    }
+
+    /// Pins the label: a changed label would orphan every ledger (and the pending store's
+    /// vectors are checked against this one for distinctness). Computed independently with
+    /// Python's `hmac` module: HMAC-SHA256(key = bytes 0..64, msg = label).
+    #[test]
+    fn the_ledger_key_matches_its_known_answer_vector() {
+        let seed: Vec<u8> = (0u8..64).collect();
+        let k = LedgerKey::derive(&seed).unwrap();
+        assert_eq!(
+            hex::encode(*k.0),
+            "a31ff42096e5dd9b414cc1559b2f19b95a93ddc5b070122741955a862c70d090"
+        );
+    }
+
+    #[test]
+    fn the_chain_id_is_the_genesis_mac_and_survives_reopen_and_appends() {
+        let (_d, path) = setup();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let genesis: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        let mut l = Ledger::open(&path, key()).unwrap();
+        assert_eq!(hex::encode(l.chain_id()), genesis["mac"].as_str().unwrap());
+        let before = l.chain_id();
+        l.append(reserve(4, 1)).unwrap();
+        assert_eq!(l.chain_id(), before);
+    }
+
+    #[test]
+    fn two_ledgers_of_one_seed_have_different_chain_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Ledger::create(&dir.path().join("a.jsonl"), key(), 1000).unwrap();
+        let b = Ledger::create(&dir.path().join("b.jsonl"), key(), 1001).unwrap();
+        assert_ne!(a.chain_id(), b.chain_id());
+    }
+
+    #[test]
+    fn is_reserve_answers_only_for_reserve_entries_inside_the_chain() {
+        let (_d, path) = setup();
+        let mut l = Ledger::open(&path, key()).unwrap();
+        l.append(Event::Internal {
+            id: 4,
+            ts: 1004,
+            purpose: "split".into(),
+            fee_ceiling_zats: None,
+        })
+        .unwrap();
+        l.append(Event::Pause {
+            ts: 1005,
+            reason: "x".into(),
+        })
+        .unwrap();
+        // 0 genesis, 1 reserve, 2 commit, 3 reserve, 4 internal, 5 pause.
+        let answers: Vec<bool> = (0..8).map(|id| l.is_reserve(id)).collect();
+        assert_eq!(
+            answers,
+            [false, true, false, true, false, false, false, false]
+        );
+        assert!(!l.is_reserve(u64::MAX));
     }
 
     #[test]

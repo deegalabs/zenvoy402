@@ -270,7 +270,7 @@ fn exec_arguments_follow_the_per_argument_table() {
 
 /// #141, ZV-141-3: the run flags the daemon bounds at parse time are judged with the same
 /// bounds: a value `zenvoyd run` refuses at start is FAIL, one it accepts passes, and
-/// `--max-response-bytes` (#122) is in the table.
+/// `--max-response-bytes` (#122), `--target-notes` and `--min-note-zats` (#146) are in the table.
 #[test]
 fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
     let fails = |s: &str| -> Vec<&'static str> {
@@ -290,6 +290,10 @@ fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
         "--shutdown-wait 3600",
         "--max-response-bytes 65536",
         "--max-response-bytes 33554432",
+        "--target-notes 1",
+        "--target-notes=1000",
+        "--min-note-zats 0",
+        "--min-note-zats 2100000000000000",
     ] {
         assert!(fails(&format!("{base} {ok}")).is_empty(), "{ok} was FAIL");
     }
@@ -302,6 +306,12 @@ fn bounded_run_flags_are_judged_with_the_daemons_bounds() {
         "--max-response-bytes 65535",
         "--max-response-bytes 33554433",
         "--max-wait abc",
+        "--target-notes 0",
+        "--target-notes 1001",
+        "--target-notes=18446744073709551615",
+        "--target-notes 18446744073709551616",
+        "--min-note-zats 2100000000000001",
+        "--min-note-zats=18446744073709551615",
     ] {
         assert_eq!(
             fails(&format!("{base} {bad}")),
@@ -329,6 +339,8 @@ fn the_doctors_bounded_flags_agree_with_the_daemons_parser() {
         "65536",
         "33554432",
         "33554433",
+        "2100000000000000",
+        "2100000000000001",
         "18446744073709551615",
         "18446744073709551616",
         "1.5",
@@ -340,6 +352,8 @@ fn the_doctors_bounded_flags_agree_with_the_daemons_parser() {
         "--interval",
         "--shutdown-wait",
         "--max-response-bytes",
+        "--target-notes",
+        "--min-note-zats",
     ];
     for name in bounded {
         for v in values {

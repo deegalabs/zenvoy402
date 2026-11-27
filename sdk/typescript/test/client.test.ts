@@ -17,9 +17,9 @@ const err = (code: string, txid?: string, message = "m", extra: Json = {}) => as
 
 // #36 / #113: one list of codes shared with the daemon, retryable and owner_action.
 const SHARED = JSON.parse(readFileSync(new URL("../../../crates/zenvoyd/agent-error-codes.json", import.meta.url), "utf8")) as { codes: { code: string; sdk_class: string; fallback: { retryable: boolean; owner_action: boolean }; cases: { when: string; sdk_only?: boolean; retryable: boolean; owner_action: boolean }[] }[] };
-const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment while it remembers it";
-const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
-const INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again while it remembers the payment; ask the operator to reconcile the transaction id with the merchant";
+const NOT_YET = "payment broadcast but not yet accepted by the merchant; retry the same request (same method, URL and body bytes) later; the daemon reuses the payment until it expires";
+const REPLAYED = "payment broadcast but the merchant refused its proof as already used (replayed) and will not accept it again; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
+const INVALID = "payment broadcast but the merchant rejected its proof as invalid or unsupported and will not accept it as sent; the daemon does not pay the same request (same method, URL and body bytes) again until the payment expires; ask the operator to reconcile the transaction id with the merchant";
 
 async function raised(t: (req: Json) => Promise<Json>): Promise<ZenvoyError> {
   try {
@@ -77,6 +77,15 @@ test("not_accepted tells not yet from refused for good, with and without the dae
       assert.deepEqual([fin.retryable, fin.ownerAction, fin.refusedForGood], [false, true, true], `${fields} ${m.slice(40, 70)}`);
     }
   }
+});
+
+test("a shutdown not_accepted is never a refusal for good", async () => {
+  const txid = "cd".repeat(32);
+  const shutdown = "the daemon is shutting down; the payment is kept until it expires, and the time the daemon is stopped counts; retry the same request (same method, URL and body bytes) after it restarts and the daemon reuses it; a retry after the expiry is a new purchase";
+  const kept = (await raised(err("not_accepted", txid, shutdown, { retryable: true, owner_action: false }))) as NotAccepted;
+  assert.deepEqual([kept.retryable, kept.ownerAction, kept.refusedForGood], [true, false, false]);
+  const lost = (await raised(err("not_accepted", txid, shutdown, { retryable: false, owner_action: true }))) as NotAccepted;
+  assert.deepEqual([lost.retryable, lost.ownerAction, lost.refusedForGood], [false, true, false]);
 });
 
 test("an unknown code is not retryable and needs the owner", async () => {

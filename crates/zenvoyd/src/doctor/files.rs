@@ -43,6 +43,12 @@ pub fn data_files() -> Vec<String> {
     ]
 }
 
+/// Data files FILE-03 checks only when they exist: the pending-payment store (ADR-0030), absent
+/// before the first run and after `pending discard` or `ledger reset`.
+pub fn optional_data_files() -> Vec<String> {
+    vec![crate::pending::PENDING_FILE.to_string()]
+}
+
 /// What the files section observed.
 pub struct FilesObs {
     pub checks: Vec<Check>,
@@ -203,7 +209,7 @@ fn file02_root(sys: &dyn Sys, opts: &Options, svc: &Result<u32, Why>) -> (Vec<Fi
 }
 
 /// FILE-03: each data file is a regular file owned by the service account, with no group or
-/// other bits and one hard link.
+/// other bits and one hard link. The optional ones are checked when they exist.
 fn file03(sys: &dyn Sys, opts: &Options, svc: &Result<u32, Why>) -> Check {
     let dir = match data_dir(opts) {
         Ok(d) => d,
@@ -215,11 +221,13 @@ fn file03(sys: &dyn Sys, opts: &Options, svc: &Result<u32, Why>) -> Check {
     };
     let mut findings = Vec::new();
     let mut ok = Vec::new();
-    for name in data_files() {
+    let optional = optional_data_files();
+    for name in data_files().into_iter().chain(optional.iter().cloned()) {
         let path = dir.join(&name);
         let p = path.display();
         let m = match lstat_present(sys, &path, "data file") {
             Ok(m) => m,
+            Err((code, _)) if code == "missing" && optional.contains(&name) => continue,
             Err((code, why)) => {
                 let why = if code == "missing" {
                     format!("{why} (the ledger, its lock and the wallet DB appear at the daemon's first run)")

@@ -307,6 +307,18 @@ fn ledger_reset_requires_explicit_flag() {
     init(d.path());
     let out = zenvoyd(d.path(), &["ledger", "reset"], &format!("{PASS}\n"));
     assert_refused(&out, "--confirm-budget-reset");
+    // Said before the fact: the reset also forgets pending payments.
+    assert_refused(&out, "a retry of those requests pays again");
+}
+
+#[test]
+fn pending_discard_requires_explicit_flag() {
+    let d = support::data_tempdir();
+    init(d.path());
+    let out = zenvoyd(d.path(), &["pending", "discard"], &format!("{PASS}\n"));
+    assert_refused(&out, "--confirm-may-pay-again");
+    assert_refused(&out, "a retry of those requests pays again");
+    assert!(backups(d.path()).is_empty(), "{:?}", backups(d.path()));
 }
 
 fn backups(dir: &Path) -> Vec<String> {
@@ -799,6 +811,53 @@ fn tor_refuses_a_private_merchant_ca_before_unlocking() {
     );
 }
 
+/// #146: an out-of-range note flag is refused by the argument parser (exit code 2), before the
+/// passphrase is read; stdin is empty, so a check moved after the prompt fails this test. The
+/// edges of each range parse and reach the prompt (and fail there, on the empty stdin).
+#[test]
+fn note_flags_out_of_range_are_refused_before_the_passphrase() {
+    const EXIT_USAGE: i32 = 2;
+    let d = support::data_tempdir();
+    init_unsynced(d.path());
+    for args in [
+        &["run", "--once", "--target-notes", "0"][..],
+        &["run", "--once", "--target-notes", "1001"],
+        &["run", "--once", "--min-note-zats", "2100000000000001"],
+        &["split", "--notes", "0"],
+        &["split", "--notes", "1001"],
+        &["split", "--min-note-zats", "2100000000000001"],
+        &["status", "--min-note-zats", "2100000000000001"],
+    ] {
+        let out = zenvoyd(d.path(), args, "");
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(EXIT_USAGE), "{args:?}: {err}");
+        assert!(err.contains(args[args.len() - 2]), "{args:?}: {err}");
+        assert!(!err.contains("passphrase"), "{args:?}: {err}");
+    }
+    for args in [
+        &[
+            "run",
+            "--once",
+            "--target-notes",
+            "1",
+            "--min-note-zats",
+            "0",
+        ][..],
+        &["run", "--once", "--min-note-zats", "2100000000000000"],
+        &["run", "--once", "--target-notes", "1000"],
+        &[
+            "split",
+            "--notes",
+            "1",
+            "--min-note-zats",
+            "2100000000000000",
+        ],
+    ] {
+        let out = zenvoyd(d.path(), args, "");
+        assert_refused(&out, "passphrase");
+    }
+}
+
 #[test]
 fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
     let d = support::data_tempdir();
@@ -977,5 +1036,63 @@ fn stdin_feed_panics_on_a_write_error_other_than_a_broken_pipe() {
     let _ = child.wait();
     if let Err(panic) = fed {
         std::panic::resume_unwind(panic);
+    }
+}
+
+/// ADR-0036: `run` on mainnet with the default socket mode (600: no isolation) is refused before
+/// the passphrase is read, and the refusal names the flag. Testnet with the same mode is not
+/// refused for this reason (it goes on to read the passphrase and fails on the empty one).
+#[cfg(unix)]
+#[test]
+fn mainnet_run_with_socket_mode_600_is_refused_without_the_unisolated_flag() {
+    let d = support::data_tempdir();
+    let out = zenvoyd(
+        d.path(),
+        &["--network", "mainnet", "--allow-mainnet", "run"],
+        "",
+    );
+    assert_refused(&out, "--allow-unisolated-mainnet");
+    let out = zenvoyd(d.path(), &["run"], "");
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!text.contains("--allow-unisolated-mainnet"), "{text}");
+}
+
+/// ADR-0036: with `--allow-unisolated-mainnet` the same `run` is not refused: it goes on to read
+/// the passphrase (empty stdin: it fails there), and logs the flag's warning even when no
+/// finding was overridden.
+#[cfg(unix)]
+#[test]
+fn mainnet_run_with_the_unisolated_flag_gets_past_the_gate_and_logs_the_flag() {
+    let d = support::data_tempdir();
+    let out = zenvoyd(
+        d.path(),
+        &[
+            "--network",
+            "mainnet",
+            "--allow-mainnet",
+            "run",
+            "--allow-unisolated-mainnet",
+        ],
+        "",
+    );
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success(), "{text}");
+    assert!(!text.contains("refusing to start on mainnet"), "{text}");
+    assert!(text.contains("--allow-unisolated-mainnet given"), "{text}");
+}
+
+/// ADR-0036: the flag is an option of `run` only; every other command refuses it as unknown.
+#[test]
+fn the_unisolated_flag_exists_only_on_run() {
+    let d = support::data_tempdir();
+    for args in [
+        &["status", "--allow-unisolated-mainnet"][..],
+        &["--allow-unisolated-mainnet", "status"][..],
+        &["policy-check", "--allow-unisolated-mainnet"][..],
+    ] {
+        let out = zenvoyd(d.path(), args, "");
+        let text = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(text.contains("unexpected argument"), "{args:?}: {text}");
     }
 }

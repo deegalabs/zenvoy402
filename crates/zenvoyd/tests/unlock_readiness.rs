@@ -128,6 +128,35 @@ fn ready_is_not_sent_before_a_local_failure_stops_the_daemon() {
     }
 }
 
+// A pending-payment store that fails its integrity check stops the start before READY, and
+// the error names the command that moves it aside (ADR-0030).
+#[test]
+fn a_pending_store_that_fails_its_check_stops_the_start_before_ready() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = support::data_tempdir();
+    let pass = "pending refusal test passphrase";
+    init(d.path(), pass);
+    let file = d.path().join("pending.json");
+    std::fs::write(&file, b"{\"format\":\"zenvoy-pending-v2\"}\nnot-a-mac\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sock = d.path().join("notify");
+    let rx = UnixDatagram::bind(&sock).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let out = wait_exit(run(d.path(), "https://127.0.0.1:9", &sock, pass));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("pending discard"), "{err}");
+    let mut buf = [0u8; 64];
+    match rx.recv(&mut buf) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!(
+            "READY sent by a daemon that refused its pending store: {other:?} {:?}",
+            String::from_utf8_lossy(&buf)
+        ),
+    }
+    assert!(file.exists(), "the refused file is left for the operator");
+}
+
 #[test]
 fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
     let d = support::data_tempdir();
@@ -183,4 +212,79 @@ fn ready_is_sent_and_no_piped_passphrase_copy_stays_in_memory() {
         copies, 0,
         "the piped passphrase is still in the daemon's memory"
     );
+}
+
+// `zenvoyd run` checks the pending-payment store against the ledger before it says READY, and
+// starts the sweep task that sweeps the store every interval (ADR-0030). The task's debug
+// line, every `--interval 1` s while the daemon waits on lightwalletd, shows it runs.
+#[test]
+fn the_running_daemon_checks_the_pending_store_and_starts_its_sweep() {
+    let d = support::data_tempdir();
+    let pass = "pending sweep test passphrase";
+    init(d.path(), pass);
+    let sock = d.path().join("notify");
+    let rx = UnixDatagram::bind(&sock).unwrap();
+    rx.set_read_timeout(Some(WAIT)).unwrap();
+    let lwd = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("https://{}", lwd.local_addr().unwrap());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
+        .args([
+            "--dir",
+            d.path().to_str().unwrap(),
+            "--server",
+            &server,
+            "run",
+            "--interval",
+            "1",
+        ])
+        .env("NOTIFY_SOCKET", &sock)
+        .env("RUST_LOG", "info,zenvoyd=debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    support::feed_stdin(&mut child, format!("{pass}\n").as_bytes());
+    let stderr = child.stderr.take().unwrap();
+    let (tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = [0u8; 64];
+    let n = rx.recv(&mut buf).expect("no READY from the daemon");
+    assert_eq!(&buf[..n], b"READY=1\nSTATUS=unlocked\n");
+    let deadline = Instant::now() + WAIT;
+    let mut seen = Vec::new();
+    let swept = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                let done = line.contains("pending-payment store swept");
+                seen.push(line);
+                if done {
+                    break true;
+                }
+            }
+            Err(_) => break false,
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let log = seen.join("\n");
+    assert!(swept, "no sweep line from the running daemon:\n{log}");
+    let check = seen
+        .iter()
+        .position(|l| l.contains("pending-payment startup check; no entry removed"))
+        .unwrap_or_else(|| panic!("no startup check line:\n{log}"));
+    let sweep = seen
+        .iter()
+        .position(|l| l.contains("pending-payment store swept"))
+        .unwrap();
+    assert!(check < sweep, "{log}");
 }

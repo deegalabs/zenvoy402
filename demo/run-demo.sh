@@ -75,7 +75,7 @@ install -d -m 2750 -o zenvoy -g zenvoy-agents /run/zenvoy
 grep -q " $HOST$" /etc/hosts || echo "127.0.0.1 $HOST" >> /etc/hosts
 
 say "Preconditions (not attack checks; they print CHECK, never PASS)"
-if is_wsl; then echo "  WARNING: WSL detected; the isolation claim is not made for WSL (#32). A PASS here is not evidence for a deployment."; fi
+if is_wsl; then echo "  WARNING: WSL detected; the isolation claim is not made for WSL (ADR-0023). A PASS here is not evidence for a deployment."; fi
 preconditions_report agent || exit 1
 check_trusted_path "$ZV" || exit 1
 check_trusted_path "$ZM" || exit 1
@@ -99,7 +99,7 @@ ls -ld /var/lib/zenvoy "$DATA" /run/zenvoy
 
 if [ "${RESET_LEDGER:-0}" = 1 ]; then
   say "Operator: fresh budget window (ledger reset, old ledger kept as .bak)"
-  as_zenvoy_with_pass "$ZV" --dir "$DATA" ledger reset --confirm-budget-reset 2>&1 | tail -1
+  as_zenvoy_with_pass "$ZV" --dir "$DATA" ledger reset --confirm-budget-reset 2>&1 | grep -m1 "new spend ledger"
 fi
 
 say "Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)"

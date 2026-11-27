@@ -79,9 +79,11 @@ class ZenvoyError(Exception):
     """Base error. `code` is the stable API error code; `txid` is set when money moved or may have moved.
 
     `retryable`: retrying the same request later can succeed with nobody changing anything.
-    With a `txid`, a retry reuses the payment only while the daemon remembers it (the
-    challenge's timeout plus its retry window, a few minutes; forgotten on a restart); after
-    that a retry pays again, within the operator's budgets. Retry soon, not on a long backoff.
+    With a `txid`, a retry reuses the payment until it expires (the challenge's
+    `maxTimeoutSeconds` plus the daemon's `--max-wait`, counted from the payment: as little as
+    about 1 s with `--max-wait 0`, 121 s or more at the default; a daemon restart does not end
+    it); after that a retry pays again, within the operator's budgets. Retry soon, not on a long
+    backoff.
     `owner_action`: the operator has to act (or at least look) before it can succeed. Both come
     from the daemon; from an older daemon that omits them, from the code's entry in
     `ERROR_CODES` (an unknown code: not retryable, needs the owner). Neither says which policy
@@ -120,17 +122,24 @@ class NotAccepted(ZenvoyError):
     """Paid (`txid` set), but the merchant has not delivered the content. Two cases:
 
     - not yet (`retryable` True): retry the same request (same method, URL and body bytes)
-      later; the daemon reuses the payment while it remembers it (in memory, until its timeout
-      or a restart).
+      later; the daemon reuses the payment until it expires (its timeout plus the retry
+      window, restarts included).
     - refused for good (`refused_for_good` True, `retryable` False, `owner_action` True): the
       merchant refused the proof as replayed or invalid and will not accept it. Do not retry:
-      while the daemon remembers the payment a retry gets the same refusal, and after that a
+      until the payment expires a retry gets the same refusal, and after that a
       retry pays again. Ask the operator to reconcile the txid with the merchant.
+
+    A `not_accepted` sent while the daemon shuts down (the message says so) is not a refusal
+    by the merchant: `retryable` True when the payment is on disk (retry the same request after
+    the restart), otherwise `retryable` False and `owner_action` True with `refused_for_good`
+    False: the payment exists, do not retry, ask the operator.
     """
 
     @property
     def refused_for_good(self) -> bool:
-        return not self.retryable
+        # Not just "not retryable": a payment kept while the daemon shuts down, that is not
+        # on disk, is also (false, true) and is not a refusal by the merchant.
+        return not self.retryable and _REFUSED_FOR_GOOD in self.message
 
 
 class PaymentFailed(ZenvoyError):
@@ -232,8 +241,8 @@ def _read_line(recv: Callable[[int], bytes]) -> bytes:
 
 
 # A pay_and_fetch request reached zenvoyd but its answer was lost (connection closed, timeout,
-# unreadable answer). The daemon may have paid, and after a restart it no longer remembers the
-# payment, so a retry may pay again: not retryable, the operator checks (ZV-36-1, ADR-0029).
+# unreadable answer). The daemon may have paid, and a payment it could not record (a crash right
+# after paying, or an uncertain outcome without a txid) is not reused, so a retry may pay again: not retryable, the operator checks (ADR-0029).
 # Raised by the SDK, before anything is sent, when a dry run is asked of a daemon whose status
 # does not list the dry_run feature: an older daemon ignores the flag and pays (#79).
 DRY_RUN_UNSUPPORTED_MESSAGE = (

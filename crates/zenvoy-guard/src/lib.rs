@@ -12,7 +12,9 @@ pub mod policy;
 
 use std::fmt;
 
-pub use ledger::{Event, Ledger, LedgerError, LedgerKey, Repair, LEDGER_FILE};
+pub use ledger::{
+    Event, HoldsLedgerLock, Ledger, LedgerError, LedgerKey, LedgerLock, Repair, LEDGER_FILE,
+};
 pub use policy::{
     normalize_host, DomainRule, Policy, PolicyError, DEFAULT_MAX_FEE_ZATS, POLICY_FILE,
 };
@@ -45,6 +47,27 @@ pub enum ClockState {
     /// The clock agrees, but the ledger's last entry is more than the tolerance ahead of the
     /// chain view.
     LedgerAhead,
+}
+
+/// How the ledger settled a payment reservation ([`Guard::reservation_outcome`]). `Debug`
+/// hides the txid.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ReservationOutcome {
+    /// Neither committed nor released.
+    Open,
+    /// Committed with this txid (or the reconciliation's unknown marker).
+    Committed(String),
+    Released,
+}
+
+impl fmt::Debug for ReservationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open => f.write_str("Open"),
+            Self::Committed(_) => f.write_str("Committed([REDACTED])"),
+            Self::Released => f.write_str("Released"),
+        }
+    }
 }
 
 /// What the caller wants to pay for. Fields come from the 402 challenge and the request URL.
@@ -243,6 +266,12 @@ impl Reservation {
         self.id
     }
 
+    /// The same id as a [`ReservationId`], the form the pending-payment store records. Copy,
+    /// so it outlives the commit or release that consumes the reservation.
+    pub fn issued_id(&self) -> ReservationId {
+        ReservationId(self.id)
+    }
+
     /// The price of the payment (what the merchant is paid).
     pub fn amount_zats(&self) -> u64 {
         self.amount_zats
@@ -251,6 +280,31 @@ impl Reservation {
     /// The fee ceiling reserved on top of the price; pass the same value to the wallet.
     pub fn fee_ceiling_zats(&self) -> u64 {
         self.fee_ceiling_zats
+    }
+}
+
+/// The ledger id of a `Reserve` entry, as issued by the guard: obtained only from a
+/// [`Reservation`] (or, in test builds of dependants, from the `test-support` feature), so a
+/// recorded payment cites a reservation the guard actually made rather than any integer.
+///
+/// ```compile_fail,E0423
+/// fn forge() -> zenvoy_guard::ReservationId {
+///     zenvoy_guard::ReservationId(1)
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReservationId(u64);
+
+impl ReservationId {
+    /// The ledger id.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Test fixture (feature `test-support`): an id for store tests that need no guard.
+    #[cfg(feature = "test-support")]
+    pub fn for_tests(id: u64) -> Self {
+        Self(id)
     }
 }
 
@@ -521,6 +575,57 @@ impl Guard {
 
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    /// The ledger's chain id (its genesis MAC, [`Ledger::chain_id`]). Read-only.
+    pub fn ledger_chain_id(&self) -> [u8; 32] {
+        self.ledger.chain_id()
+    }
+
+    /// The latest time recorded in the ledger: the floor the guard applies to `now`.
+    pub fn ledger_last_ts(&self) -> u64 {
+        self.ledger.last_ts()
+    }
+
+    /// True when ledger entry `id` is a payment `Reserve` ([`Ledger::is_reserve`]).
+    pub fn is_reserve(&self, id: u64) -> bool {
+        self.ledger.is_reserve(id)
+    }
+
+    /// How the ledger settled payment reservation `id`; `None` when `id` is not a payment
+    /// `Reserve` of this ledger. Read-only. A commit or release always follows its reserve, so
+    /// the search starts after it.
+    pub fn reservation_outcome(&self, id: u64) -> Option<ReservationOutcome> {
+        if !self.ledger.is_reserve(id) {
+            return None;
+        }
+        let after = usize::try_from(id).ok()?.saturating_add(1);
+        let settled = self
+            .ledger
+            .events()
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .find_map(|e| match e {
+                Event::Commit { id: i, txid, .. } if *i == id => {
+                    Some(ReservationOutcome::Committed(txid.clone()))
+                }
+                Event::Release { id: i, .. } if *i == id => Some(ReservationOutcome::Released),
+                _ => None,
+            });
+        Some(settled.unwrap_or(ReservationOutcome::Open))
+    }
+
+    /// The time of the ledger's latest payment commit, the reconciliation's included. Read-only.
+    pub fn last_commit_ts(&self) -> Option<u64> {
+        self.ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Commit { ts, .. } => Some(*ts),
+                _ => None,
+            })
+            .max()
     }
 
     /// True while the operator kill switch is engaged (last pause/resume event is a pause).
@@ -1253,6 +1358,81 @@ max_price_zats = 100000
                 .with_observed_spends(vec![])
                 .following_clock(),
         )
+    }
+
+    #[test]
+    fn the_guard_reports_the_ledger_facts_the_pending_store_checks() {
+        let (_d, mut g) = guard();
+        let chain = g.ledger_chain_id();
+        assert_ne!(chain, [0u8; 32]);
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let id = r.id();
+        assert!(g.is_reserve(id));
+        g.commit(r, "tx", T0 + 9).unwrap();
+        assert!(
+            g.is_reserve(id),
+            "a committed reservation is still a Reserve entry"
+        );
+        assert!(!g.is_reserve(id + 1), "the commit entry is not a Reserve");
+        assert!(!g.is_reserve(0), "genesis is not a Reserve");
+        assert_eq!(g.ledger_last_ts(), T0 + 9);
+        assert_eq!(g.ledger_chain_id(), chain);
+    }
+
+    #[test]
+    fn the_guard_answers_how_each_reservation_was_settled() {
+        let (_d, mut g) = guard();
+        let committed = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let released = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 6)
+            .unwrap();
+        let open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 7)
+            .unwrap();
+        let (c, r, o) = (committed.id(), released.id(), open.id());
+        assert_eq!(g.reservation_outcome(o), Some(ReservationOutcome::Open));
+        g.commit(committed, "aa11", T0 + 8).unwrap();
+        g.release(released, "not sent", T0 + 9).unwrap();
+        assert_eq!(
+            g.reservation_outcome(c),
+            Some(ReservationOutcome::Committed("aa11".into()))
+        );
+        assert_eq!(g.reservation_outcome(r), Some(ReservationOutcome::Released));
+        assert_eq!(g.reservation_outcome(o), Some(ReservationOutcome::Open));
+        // Not a payment reservation: genesis, a commit entry, an id past the end.
+        for id in [0, c + 3, u64::MAX] {
+            assert_eq!(g.reservation_outcome(id), None, "id {id}");
+        }
+        assert_eq!(g.last_commit_ts(), Some(T0 + 8));
+        let shown = format!("{:?}", ReservationOutcome::Committed("aa11".into()));
+        assert!(!shown.contains("aa11"), "{shown}");
+    }
+
+    #[test]
+    fn no_commit_means_no_last_commit_time() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        g.release(r, "not sent", T0 + 6).unwrap();
+        assert_eq!(g.last_commit_ts(), None);
+    }
+
+    #[test]
+    fn the_issued_id_names_the_reserve_entry_and_outlives_the_settlement() {
+        let (_d, mut g) = guard();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 5)
+            .unwrap();
+        let issued: ReservationId = r.issued_id();
+        assert_eq!(issued.get(), r.id());
+        g.commit(r, "tx", T0 + 9).unwrap();
+        // Copy: still there after the reservation was settled, for the pending store.
+        assert!(g.is_reserve(issued.get()));
     }
 
     fn intent(host: &str, pay_to: &'static str, amount: u64) -> SpendIntent<'static> {
