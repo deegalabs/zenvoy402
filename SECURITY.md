@@ -2,15 +2,15 @@
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub private vulnerability reporting on `deegalabs/zenvoy402`: open the repository's **Security** tab and choose **Report a vulnerability**. Once the repository is public, this is the only reporting channel.
+Once the repository `deegalabs/zenvoy402` is public and GitHub private vulnerability reporting is enabled on it, report vulnerabilities through that form: open the repository's **Security** tab and choose **Report a vulnerability**. That form is then the only reporting channel.
 
-While the repository is private, report through the repository's maintainers directly; the GitHub private reporting form is enabled when the repository is opened.
+The repository is private at the moment, so only its collaborators can read this file. Until it is public, collaborators report vulnerabilities to the maintainers through the repository's private channels, not through issues.
 
 Please do not open public issues, pull requests or discussions for unfixed vulnerabilities.
 
 ## Status
 
-Zenvoy402 is pre-alpha and unaudited. The default network is testnet. Mainnet is opt-in: `zenvoyd` refuses to run on mainnet unless `--allow-mainnet` is passed. Mainnet use is not recommended; [docs/MAINNET-READINESS.md](docs/MAINNET-READINESS.md) lists the open blockers.
+Zenvoy402 is pre-alpha and unaudited. The default network is testnet. Mainnet is opt-in: `zenvoyd` refuses to run on mainnet unless `--allow-mainnet` is passed. On mainnet, `zenvoyd run` also refuses to start when its own start-up facts show no boundary between the daemon and an agent, or a fact it needs cannot be read, unless `--allow-unisolated-mainnet` is passed ([ADR-0036](docs/adr/0036-refuse-mainnet-without-isolation.md)). The flags acknowledge the risk; they do not make the software ready. Mainnet use is not recommended; [docs/MAINNET-READINESS.md](docs/MAINNET-READINESS.md) lists the open blockers.
 
 ## Supported versions
 
@@ -21,7 +21,7 @@ There is no release yet. Only the `main` branch is supported.
 In scope:
 
 - the daemon, `zenvoyd` ([crates/zenvoyd](crates/zenvoyd));
-- the other crates in [crates/](crates/) (keystore, guard, wallet, x402 client);
+- the library crates [crates/zenvoy-keystore](crates/zenvoy-keystore), [crates/zenvoy-guard](crates/zenvoy-guard), [crates/zenvoy-wallet](crates/zenvoy-wallet) and [crates/zenvoy-x402](crates/zenvoy-x402);
 - the SDKs and the MCP adapter ([sdk/](sdk/));
 - the deployment files ([deploy/systemd](deploy/systemd), [deploy/docker](deploy/docker));
 - the demo isolation scripts ([demo/setup-isolation.sh](demo/setup-isolation.sh), [demo/run-demo.sh](demo/run-demo.sh) and the check scripts they use, [demo/lib-isolation-checks.sh](demo/lib-isolation-checks.sh) and [demo/test-isolation-checks.sh](demo/test-isolation-checks.sh)).
@@ -29,6 +29,7 @@ In scope:
 Out of scope:
 
 - the demo merchant ([demo/merchant](demo/merchant)) and [demo/gate2-cipherpay](demo/gate2-cipherpay), which are demo-only code;
+- the benchmark crate [crates/zenvoy-bench](crates/zenvoy-bench);
 - throwaway code in [spikes/](spikes/);
 - third-party services, such as lightwalletd servers and merchants;
 - deployments that do not meet the isolation precondition of [ADR-0023](docs/adr/0023-isolation-precondition-and-trusted-artefacts.md), stated in [docs/AUDIT.md, section 1](docs/AUDIT.md#1-what-the-system-promises). The isolation claim does not cover them.
