@@ -208,6 +208,55 @@ mod linux {
         }
     }
 
+    /// `/proc/self/...` as `/proc/<pid>/...`: the same entry, without the `self` link, so that
+    /// `open_by_levels` can reach the doctor's own process entries.
+    fn without_proc_self(path: &Path) -> PathBuf {
+        match path.strip_prefix("/proc/self") {
+            Ok(rest) => Path::new("/proc")
+                .join(rustix::process::getpid().as_raw_nonzero().to_string())
+                .join(rest),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+
+    /// Opens `path` one level at a time: `/`, then each component relative to the handle of the
+    /// one before, as a directory and without following a link, and the last with `last`. No
+    /// link at any level is followed, and the caller checks that the last handle is the object
+    /// its `lstat` saw. A relative path, or one with a `..` component, is refused (a `.`
+    /// component is dropped by `Path::components` before the walk) (ADR-0028).
+    fn open_by_levels(
+        path: &Path,
+        last: rustix::fs::OFlags,
+    ) -> Result<rustix::fd::OwnedFd, SysError> {
+        use rustix::fs::{Mode, OFlags};
+        let io = |e: rustix::io::Errno| map_err(&std::io::Error::from(e));
+        let path = without_proc_self(path);
+        if !path.is_absolute() {
+            return Err(SysError::Failed("not an absolute path".into()));
+        }
+        let mut names = Vec::new();
+        for c in path.components() {
+            match c {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(n) => names.push(n),
+                _ => return Err(SysError::Failed("the path has a '..' component".into())),
+            }
+        }
+        let dir = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let Some((final_name, parents)) = names.split_last() else {
+            return rustix::fs::open("/", last, Mode::empty()).map_err(io);
+        };
+        let mut fd = rustix::fs::open("/", dir, Mode::empty()).map_err(io)?;
+        for n in parents {
+            fd = rustix::fs::openat(&fd, *n, dir, Mode::empty()).map_err(io)?;
+        }
+        rustix::fs::openat(&fd, *final_name, last, Mode::empty()).map_err(io)
+    }
+
     impl Sys for LinuxSys {
         fn euid(&self) -> u32 {
             rustix::process::geteuid().as_raw()
@@ -237,17 +286,16 @@ mod linux {
             // No final link is followed, a FIFO or device swapped in after the `lstat` does not
             // block the open, and no terminal is taken (ADR-0028). The `fstat` below then
             // refuses anything that is not the regular file `lstat` saw.
-            use rustix::fs::{Mode, OFlags};
-            let fd = rustix::fs::open(
+            // Every level is opened by handle without following a link (`open_by_levels`).
+            use rustix::fs::OFlags;
+            let fd = open_by_levels(
                 path,
                 OFlags::RDONLY
                     | OFlags::NOFOLLOW
                     | OFlags::NONBLOCK
                     | OFlags::NOCTTY
                     | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| map_err(&std::io::Error::from(e)))?;
+            )?;
             let file = std::fs::File::from(fd);
             let after = file.metadata().map_err(|e| map_err(&e))?;
             if !after.file_type().is_file()
@@ -267,24 +315,23 @@ mod linux {
         }
 
         fn read_dir(&self, path: &Path, max: usize) -> Result<Vec<OsString>, SysError> {
-            use rustix::fs::{Mode, OFlags};
+            use rustix::fs::OFlags;
             use std::os::unix::ffi::OsStrExt;
             let before = self.lstat(path)?;
             if before.kind != Kind::Dir {
                 return Err(SysError::Failed("not a directory".into()));
             }
-            // Listed through a handle opened without following a link and only as a
-            // directory, which must be the directory `lstat` saw (ADR-0028).
-            let fd = rustix::fs::open(
+            // Listed through a handle reached one level at a time from `/` (`open_by_levels`),
+            // only as a directory; the last handle must be the directory `lstat` saw
+            // (ADR-0028).
+            let fd = open_by_levels(
                 path,
                 OFlags::RDONLY
                     | OFlags::DIRECTORY
                     | OFlags::NOFOLLOW
                     | OFlags::NONBLOCK
                     | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| map_err(&std::io::Error::from(e)))?;
+            )?;
             let st = rustix::fs::fstat(&fd).map_err(|e| map_err(&std::io::Error::from(e)))?;
             if st.st_dev != before.dev || st.st_ino != before.ino {
                 return Err(SysError::Changed);
@@ -527,6 +574,50 @@ mod linux {
             std::os::unix::fs::symlink(&d, &dl).unwrap();
             assert!(LinuxSys.read_dir(&dl, 8).is_err());
             assert_eq!(LinuxSys.read_dir(&d, 0), Err(SysError::TooLarge));
+        }
+
+        #[test]
+        fn read_dir_follows_no_link_at_any_level() {
+            // real/sub listed through link/sub: the link is not the last component, and it is
+            // refused all the same; the real path is listed.
+            let dir = tempfile::tempdir().unwrap();
+            let sub = dir.path().join("real").join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("x"), b"").unwrap();
+            assert_eq!(
+                LinuxSys.read_dir(&sub, 8).unwrap(),
+                vec![std::ffi::OsString::from("x")]
+            );
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+            let through = dir.path().join("link").join("sub");
+            assert_eq!(LinuxSys.lstat(&through).unwrap().kind, Kind::Dir);
+            assert!(LinuxSys.read_dir(&through, 8).is_err());
+            // A relative path or one with `..` is not listed either.
+            assert!(LinuxSys.read_dir(Path::new("relative/dir"), 8).is_err());
+            assert!(LinuxSys
+                .read_dir(&dir.path().join("real").join("..").join("real"), 8)
+                .is_err());
+        }
+
+        #[test]
+        fn read_file_follows_no_link_at_any_level() {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            std::fs::write(real.join("f"), b"x").unwrap();
+            assert_eq!(LinuxSys.read_file(&real.join("f"), 8).unwrap(), b"x");
+            std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+            let through = dir.path().join("link").join("f");
+            assert_eq!(LinuxSys.lstat(&through).unwrap().kind, Kind::File);
+            assert!(LinuxSys.read_file(&through, 8).is_err());
+            assert!(LinuxSys
+                .read_file(&real.join("..").join("real").join("f"), 8)
+                .is_err());
+            // The doctor's own /proc entries stay readable: /proc/self is read as /proc/<pid>.
+            let status = LinuxSys
+                .read_file(Path::new("/proc/self/status"), 64 * 1024)
+                .unwrap();
+            assert!(String::from_utf8_lossy(&status).contains("Uid:"));
         }
 
         #[test]

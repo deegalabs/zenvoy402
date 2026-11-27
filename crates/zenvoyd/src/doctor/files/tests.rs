@@ -435,3 +435,123 @@ fn a_dir_or_socket_flag_other_than_the_units_is_fail_and_never_a_pass_elsewhere(
         .iter()
         .any(|(k, v)| k == "unit --dir" && v.starts_with("unknown")));
 }
+
+// ---- the service account's source ----
+
+#[test]
+fn a_service_account_taken_from_the_data_dirs_owner_never_passes_the_owner_half() {
+    // --no-unit and no --service-user: the service account is the data dir's owner, so
+    // comparing owners with it compares the directory with itself.
+    let (s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    let r = go(&s, &o);
+    for id in ["FILE-01", "FILE-03", "FILE-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+        assert_eq!(c.reason_code, "service_from_dir_owner", "{id}");
+        assert!(c.reason.contains("--service-user"), "{id}: {}", c.reason);
+    }
+    // A mode that is wrong whoever the service account is stays FAIL.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    s.dir(DATA_DIR, 998, 998, 0o750);
+    assert_eq!(code(&go(&s, &o), "FILE-01"), "FAIL:bad_owner_or_mode");
+    // With --service-user the owner half is checked.
+    let (s, mut o) = reference();
+    o.unit = None;
+    let r = go(&s, &o);
+    for id in ["FILE-01", "FILE-03", "FILE-04"] {
+        assert_eq!(st(&r, id), Status::Pass, "{id}: {}", by_id(&r, id).reason);
+    }
+}
+
+#[test]
+fn a_service_account_with_uid_0_is_fail() {
+    // A root-owned tree checked against a service account that is root.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = Some("root".into());
+    s.dir(DATA_DIR, 0, 0, 0o700);
+    for f in data_files() {
+        s.file(&data(&f), 0, 0, 0o600, "");
+    }
+    let r = go(&s, &o);
+    for id in ["FILE-01", "FILE-03", "FILE-04"] {
+        assert_eq!(
+            code(&r, id),
+            "FAIL:service_uid_0",
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    // An account other than root with uid 0, named by the unit's User=.
+    let (mut s, o) = reference();
+    let passwd = format!(
+        "{}toor:x:0:0::/root:/bin/sh\n",
+        crate::doctor::tests::PASSWD
+    );
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
+    let mut o = o;
+    o.service_user = None;
+    s.run_ok(
+        &format!("/usr/bin/systemctl {}", show_args(UNIT).join(" ")),
+        0,
+        &unit_show(&[("User", Some("toor"))]),
+    );
+    let r = go(&s, &o);
+    for id in ["FILE-01", "SOCK-01", "SOCK-03"] {
+        assert_eq!(
+            code(&r, id),
+            "FAIL:service_uid_0",
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+    assert_eq!(code(&r, "UNIT-03"), "FAIL:root_user");
+}
+
+#[test]
+fn a_root_owned_deployment_with_the_service_account_from_the_dir_owner_is_not_checked() {
+    // Everything root's, no unit and no --service-user: the service account is root, taken
+    // from the data dir's owner. No owner comparison passes, the socket's included.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    s.dir(DATA_DIR, 0, 0, 0o700);
+    for f in data_files() {
+        s.file(&data(&f), 0, 0, 0o600, "");
+    }
+    s.dir("/run/zenvoy", 0, 1500, 0o2750)
+        .socket(SOCKET, 0, 1500, 0o660);
+    let r = go(&s, &o);
+    for id in [
+        "FILE-01", "FILE-02", "FILE-03", "FILE-04", "SOCK-01", "SOCK-03",
+    ] {
+        assert_eq!(
+            code(&r, id),
+            "NC:service_from_dir_owner",
+            "{id}: {}",
+            by_id(&r, id).reason
+        );
+    }
+}
+
+#[test]
+fn file02_never_passes_against_the_data_dirs_own_owner() {
+    let (s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    let r = go(&s, &o);
+    let c = by_id(&r, "FILE-02");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "service_from_dir_owner");
+    // An ancestor writable by others stays FAIL.
+    let (mut s, mut o) = reference();
+    o.unit = None;
+    o.service_user = None;
+    s.dir("/var/lib/zenvoy", 0, 0, 0o777);
+    assert_eq!(st(&go(&s, &o), "FILE-02"), Status::Fail);
+}

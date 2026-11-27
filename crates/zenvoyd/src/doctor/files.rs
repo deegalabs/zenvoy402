@@ -14,7 +14,8 @@ use super::{
     sys::{Kind, Meta, Sys, SysError},
     trust::{unlock_dir, walk_owned, UnlockDir, Walk},
     unit::UnitView,
-    Check, CheckDef, Finding, Options, FILE_01, FILE_03, FILE_04, SOCK_01, SOCK_03, SOCK_04,
+    Check, CheckDef, Finding, Options, Status, FILE_01, FILE_03, FILE_04, SOCK_01, SOCK_03,
+    SOCK_04,
 };
 
 /// Entries FILE-04 visits before it gives up (NOT CHECKED).
@@ -617,12 +618,64 @@ fn sock04(sys: &dyn Sys, view: &UnitView) -> Check {
     }
 }
 
+/// Applies what is known about the service account itself to a check that compares owners
+/// with it. A service account with uid 0, named by `--service-user` or the unit's `User=`, is
+/// FAIL in every such check: root owns everything, so the comparison shows nothing, and the
+/// daemon would run as root. A service account taken from the data dir's owner makes the owner
+/// half of FILE-01, FILE-03, FILE-04, SOCK-01 and SOCK-03 compare with the directory's own
+/// owner, so their PASS becomes NOT CHECKED; a FAIL (a mode, a type, an owner that differs from
+/// the directory's) stays. FILE-02's root half follows the same rule in `observe`.
+fn judge_service(c: Check, ctx: &Context, svc: &Result<u32, Why>) -> Check {
+    let Some(service) = &ctx.service else {
+        return c;
+    };
+    let owner_checks = [FILE_01.id, FILE_03.id, FILE_04.id];
+    if !owner_checks.contains(&c.def.id) && ![SOCK_01.id, SOCK_03.id].contains(&c.def.id) {
+        return c;
+    }
+    if service.from_dir_owner {
+        if c.status == Status::Pass {
+            return c.not_checked(
+                "service_from_dir_owner",
+                format!(
+                    "the service account was taken from the {}, so comparing owners with it compares with the directory's own owner; pass --service-user (or check the unit)",
+                    service.source
+                ),
+            );
+        }
+        return c;
+    }
+    if svc == &Ok(0) {
+        return Check::new(c.def).fail(
+            "service_uid_0",
+            format!(
+                "the service account (from {}) is uid 0: the daemon must run under its own account, not root",
+                service.source
+            ),
+        );
+    }
+    c
+}
+
 /// Every root-side files check, plus whether the socket is mode 0600.
 pub fn observe(ctx: &Context, opts: &Options, view: &UnitView) -> (FilesObs, bool) {
     let sys = ctx.sys;
     let svc = service_uid(ctx);
     let agents_gid = ctx.agents_gid();
-    let (file02, ancestors) = file02_root(sys, opts, &svc);
+    let (mut file02, ancestors) = file02_root(sys, opts, &svc);
+    // FILE-02 accepts ancestors owned by the service account: taken from the data dir's owner,
+    // that half compares with the directory's own owner, so its PASS is NOT CHECKED.
+    if let Some(service) = ctx.service.as_ref().filter(|s| s.from_dir_owner) {
+        for f in file02.iter_mut().filter(|f| f.status == Status::Pass) {
+            *f = Finding::not_checked(
+                "service_from_dir_owner",
+                format!(
+                    "the service account was taken from the {}, so ancestors owned by it are accepted on the directory's own word; pass --service-user (or check the unit)",
+                    service.source
+                ),
+            );
+        }
+    }
     let (s03, mode_600) = sock03(ctx, opts, &svc);
     let checks = vec![
         file01(sys, opts, &svc),
@@ -631,7 +684,10 @@ pub fn observe(ctx: &Context, opts: &Options, view: &UnitView) -> (FilesObs, boo
         sock01(ctx, opts, view, &svc),
         s03,
         sock04(sys, view),
-    ];
+    ]
+    .into_iter()
+    .map(|c| judge_service(c, ctx, &svc))
+    .collect();
     (
         FilesObs {
             checks,
