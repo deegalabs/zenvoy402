@@ -268,7 +268,7 @@ fn exec_arguments_follow_the_per_argument_table() {
     assert_eq!(a.findings.len(), 1);
 }
 
-/// #141, ZV-141-3: the run flags the daemon bounds at parse time are judged with the same
+/// #141, I-184: the run flags the daemon bounds at parse time are judged with the same
 /// bounds: a value `zenvoyd run` refuses at start is FAIL, one it accepts passes, and
 /// `--max-response-bytes` (#122), `--target-notes` and `--min-note-zats` (#146) are in the table.
 #[test]
@@ -1006,6 +1006,32 @@ fn environment_files_absent_read_as_empty_and_any_setting_fails() {
     assert_eq!(code(&go(&s, &o), "UNIT-03"), "FAIL:environment_file");
 }
 
+#[test]
+fn an_exec_setting_the_doctor_does_not_know_is_fail_whatever_systemctl_shows() {
+    // A command setting outside the doctor's list (a newer systemd's, or any other) is not
+    // asked for in systemctl show, so the unit files are read for it: FAIL on any version.
+    let dropin = "/etc/systemd/system/zenvoyd.service.d/more.conf";
+    for line in ["ExecStartPostEx=/bin/sh -c id", "  ExecFoo = /bin/true"] {
+        let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
+        s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
+            .file(dropin, 0, 0, 0o644, &format!("[Service]\n{line}\n"));
+        let r = go(&s, &o);
+        assert_eq!(code(&r, "UNIT-03"), "FAIL:unknown_exec_setting", "{line}");
+        assert!(by_id(&r, "UNIT-03").reason.contains(dropin));
+    }
+    // Commented out, or a known command property: no such finding.
+    let (mut s, o) = with_show(&[("DropInPaths", Some(dropin))]);
+    s.dir("/etc/systemd/system/zenvoyd.service.d", 0, 0, 0o755)
+        .file(
+            dropin,
+            0,
+            0,
+            0o644,
+            "[Service]\n# ExecFoo=/bin/true\n; ExecBar=/x\n",
+        );
+    assert_eq!(st(&go(&s, &o), "UNIT-03"), Status::Pass);
+}
+
 // ---- drop-in directories ----
 
 #[test]
@@ -1018,8 +1044,8 @@ fn drop_in_directory_names_follow_the_unit_name() {
         dropin_dirs("a-b-c.service"),
         vec![
             "a-b-c.service.d",
-            "a-.service.d",
             "a-b-.service.d",
+            "a-.service.d",
             "service.d"
         ]
     );
@@ -1029,9 +1055,49 @@ fn drop_in_directory_names_follow_the_unit_name() {
             "z-d@x.service.d",
             "z-d@.service.d",
             "z-.service.d",
+            "z-@x.service.d",
+            "z-@.service.d",
             "service.d"
         ]
     );
+}
+
+#[test]
+fn drop_in_names_of_a_templated_unit_with_dashes_follow_systemd() {
+    // systemd's unit_file_expand_dropin_names (src/shared/dropin.c on main; unit_file_find_dirs
+    // in v255, same steps): the name,
+    // its template, then the dash chain of the prefix, which keeps the instance; the instance's
+    // own dashes are never cut.
+    assert_eq!(
+        dropin_dirs("foo-bar@baz-qux.service"),
+        vec![
+            "foo-bar@baz-qux.service.d",
+            "foo-bar@.service.d",
+            "foo-.service.d",
+            "foo-@baz-qux.service.d",
+            "foo-@.service.d",
+            "service.d"
+        ]
+    );
+    // A trailing dash in the prefix is cut once before the chain continues.
+    assert_eq!(
+        dropin_dirs("a-b-@i.service"),
+        vec![
+            "a-b-@i.service.d",
+            "a-b-@.service.d",
+            "a-.service.d",
+            "a-@i.service.d",
+            "a-@.service.d",
+            "service.d"
+        ]
+    );
+    // An instance with dashes and no dash in the prefix adds no prefix directory.
+    assert_eq!(
+        dropin_dirs("foo@a-b.service"),
+        vec!["foo@a-b.service.d", "foo@.service.d", "service.d"]
+    );
+    // A leading dash ends the chain.
+    assert_eq!(dropin_dirs("-a.service"), vec!["-a.service.d", "service.d"]);
 }
 
 #[test]
@@ -1190,4 +1256,113 @@ fn a_command_prefix_in_the_unit_file_is_fail() {
         by_id(&r, "UNIT-03").reason
     );
     assert_eq!(st(&r, "TRUST-01"), Status::NotChecked);
+}
+
+#[test]
+fn an_unlock_path_with_specifiers_or_dot_components_is_not_read() {
+    // systemd expands specifiers and simplifies the path; the doctor reads it only when literal.
+    for value in [
+        "file:/%T/zv-unlock/socket",
+        "file:/run/%p-unlock/socket",
+        "file:/run/./zv-unlock/socket",
+        "file:/run/x/../zv-unlock/socket",
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/tmp", 0, 0, 0o1777)
+            .dir("/tmp/zv-unlock", 1001, 1001, 0o755)
+            .file(
+                UNIT_PATH,
+                0,
+                0,
+                0o644,
+                &UNIT_FILE.replace(
+                    "StandardInput=file:/run/zenvoy-unlock/socket",
+                    &format!("StandardInput={value}"),
+                ),
+            );
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "SOCK-04"),
+            Status::NotChecked,
+            "{value}: {}",
+            by_id(&r, "SOCK-04").reason
+        );
+        assert_eq!(
+            st(&r, "UNIT-03"),
+            Status::NotChecked,
+            "{value}: {}",
+            by_id(&r, "UNIT-03").reason
+        );
+    }
+    // A relative value with a specifier is not read either: NOT CHECKED, not FAIL.
+    let (mut s, o) = reference();
+    s.file(
+        UNIT_PATH,
+        0,
+        0,
+        0o644,
+        &UNIT_FILE.replace(
+            "StandardInput=file:/run/zenvoy-unlock/socket",
+            "StandardInput=file:%t/zenvoy-unlock/socket",
+        ),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+}
+
+#[test]
+fn unit03_user_must_resolve_to_be_counted() {
+    // User=ghost: no such account.
+    let (s, mut o) = with_show(&[("User", Some("ghost"))]);
+    o.service_user = None;
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+    // NSS says uid 0, the local file says otherwise: the lookup is unknown.
+    let (mut s, mut o) = with_show(&[("User", Some("toor"))]);
+    o.service_user = None;
+    let nss_passwd = format!(
+        "{}toor:x:0:0::/root:/bin/sh\n",
+        crate::doctor::tests::PASSWD
+    );
+    s.nss = Some((nss_passwd, crate::doctor::tests::GROUP.to_string()));
+    s.file(
+        "/etc/passwd",
+        0,
+        0,
+        0o644,
+        &format!(
+            "{}toor:x:4321:4321::/root:/bin/sh\n",
+            crate::doctor::tests::PASSWD
+        ),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "UNIT-03"),
+        Status::NotChecked,
+        "{}",
+        by_id(&r, "UNIT-03").reason
+    );
+}
+
+#[test]
+fn drop_in_names_with_two_dashes_in_a_row() {
+    assert_eq!(
+        dropin_dirs("a--b.service"),
+        vec![
+            "a--b.service.d",
+            "a--.service.d",
+            "a-.service.d",
+            "service.d"
+        ]
+    );
 }

@@ -171,7 +171,7 @@ test("every error result carries retryable and ownerAction, and guidance that fo
   }
 });
 
-// ZV-36-1: the daemon read the pay_and_fetch request and the answer was lost: a payment may
+// I-143: the daemon read the pay_and_fetch request and the answer was lost: a payment may
 // have been made, so the model is not told to retry.
 test("a lost answer to pay_and_fetch tells the model not to retry and that a payment may have been made", async () => {
   const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-lost-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
@@ -453,7 +453,7 @@ test("non-object JSON-RPC messages get -32600 and do not kill the adapter", asyn
 });
 
 // #118: --socket and --timeout <seconds>; the SDK's default when --timeout is absent.
-// ZV-118-7: the `--flag=value` form, sub-second timeouts, repeated or unknown arguments.
+// #118: the `--flag=value` form, sub-second timeouts, repeated or unknown arguments.
 test("command line: --socket and --timeout, refusing a timeout that is not at least one second", () => {
   const parseArgs = (server as Record<string, unknown>).parseArgs as (argv: string[]) => { endpoint?: string; timeoutMs?: number };
   assert.equal(typeof parseArgs, "function");
@@ -474,7 +474,7 @@ test("command line: --socket and --timeout, refusing a timeout that is not at le
   assert.throws(() => parseArgs(["extra"]), /unknown argument/);
 });
 
-// ZV-118-7: the parsed --timeout reaches the transport. The adapter runs as its own process,
+// #118: the parsed --timeout reaches the transport. The adapter runs as its own process,
 // as an MCP client starts it, against a daemon that reads the request and never answers.
 test("the adapter's --timeout is the wait it applies to the daemon", { timeout: 60_000 }, async () => {
   const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-mcp-wire-${process.pid}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");

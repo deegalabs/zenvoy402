@@ -886,10 +886,19 @@ impl UnitView {
     }
 
     /// The file the unit reads as stdin (`StandardInput=file:<path>`), from the unit files.
+    /// The path is read only when it is literal: systemd expands specifiers (`%t`, `%T`, `%p`,
+    /// ...) and simplifies the path before it opens it, so a value with a `%`, or with a `.` or
+    /// `..` component, is not read (NOT CHECKED), never compared as written.
     pub fn stdin_file(&self) -> Result<PathBuf, Why> {
         let files = self.files.as_ref().map_err(Clone::clone)?;
         match one_assignment(files, "StandardInput")?.filter(|v| !v.is_empty()) {
             Some(v) => match v.strip_prefix("file:") {
+                Some(p) if p.contains('%') || p.split('/').any(|c| c == "." || c == "..") => {
+                    Err((
+                        "unparseable",
+                        format!("StandardInput={v} in the unit files holds a specifier or a '.' or '..' component, which systemd expands or simplifies; the path is read only when literal"),
+                    ))
+                }
                 Some(p) if p.starts_with('/') && !p.contains(char::is_whitespace) => {
                     Ok(PathBuf::from(p))
                 }
@@ -1015,6 +1024,32 @@ pub fn assignments(text: &str, key: &str) -> Vec<String> {
             if let Some(v) = rest.trim_start().strip_prefix('=') {
                 out.push(v.trim().to_string());
             }
+        }
+    }
+    out
+}
+
+/// Keys of assignments in a unit file that start with `Exec` and are neither `ExecStart` nor in
+/// `COMMANDS`. `systemctl show` is asked only for the properties the doctor knows, so a command
+/// setting it does not know (another systemd version's, or any other) is found here, whatever
+/// the version. Like `assignments`, a continuation line can only add to this list.
+pub fn unknown_exec_keys(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let Some((key, _)) = t.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_end();
+        if key.starts_with("Exec")
+            && key != "ExecStart"
+            && !COMMANDS.contains(&key)
+            && !out.iter().any(|k| k == key)
+        {
+            out.push(key.to_string());
         }
     }
     out
@@ -1209,29 +1244,65 @@ pub fn unit01_root(sys: &dyn Sys, view: &UnitView) -> (Vec<Finding>, super::as_a
     (findings, Ok(targets))
 }
 
-/// The drop-in directory names systemd reads for `unit` (systemd.unit(5)): `<unit>.d`, the
-/// template's `<prefix>@.<type>.d`, each prefix of the name cut after a dash (`foo-.service.d`),
-/// and the per-type `service.d`.
+/// The drop-in directory names systemd reads for `unit`: systemd.unit(5), section
+/// "Description", the paragraphs on drop-in directories (`<unit>.d`, the template's
+/// `<prefix>@.<type>.d`, the names cut after each dash, `foo-.service.d`, and the per-type
+/// `service.d`). The order and the details follow systemd's `unit_file_expand_dropin_names`
+/// (src/shared/dropin.c on main; in v255 the same steps are in `unit_file_find_dirs`; read 2026-11-20): the name; for an
+/// instance, its template, expanded the same way; then the prefix (the part before `@`) cut
+/// after its last dash (a trailing dash is cut once first, a leading dash ends the chain), with
+/// the instance kept, expanded the same way. The instance's own dashes are never cut. Names that
+/// come from the unit's aliases are not derived.
 pub fn dropin_dirs(unit: &str) -> Vec<String> {
-    let Some((stem, kind)) = unit.rsplit_once('.') else {
+    let Some((_, kind)) = unit.rsplit_once('.') else {
         return Vec::new();
     };
-    let mut out = vec![format!("{unit}.d")];
-    let base = match stem.split_once('@') {
-        Some((prefix, _)) => {
-            out.push(format!("{prefix}@.{kind}.d"));
-            prefix
-        }
-        None => stem,
-    };
-    for (i, c) in base.char_indices() {
-        if c == '-' {
-            out.push(format!("{}.{kind}.d", &base[..=i]));
+    let mut names = Vec::new();
+    expand_dropin_names(unit, &mut names);
+    names.push(kind.to_string());
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let d = format!("{n}.d");
+        if !out.contains(&d) {
+            out.push(d);
         }
     }
-    out.push(format!("{kind}.d"));
-    out.dedup();
     out
+}
+
+fn expand_dropin_names(name: &str, out: &mut Vec<String>) {
+    out.push(name.to_string());
+    let Some((stem, kind)) = name.rsplit_once('.') else {
+        return;
+    };
+    let (prefix, instance) = match stem.split_once('@') {
+        Some((p, i)) => (p, Some(i).filter(|i| !i.is_empty())),
+        None => (stem, None),
+    };
+    if instance.is_some() {
+        expand_dropin_names(&format!("{prefix}@.{kind}"), out);
+    }
+    let mut cut = prefix.to_string();
+    let mut chopped = false;
+    loop {
+        let Some(n) = cut.rfind('-') else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if n + 1 != cut.len() || chopped {
+            cut.truncate(n + 1);
+            break;
+        }
+        cut.truncate(n);
+        chopped = true;
+    }
+    let built = match instance {
+        Some(i) => format!("{cut}@{i}.{kind}"),
+        None => format!("{cut}.{kind}"),
+    };
+    expand_dropin_names(&built, out);
 }
 
 /// UNIT-02: systemd has no pending reload for the unit.
@@ -1326,8 +1397,30 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
             "User= is root (reference: the service account)",
         )),
         Ok(u) => {
+            // `User=` counts only when the service account resolved: the comparison and the
+            // uid-0 rule need its entry.
+            match ctx.service.as_ref().map(|s| (&s.lookup, &s.source)) {
+                Some((Lookup::Found(_), _)) => {}
+                Some((Lookup::Unknown(e), source)) => findings.push(Finding::not_checked(
+                    "lookup_failed",
+                    format!("User={u} is not counted: the service account (from {source}) could not be looked up: {e}"),
+                )),
+                Some((Lookup::Absent, source)) => findings.push(Finding::not_checked(
+                    "unknown_service",
+                    format!("User={u} is not counted: the service account (from {source}) does not exist"),
+                )),
+                None => findings.push(Finding::not_checked(
+                    "no_service",
+                    format!("User={u} is not counted: the service account is not identified"),
+                )),
+            }
             if let Some(svc) = ctx.service_pw() {
-                if svc.name != u && svc.uid.to_string() != u {
+                if svc.uid == 0 && (svc.name == u || svc.uid.to_string() == u) {
+                    findings.push(Finding::fail(
+                        "root_user",
+                        format!("User={u} is uid 0 (reference: the service account)"),
+                    ));
+                } else if svc.name != u && svc.uid.to_string() != u {
                     findings.push(Finding::fail(
                         "user_differs",
                         format!("User={u}, but the service account is {}", svc.name),
@@ -1401,6 +1494,17 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
                         "environment_file",
                         format!(
                             "{} sets EnvironmentFile= (the reference reads no environment file)",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            for (path, text) in files {
+                for key in unknown_exec_keys(text) {
+                    findings.push(Finding::fail(
+                        "unknown_exec_setting",
+                        format!(
+                            "{} sets {key}=, an Exec setting the doctor does not know (the reference sets only ExecStart)",
                             path.display()
                         ),
                     ));

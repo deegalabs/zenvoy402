@@ -1,5 +1,5 @@
 # Override for an agent that runs on the HOST as a dedicated OS user with no Docker access
-# (RT2-M9 variant, ADR-0020). Use together with compose.yaml:
+# (host-agent variant, ADR-0020). Use together with compose.yaml:
 #   docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.host-agent.yaml up -d zenvoyd
 #
 # Only the socket directory is shared with the host. The data volume stays a named volume: never

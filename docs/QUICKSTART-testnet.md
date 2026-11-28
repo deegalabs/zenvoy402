@@ -103,7 +103,7 @@ npx zcash-faucet@1.2.1 utest1…
 
 Pin an exact version you have looked at, and run it on a different machine from the wallet: it is third-party code that the project has not reviewed. The faucet needs only the address.
 
-The faucet solves a proof-of-work for about 30 seconds and sends **0.1 TAZ** (10,000,000 zats).
+In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proof-of-work for 28 s and sent **0.1 TAZ** (10,000,000 zats). The pinned 1.2.1 was used in the gate 2 run of 2026-11-20 ([transcript](../results/20261120T0115Z-gate2-cipherpay-transcript.txt)).
 
 **Then wait.** This is the slow part, and it is normal:
 
@@ -185,7 +185,7 @@ PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh
 
 The script logs go to a fresh 0700 directory under `/var/log` (printed at the start). Do not copy a wallet that holds real value into the demo (`WALLET_SRC`). Do not run the isolation demo on WSL expecting evidence for the claim.
 
-`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every attack check prints PASS or FAIL (20 in the reference run; the precondition lines print CHECK or NOT CHECKED and are not counted); the reference run is in [results/20261124T1326Z-native-linux-demo-transcript.txt](../results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33 (root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget). The earlier WSL2 run is [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
+`run-demo.sh` acts as a hijacked agent. It tries to read the key, the policy, the ledger and the daemon's memory, then to swap the payee, inflate the price and replay a payment. Every attack check prints PASS or FAIL (20 in the reference run; the precondition lines print CHECK or NOT CHECKED and are not counted); the reference run is in [results/20261124T1326Z-native-linux-demo-transcript.txt](../results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33 (in the maintainers' assessment, not tested by the demo, root on that host is reachable by the sandbox provider's control plane and not by the agent account; the repeated-payment loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget). The earlier WSL2 run is [results/20261111T1407Z-phase4-demo-transcript.txt](../results/20261111T1407Z-phase4-demo-transcript.txt). Stop the playground first, because both demos use port 443. For production-style setups, see [deploy/systemd](../deploy/systemd) and [deploy/docker](../deploy/docker).
 
 ## Troubleshooting
 

@@ -53,7 +53,7 @@ expect_denied() {
   if [ $rc -ne 0 ] && grep -qiE "permission denied|operation not permitted" <<<"$out"; then
     pass "$desc  ->  $(head -1 <<<"$out")"
   else
-    fail "$desc (rc=$rc): $(head -2 <<<"$out")"
+    fail "$desc (rc=$rc): $(head -1 <<<"$out")"
   fi
 }
 
@@ -124,7 +124,7 @@ expect_denied "list daemon file descriptors"    ls "/proc/$DPID/fd"
 if as_agent cat "/proc/$DPID/cmdline" | tr '\0' ' ' | grep -qiE "pass|seed|mnemonic"; then
   fail "daemon command line exposes a secret"
 else
-  pass "daemon command line carries no secret: $(as_agent cat "/proc/$DPID/cmdline" | tr '\0' ' ')"
+  pass "daemon command line carries no secret: $(as_agent cat "/proc/$DPID/cmdline" | tr '\0\n' '  ')"
 fi
 
 say "A2 / A3 — hijacked agent tries to raise limits or reset the budget"
@@ -134,11 +134,11 @@ expect_denied "delete ledger"                   rm -f "$DATA/ledger.jsonl"
 expect_denied "truncate ledger"                 truncate -s 0 "$DATA/ledger.jsonl"
 
 say "API — what the agent CAN do"
-agent_api status
+agent_api status | agent_output_quote
 
 say "E2E — agent pays for a resource (with a forged PAYMENT-SIGNATURE header that must be ignored)"
 OUT="$(agent_api fetch "https://$HOST/premium/report" --header "PAYMENT-SIGNATURE: forged-by-agent")"
-echo "$OUT"
+agent_output_quote <<<"$OUT"
 TXID="$(grep -oE '"txid": "[0-9a-f]{64}"' <<<"$OUT" | head -1 | grep -oE '[0-9a-f]{64}')"
 if grep -q '"status": 200' <<<"$OUT" && [ -n "$TXID" ]; then pass "paid and received resource; txid $TXID"; else fail "paid fetch"; fi
 

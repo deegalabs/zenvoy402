@@ -126,6 +126,27 @@ fn remote_sources_without_nss_are_not_checked() {
     }
 }
 
+#[test]
+fn an_account_not_found_through_a_remote_source_is_not_absent() {
+    // A remote source that is down answers "not found" like an absent entry, so with a
+    // non-local source a group that is not found is unknown, not absent.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files systemd\ngroup: files ldap\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert!(c.reason.contains("non-local"), "{}", c.reason);
+    // With local sources only, the same absence is an answer.
+    let (s2, o2) = reference();
+    assert_eq!(st(&go(&s2, &o2), "ACCT-03"), Status::Pass);
+}
+
 // ---- ACCT-01 ----
 
 #[test]
@@ -522,6 +543,24 @@ fn acct07_does_not_read_below_a_directory_that_failed() {
 }
 
 #[test]
+fn acct07_does_not_read_below_an_untrusted_parent() {
+    // /etc/polkit-1 is owned by an ordinary account: the rule tree below it is not listed or
+    // read; the FAIL of the parent stands alone.
+    let (mut s, o) = reference();
+    s.dir("/etc/polkit-1", 1000, 1000, 0o755);
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-07");
+    assert_eq!(c.status, Status::Fail);
+    assert_eq!(c.reason_code, "untrusted_parent");
+    assert!(
+        !s.seen
+            .borrow()
+            .contains(Path::new("/etc/polkit-1/rules.d/49-admin.rules")),
+        "an entry below an untrusted parent was looked at"
+    );
+}
+
+#[test]
 fn acct07_a_rule_directory_reached_through_a_link_is_not_checked() {
     let (mut s, o) = reference();
     s.dir("/usr/share", 0, 0, 0o755)
@@ -787,6 +826,90 @@ fn acct12_pass_fail_and_not_checked() {
     assert_eq!(
         by_id(&go(&s10, &o), "ACCT-12").reason_code,
         "proc_unreadable"
+    );
+}
+
+#[test]
+fn acct12_compares_the_real_gid() {
+    // Real gid docker (999), outside the agent's groups: a divergence.
+    let (mut s, o) = reference();
+    s.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        "Uid:\t1001\t1001\t1001\t1001\nGid:\t999\t999\t999\t999\nGroups:\t1001\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Fail,
+        "{}",
+        by_id(&r, "ACCT-12").reason
+    );
+    // A setgid program: the real gid is the agent's, the effective gid is not counted.
+    s.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        "Uid:\t1001\t1001\t1001\t1001\nGid:\t1001\t999\t999\t999\nGroups:\t1001\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-12").reason
+    );
+}
+
+#[test]
+fn acct12_two_agent_accounts_sharing_a_uid() {
+    // agent and agent2 share uid 1001; agent2 has only its own group 1002.
+    let (mut s, mut o) = reference();
+    let passwd = format!("{PASSWD}agent2:x:1001:1002::/home/agent2:/bin/sh\n");
+    let group = format!("{GROUP}agent2:x:1002:\n");
+    accounts(&mut s, &passwd, &group);
+    o.agent_users.push("agent2".into());
+    // The process holds groups of one account but not of the other: which account it runs as
+    // cannot be told, so it is not judged either way.
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-12");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "scan_incomplete");
+    // A group neither account has is a divergence whichever account it is.
+    s.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        &proc_status(1001, 1001, "1001 999", "0"),
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-12"), Status::Fail);
+    // Only groups both accounts have: PASS.
+    let group = format!(
+        "{}agent2:x:1002:\n",
+        GROUP.replace("agent:x:1001:", "agent:x:1001:agent2")
+    )
+    .replace(
+        "zenvoy-agents:x:1500:agent",
+        "zenvoy-agents:x:1500:agent,agent2",
+    );
+    accounts(&mut s, &passwd, &group);
+    s.file(
+        "/proc/4242/status",
+        1001,
+        1001,
+        0o444,
+        &proc_status(1001, 1001, "1001 1500", "0"),
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-12"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-12").reason
     );
 }
 
@@ -1122,4 +1245,188 @@ fn acct05_pass_fail_and_not_checked() {
     let (s, mut o) = reference();
     o.agents_group = None;
     assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+}
+
+#[test]
+fn acct05_a_second_sudo_implementation_is_not_checked() {
+    // A trusted /usr/bin/sudo answers "not allowed", but another sudo binary is installed
+    // (sudo-rs next to classic sudo): the doctor asks only /usr/bin/sudo.
+    for other in [
+        "/usr/bin/sudo-rs",
+        "/usr/bin/sudo.ws",
+        "/usr/lib/cargo/bin/sudo",
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/usr/lib", 0, 0, 0o755)
+            .dir("/usr/lib/cargo", 0, 0, 0o755)
+            .dir("/usr/lib/cargo/bin", 0, 0, 0o755)
+            .file(other, 0, 0, 0o4755, "");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-05");
+        assert_eq!(c.status, Status::NotChecked, "{other}: {}", c.reason);
+        assert_eq!(c.reason_code, "several_sudo", "{other}");
+        assert!(c.reason.contains(other), "{}", c.reason);
+    }
+    // The same file reached by two names is one implementation.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.real", 0, 0, 0o4755, "");
+    s.remove("/usr/bin/sudo");
+    s.link("/usr/bin/sudo", 0, "/usr/bin/sudo.real").link(
+        "/usr/bin/sudo-rs",
+        0,
+        "/usr/bin/sudo.real",
+    );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-05"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-05").reason
+    );
+    // A second binary that cannot be observed is not checked either.
+    let (mut s, o) = reference();
+    s.error("/usr/bin/sudo-rs", SysError::Denied);
+    assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::NotChecked);
+}
+
+#[test]
+fn acct05_without_sudo_looks_at_every_rule_file_location() {
+    // No sudo binary anywhere and no /etc/sudoers*, but sudo-rs's own rules file or the vendor
+    // directory exists: not PASS.
+    for path in ["/etc/sudoers-rs", "/usr/etc/sudoers", "/usr/etc/sudoers.d"] {
+        let (mut s, o) = reference();
+        s.remove("/usr/bin/sudo")
+            .remove("/etc/sudoers")
+            .remove("/etc/sudoers.d/README")
+            .remove("/etc/sudoers.d")
+            .dir("/usr/etc", 0, 0, 0o755)
+            .file(path, 0, 0, 0o440, "");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-05");
+        assert_eq!(c.status, Status::NotChecked, "{path}: {}", c.reason);
+        assert_eq!(c.reason_code, "sudoers_without_sudo", "{path}");
+    }
+}
+
+#[test]
+fn acct07_covers_sudo_rs_and_vendor_sudoers_locations() {
+    // Each new location, loose: FAIL (it was not looked at before).
+    for (dir, file) in [
+        (None, "/etc/sudoers-rs"),
+        (Some("/usr/etc"), "/usr/etc/sudoers"),
+        (Some("/usr/etc/sudoers.d"), "/usr/etc/sudoers.d/90-x"),
+    ] {
+        let (mut s, o) = reference();
+        s.dir("/usr/etc", 0, 0, 0o755);
+        if let Some(d) = dir {
+            s.dir(d, 0, 0, 0o755);
+        }
+        s.file(file, 0, 0, 0o666, "");
+        let r = go(&s, &o);
+        assert_eq!(
+            st(&r, "ACCT-07"),
+            Status::Fail,
+            "{file}: {}",
+            by_id(&r, "ACCT-07").reason
+        );
+    }
+    // openSUSE's vendor file includes /etc/sudoers.d and its own drop-in directory: PASS.
+    let (mut s, o) = reference();
+    s.dir("/usr/etc", 0, 0, 0o755)
+        .dir("/usr/etc/sudoers.d", 0, 0, 0o750)
+        .file(
+            "/usr/etc/sudoers",
+            0,
+            0,
+            0o440,
+            "root ALL=(ALL) ALL\n@includedir /usr/etc/sudoers.d\n@includedir /etc/sudoers.d\n",
+        )
+        .file(
+            "/etc/sudoers-rs",
+            0,
+            0,
+            0o440,
+            "@includedir /etc/sudoers.d\n",
+        );
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "ACCT-07"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "ACCT-07").reason
+    );
+    // sudo-rs reads rules from a socket named by @socket (sudo-rs sudoers(5)); in any sudoers
+    // file it is an include line the doctor does not read.
+    for file in ["/etc/sudoers-rs", "/etc/sudoers"] {
+        let (mut s, o) = reference();
+        s.file(file, 0, 0, 0o440, "@socket /run/rules.sock\n");
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-07");
+        assert_eq!(c.status, Status::NotChecked, "{file}: {}", c.reason);
+        assert_eq!(c.reason_code, "include_not_understood", "{file}");
+    }
+}
+
+#[test]
+fn an_account_a_doas_rule_names_not_found_through_a_remote_passwd_source_is_unknown() {
+    // passwd has a non-local source: "not found" for the rule's account is not absence.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files systemd\n",
+    )
+    .file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass ghostuser as root\n",
+    );
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-06"), "NC:doas_identity_unknown");
+    // With local sources only, the same account is absent and the rule names nobody known.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass ghostuser as root\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Pass);
+}
+
+#[test]
+fn acct05_runs_sudo_even_with_a_second_sudo_binary() {
+    // A listing is an observed FAIL whatever else is installed.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    s.run_full(SUDO_AGENT, sudo_out(&sudo_file("listing-en.out"), b""));
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-05"), "FAIL:rules_listed");
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    s.run_full(SUDO_AGENT, sudo_out(&sudo_file("listing-pt.out"), b""));
+    assert_eq!(
+        code_of(&go(&s, &o), "ACCT-05"),
+        "FAIL:answer_not_understood"
+    );
+    // Only "not allowed" becomes NOT CHECKED.
+    let (mut s, o) = reference();
+    s.file("/usr/bin/sudo.ws", 0, 0, 0o4755, "");
+    assert_eq!(code_of(&go(&s, &o), "ACCT-05"), "NC:several_sudo");
+    assert!(s.calls.borrow().iter().any(|c| c == SUDO_AGENT));
+}
+
+fn code_of(r: &Report, id: &str) -> String {
+    let c = by_id(r, id);
+    let tag = match c.status {
+        Status::Pass => "PASS",
+        Status::Fail => "FAIL",
+        Status::NotChecked => "NC",
+    };
+    format!("{tag}:{}", c.reason_code)
 }

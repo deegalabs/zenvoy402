@@ -98,7 +98,7 @@ fn as_root(sys: &dyn Sys, dir: &Path) -> io::Result<Meta> {
     match sys.lstat(dir) {
         // The owner first, for the usual mistake (root over the service user's directory).
         Ok(m) if m.kind == Kind::Dir => check_dir_owner(dir, m.uid, 0)?,
-        // Every missing level, from the top, each judged before it is created (ZV-136-1). A
+        // Every missing level, from the top, each judged before it is created (I-181). A
         // relative path is left to the rule, which refuses it.
         Err(SysError::NotFound) if dir.is_absolute() => create_as_root(sys, dir)?,
         _ => {}
@@ -180,7 +180,7 @@ mod tests {
     }
 
     /// `prepare`'s path for a user other than root, run as `me` whatever uid runs the tests
-    /// (as root, `prepare` itself would take the root path, ZV-136-2).
+    /// (as root, `prepare` itself would take the root path, I-181).
     fn prepare_as_user(dir: &Path, me: u32) -> io::Result<()> {
         let seen = as_user(dir, me)?;
         finish(dir, &seen)
@@ -280,7 +280,7 @@ mod tests {
         }
     }
 
-    /// ZV-136-1: root on a fresh account, `--dir` defaulting to `$HOME/.zenvoy/<network>` with
+    /// I-181: root on a fresh account, `--dir` defaulting to `$HOME/.zenvoy/<network>` with
     /// both levels missing under root-controlled directories: `prepare` creates both, 0700,
     /// each judged before it is created. (The real disk is the test user's, so the pin, which
     /// compares the real owner, refuses at the end; root would pass it.)
@@ -389,7 +389,7 @@ mod tests {
         assert!(m.contains("only on Linux"), "{m}");
     }
 
-    /// ZV-136-3: the handle must be the directory the view judged. A view that calls a real
+    /// I-181: the handle must be the directory the view judged. A view that calls a real
     /// 0755 directory of the test user trusted (root's, 0700, its real device and inode) is
     /// refused as root, and the directory keeps its mode.
     #[test]

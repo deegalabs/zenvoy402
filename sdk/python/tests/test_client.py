@@ -90,7 +90,7 @@ class ErrorContractTests(unittest.TestCase):
         self.assertEqual((e.retryable, e.owner_action), (True, False))
 
     def test_an_older_daemons_payment_failed_is_not_retryable(self):
-        # ZV-36-3: the cautious fallback, with and without a txid; and a non-boolean
+        # I-143: the cautious fallback, with and without a txid; and a non-boolean
         # "yes" is not read as True.
         for txid in (None, "cd" * 32):
             e = raised(err("payment_failed", "the wallet could not confirm the payment", txid))
@@ -131,7 +131,7 @@ class ErrorContractTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
     def test_a_lost_answer_to_pay_and_fetch_is_not_retryable(self):
-        # ZV-36-1: once the request is written, the daemon may have paid; a lost answer is
+        # I-143: once the request is written, the daemon may have paid; a lost answer is
         # not "retry later". A lost answer to status stays retryable.
         for behaviour in ("close", "garbage", "stall"):
             for method in ("pay_and_fetch", "status"):
@@ -157,7 +157,7 @@ class ErrorContractTests(unittest.TestCase):
                     started = time.monotonic()
                     with self.assertRaises(Unavailable) as cm:
                         z.pay_and_fetch("https://x/") if method == "pay_and_fetch" else z.status()
-                    # ZV-118-8: the client's timeout ends the stall, not the server giving up.
+                    # #118: the client's timeout ends the stall, not the server giving up.
                     elapsed = time.monotonic() - started
                     release.set()
                     self.assertLess(elapsed, 2.0, f"{behaviour}: gave up after {elapsed:.2f} s with timeout=0.5")
@@ -233,7 +233,7 @@ class ErrorContractTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
     def test_a_partial_or_garbled_answer_after_a_failed_write_stays_lost(self):
-        # ZV-118-4: only a complete, parsable answer counts as the daemon's refusal. Half a
+        # I-143: only a complete, parsable answer counts as the daemon's refusal. Half a
         # `busy` line, or a line that is not a JSON object, after a write the daemon cut short
         # may follow a request it read: the lost-answer case.
         busy = json.dumps({"id": None, "ok": False, "error": {"code": "busy", "message": "too many agent connections; retry shortly", "retryable": True, "owner_action": False}}).encode()
@@ -258,14 +258,14 @@ class TimeoutTests(unittest.TestCase):
     """#118: the default wait and the values the constructor refuses."""
 
     def test_the_default_timeout_is_1200_seconds(self):
-        # ZV-118-2: above the paid-call worst case under --tor derived once in docs/API.md
+        # #118: above the paid-call worst case under --tor derived once in docs/API.md
         # ("How long a call can take"); pinned here, not re-derived.
         self.assertEqual(zenvoy402.DEFAULT_TIMEOUT_SECONDS, 1200.0)
         self.assertEqual(inspect.signature(Zenvoy).parameters["timeout"].default, zenvoy402.DEFAULT_TIMEOUT_SECONDS)
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
     def test_a_timeout_that_is_not_a_positive_finite_number_is_refused_before_connecting(self):
-        # ZV-118-5: 0 made the socket non-blocking (a paid call written, then reported lost at
+        # #118: 0 made the socket non-blocking (a paid call written, then reported lost at
         # once while the daemon paid); negative, NaN, infinite or huge values failed later.
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "zenvoyd.sock")
@@ -523,7 +523,7 @@ class ClientTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "Unix sockets only")
     def test_the_client_stops_reading_an_answer_over_its_line_limit(self):
-        # #122, ZV-122-5: a peer that sends more than the line limit without a newline gets no
+        # #122: a peer that sends more than the line limit without a newline gets no
         # more read. A status call says why; a pay_and_fetch is the lost-answer case. Red without
         # the check: the client reads on until its timeout.
         over = b"a" * (zenvoy402.MAX_RESPONSE_BYTES + 1024 * 1024)

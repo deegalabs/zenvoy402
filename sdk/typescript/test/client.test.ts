@@ -222,7 +222,7 @@ test("end to end over a real socket / named pipe", async () => {
   }
 });
 
-// ZV-36-1: once a pay_and_fetch request is written the daemon may have paid; a lost answer is
+// I-143: once a pay_and_fetch request is written the daemon may have paid; a lost answer is
 // not "retry later". A connect failure, or a lost answer to status, stays retryable.
 async function withServer(behaviour: "close" | "garbage" | "stall", fn: (endpoint: string) => Promise<void>) {
   const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-lost-${process.pid}-${behaviour}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
@@ -245,7 +245,7 @@ async function withServer(behaviour: "close" | "garbage" | "stall", fn: (endpoin
   }
 }
 
-// ZV-118-8: the test's own limit makes a missing client timeout a failure, not a hung run.
+// #118: the test's own limit makes a missing client timeout a failure, not a hung run.
 test("a lost answer to pay_and_fetch is not retryable and says a payment may have been made", { timeout: 20_000 }, async () => {
   for (const behaviour of ["close", "garbage", "stall"] as const) {
     await withServer(behaviour, async (endpoint) => {
@@ -338,7 +338,7 @@ test("an answer with a body at the daemon's largest limit is returned whole (#12
   }
 });
 
-// #122, ZV-122-5: a peer that sends more than the line limit without a newline gets no more
+// #122: a peer that sends more than the line limit without a newline gets no more
 // read. A status call says why; a pay_and_fetch is the lost-answer case. Red without the check:
 // the client reads on until its timeout.
 test("the client stops reading an answer over its line limit (#122)", { skip: process.platform === "win32" }, async () => {
@@ -383,7 +383,7 @@ test("a write cut short with no answer is a lost answer: the written mark is set
   }
 });
 
-// ZV-118-4: a partial or garbled answer after a write the daemon cut short is not an answer:
+// I-143: a partial or garbled answer after a write the daemon cut short is not an answer:
 // the request may have reached it, so it stays the lost-answer case.
 test("a partial or garbled answer after a failed write stays a lost answer (#118)", { timeout: 60_000 }, async () => {
   const busyLine = JSON.stringify({ id: null, ok: false, error: { code: "busy", message: "too many agent connections; retry shortly", retryable: true, owner_action: false } });
@@ -401,7 +401,7 @@ test("a partial or garbled answer after a failed write stays a lost answer (#118
   assert.notEqual(e.code, "busy");
 });
 
-// ZV-118-1: zenvoyd's `busy` comes from another process, a few milliseconds after the client's
+// I-143: zenvoyd's `busy` comes from another process, a few milliseconds after the client's
 // connect completes, and a large request takes milliseconds to encode. The server here runs in
 // a child process, as the daemon does: it writes `busy` and closes, reading nothing.
 const BUSY_SERVER = `
@@ -443,7 +443,7 @@ test("a busy refusal from another process reaches a large request as busy, not a
   }
 });
 
-// ZV-118-5: 0 means "never" to Node, and NaN or a negative value made the call reject with a
+// #118: 0 means "never" to Node, and NaN or a negative value made the call reject with a
 // non-ZenvoyError after the socket existed. Refused when the transport is made.
 test("socketTransport refuses a timeout that is not a finite number of milliseconds above 0", () => {
   for (const bad of [0, -1, NaN, Infinity, -Infinity, 2_147_483_648, "5" as unknown as number]) {
@@ -477,7 +477,7 @@ async function raisedFrom(f: () => Promise<unknown>): Promise<ZenvoyError> {
 }
 
 test("an older daemon's payment_failed is not retryable; non-boolean fields fall back", async () => {
-  // ZV-36-3: the cautious fallback, with and without a txid; "yes" is not read as true.
+  // I-143: the cautious fallback, with and without a txid; "yes" is not read as true.
   for (const txid of [undefined, "cd".repeat(32)]) {
     const e = await raised(err("payment_failed", txid, "the wallet could not confirm the payment"));
     assert.deepEqual([e.retryable, e.ownerAction], [false, true], String(txid));
@@ -509,7 +509,7 @@ test("unreachable daemon rejects with Unavailable", async () => {
   await assert.rejects(socketTransport(missing, 2000)({ id: 1, method: "status" }), Unavailable);
 });
 
-// #118, ZV-118-2: the default wait is 1200 s, above the paid-call worst case under --tor derived
+// #118: the default wait is 1200 s, above the paid-call worst case under --tor derived
 // once in docs/API.md ("How long a call can take"). Pinned here; the derivation is not re-added.
 test("the default timeout is 1200 s", () => {
   assert.equal((sdk as Record<string, unknown>).DEFAULT_TIMEOUT_MS, 1_200_000);

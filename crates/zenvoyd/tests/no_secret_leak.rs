@@ -191,7 +191,7 @@ fn pty() -> (std::fs::File, std::fs::File) {
     (std::fs::File::from(master), slave)
 }
 
-/// ZV-A14-3: a container's pty is sent to the log driver, so `backup` refuses there unless
+/// I-122: a container's pty is sent to the log driver, so `backup` refuses there unless
 /// the operator acknowledges it, and it needs a terminal on stdin as well as stdout. The
 /// refusal comes before any passphrase prompt and before the keystore is read.
 #[cfg(unix)]
@@ -235,7 +235,7 @@ fn backup_refuses_in_a_container_and_without_a_terminal_on_stdin() {
     );
 }
 
-/// ZV-B5R-3: the production default. The binary, started without `--log-payment-detail`,
+/// I-120: the production default. The binary, started without `--log-payment-detail`,
 /// writes the fixed marker where a refusal would name the host; with the flag it names it. (The unit
 /// tests pin the switch per thread; this one proves the process starts with it off.)
 #[test]
@@ -299,7 +299,7 @@ fn the_binary_starts_with_payment_detail_off() {
     );
 }
 
-/// ZV-A14-5, ZV-B5R-5: `run` turns the terminal's echo off once the passphrase is read and
+/// I-123: `run` turns the terminal's echo off once the passphrase is read and
 /// puts it back when the daemon exits. The daemon runs in its own session with a pseudo-
 /// terminal as its controlling terminal (as a container with `tty: true` does), against a
 /// "lightwalletd" that accepts the connection and never answers. A line typed after unlock
@@ -423,7 +423,7 @@ fn run_turns_terminal_echo_off_and_restores_it_on_exit() {
     drop(reader);
 }
 
-/// ZV-B5R-10: the dependency cap is wired into the real process. With `RUST_LOG=debug` the
+/// I-120: the dependency cap is wired into the real process. With `RUST_LOG=debug` the
 /// daemon connects to a local "lightwalletd"; hyper and tonic name the destination at debug.
 /// With payment detail on the destination shows (so the test cannot pass by never
 /// connecting); with it off no line carries it.

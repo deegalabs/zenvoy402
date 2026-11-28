@@ -23,7 +23,7 @@ pub fn feed_stdin(child: &mut std::process::Child, bytes: &[u8]) -> bool {
 }
 
 /// A temporary data directory the operator commands accept whoever runs the tests (#136,
-/// ZV-136-2): a plain temporary directory for a user other than root; as root, one whose
+/// I-181): a plain temporary directory for a user other than root; as root, one whose
 /// chain passes the root rule ([`scratch_data_dir`]), since root refuses a data directory
 /// under a group- or other-writable step such as `/tmp`.
 pub fn data_tempdir() -> tempfile::TempDir {

@@ -885,7 +885,7 @@ async fn exchange<S: AsyncRead + AsyncWrite>(
 
 #[cfg(test)]
 mod tests {
-    /// ZV-B5R-10, #88: the status failure line carries the fixed marker, not the wallet's text.
+    /// I-120, #88: the status failure line carries the fixed marker, not the wallet's text.
     #[test]
     fn the_status_unavailable_line_carries_no_wallet_values() {
         use crate::redact::test_logs::{start_logs, thread_logs};
@@ -2159,7 +2159,7 @@ mod tests {
         }
     }
 
-    /// ZV-118-4: a partial or garbled answer after a write the daemon cut short may follow a
+    /// I-143: a partial or garbled answer after a write the daemon cut short may follow a
     /// request it read: a lost answer for `pay_and_fetch`, never the refusal it resembles.
     #[cfg(unix)]
     #[tokio::test]
@@ -2295,7 +2295,7 @@ mod tests {
         server.abort();
     }
 
-    // #122, ZV-122-1: the memory limit the compile-time check uses is the one the bundled
+    // #122, I-134: the memory limit the compile-time check uses is the one the bundled
     // systemd unit sets (lint.sh checks that the Compose daemon limit equals the unit's).
     #[test]
     fn the_memory_bound_is_the_bundled_unit_limit() {
@@ -2318,7 +2318,7 @@ mod tests {
         assert_eq!(n.parse::<u64>().unwrap() * mult, DEPLOYMENT_MEMORY_BYTES);
     }
 
-    /// ZV-118-8: the SDKs' default, pinned (derivation in docs/API.md).
+    /// #118: the SDKs' default, pinned (derivation in docs/API.md).
     #[test]
     fn the_agent_client_waits_1200_s_by_default() {
         assert_eq!(DEFAULT_AGENT_TIMEOUT, Duration::from_secs(1200));

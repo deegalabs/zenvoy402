@@ -8,7 +8,7 @@ Result: PASS — [phase0 results](research/2026-11-10-phase0-results.md). Key nu
 
 Goal: prove the chosen wallet library can receive and **spend** from the Ironwood pool on testnet.
 
-- Throwaway binary using `zcash_client_backend` / `zcash_client_sqlite` (latest Ironwood-capable releases).
+- Throwaway binary using `zcash_client_backend` / `zcash_client_sqlite` (the latest Ironwood-capable releases on 2026-11-10: 0.25 / 0.23).
 - Create wallet → receive testnet ZEC → send Ironwood→Ironwood with a 512-byte memo → confirm.
 - Measure: sync time, proof generation time per action, end-to-end broadcast latency (state hardware).
 
@@ -36,7 +36,7 @@ Exit: guard test suite green, including deletion/corruption/replay cases.
 
 ## Phase 2.5 — Alignment with sibling projects — ✅ DONE 2026-11-11
 
-After reviewing konclave, stellar-402-spendguard and cronos-shield: operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
+After reviewing the DeegaLabs projects konclave, stellar-402-spendguard and cronos-shield (unversioned; 2026-11-11): operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
 
 Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md with copy-paste examples (a separate INTEGRATION.md was never written; the SDK and MCP READMEs and the quickstart cover it).
 
@@ -44,11 +44,11 @@ Carried into Phase 3: decision log with a stable `type` + `human_readable` field
 
 Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status`, `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
 
-**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint exists, and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
+**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint was found (as of 2026-11-13, ADR-0002), and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
 
 Original plan:
 
-- x402 v2 client compatible with CipherPay `exact` / `zcash:testnet`.
+- x402 v2 client compatible with CipherPay `exact` / `zcash:testnet` (scheme document read 2026-11-11, docs/spec/x402-zcash-client.md).
 - Memo-binding extension: spec in `docs/spec/`, optional, backward compatible (falls back to plain txid).
 - Local IPC API (`pay_and_fetch`, `status`) + thin SDK (Python/TypeScript) holding no secrets.
 
@@ -56,7 +56,7 @@ Exit: pays a real CipherPay-style testnet endpoint and the mock merchant.
 
 ## Phase 4 — Isolation proof and demo — ✅ DONE 2026-11-11
 
-Result: demo merchant (`demo/merchant`, HTTPS, x402 v2 challenges with memo-bound nonces, verification by trial decryption with its viewing key only, single-use nonces/txids, hostile routes), isolated reference deployment (`demo/setup-isolation.sh`: daemon user `zenvoy`, agent user in `zenvoy-agents`, 0660 socket in a setgid dir), ledger lock + SIGUSR1 kill switch, ADR-0012. `demo/run-demo.sh` on testnet: **all 20 checks passed** on WSL2 ([transcript](../results/20261111T1407Z-phase4-demo-transcript.txt), paid `b8350d4f…49f2`), and again on native Linux on 2026-11-24 (#32, [transcript](../results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33; root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; paid `5f529d7e…89ac`; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget) — paid end-to-end, key/policy/ledger/process-memory access denied to the agent, payee swap and 10× price refused, replayed txid rejected by the merchant, payment loop cut by the budget, kill switch via SIGUSR1.
+Result: demo merchant (`demo/merchant`, HTTPS, x402 v2 challenges with memo-bound nonces, verification by trial decryption with its viewing key only, single-use nonces/txids, hostile routes), isolated reference deployment (`demo/setup-isolation.sh`: daemon user `zenvoy`, agent user in `zenvoy-agents`, 0660 socket in a setgid dir), ledger lock + SIGUSR1 kill switch, ADR-0012. `demo/run-demo.sh` on testnet: **all 20 checks passed** on WSL2 ([transcript](../results/20261111T1407Z-phase4-demo-transcript.txt), paid `b8350d4f…49f2`), and again on native Linux on 2026-11-24 (#32, [transcript](../results/20261124T1326Z-native-linux-demo-transcript.txt), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33; in the maintainers' assessment, not tested by the demo, root on that host is reachable by the sandbox provider's control plane and not by the agent account; paid `5f529d7e…89ac`; the repeated-payment loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget) — paid end-to-end, key/policy/ledger/process-memory access denied to the agent, payee swap and 10× price refused, replayed txid rejected by the merchant, payment loop cut by the budget, kill switch via SIGUSR1.
 
 Not done here (issues): video recording (needs a human at the keyboard), macOS/Windows isolation runs (#16). Docker packaging (#14, ADR-0016/0020) and systemd hardening (#15, ADR-0014) were done later in Phase 5; the Docker deployment has hardening checks in CI but no attack transcript.
 

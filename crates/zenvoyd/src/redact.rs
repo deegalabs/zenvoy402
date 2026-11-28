@@ -161,7 +161,7 @@ mod tests {
         assert_ne!(a, TxidTag("bb22").to_string());
     }
 
-    // ZV-88-2: the tag is a keyed hash under the key drawn for this process. The same txid
+    // I-120: the tag is a keyed hash under the key drawn for this process. The same txid
     // under another key (another run) gets another tag, so a tag cannot be checked against a
     // guessed txid without this process's key.
     #[test]
@@ -181,7 +181,7 @@ mod tests {
         assert_ne!(tag_with(&k1, txid), tag_with(&k2, txid));
     }
 
-    // ZV-88-4: with the operator's switch on, the txid prints as itself, like every other
+    // I-120: with the operator's switch on, the txid prints as itself, like every other
     // value.
     #[test]
     fn the_txid_is_shown_when_the_operator_asks_for_detail() {
@@ -192,7 +192,7 @@ mod tests {
         reveal_on_this_thread(false);
     }
 
-    // ZV-88-4: the run-path tests accept a tag only in a field named exactly `txid`.
+    // I-120: the run-path tests accept a tag only in a field named exactly `txid`.
     #[test]
     fn only_a_field_named_txid_may_carry_a_tag() {
         use super::test_logs::tags_outside_txid;

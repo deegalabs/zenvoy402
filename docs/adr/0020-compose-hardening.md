@@ -20,7 +20,7 @@ A review of the Compose deployment (issue #65, #46) found that the file tested w
 - **Pins.** `rust:1-bookworm`, `distroless/cc-debian12:nonroot` and the smoke test's busybox are pinned by digest (read from the registries on 2026-11-18). Updating a digest is a deliberate commit.
 - **Build context.** `.dockerignore` excludes keystores, wallet databases, `*pass*` files and `.env*` at any depth.
 - **Limits.** `mem_limit: 2g`, `pids_limit: 256` for the daemon, `256m` and 64 for the example agent. The 2 GiB figure is an upper bound from ADR-0017's estimate, not a measurement (UNVERIFIED); lower it after a live flood (#46).
-- **Checks.** `deploy/docker/lint.sh` (static, no running daemon, run first by the smoke test and by CI) fails on any of: a registry-namespaced image, a `pull_policy` outside `build`/`never`, a missing hardening option or limit, a log driver other than `local` with `max-size` or `none`, a bind mount or Docker socket in the base file, an operator service that is logged, an agent with a network or extra volumes, a wrong daemon user, a host-agent override that shares more than the socket directory, a `FROM` or smoke-test image without a digest, a missing `.dockerignore` pattern. The lint also rejects forbidden service keys (`privileged`, `cap_add`, `pid`, `ipc`, `volumes_from`, `devices`, `userns_mode`, shared or host networks), named volumes with `driver_opts`, services in any profile, a socket directory mode other than 2750, and a host-agent override whose services mount different socket sources. The smoke test adds runtime checks: the operator container's log driver, the daemon's log rotation, that a passphrase read from stdin is not logged (it does not exercise the TTY echo path of ZV-A14-5), the socket directory mode, and no data file in group 10500.
+- **Checks.** `deploy/docker/lint.sh` (static, no running daemon, run first by the smoke test and by CI) fails on any of: a registry-namespaced image, a `pull_policy` outside `build`/`never`, a missing hardening option or limit, a log driver other than `local` with `max-size` or `none`, a bind mount or Docker socket in the base file, an operator service that is logged, an agent with a network or extra volumes, a wrong daemon user, a host-agent override that shares more than the socket directory, a `FROM` or smoke-test image without a digest, a missing `.dockerignore` pattern. The lint also rejects forbidden service keys (`privileged`, `cap_add`, `pid`, `ipc`, `volumes_from`, `devices`, `userns_mode`, shared or host networks), named volumes with `driver_opts`, services in any profile, a socket directory mode other than 2750, and a host-agent override whose services mount different socket sources. The smoke test adds runtime checks: the operator container's log driver, the daemon's log rotation, that a passphrase read from stdin is not logged (it does not exercise the TTY echo path of I-123), the socket directory mode, and no data file in group 10500.
 
 ## Alternatives rejected
 
@@ -34,7 +34,7 @@ A review of the Compose deployment (issue #65, #46) found that the file tested w
 - `logging: none` on the operator service means a failed `init` leaves no log. Errors still print on the operator's terminal.
 - The host-agent shape puts a socket directory on the host: the agent group can talk to the daemon, nothing else.
 
-## Status of RT2-M9
+## Status of the host-agent shape
 
 Partly closed. Done: a documented and linted host-agent shape (`compose.host-agent.yaml`), the Docker socket and bind mounts rejected in the base file. Not done: the host variant has not been exercised at runtime (a host user connecting to the socket and failing to list the data), and the daemon does not check the mode of the socket directory (a future `bind_unix` check would cover all shapes).
 
@@ -44,8 +44,8 @@ Volumes created by the earlier image hold files owned by 65532; the daemon now r
 
 ## Open (code outside this change)
 
-- `zenvoyd backup` still prints to a TTY inside a container; it should refuse in a container unless the operator acknowledges the log-driver risk (ZV-A14-3, RT2-H4). With the `operator` service the log driver is `none`, which removes the documented path, but the code does not enforce it.
-- The daemon does not turn TTY echo off after unlock and does not reprint its prompt (ZV-A14-5); until then the `docker attach` rule is documentation only.
-- Payment metadata at `info` level in logs (ZV-A14-4) is addressed by the log redaction work (#38), not here; rotation only bounds retention.
+- `zenvoyd backup` still prints to a TTY inside a container; it should refuse in a container unless the operator acknowledges the log-driver risk (I-122). With the `operator` service the log driver is `none`, which removes the documented path, but the code does not enforce it.
+- The daemon does not turn TTY echo off after unlock and does not reprint its prompt (I-123); until then the `docker attach` rule is documentation only.
+- Payment metadata at `info` level in logs (I-120) is addressed by the log redaction work (#38), not here; rotation only bounds retention.
 - The systemd unit still has no `MemoryMax=` (#46).
-- A reproducible image build and a published image digest are not done (ZV-A14-6, remaining part).
+- A reproducible image build and a published image digest are not done (the remaining part of the image pinning).

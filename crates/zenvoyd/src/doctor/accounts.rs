@@ -315,10 +315,14 @@ impl<'a> AccountDb<'a> {
         }
     }
 
+    /// One answer from NSS and the local file. `local`: the database names only local sources.
+    /// A remote source that is down answers "not found" like an absent entry (getent exits 2
+    /// either way), so with a non-local source "not found" is unknown, never absent.
     fn combine<T: Clone + PartialEq>(
         nss: Result<Option<T>, String>,
         file: Result<Option<T>, String>,
         stand_in: bool,
+        local: bool,
         what: &str,
     ) -> Lookup<T> {
         match (nss, file) {
@@ -329,7 +333,10 @@ impl<'a> AccountDb<'a> {
             (Ok(None), Ok(Some(_))) => {
                 Lookup::Unknown(format!("{what}: in the local file but not returned by NSS"))
             }
-            (Ok(None), _) => Lookup::Absent,
+            (Ok(None), _) if local => Lookup::Absent,
+            (Ok(None), _) => Lookup::Unknown(format!(
+                "{what}: not found, and nsswitch.conf names a non-local source (or no usable line), where a source that is down also answers not found"
+            )),
             (Err(_), Ok(f)) if stand_in => f.map_or(Lookup::Absent, Lookup::Found),
             (Err(e), _) => Lookup::Unknown(format!("{what}: {e}")),
         }
@@ -354,6 +361,7 @@ impl<'a> AccountDb<'a> {
             nss,
             file,
             self.files_stand_in(&self.getent),
+            self.passwd_local_only(),
             &format!("account {key}"),
         )
     }
@@ -381,6 +389,7 @@ impl<'a> AccountDb<'a> {
             n_id,
             f_id,
             self.files_stand_in(&self.getent),
+            self.group_local_only(),
             &format!("group {key}"),
         ) {
             Lookup::Found((name, gid)) => {
@@ -498,6 +507,9 @@ pub struct Agent {
 pub struct Service {
     pub lookup: Lookup<Pw>,
     pub source: String,
+    /// Taken from the data dir's owner (no `--service-user`, no unit `User=`): comparing an
+    /// owner in the data dir with it compares the directory with itself.
+    pub from_dir_owner: bool,
 }
 
 /// Everything the account and operator checks need, looked up once.
@@ -546,12 +558,14 @@ impl<'a> Context<'a> {
                     .service_source
                     .clone()
                     .unwrap_or_else(|| "--service-user".into()),
+                from_dir_owner: false,
             })
         } else if let Some(dir) = &opts.dir {
             match sys.lstat(dir) {
                 Ok(m) if m.kind == Kind::Dir => Some(Service {
                     lookup: db.user(&m.uid.to_string()),
                     source: format!("owner of {}", dir.display()),
+                    from_dir_owner: true,
                 }),
                 _ => None,
             }
@@ -870,16 +884,39 @@ fn acct04(ctx: &Context) -> Check {
 // ---- sudo rules (ACCT-05) ----
 
 pub const SUDO: &str = "/usr/bin/sudo";
-/// Where else a sudo binary may live. Only `/usr/bin/sudo` is run; when it is missing, one found
-/// here leaves ACCT-05 NOT CHECKED.
+/// Where else a sudo binary may live, under the plain name or the names a second
+/// implementation installed next to the first uses. Only `/usr/bin/sudo` is run; any other file
+/// found here (not the same file as `/usr/bin/sudo`) turns its "not allowed" answer into NOT
+/// CHECKED, because the other file was not asked and may read other rule files; listed rules
+/// stay FAIL.
 const SUDO_ELSEWHERE: &[&str] = &[
     "/bin/sudo",
     "/usr/sbin/sudo",
     "/sbin/sudo",
     "/usr/local/bin/sudo",
     "/usr/local/sbin/sudo",
+    // sudo-rs next to classic sudo: Arch, Fedora and Debian install it as `sudo-rs`, Debian
+    // also as /usr/lib/cargo/bin/sudo, FreeBSD's sudo-rs-coexist as `sudo-rs` (sudo-rs
+    // README, "Installing sudo-rs"; Ubuntu 26.04 file list of the sudo-rs package, read
+    // 2026-11-20).
+    "/usr/bin/sudo-rs",
+    "/usr/lib/cargo/bin/sudo",
+    "/usr/local/bin/sudo-rs",
+    // Classic sudo next to sudo-rs: Ubuntu 26.04 ships it as `sudo.ws` (file list of the sudo
+    // package, read 2026-11-20; 25.10 not checked).
+    "/usr/bin/sudo.ws",
 ];
-const SUDOERS_FILES: &[&str] = &["/etc/sudoers", "/etc/sudoers.d"];
+/// Rule files and directories any sudo implementation may read. `/etc/sudoers-rs`: sudo-rs
+/// reads it instead of `/etc/sudoers` when it exists (sudo-rs README). `/usr/etc/sudoers` and
+/// `/usr/etc/sudoers.d`: the vendor configuration directory openSUSE's sudo package uses
+/// (`%{_distconfdir}`, openSUSE Factory sudo.spec, read 2026-11-20).
+const SUDOERS_FILES: &[&str] = &[
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/sudoers-rs",
+    "/usr/etc/sudoers",
+    "/usr/etc/sudoers.d",
+];
 const SUDO_MAX: usize = 64 * 1024;
 
 /// Shared vectors: the whole not-allowed answer, and the stderr lines known to be benign.
@@ -1040,6 +1077,43 @@ fn acct05_without_sudo(ctx: &Context, missing: &str) -> Check {
     )
 }
 
+/// With `/usr/bin/sudo` present: every other sudo binary on the list must be absent or the same
+/// file (device and inode, links followed). Another file there may be another implementation
+/// that reads other rule files and was not asked, so a "not allowed" answer from `/usr/bin/sudo`
+/// does not count as PASS; a path that cannot be observed is treated the same way. Rules that
+/// `/usr/bin/sudo` lists stay FAIL.
+fn other_sudo(ctx: &Context) -> Result<(), (&'static str, String)> {
+    let main = ctx
+        .sys
+        .stat(Path::new(SUDO))
+        .map_err(|e| ("unreadable", format!("{SUDO}: {}", e.describe())))?;
+    let mut others = Vec::new();
+    for p in SUDO_ELSEWHERE {
+        match ctx.sys.lstat(Path::new(p)) {
+            Err(SysError::NotFound) => continue,
+            Err(e) => return Err(("unreadable", format!("{p}: {}", e.describe()))),
+            Ok(_) => {}
+        }
+        match ctx.sys.stat(Path::new(p)) {
+            // A link to nothing is not a program.
+            Err(SysError::NotFound) => {}
+            Ok(m) if m.dev == main.dev && m.ino == main.ino => {}
+            Ok(_) => others.push(*p),
+            Err(e) => return Err(("unreadable", format!("{p}: {}", e.describe()))),
+        }
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err((
+        "several_sudo",
+        format!(
+            "another sudo binary exists next to {SUDO} ({}); the doctor asks only {SUDO}, and another implementation may read other rule files",
+            others.join(", ")
+        ),
+    ))
+}
+
 fn acct05(ctx: &Context) -> Check {
     let check = Check::new(&ACCT_05);
     if ctx.sys.euid() != 0 {
@@ -1072,6 +1146,7 @@ fn acct05(ctx: &Context) -> Check {
             return check.not_checked("untrusted_tool", format!("sudo was not run: {e}"))
         }
     };
+    let other = other_sudo(ctx);
     for p in agents {
         let out = match ctx
             .sys
@@ -1094,10 +1169,19 @@ fn acct05(ctx: &Context) -> Check {
             continue;
         }
         findings.push(match sudo_verdict(&p.name, &out) {
-            SudoVerdict::NotAllowed => Finding::pass(
-                "not_allowed",
-                format!("sudo answers that {} is not allowed to run sudo", p.name),
-            ),
+            SudoVerdict::NotAllowed => match &other {
+                Ok(()) => Finding::pass(
+                    "not_allowed",
+                    format!("sudo answers that {} is not allowed to run sudo", p.name),
+                ),
+                Err((code, why)) => Finding::not_checked(
+                    code,
+                    format!(
+                        "{SUDO} answers that {} is not allowed to run sudo, but {why}",
+                        p.name
+                    ),
+                ),
+            },
             SudoVerdict::KnownWarning(w) => Finding::not_checked(
                 "sudo_known_warning",
                 format!(
@@ -1452,6 +1536,25 @@ const RULE_TREES: &[RuleTree] = &[
         polkit: false,
         sudoers: true,
     },
+    // sudo-rs reads /etc/sudoers-rs instead of /etc/sudoers when it exists (sudo-rs README);
+    // openSUSE's sudo reads its vendor file /usr/etc/sudoers (openSUSE Factory sudo.spec,
+    // `%{_distconfdir}`). Both use the sudoers include syntax (sudo-rs sudoers(5), "Including
+    // other files from within sudoers"), plus sudo-rs's `@socket`, which is never read.
+    RuleTree {
+        path: "/etc/sudoers-rs",
+        polkit: false,
+        sudoers: true,
+    },
+    RuleTree {
+        path: "/usr/etc/sudoers",
+        polkit: false,
+        sudoers: true,
+    },
+    RuleTree {
+        path: "/usr/etc/sudoers.d",
+        polkit: false,
+        sudoers: true,
+    },
     RuleTree {
         path: "/etc/doas.conf",
         polkit: false,
@@ -1513,7 +1616,8 @@ const INCLUDE_KEYWORDS: [&str; 4] = ["@includedir", "#includedir", "@include", "
 /// Whether sudo could read `line` as an include line. A line whose first non-blank character
 /// is `#` is one when it starts with `#include` or `#includedir` followed by a blank, a quote
 /// or the end of the line (otherwise it is a comment). Any other line is one when it contains
-/// `@include` anywhere.
+/// `@include` anywhere, or sudo-rs's `@socket` (rules read from a socket; sudo-rs sudoers(5)),
+/// which is never in the plain form and so is never read.
 fn is_include_line(line: &str) -> bool {
     let l = line.trim_start();
     if l.starts_with('#') {
@@ -1522,7 +1626,7 @@ fn is_include_line(line: &str) -> bool {
                 .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '"']))
         })
     } else {
-        l.contains("@include")
+        l.contains("@include") || l.contains("@socket")
     }
 }
 
@@ -1585,9 +1689,10 @@ pub fn sudoers_includes(text: &str) -> Vec<SudoersInclude> {
     out
 }
 
-/// An include path counts as inside `/etc/sudoers.d` only when it is written absolute and
-/// normalized (no `.` or `..` component, no repeated or trailing `/`) under that directory. It
-/// is compared as written, never resolved.
+/// An include path counts as inside a drop-in tree ACCT-07 examines (`/etc/sudoers.d`,
+/// `/usr/etc/sudoers.d`) only when it is written absolute and normalized (no `.` or `..`
+/// component, no repeated or trailing `/`) under that directory. It is compared as written,
+/// never resolved.
 fn include_inside_sudoers_d(inc: &str) -> bool {
     use std::path::Component;
     let path = Path::new(inc);
@@ -1598,7 +1703,7 @@ fn include_inside_sudoers_d(inc: &str) -> bool {
     normal
         && path.is_absolute()
         && rebuilt.as_os_str() == path.as_os_str()
-        && path.starts_with("/etc/sudoers.d")
+        && (path.starts_with("/etc/sudoers.d") || path.starts_with("/usr/etc/sudoers.d"))
 }
 
 /// Whether polkit rule text names one of `names` (quoted, or as unix-user:/unix-group:).
@@ -1660,7 +1765,12 @@ fn acct07(ctx: &Context) -> Check {
             match walk_consumed(ctx.sys, parent) {
                 Walk::Trusted => {}
                 Walk::NotChecked(e) => findings.push(Finding::not_checked("walk_incomplete", e)),
-                w => findings.push(Finding::fail("untrusted_parent", w.describe())),
+                w => {
+                    // Below a parent that is not root-controlled nothing is read: its FAIL
+                    // stands, and what lies below could have been put there by anyone.
+                    findings.push(Finding::fail("untrusted_parent", w.describe()));
+                    continue;
+                }
             }
         }
         // Breadth-first over the tree, two levels deep (localauthority has subdirectories).
@@ -1793,7 +1903,7 @@ fn acct07(ctx: &Context) -> Check {
         Check::new(&ACCT_07).pass(
             "root_controlled",
             format!(
-                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths) and none is a link; every include line found in the sudoers files is in the plain form and names a path written under /etc/sudoers.d (ADR-0028, decision 9); absent: {}",
+                "privilege-rule files and directories that exist are root-controlled (polkit's own account allowed for polkit paths) and none is a link; every include line found in the sudoers files is in the plain form and names a path written under /etc/sudoers.d or /usr/etc/sudoers.d (ADR-0028, decisions 9 and 60); absent: {}",
                 if absent.is_empty() { "none".to_string() } else { absent.join(", ") }
             ),
         )
@@ -1878,12 +1988,16 @@ fn acct12(ctx: &Context) -> Check {
         ));
         return combine(&ACCT_12, &f, NO_AGENT);
     }
-    let mut accounts: BTreeMap<u32, (&str, BTreeSet<u32>)> = BTreeMap::new();
+    // Agent accounts by uid. Two accounts can share a uid; a process of that uid may be either,
+    // so a gid outside every one of their group sets is a divergence, and a gid that only some
+    // of them have cannot be judged.
+    let mut accounts: BTreeMap<u32, Vec<(&str, BTreeSet<u32>)>> = BTreeMap::new();
     for p in &agents {
         match ctx.db.gids_of(p) {
-            Ok(g) => {
-                accounts.insert(p.uid, (p.name.as_str(), g));
-            }
+            Ok(g) => accounts
+                .entry(p.uid)
+                .or_default()
+                .push((p.name.as_str(), g)),
             Err(e) => return check.not_checked("groups_unknown", e),
         }
     }
@@ -1920,22 +2034,47 @@ fn acct12(ctx: &Context) -> Check {
             }
         };
         let euid = st.uids[1];
-        if let Some((name, gids)) = accounts.get(&euid) {
+        if let Some(owners) = accounts.get(&euid) {
             examined += 1;
-            let extra: Vec<u32> = st
+            let name = owners
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            // The supplementary groups and the real gid; the effective (and saved) gid of a
+            // setgid program does not count.
+            let held: BTreeSet<u32> = st
                 .groups
                 .iter()
-                .filter(|g| !gids.contains(g))
+                .copied()
+                .chain(st.gids.first().copied())
+                .collect();
+            let names = |gids: &[u32]| {
+                gids.iter()
+                    .map(|g| ctx.db.group_name(*g))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let extra: Vec<u32> = held
+                .iter()
+                .filter(|g| owners.iter().all(|(_, gids)| !gids.contains(g)))
+                .copied()
+                .collect();
+            let ambiguous: Vec<u32> = held
+                .iter()
+                .filter(|g| !extra.contains(g) && owners.iter().any(|(_, gids)| !gids.contains(g)))
                 .copied()
                 .collect();
             if !extra.is_empty() {
                 fails.push(format!(
-                    "pid {pid} ({name}) holds group(s) {} its account does not have",
-                    extra
-                        .iter()
-                        .map(|g| ctx.db.group_name(*g))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "pid {pid} ({name}) holds group(s) {} (supplementary or real gid) its account does not have",
+                    names(&extra)
+                ));
+            }
+            if !ambiguous.is_empty() {
+                incomplete.push(format!(
+                    "pid {pid} runs as uid {euid}, shared by {name}, and holds group(s) {} that not all of them have, so which account it is cannot be told",
+                    names(&ambiguous)
                 ));
             }
             if st.caps_nonzero {
