@@ -452,11 +452,7 @@ struct TorPlan<'a> {
 /// the clearnet plan (`plan_request`: body rule, headers, framing), so both paths send the same.
 fn plan_tor_request(req: &HttpRequest) -> Result<TorPlan<'_>, String> {
     let planned = plan_request(req)?;
-    let uri: hyper::Uri = req.url.parse().map_err(|_| "invalid URL".to_string())?;
-    if uri.scheme_str() != Some("https") {
-        return Err("only https URLs are fetched".into());
-    }
-    let host = uri.host().ok_or("URL has no host")?.to_string();
+    let (uri, host) = crate::wire::tor_target(&req.url)?;
     let method = match planned.method {
         hyper::Method::GET => TorMethod::Get,
         hyper::Method::POST => TorMethod::Post,

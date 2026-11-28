@@ -196,19 +196,43 @@ jobs:
         working-directory: fuzz
         run: cargo +"$NIGHTLY" fuzz build --fuzz-dir .
       # libFuzzer writes new inputs into the corpus directory, so the committed seeds are
-      # copied there first and never written to.
+      # copied there first and never written to. A crashing input is not published (ADR-0025):
+      # no artifact, and the output, which may quote the input, stays on the runner; the log
+      # shows the seed, the final stats (run count included, also on a crash) and the summary
+      # line. The output is printed whole only when nothing was saved and it has no libFuzzer
+      # text and no `INFO:` line (a build or toolchain error before the fuzzer ran); anything
+      # else, including a crash whose seed line is missing, gets the summary lines only.
       - name: Run ${{ matrix.target }} for 60 s
         working-directory: fuzz
         run: |
           mkdir -p "corpus/${{ matrix.target }}"
           cp seeds/${{ matrix.target }}/* "corpus/${{ matrix.target }}/"
-          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048
-      - name: Keep the crashing input
+          log="$RUNNER_TEMP/fuzz.log"
+          status=0
+          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} --fuzz-dir . -- -max_total_time=60 -rss_limit_mb=2048 -print_final_stats=1 > "$log" 2>&1 || status=$?
+          shopt -s nullglob
+          saved=("artifacts/${{ matrix.target }}"/*)
+          if [ "${#saved[@]}" -eq 0 ] && ! grep -qiE 'libfuzzer|^INFO: ' "$log"; then
+            cat "$log"
+            echo "exit $status; libFuzzer did not start"
+          else
+            grep -E '^INFO: Seed: |^Done [0-9]+ runs|^SUMMARY: |^stat::' "$log" || true
+            echo "exit $status; $(wc -l < "$log") lines of fuzzer output kept on the runner"
+          fi
+          exit "$status"
+      - name: Describe the crashing input (not uploaded)
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          shopt -s nullglob
+          files=("artifacts/${{ matrix.target }}"/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no input saved"
+          fi
+          for f in "${files[@]}"; do
+            sha256sum "$f"
+            stat -c '%s bytes %n' "$f"
+          done
 
   docker:
     needs: changes

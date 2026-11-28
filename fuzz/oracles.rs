@@ -3,7 +3,8 @@
 //! code: the libFuzzer targets (nightly, `fuzz/`) and the stable-toolchain corpus replay test
 //! (`crates/zenvoyd/tests/fuzz_corpus.rs`), which runs the seed corpus and every saved crash
 //! input in the normal test job. This file includes nothing but the product crates, `serde_json`,
-//! `base64` and `url`, and expects `crate::wire` to be the daemon's `wire.rs` (included by path).
+//! `base64` and `url`, and expects `crate::wire` to be the daemon's `wire.rs` (included by path,
+//! which also needs `hyper`).
 //! An oracle failure is a panic.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -108,10 +109,38 @@ thread_local! {
     static HOST_GUARD: HostGuard = host_guard();
 }
 
+/// A name nobody can guess: `zenvoy-oracle-` and 16 hex digits from `RandomState`, whose keys
+/// std seeds from the OS random source, so no crate is added for it.
+pub fn random_dir_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    format!("zenvoy-oracle-{:016x}", h.finish())
+}
+
+/// A new directory under `parent`, created by this call, mode 0700 on Unix. A name that
+/// already exists (file, directory or symlink) is skipped and another is asked of `name`; an
+/// existing path is never removed or reused, and after 16 taken names this refuses (panics).
+pub fn fresh_dir_in(
+    parent: &std::path::Path,
+    mut name: impl FnMut() -> String,
+) -> std::path::PathBuf {
+    for _ in 0..16 {
+        let dir = parent.join(name());
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("oracle temp dir: {e}"),
+        }
+    }
+    panic!("oracle temp dir: no free name after 16 tries");
+}
+
 fn host_guard() -> HostGuard {
-    let dir = std::env::temp_dir().join(format!("zenvoy-oracle-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("oracle temp dir");
+    let dir = fresh_dir_in(&std::env::temp_dir(), random_dir_name);
     let key = LedgerKey::derive(&[5u8; 64]).expect("key");
     let ledger = Ledger::create(&dir.join(LEDGER_FILE), key, 1_800_000_000).expect("ledger");
     let policy = Policy::from_toml(
@@ -128,7 +157,9 @@ fn host_guard() -> HostGuard {
 /// The URL of an agent request. Oracle: the host the guard decides on is the host the HTTP
 /// client connects to. When `parse_url` accepts a URL and the guard accepts its host as a
 /// merchant name, the `url` crate (what reqwest uses) must read the same host from the same
-/// string; and a parsed target carries no userinfo and no delimiter in its host.
+/// string, and the Tor fetcher's planning (`tor_target`, `hyper::Uri`) either refuses it or
+/// reads the same host with no port and no userinfo; a parsed target carries no userinfo and
+/// no delimiter in its host.
 pub fn url_host(data: &[u8]) {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -157,6 +188,18 @@ pub fn url_host(data: &[u8]) {
     );
     assert_eq!(parsed.port(), None, "a port the guard did not see");
     assert!(parsed.username().is_empty() && parsed.password().is_none());
+    // With `--tor` the fetcher reads the URL with `hyper::Uri` (#91). A refusal there is a
+    // refusal before any traffic (fail closed); a URI it plans must read the guard's host.
+    if let Ok((uri, tor_host)) = crate::wire::tor_target(text) {
+        assert!(t.https);
+        assert_eq!(
+            normalize_host(&tor_host).as_deref(),
+            Some(name.as_str()),
+            "guard and Tor fetcher disagree on the host of {text:?}"
+        );
+        assert_eq!(uri.port_u16(), None, "a port the guard did not see (Tor)");
+        assert!(uri.authority().is_some_and(|a| !a.as_str().contains('@')));
+    }
 }
 
 /// One request line of the agent API. Oracle: the daemon's parser never panics; a refusal
