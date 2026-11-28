@@ -6,7 +6,7 @@ Once the repository `deegalabs/zenvoy402` is public and GitHub private vulnerabi
 
 You can also email security@deegalabs.com. This address works now and after the repository is public.
 
-GitHub does not offer private vulnerability reporting while a repository is private; it is enabled when the repository goes public. Until the form exists, report by email to security@deegalabs.com or, if you are a collaborator, through the repository's private channels, not through issues.
+The form is enabled when the repository goes public. Until then, report by email to security@deegalabs.com or, if you are a collaborator, through the repository's private channels, not through issues.
 
 Please do not open public issues, pull requests or discussions for unfixed vulnerabilities.
 
