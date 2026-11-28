@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**Zenvoy402** is a local-first Rust daemon (`zenvoyd`) that lets AI agents pay HTTP 402 / x402 paywalls with **shielded Zcash (Ironwood pool)**. The one property that sets it apart (see [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md)):
+**Zenvoy402** is a local-first Rust daemon (`zenvoyd`) that lets AI agents pay HTTP 402 / x402 paywalls with **shielded Zcash (Ironwood pool)**. The property this project is built around (see [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md)):
 
 > A hijacked agent with shell access **cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments** — because those live behind an OS-level boundary (separate service user / container), not behind code the agent can bypass.
 >
@@ -12,13 +12,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-replay, Tor, concurrent payments) supports that thesis. Scope is deliberately narrow: **payments only** — no multi-chain, swaps, GUI wallet.
 
-**Status (2026-11-11):** Phases 0–4 done and the Phase 5 engineering block closed (see [docs/roadmap.md](docs/roadmap.md)): paid end-to-end x402 on testnet, the OS-isolation attack demo (recorded on WSL2: results/*phase4-demo-transcript.txt), SDKs, MCP adapter, ledger cross-check (#8), mainnet opt-in, Tor (`--tor`, ADR-0013), hardened systemd unit (ADR-0014), Docker Compose (ADR-0016), audit guide ([docs/AUDIT.md](docs/AUDIT.md)) and reproducible release builds. Open engineering items: #21 (IPC limits), #22 (shutdown reservations), #19 (paid payment over Tor). External audit, forum post, ZCG grant, mainnet and the first release tag wait for the maintainer. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. GitHub: private repo `deegalabs/zenvoy402` (DeegaLabs organization; the maintainer operates through the personal account `dayanebismark`); follow-ups live as issues (labels: dependencies, security, tech-debt, privacy) — when you defer something, open an issue rather than leaving a TODO. [spikes/](spikes/) holds throwaway code that must never be imported into the product.
+**Status:** see [docs/roadmap.md](docs/roadmap.md) for what is done and what is open, and [docs/AUDIT.md](docs/AUDIT.md) for the evidence behind each claim. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. [spikes/](spikes/) holds throwaway code that must never be imported into the product. Follow-ups live as GitHub issues (labels: dependencies, security, tech-debt, privacy): when you defer something, open an issue rather than leaving a TODO.
 
 Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s (n=1), full-tx memo decryption 60–73 ms (n=2), constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
 ## Non-negotiable project rules
 
-- **English only** for everything that enters the repo: code, comments, docs, ADRs, file/folder names, commit messages, PR titles/bodies, issues. (Conversation with the maintainer may be in Portuguese.)
+- **English only** for everything that enters the repo: code, comments, docs, ADRs, file/folder names, commit messages, PR titles/bodies, issues. (Conversation with the maintainers may be in Portuguese.)
 - **AI disclosure**: a commit prepared with the help of an AI tool carries a `Co-Authored-By:` trailer naming the AI system and its version; a commit written by hand carries none; never add a "Generated with …" line. The author is the person who directed and reviewed the work and is solely responsible for it. Pull requests state AI use (tool, scope, reviewer, automated reviews run). Detail in [CONTRIBUTING.md](CONTRIBUTING.md#ai-use); Claude Code adds the trailer by default and [.claude/settings.json](.claude/settings.json) leaves that default on, so do not override it; with any other tool, add the trailer by hand.
 - **Conventional Commits, small and frequent** (`feat(guard): …`, `docs: …`): commit each logical step as soon as it builds and its tests pass; push at milestones. Commit author: the person who directed and reviewed the change, under their own identity. Details in [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -26,9 +26,9 @@ Measured baseline to design against (i7-8750H, see [results/](results/) and [doc
 
 - **Adversarial first.** Before making something work, ask how an attacker breaks it. Three hostile actors: the LLM/agent (prompt injection, hallucination), the network (surveillance, rogue merchants), the dependency tree (supply chain). Validate the unhappy paths, not just the happy path.
 - **Proof before adjective.** Never call anything "secure", "fast", "private", or "production-ready" without evidence: a passing adversarial test, a measured benchmark (ms, on stated hardware), or a testnet/mainnet txid. Write the evidence next to the claim.
-- **Verify ecosystem facts before asserting them.** The Zcash stack moves fast (Orchard was closed by NU6.3 in July 2026). When a decision depends on an external fact (crate version, protocol detail, upgrade status, competitor behavior), check the primary source and record source + date. Mark anything unverified as UNVERIFIED.
+- **Verify ecosystem facts before asserting them.** The Zcash stack moves fast (Orchard was closed by NU6.3 in July 2026). When a decision depends on an external fact (crate version, protocol detail, upgrade status, behavior of other projects), check the primary source and record source + date. Mark anything unverified as UNVERIFIED.
 - **Every architectural decision gets an ADR** in [docs/adr/](docs/adr/) (copy [docs/adr/template.md](docs/adr/template.md)): what was chosen, what was rejected, and the security trade-off. Superseding a decision = new ADR, never silently editing the old one.
-- **Challenge shallow solutions**, including the maintainer's and your own. Surface architectural gaps before coding.
+- **Challenge shallow solutions**, including the maintainers' and your own. Surface architectural gaps before coding.
 - Prefer compatibility with existing ecosystem standards over inventing new ones; extend, don't fork.
 
 ## Security invariants (every change must preserve these)
@@ -36,7 +36,7 @@ Measured baseline to design against (i7-8750H, see [results/](results/) and [doc
 1. **The agent never reaches secrets.** Spending keys/seeds are never passed via env vars, CLI args, IPC payloads, logs, error messages, or files readable by the agent's OS user. Key material is encrypted at rest, unlocked by a human at daemon start, held in `secrecy`/`zeroize` types (`ZeroizeOnDrop`), and never `Clone`d into plain `String`s.
 2. **Policy is immutable from the agent side.** The IPC/API surface exposes no command that changes limits, allowlists, or pins. Policy files are owned by the service user and read-only to everyone else.
 3. **Fail closed.** Missing/corrupt ledger, policy, or wallet state → refuse to pay. Never silently reset counters, never silently fall back to a mock or to a transparent address.
-4. **Every spend path goes through the guard.** No code path builds a transaction without a guard decision (competitors failed exactly here).
+4. **Every spend path goes through the guard.** No code path builds a transaction without a guard decision.
 5. **Payee pinning.** A domain may only pay its pinned Unified Address, within per-resource and per-call price caps; a 402 with a different `payTo` is blocked.
 6. **Mainnet is opt-in and explicit**; default network is testnet.
 
@@ -52,15 +52,9 @@ These are design goals until each has a test in the adversarial suite — then t
 
 ## Commands
 
-Toolchain is pinned via [rust-toolchain.toml](rust-toolchain.toml) (rustup installs it on first use; the machine had no default toolchain at setup).
+Toolchain is pinned via [rust-toolchain.toml](rust-toolchain.toml) (rustup installs it on first use).
 
-On the maintainer's Windows machine, build and run inside **WSL2 Ubuntu** (native Windows lacks MSVC Build Tools; Linux is the reference platform per ADR-0007). From Git Bash, prefix with `MSYS_NO_PATHCONV=1` or paths get mangled:
-
-```sh
-MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/c/Users/daygo/Projects/zenvoy402 && cargo build --workspace'
-```
-
-Use a Linux-side target dir (`export CARGO_TARGET_DIR=/root/zenvoy-target/ws`) — building on `/mnt/c` is slow.
+Linux is the reference platform (ADR-0007). On Windows, build and run inside **WSL2** (native Windows builds need the MSVC Build Tools). Keep the target dir on the Linux filesystem: building on a mounted Windows drive (`/mnt/c/...`) is slow. WSL2 is fine for development, but the isolation claim is not made for it (ADR-0023).
 
 Every agent and every worktree builds in its own `CARGO_TARGET_DIR`: a shared target dir mixes sources across worktrees, because the crates have the same names in each and dep-info paths are relative. Example: `export CARGO_TARGET_DIR=$HOME/.cache/zenvoy-target-<worktree>`.
 
@@ -128,7 +122,7 @@ Target architecture:
 Demo (DEMO ONLY code, never product):
 - [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
 - [demo/local-playground.sh](demo/local-playground.sh) — one-user playground behind [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md): `setup` / `start` / `address` / `try` / `mcp` / `info`, data in `~/.zenvoy-playground`, merchant on :443 (the guard pins hosts without ports, so non-443 merchants are refused). No isolation by design. Don't edit the script while a `start` is running: bash reads scripts lazily.
-- [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root on native Linux from a root-owned clone (ADR-0023; WSL is fine for trying it but outside the claim, #32), with `SRC_TARGET=<root-owned release dir>` and `PASSFILE=…`; the scripts refuse when the preconditions they can check are false. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both.
+- [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root on native Linux from a root-owned clone (ADR-0023; WSL is fine for trying it but outside the claim), with `SRC_TARGET=<root-owned release dir>` and `PASSFILE=…`; the scripts refuse when the preconditions they can check are false. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both. The demo passed on native Linux on 2026-11-24 (#32, [transcript](results/20261124T1326Z-native-linux-demo-transcript.txt)), recorded on a Vercel Sandbox microVM (own kernel, not WSL); root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget. The earlier WSL2 run (results/*phase4-demo-transcript.txt) is outside the claim.
 - systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
@@ -139,7 +133,7 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - **NU6.3 "Ironwood"** activated 2026-07-28 at block 3,428,143 (ZIP 258). Orchard is exit-only; new shielded outputs go to the Ironwood pool (same Orchard protocol/Halo 2, separate tree/nullifiers; note plaintext lead byte 0x03, ZIP 2005).
 - **NU7** activated on mainnet 2026-11-06 at block 3,543,405 (testnet: 4,465,026 per `zcash_protocol` 0.11). Target block time is now **25 s** (was 75 s); v4 transactions (and thus Sprout) disabled; 60% of fees go to a reserve. Ironwood remains the shielded pool for new notes.
 - librustzcash current releases (crates.io, 2026-11-10): `zcash_client_backend` 0.25, `zcash_client_sqlite` 0.23, `zcash_protocol` 0.11, `zcash_primitives`/`zcash_proofs` 0.31, `orchard` 0.16; MSRV 1.89. Ironwood is wired through proposals, input selection, fees and scanning (no `ironwood` feature flag; it rides on `orchard`). `create_proposed_transactions` still takes Sapling provers, so Sapling params are needed. Open issues (#2617, #2630) → Phase 0 spike.
-- De facto Zcash x402 format: CipherPay `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"`, amount in zatoshis, payload `{txid}`, x402 v2 headers. Upstream PR x402-foundation/x402#1634 is open/unreviewed. It has **no request binding** (our memo-nonce extension fills this).
+- De facto Zcash x402 format: CipherPay `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"`, amount in zatoshis, payload `{txid}`, x402 v2 headers. Upstream PR x402-foundation/x402#1634 is open and unreviewed (as of 2026-11-28). It has **no request binding** (our memo-nonce extension fills this).
 - Use **lightwalletd** endpoints; Zaino not yet reliable for wallet serving. lightwalletd exposes `GetMempoolTx` / `GetMempoolStream`.
 - Details and sources: [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md).
 
@@ -156,4 +150,3 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md) — hands-on testnet walkthrough (playground, faucet, agent scenarios, Claude Code over MCP)
 - [docs/API.md](docs/API.md) — agent API methods, examples, error codes; [docs/spec/](docs/spec/) — x402 client profile
 - [results/](results/) — raw benchmark JSON + method and "what this does not show"
-- Sibling DeegaLabs projects reviewed 2026-11-11: konclave (same Zcash crate pins), stellar-402-spendguard (policy model), cronos-shield (seller side; patterns only)
