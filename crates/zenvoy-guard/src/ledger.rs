@@ -219,7 +219,7 @@ pub struct Ledger {
     /// The MAC of entry 0 (see [`Ledger::chain_id`]).
     genesis_mac: [u8; 32],
     /// Set when an append failed part-way: the file may hold bytes this value does not know
-    /// about, so no later append may land after them (ZV-B4R-2).
+    /// about, so no later append may land after them (I-119).
     poisoned: bool,
     /// Exclusive advisory lock on `<ledger>.lock`, held for the lifetime of this value so two
     /// processes can never append to (and fork) the same HMAC chain. Keep this the last field:

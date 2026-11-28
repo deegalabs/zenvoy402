@@ -702,7 +702,7 @@ mod tests {
     }
 
     /// The guarded split path with fakes: a build that fails gives the ceiling back and sends
-    /// nothing. The guard has decided before the build runs (ZV-H1R-11): the ceiling is already
+    /// nothing. The guard has decided before the build runs (I-020): the ceiling is already
     /// counted inside the build step.
     #[tokio::test]
     async fn the_split_path_gives_the_ceiling_back_when_the_build_fails() {
@@ -985,7 +985,7 @@ mod tests {
         assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
     }
 
-    // ZV-STK-1: a failure of the broadcast never means "not sent", whatever the error says.
+    // I-110: a failure of the broadcast never means "not sent", whatever the error says.
     #[tokio::test]
     async fn a_broadcast_failure_is_maybe_sent_with_the_txid() {
         for detail in [
@@ -1044,7 +1044,7 @@ mod tests {
         (dir, wallet, guard, id, now)
     }
 
-    // ZV-STK-2: the real window (the wallet database read, not the pure conversion) reaches
+    // I-111: the real window (the wallet database read, not the pure conversion) reaches
     // the guard with the value alone in the amount and the fee in its own field, so a crashed
     // payment the wallet recorded is committed with its txid, never released.
     #[test]
@@ -1664,7 +1664,7 @@ mod tests {
         assert_eq!(s.pay_to, PAY_TO);
     }
 
-    /// ZV-B5R-2, -3: the lines that carry wallet and payment values write markers, not values,
+    /// I-120: the lines that carry wallet and payment values write markers, not values,
     /// at every level: the broadcast line of every payment, the split line, the balance line
     /// of each round and the error of a failed round (which can carry balances and fees).
     #[test]

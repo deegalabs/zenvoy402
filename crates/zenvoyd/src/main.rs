@@ -297,7 +297,7 @@ const MAX_WAIT_BOUNDS: (u64, u64) = (0, zenvoy_x402::MAX_TIMEOUT_SECS);
 const _: () = assert!(MAX_WAIT_BOUNDS.1 <= pending::MAX_ALLOWED_MAX_WAIT);
 
 /// `run --interval`, in seconds: 0 would make the wallet task's timer panic, and the guard's
-/// chain view, refreshed each round, must stay within its clock tolerance (ZV-141-1).
+/// chain view, refreshed each round, must stay within its clock tolerance (I-184).
 const SYNC_INTERVAL_BOUNDS: (u64, u64) = (1, 3600);
 const _: () = assert!(SYNC_INTERVAL_BOUNDS.1 < zenvoy_guard::CLOCK_TOLERANCE_SECS);
 
@@ -314,19 +314,19 @@ const MIN_NOTE_ZATS_BOUNDS: (u64, u64) = NoteSplit::MIN_NOTE_ZATS_BOUNDS;
 
 /// The parser of every bounded number flag of the daemon: a whole number within `bounds`
 /// (inclusive). `zenvoyd doctor` judges a unit's `ExecStart` values with it too, so the two
-/// cannot disagree (ZV-141-3).
+/// cannot disagree (I-184).
 fn u64_within(bounds: (u64, u64)) -> clap::builder::RangedU64ValueParser<u64> {
     clap::value_parser!(u64).range(bounds.0..=bounds.1)
 }
 
 /// The parser of every `--timeout`-style flag: whole seconds from 1 to `max`, so a deadline
-/// computed from it cannot overflow the clock (ZV-118-3).
+/// computed from it cannot overflow the clock (#118).
 fn timeout_secs_up_to(max: u64) -> clap::builder::RangedU64ValueParser<u64> {
     u64_within((1, max))
 }
 
 /// `zenvoyd agent`'s exit code for a `pay_and_fetch` whose answer was lost (ADR-0029): not 1,
-/// which also means "could not reach the daemon, nothing was sent" (ZV-118-6).
+/// which also means "could not reach the daemon, nothing was sent" (I-143).
 const EXIT_LOST_ANSWER: i32 = 3;
 
 fn main() -> Result<()> {
@@ -1490,7 +1490,7 @@ fn echo_off<Fd: std::os::fd::AsFd>(fd: Fd) -> std::io::Result<Option<rustix::ter
 /// After the passphrase is read the daemon reads nothing from its terminal, but the line
 /// discipline would still echo whatever is typed into it (an operator who attached late and
 /// typed the passphrase again), and a container sends that echo to its log driver
-/// (ZV-A14-5). Echo goes off right after the passphrase is read, so the key-derivation wait
+/// (I-123). Echo goes off right after the passphrase is read, so the key-derivation wait
 /// is covered too, and comes back when the daemon exits.
 #[cfg(unix)]
 fn quiet_terminal() -> EchoOff {
@@ -1565,7 +1565,7 @@ mod hygiene_tests {
     }
     use tracing_subscriber::{layer::SubscriberExt, Layer};
 
-    /// ZV-B5R-1: with payment detail off, a dependency's debug line (reqwest writes the host of
+    /// I-120: with payment detail off, a dependency's debug line (reqwest writes the host of
     /// every new connection) never reaches the log, even with `RUST_LOG=debug`; the zenvoy
     /// crates' own debug lines and dependency warnings still do. With the operator switch on,
     /// nothing is capped.
@@ -1666,7 +1666,7 @@ mod hygiene_tests {
 
 #[cfg(all(test, unix))]
 mod tty_tests {
-    /// ZV-B5R-8: restoring the terminal from a process in a background process group must not
+    /// I-123: restoring the terminal from a process in a background process group must not
     /// stop the process (tcsetattr from the background raises SIGTTOU). The daemon in the
     /// background, after Ctrl-Z and `bg`, is that process.
     ///
@@ -1746,7 +1746,7 @@ mod tty_tests {
         termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions},
     };
 
-    /// ZV-A14-5: after unlock the terminal does not echo what is typed into it.
+    /// I-123: after unlock the terminal does not echo what is typed into it.
     #[test]
     fn echo_is_turned_off_on_a_terminal_and_a_non_terminal_is_left_alone() {
         use std::os::unix::ffi::OsStrExt;
@@ -1866,7 +1866,7 @@ mod agent_cli_tests {
         assert_eq!(one["params"]["headers"]["Accept"], "a");
     }
 
-    // ZV-79-1: the CLI sends the flag it was given, and only then.
+    // I-167: the CLI sends the flag it was given, and only then.
     #[test]
     fn fetch_dry_run_sends_dry_run_true_and_a_plain_fetch_sends_no_flag() {
         let dry = request(&[
@@ -1896,7 +1896,7 @@ mod agent_cli_tests {
 mod tests {
     use super::*;
 
-    /// ZV-127-3: the passphrase is checked against the keystore of the pinned data directory,
+    /// I-180: the passphrase is checked against the keystore of the pinned data directory,
     /// whatever its path names afterwards.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1938,9 +1938,9 @@ mod tests {
         }
     }
 
-    /// ZV-118-3: `agent --timeout` is bounded at parse time, so the deadline computed from it
+    /// #118: `agent --timeout` is bounded at parse time, so the deadline computed from it
     /// cannot overflow (it panicked at 18446744073709551615).
-    /// ZV-118-8: the flag reaches the command, and the default is the SDKs' 1200 s.
+    /// The flag reaches the command, and the default is the SDKs' 1200 s.
     /// #132: its bound is 7200 s, above a paid call's worst-case floor with the x402 profile's
     /// largest `maxTimeoutSeconds` (3600 s, 4357 s in all, docs/API.md).
     #[test]
@@ -2011,7 +2011,7 @@ mod tests {
         assert_eq!(max_wait_of(&["zenvoyd", "run"]).ok(), Some(120));
     }
 
-    /// #141, ZV-141-1: `run --interval` takes 1 to 3600 s (0 made the wallet task's timer
+    /// #141, I-184: `run --interval` takes 1 to 3600 s (0 made the wallet task's timer
     /// panic; above the guard's clock tolerance payments would be refused between rounds) and
     /// `--shutdown-wait` 0 to 3600 s (0: do not wait); defaults 15 s and 30 s.
     #[test]

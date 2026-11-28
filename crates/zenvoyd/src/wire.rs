@@ -37,7 +37,7 @@ pub struct Request {
 }
 
 /// The longest string `id` accepted, in bytes. The id is echoed in the answer, so it is bounded
-/// to keep the answer line's size known (#122, ZV-122-6); a client needs no more to match answers.
+/// to keep the answer line's size known (#122); a client needs no more to match answers.
 pub const MAX_ID_BYTES: usize = 256;
 
 /// The refusal of an `id` that is not null, an integer or a short string.
@@ -370,7 +370,7 @@ mod tests {
         }
     }
 
-    // #122, ZV-122-6: the id is echoed, so it is bounded: null, an integer or a string of at
+    // #122: the id is echoed, so it is bounded: null, an integer or a string of at
     // most 256 bytes. A refused id never comes back, and an accepted one comes back no longer
     // than six times its bytes (JSON escaping), whatever the request line's size.
     #[test]

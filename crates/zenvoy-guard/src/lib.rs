@@ -2060,7 +2060,7 @@ max_price_zats = 100000
             .is_ok());
     }
 
-    // ZV-SEC-M1: the pre-network question. It reads state only.
+    // I-108: the pre-network question. It reads state only.
     #[test]
     fn host_allowed_is_the_kill_switch_and_the_allowlist_and_records_nothing() {
         let (_d, mut g) = guard();

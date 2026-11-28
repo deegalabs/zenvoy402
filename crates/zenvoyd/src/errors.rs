@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(default_contract("internal_limit"), NEEDS_OPERATOR);
     }
 
-    /// ZV-36-3: where money may have moved and the daemon has a case that must not be retried,
+    /// I-143: where money may have moved and the daemon has a case that must not be retried,
     /// the fallback for an older daemon is that case (`not_accepted` excepted: the SDKs read its
     /// message). Pins `payment_failed` and `response_too_large` (#116) at (false, true).
     #[test]

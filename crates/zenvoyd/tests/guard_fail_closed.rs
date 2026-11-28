@@ -507,7 +507,7 @@ fn operator_commands_refuse_a_data_dir_owned_by_another_user() {
 fn operator_commands_refuse_a_data_dir_link_and_change_nothing() {
     use std::os::unix::fs::PermissionsExt;
     // As root the link's directory must pass the root rule, or the refusal would be for a
-    // step above it (ZV-136-2).
+    // step above it (I-181).
     let t = support::data_tempdir();
     let target = t.path().join("target");
     std::fs::create_dir(&target).unwrap();
@@ -578,7 +578,7 @@ fn agent_api_stand_in(sock: &Path, answer: Option<&'static str>) {
     });
 }
 
-/// ZV-118-6: a script around `zenvoyd agent` can tell a lost `pay_and_fetch` answer (exit 3:
+/// I-143: a script around `zenvoyd agent` can tell a lost `pay_and_fetch` answer (exit 3:
 /// a payment may have been made, do not retry) from a daemon that cannot be reached (exit 1,
 /// nothing was sent) and from a refusal (exit 2).
 #[cfg(unix)]
@@ -596,7 +596,7 @@ fn the_agent_client_exit_code_tells_a_lost_answer_from_an_unreachable_daemon() {
     );
     let missing = d.path().join("missing.sock");
     // Its own 30 s limit, not CHILD_TIMEOUT: with `--timeout 1` a client that ignored the flag
-    // (and waited its 1200 s default) fails here within 30 s (ZV-118-8).
+    // (and waited its 1200 s default) fails here within 30 s (#118).
     let agent = |sock: &Path, cmd: &[&str]| {
         let child = Command::new(env!("CARGO_BIN_EXE_zenvoyd"))
             .args([
@@ -876,7 +876,7 @@ fn tor_failure_stops_the_daemon_instead_of_falling_back_to_clearnet() {
 fn unlock_service_refuses_a_shared_socket_directory() {
     use std::os::unix::fs::PermissionsExt;
     // The data directory must pass unlock-service's own rule first (#127), or the refusal
-    // below would be the data directory's and the socket check would go untested (ZV-127-2).
+    // below would be the data directory's and the socket check would go untested (I-176).
     let d = match support::scratch_data_dir() {
         Ok(d) => d,
         Err(why) if std::env::var_os("CI").is_some() => panic!(

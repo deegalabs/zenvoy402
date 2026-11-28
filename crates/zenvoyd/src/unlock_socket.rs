@@ -503,7 +503,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// ZV-111-6: overlapping binds (threads, each in its own directory) all give 0600 sockets
+    /// I-176: overlapping binds (threads, each in its own directory) all give 0600 sockets
     /// and leave the process umask as it was.
     #[test]
     fn overlapping_binds_give_0600_sockets_and_leave_the_umask_alone() {
@@ -589,7 +589,7 @@ pub(crate) mod tests {
         s
     }
 
-    /// ZV-127-3: the handle must be the directory the rule judged; a view that judges a real
+    /// I-180: the handle must be the directory the rule judged; a view that judges a real
     /// directory as trusted but names another device and inode is refused.
     #[test]
     fn prepare_data_dir_refuses_a_handle_that_is_not_the_judged_directory() {
