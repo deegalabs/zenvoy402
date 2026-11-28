@@ -94,7 +94,7 @@ zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → res
 zenvoyd agent status | fetch [--dry-run] <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
-Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>` (run it on another machine) (Argon2id PoW). The Valar faucet failed post-NU7 when tested.
+Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>` (run it on another machine) (Argon2id PoW; zcash-faucet 1.2.1, pinned 2026-11-18, used in the gate 2 run of 2026-11-20: results/20261120T0115Z-gate2-cipherpay-transcript.txt). The Valar faucet failed when tested after NU7, on 2026-11-10 ([phase 0 results](docs/research/2026-11-10-phase0-results.md)).
 
 ## Architecture (see ADRs for rationale)
 
