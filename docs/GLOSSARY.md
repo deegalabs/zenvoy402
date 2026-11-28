@@ -1,6 +1,6 @@
 # Glossary
 
-Terms are shared with other DeegaLabs projects where possible (e.g. stellar-402-spendguard). Where Zenvoy402 differs, the difference is stated.
+Terms are shared with other DeegaLabs projects where possible (e.g. stellar-402-spendguard). Where Zenvoy402 differs, the difference is stated. The SpendGuard and cronos-shield column describes those projects as read on 2026-11-11 (unversioned); CipherPay as of 2026-11-10 (`@cipherpay/x402` 0.7.0).
 
 | Term | Meaning in Zenvoy402 | Notes / mapping |
 |---|---|---|
@@ -12,7 +12,7 @@ Terms are shared with other DeegaLabs projects where possible (e.g. stellar-402-
 | **Merchant allowlist** | Allowed merchants keyed **by domain**, each with a **pinned payee address** (`pay_to`) and price cap. Deny by default. | SpendGuard allowlists payee *addresses* (it calls it a whitelist; we say allowlist). |
 | **Payee pinning** | A domain may only be paid at its configured `pay_to`; a 402 asking for another address is denied. | SpendGuard has no equivalent (trusts challenge `payTo` within its whitelist). |
 | **Per-call cap** | `max_per_call_zats`: maximum for any single payment. | SpendGuard `max_tx_value`. |
-| **Daily budget** | `daily_budget_zats`: **rolling 24 h** window, computed from the ledger and the wallet's own record. Every payment counts its price plus the fee ceiling (`max_fee_zats`); note splits count their fee ceiling. | SpendGuard `daily_limit` uses a fixed window that resets lazily (allows up to 2× around the reset); ours is stricter. |
+| **Daily budget** | `daily_budget_zats`: **rolling 24 h** window, computed from the ledger and the wallet's own record. Every payment counts its price plus the fee ceiling (`max_fee_zats`); note splits count their fee ceiling. | SpendGuard `daily_limit` uses a fixed window that resets lazily (allows up to 2× around the reset). |
 | **Price cap** | `max_price_zats` per domain: maximum for one resource from that merchant. | No SpendGuard equivalent. |
 | **Rate limit** | `max_payments_per_minute`, rolling 60 s. | No SpendGuard equivalent. |
 | **Kill switch** | Operator-only pause: while paused, every payment and internal operation is denied. Recorded in the ledger. | SpendGuard `emergency_pause` / `unpause`. |

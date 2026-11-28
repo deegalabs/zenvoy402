@@ -13,7 +13,7 @@ Today zenvoyd talks to the network in the clear:
 - **Merchants** see our IP address on every paid and unpaid request. They can correlate it across sessions and with the payment memo nonce.
 - **Local DNS** leaks every host the agent fetches.
 
-Shielded payments hide amounts and counterparties on chain. The network layer then leaks most of that metadata again. The roadmap commits Phase 5 to Tor through Arti (the Rust Tor implementation), with no Tor daemon as a sidecar.
+Shielded payments hide amounts and counterparties on chain. The network layer then leaks most of that metadata again. The roadmap commits Phase 5 to Tor through Arti (the Rust Tor implementation; `arti-client` 0.43.0 in Cargo.lock), with no Tor daemon as a sidecar.
 
 Verified facts (crate sources in `~/.cargo/registry`, read 2026-11-11):
 

@@ -9,7 +9,7 @@
 
 ## Context
 
-Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access. Every working competitor (Zipher, Kage) keeps the seed/passphrase and spend policy under the agent's OS user (env vars, editable files, deletable ledgers), so a prompt-injected agent can steal funds or lift limits. This is the product's differentiator.
+Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access. The two working Zcash agent wallets reviewed on 2026-11-10 (Zipher and Kage, both unversioned; [research note](../research/2026-11-10-competitive-analysis.md)) keep the seed/passphrase and spend policy under the agent's OS user (env vars, editable files, deletable ledgers), so a prompt-injected agent can steal funds or lift limits. Separating them is this project's design goal.
 
 ## Decision
 
@@ -21,7 +21,7 @@ Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access
 
 ## Alternatives rejected
 
-- Same-user process with "careful code": defeated by shell access (observed in competitors).
+- Same-user process with "careful code": defeated by shell access (the arrangement in the wallets reviewed on 2026-11-10).
 - OS keyring alone: on most platforms readable by any process of the same user.
 - Hardware wallet / HSM: strong but out of POC scope; revisit post-POC.
 

@@ -5,7 +5,7 @@
 
 ## Context
 
-ADR-0003 requires key material encrypted at rest, unlocked by a human, never passed via env vars or arguments. Competitors unlock via env vars (`OWS_PASSPHRASE`, `X402Z_AGENT_SEED`) readable by any same-user process (`/proc/<pid>/environ`).
+ADR-0003 requires key material encrypted at rest, unlocked by a human, never passed via env vars or arguments. The wallets reviewed on 2026-11-10 (Zipher and Kage, unversioned; research note) unlock via env vars (`OWS_PASSPHRASE`, `X402Z_AGENT_SEED`) readable by any same-user process (`/proc/<pid>/environ`).
 
 ## Decision
 

@@ -14,11 +14,11 @@ Method: source code read (shallow clones, not executed) plus primary docs. READM
 
 ## Competitors
 
-### Zipher (atmospherelabs-dev/zipher-app) — strongest
+### Zipher (atmospherelabs-dev/zipher-app)
 - Rust engine (~26.7k LOC) + CLI + MCP (~40 tools) + Flutter app; librustzcash 0.24/0.22 + "zakura" forks; also EVM/Solana/BTC, swaps, Polymarket.
 - x402 **v2**, CipherPay `exact` format, payload `{txid}`, **memo = None** (no request binding).
 - Key: OWS vault unlocked by `OWS_PASSPHRASE` env var; decrypted mnemonic held as plain `String` in the MCP server process (same OS user as agent).
-- Policy: `policy.toml` editable via unauthenticated CLI; daily spend summed from deletable `audit.sqlite`. Good: MCP blocks agent-initiated unlock/approve.
+- Policy: `policy.toml` editable via unauthenticated CLI; daily spend summed from deletable `audit.sqlite`. Also: MCP blocks agent-initiated unlock/approve.
 - Ironwood only on unmerged release branch (default branch stale since 2026-06-08). Tor available only in mobile path. Global payment mutex. Verification via hosted CipherPay (merchant hands over UFVK).
 - MIT, 1,057 commits, self-performed audit only.
 
@@ -26,10 +26,10 @@ Method: source code read (shallow clones, not executed) plus primary docs. READM
 - Rust workspace incl. crate `spendguard`; scheme `zcash-shielded`, payload `{txid, memoNonce}`, nonce in encrypted memo, own facilitator verifying via UIVK.
 - x402 **v1 only**; testnet only (mainnet hard-blocked); Ironwood works (10 testnet txids recorded).
 - Key: seed in `X402Z_AGENT_SEED` env var / 0600 file, same user as agent. Policy from env vars; ledger sealed but **missing file = empty ledger** (cap reset). No per-call cap, no `payTo` pinning.
-- Good ideas to match: LLM cannot approve its own payments (host-held secret), blind-RSA "Tab" tokens for latency/unlinkability, idempotent no-double-pay, strong CI (131 Rust tests, live testnet jobs).
+- Good ideas to match: LLM cannot approve its own payments (host-held secret), blind-RSA "Tab" tokens for latency/unlinkability, idempotent no-double-pay, CI with 131 Rust tests and live testnet jobs.
 - Hackathon project (commits 2026-10-20..28), MIT, no Tor.
 
-### zcash-toolkit (sammy-XXIV) — not credible
+### zcash-toolkit (sammy-XXIV)
 - TypeScript hackathon demo (2026-10-27); demos run only on a mock; silent mock fallback; viewing key sent to merchants; server "verification" never checks chain; policy bypassed by x402 path; Orchard only.
 
 ### Grants

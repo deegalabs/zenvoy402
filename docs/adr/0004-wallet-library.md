@@ -9,7 +9,7 @@
 
 ## Context
 
-Candidates: librustzcash `zcash_client_backend` + `zcash_client_sqlite` (reference light-client stack; 0.24/0.22 released 2026-08-19 with Ironwood scanning; used by Kage and Zipher), or zingolib (no current comparison found; historically unstable API). Open librustzcash issues (#2617, #2630) show Ironwood spend paths are not fully covered by the shared test suite.
+Candidates: librustzcash `zcash_client_backend` + `zcash_client_sqlite` (reference light-client stack; 0.24/0.22 released 2026-08-19 with Ironwood scanning; used by Kage and Zipher as read on 2026-11-10), or zingolib (unversioned; no current comparison found). Open librustzcash issues (#2617, #2630) show Ironwood spend paths are not fully covered by the shared test suite.
 
 ## Decision
 
@@ -17,13 +17,13 @@ Use `zcash_client_backend` + `zcash_client_sqlite`, pinned exact versions, behin
 
 ## Alternatives rejected
 
-- zingolib: unverified Ironwood status and API churn; re-evaluate only if Phase 0 fails.
-- Zakura forks (used by Zipher/CipherPay): fork dependency adds supply-chain and maintenance risk.
-- Zallet RPC: alpha, and would add an external process holding keys.
+- zingolib: Ironwood status unverified (as of 2026-11-10); re-evaluate only if Phase 0 fails.
+- Zakura forks (used by Zipher as read on 2026-11-10): fork dependency adds supply-chain and maintenance risk.
+- Zallet RPC: alpha as of 2026-11-10 (research note), and would add an external process holding keys.
 
 ## Security and privacy trade-offs
 
-Upstream reference stack gets the most review; pinning plus `cargo deny`/`cargo audit` limits supply-chain drift. Must verify where the library expects spending keys (passed at spend time vs stored) to keep ADR-0003 invariants.
+Upstream reference stack; pinning plus `cargo deny`/`cargo audit` limits supply-chain drift. Must verify where the library expects spending keys (passed at spend time vs stored) to keep ADR-0003 invariants.
 
 ## Consequences
 
