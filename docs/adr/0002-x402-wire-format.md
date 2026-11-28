@@ -7,7 +7,7 @@
 
 ## Context
 
-The de facto Zcash x402 format today is CipherPay's: x402 v2 headers, `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"` (CAIP-2), amount in zatoshis, `payTo` a Unified Address, payload `{txid}`. Live merchants (CipherPay middleware) and the main buyer client (Zipher) use it; upstream spec PR x402-foundation/x402#1634 is open. It has no binding between a payment and a specific challenge: any confirmed payment of the right amount to `payTo` qualifies, and a leaked txid can be redeemed by someone else. Kage binds via a memo nonce but uses x402 v1 and a non-standard scheme.
+As of 2026-11-10 ([research note](../research/2026-11-10-competitive-analysis.md)), the Zcash x402 format in use is CipherPay's (npm package `@cipherpay/x402`, version 0.7.0 noted 2026-11-10; the gate 2 run used the middleware at git commit f9b944a): x402 v2 headers, `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"` (CAIP-2), amount in zatoshis, `payTo` a Unified Address, payload `{txid}`. The CipherPay middleware and the Zipher buyer client (atmospherelabs-dev/zipher-app, unversioned; read 2026-11-10) use it; upstream spec PR x402-foundation/x402#1634 was open on that date. It has no binding between a payment and a specific challenge: any confirmed payment of the right amount to `payTo` qualifies, and a leaked txid can be redeemed by someone else. Kage (nicolasholman/kage-zcash, commits of 2026-10-20 to 2026-10-28; read 2026-11-10) binds via a memo nonce, with x402 v1 and its own scheme `zcash-shielded`.
 
 ## Decision
 
@@ -18,7 +18,7 @@ The de facto Zcash x402 format today is CipherPay's: x402 v2 headers, `scheme: "
 ## Alternatives rejected
 
 - Invent a new scheme (`zcash-shielded`): fragments a tiny ecosystem, no merchants.
-- x402 v1: deprecated upstream; maintainers no longer accept v1 specs.
+- x402 v1: superseded by v2 upstream (the [CDP migration guide](https://docs.cdp.coinbase.com/x402/migration-guide.md) moves v1 integrations to v2; read 2026-11-10). Two earlier Zcash proposals in x402-foundation/x402, PR #1501 (closed by a maintainer on 2026-03-09, no reason given on the page) and PR #1990 (closed by its author on 2026-07-29, who wrote that the repository requires a specification first), are not merged (read 2026-11-28).
 
 ## Security and privacy trade-offs
 

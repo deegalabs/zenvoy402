@@ -24,7 +24,7 @@ printf '%s\n%s\n' "$PASS" "$PASS" | $C --profile operator run -T --name operator
 docker rm -f operator-smoke >/dev/null
 pass "keystore created in the data volume"
 
-# ZV-A14-3: backup refuses in the daemon's container (its log driver records the terminal)
+# I-122: backup refuses in the daemon's container (its log driver records the terminal)
 # unless the operator acknowledges it, and refuses before asking for the passphrase. `script`
 # gives it a pseudo-terminal, as a human at a terminal would have. The check needs no secret:
 # the refusal comes before the passphrase prompt.

@@ -8,7 +8,7 @@ Result: PASS — [phase0 results](research/2026-11-10-phase0-results.md). Key nu
 
 Goal: prove the chosen wallet library can receive and **spend** from the Ironwood pool on testnet.
 
-- Throwaway binary using `zcash_client_backend` / `zcash_client_sqlite` (latest Ironwood-capable releases).
+- Throwaway binary using `zcash_client_backend` / `zcash_client_sqlite` (the latest Ironwood-capable releases on 2026-11-10: 0.25 / 0.23).
 - Create wallet → receive testnet ZEC → send Ironwood→Ironwood with a 512-byte memo → confirm.
 - Measure: sync time, proof generation time per action, end-to-end broadcast latency (state hardware).
 
@@ -36,7 +36,7 @@ Exit: guard test suite green, including deletion/corruption/replay cases.
 
 ## Phase 2.5 — Alignment with sibling projects — ✅ DONE 2026-11-11
 
-After reviewing konclave, stellar-402-spendguard and cronos-shield: operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
+After reviewing the DeegaLabs projects konclave, stellar-402-spendguard and cronos-shield (unversioned; 2026-11-11): operator kill switch and policy-change audit (ADR-0010 amendment), staged proving benchmark (key build 2.1 s once vs proof 1.7 s per payment, `results/`), proving-key pre-warm in the daemon (split prove+sign 8.8 s → 1.8 s, `0f9832bd…`), INVARIANTS / PROOF / GLOSSARY / CONTRIBUTING / PR checklist, Conventional Commits, license holder "Zenvoy402 contributors".
 
 Carried into Phase 3: decision log with a stable `type` + `human_readable` field, two-tier errors (coarse to the agent, detailed to the operator), read-only budget check endpoint, API.md with copy-paste examples (a separate INTEGRATION.md was never written; the SDK and MCP READMEs and the quickstart cover it).
 
@@ -44,11 +44,11 @@ Carried into Phase 3: decision log with a stable `type` + `human_readable` field
 
 Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status`, `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
 
-**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint exists, and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
+**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint was found (as of 2026-11-13, ADR-0002), and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
 
 Original plan:
 
-- x402 v2 client compatible with CipherPay `exact` / `zcash:testnet`.
+- x402 v2 client compatible with CipherPay `exact` / `zcash:testnet` (scheme document read 2026-11-11, docs/spec/x402-zcash-client.md).
 - Memo-binding extension: spec in `docs/spec/`, optional, backward compatible (falls back to plain txid).
 - Local IPC API (`pay_and_fetch`, `status`) + thin SDK (Python/TypeScript) holding no secrets.
 

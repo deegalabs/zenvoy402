@@ -1163,7 +1163,7 @@ mod tests {
         assert!(timeouts.contains(&quoted), "{timeouts} lacks {quoted}");
     }
 
-    // #122, ZV-122-3: the value parsed from `--max-response-bytes` is the value the merchant
+    // #122, I-183: the value parsed from `--max-response-bytes` is the value the merchant
     // fetcher applies on the clearnet transport: `ResponseLimitArg::fetcher` (the only way to
     // build a fetcher outside this module) and `MerchantFetcher::fetch` handing its limit to the
     // transport. The Tor arm (`TorFetcher::fetch_limited`) is not run here: it needs a circuit.
@@ -2111,7 +2111,7 @@ mod tests {
         }
     }
 
-    // #73 (ZV-73-1): a proxy named in the environment is never used. A proxy would be the
+    // #73 (I-168): a proxy named in the environment is never used. A proxy would be the
     // address connected to, and it would resolve the merchant's name outside the address check.
     // The variable is read when the client is built, so it is set before. While the fetcher
     // ignores it, the other tests of the process are unaffected by it.

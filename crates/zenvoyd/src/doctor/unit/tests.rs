@@ -268,7 +268,7 @@ fn exec_arguments_follow_the_per_argument_table() {
     assert_eq!(a.findings.len(), 1);
 }
 
-/// #141, ZV-141-3: the run flags the daemon bounds at parse time are judged with the same
+/// #141, I-184: the run flags the daemon bounds at parse time are judged with the same
 /// bounds: a value `zenvoyd run` refuses at start is FAIL, one it accepts passes, and
 /// `--max-response-bytes` (#122), `--target-notes` and `--min-note-zats` (#146) are in the table.
 #[test]

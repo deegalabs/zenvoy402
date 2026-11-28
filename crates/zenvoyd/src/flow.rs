@@ -1383,7 +1383,7 @@ mod tests {
     use crate::pending::ReservationOutcome;
     use std::sync::atomic::AtomicBool;
 
-    // #122, ZV-122-4: the two over-limit messages name no size: the limit is an operator
+    // #122, I-183: the two over-limit messages name no size: the limit is an operator
     // setting, so a number in them would be wrong for any other value. Pinned word for word.
     #[test]
     fn the_over_limit_messages_name_no_size() {
@@ -1873,7 +1873,7 @@ mod tests {
         body
     }
 
-    // ZV-97-2: only a 402 can be a terminal refusal. A 2xx that carries every replay marker is
+    // I-142: only a 402 can be a terminal refusal. A 2xx that carries every replay marker is
     // the content the agent paid for, and completes the call.
     #[tokio::test]
     async fn a_2xx_with_refusal_markers_is_still_the_content() {
@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    // ZV-97-2: another non-402 status with the markers gets the generic answer for an error
+    // I-142: another non-402 status with the markers gets the generic answer for an error
     // status, not a refusal category.
     #[tokio::test]
     async fn an_error_status_with_refusal_markers_is_not_a_refusal() {
@@ -1913,7 +1913,7 @@ mod tests {
         assert!(!err.message.contains("already used"), "{}", err.message);
     }
 
-    // ZV-97-2: the check itself answers only for a 402, whatever the markers say.
+    // I-142: the check itself answers only for a 402, whatever the markers say.
     #[test]
     fn only_a_402_is_examined_for_a_refusal() {
         let header = STANDARD.encode(
@@ -1938,7 +1938,7 @@ mod tests {
         assert_eq!(terminal_refusal(&resp), Some(TerminalRefusal::Replayed));
     }
 
-    // ZV-97-2: only the last path segment of the problem `type` is the code.
+    // I-142: only the last path segment of the problem `type` is the code.
     #[test]
     fn only_the_last_segment_of_the_problem_type_counts() {
         let resp = |kind: &str| HttpResponse {
@@ -2258,7 +2258,7 @@ mod tests {
         );
     }
 
-    /// #141, ZV-141-2: a paid call's pending entry lives the challenge's `maxTimeoutSeconds`
+    /// #141, I-184: a paid call's pending entry lives the challenge's `maxTimeoutSeconds`
     /// plus `--max-wait` (rounded up to whole seconds), counted from when it was recorded (a
     /// retry window distinct from zero, so dropping either term fails).
     #[tokio::test]
@@ -2283,7 +2283,7 @@ mod tests {
         }
     }
 
-    /// #141, ZV-141-2: an entry past its expiry is forgotten, so the same request is a new
+    /// #141, I-184: an entry past its expiry is forgotten, so the same request is a new
     /// purchase through the guard; one still alive is reused.
     #[tokio::test]
     async fn an_expired_pending_entry_is_forgotten_and_a_live_one_is_reused() {
@@ -2313,7 +2313,7 @@ mod tests {
         );
     }
 
-    /// #79, ZV-79-1: the agent API's routing of a parsed request line. A line with
+    /// #79, I-167: the agent API's routing of a parsed request line. A line with
     /// `dry_run: true` never reaches the payer; the same line without it pays once.
     #[tokio::test]
     async fn a_dry_run_line_never_reaches_the_payer_and_a_plain_line_pays_once() {
@@ -2350,7 +2350,7 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    /// #79, ZV-79-6: for the same challenge and state, a dry run's verdict is the real call's
+    /// #79, I-167: for the same challenge and state, a dry run's verdict is the real call's
     /// decision: allowed when the real call pays, else the code of the real call's error. Covers
     /// the payee pin, the price cap, the rate limit and the daily budget.
     #[tokio::test]
@@ -2397,7 +2397,7 @@ mod tests {
         assert_eq!(same(&flow).await, Some("budget_exhausted"));
     }
 
-    /// #79, ZV-79-4: the declared residual, pinned. A merchant that prices by a request
+    /// #79: the declared residual, pinned. A merchant that prices by a request
     /// parameter lets dry runs find the per-resource cap exactly, with no payment and no ledger
     /// line (threat model, "What a dry run still shows"). If this stops holding, update the docs.
     #[tokio::test]
@@ -2530,7 +2530,7 @@ mod tests {
     // #36, ADR-0029: a refusal of the payment stage carries one sentence and its code's pair
     // whatever rule refused (payee pin, per-call cap, domain price cap, rate limit, domain
     // budget, daily budget), so the agent learns no more than the code; the two price caps and
-    // the two budgets are one answer each, field for field (ZV-36-2).
+    // the two budgets are one answer each, field for field (I-143).
     #[tokio::test]
     async fn policy_refusals_carry_only_what_their_code_says() {
         const SENTENCE: &str = "payment refused by the operator's spending policy";
@@ -3556,7 +3556,7 @@ mod tests {
         start_logs, tags_outside_txid, thread_logs, without_timestamps_and_tags,
     };
 
-    // #79, ZV-79-3: a refused dry run leaves the operator a warn line with the same denial
+    // #79, I-167: a refused dry run leaves the operator a warn line with the same denial
     // detail a real refusal logs ("guard denied payment"), and still no ledger line.
     #[tokio::test]
     async fn a_refused_dry_run_logs_the_denial_detail_at_warn() {
@@ -3635,7 +3635,7 @@ mod tests {
         );
     }
 
-    // ZV-SEC-M1: the daemon makes no request for an agent before the guard has said the host
+    // I-108: the daemon makes no request for an agent before the guard has said the host
     // may be used at all (kill switch off, valid name, in the allowlist).
     #[tokio::test]
     async fn a_host_outside_the_allowlist_gets_no_request() {
@@ -3710,7 +3710,7 @@ mod tests {
         assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
     }
 
-    // ZV-SEC-M2: a merchant that issues a fresh nonce with every challenge is paid once, not
+    // I-053: a merchant that issues a fresh nonce with every challenge is paid once, not
     // once per call: the pending payment is found by request, body and payee, not by challenge
     // bytes, and the original proof is sent again.
     #[tokio::test]
@@ -4237,7 +4237,7 @@ mod tests {
         assert_eq!(flow.gate.in_flight(), 0);
     }
 
-    // ZV-PH-1: only a 2xx answer to the paid request completes the call. Any other answer
+    // I-109: only a 2xx answer to the paid request completes the call. Any other answer
     // keeps the payment pending, so a retry of the same request reuses it.
     #[tokio::test]
     async fn a_failing_answer_to_the_paid_request_is_not_a_completion() {
@@ -4274,7 +4274,7 @@ mod tests {
         );
     }
 
-    // ZV-REV-7: a request that may change something is sent with the payment at most twice,
+    // I-109: a request that may change something is sent with the payment at most twice,
     // however long the merchant takes; a GET keeps polling until the deadline.
     #[tokio::test]
     async fn a_non_idempotent_request_is_not_resent_every_interval() {
@@ -4291,7 +4291,7 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
     }
 
-    // ZV-PS-3.3: a pending payment is offered again only for a challenge this client would
+    // I-053: a pending payment is offered again only for a challenge this client would
     // accept today: a fresh challenge whose proof would be too large is refused, and nothing
     // is paid or sent.
     #[tokio::test]
@@ -4316,7 +4316,7 @@ mod tests {
         assert_eq!(merchant.paid_requests.load(Ordering::SeqCst), paid_before);
     }
 
-    // ZV-SEC-M5: a payment whose outcome is uncertain but whose transaction id is known
+    // I-110: a payment whose outcome is uncertain but whose transaction id is known
     // returns that id to the agent and is remembered, so a retry does not pay again.
     #[tokio::test]
     async fn an_uncertain_payment_returns_its_txid_and_is_not_paid_again() {
@@ -4376,7 +4376,7 @@ mod tests {
         assert_eq!((err.code, err.txid), ("payment_failed", None));
     }
 
-    /// ZV-SEC-L6 / ZV-REV-1 / ZV-A14-4: a payment, a retry, a refusal of each kind, a
+    /// I-120, ADR-0022: a payment, a retry, a refusal of each kind, a
     /// timeout, a terminal refusal by the merchant (#97), an unparseable challenge, a challenge with no compatible option, a fetch
     /// failure and an unknown payment outcome write log lines, and none of them says which
     /// host was paid, how much, to whom, under which txid, or which query the agent sent.
@@ -4417,7 +4417,7 @@ mod tests {
             *merchant.paid_error.lock().unwrap() =
                 Some("payment-replayed: api.example.com 50000 OTHERSECRET".into());
             let _ = flow.pay_and_fetch(get(secret_url)).await;
-            // ZV-88-1: the four lines that carry `url=`, or a wallet text, off the paid path.
+            // I-120: the four lines that carry `url=`, or a wallet text, off the paid path.
             // A challenge that does not parse.
             let (_d, _m, _p, flow) = setup("%%not-a-challenge%%".into(), 1, false, 60_000);
             let _ = flow.pay_and_fetch(get(secret_url)).await;

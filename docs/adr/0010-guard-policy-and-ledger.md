@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-10
 
-**Amendment 2026-11-11 (Phase 2.5):** added an operator **kill switch** (`pause` / `resume` ledger events; while paused every payment and internal operation is denied; survives restarts; `zenvoyd pause|resume` require the passphrase) and **policy-change audit** (`policy_loaded` entries carry the policy file's SHA-256 whenever it changes). Adopted from stellar-402-spendguard's `emergency_pause`. Invariants I-021 and I-023.
+**Amendment 2026-11-11 (Phase 2.5):** added an operator **kill switch** (`pause` / `resume` ledger events; while paused every payment and internal operation is denied; survives restarts; `zenvoyd pause|resume` require the passphrase) and **policy-change audit** (`policy_loaded` entries carry the policy file's SHA-256 whenever it changes). Adopted from the `emergency_pause` of stellar-402-spendguard (DeegaLabs, unversioned; read 2026-11-11). Invariants I-021 and I-023.
 
 **Amendment 2026-11-13:** the wallet cross-check named below as a future item and as "planned" is implemented (commit `102d53e`, issue #8, invariant I-034). Budgets use max(ledger, wallet-observed outgoing payments of the last 24 h) (the per-minute rate limit counts the ledger only), and `Guard::decide` refuses every spend with a ledger denial until the wallet-observed spends are loaded. The evaluation order is now: kill switch → HTTPS → host → allowlist → payee pin → non-zero → per-call cap → per-resource price cap → cross-check loaded → rate limit → domain budget → global budget (`crates/zenvoy-guard/src/lib.rs`, `Guard::decide`). The decision above is otherwise unchanged.
 **Amendment 2026-11-17:** budgets count the price plus a per-transaction fee ceiling (`max_fee_zats`), note splits carry a ceiling that counts against the budget, and ledger `reserve`/`internal` entries store that ceiling in their own optional field. Decision, ledger reading of earlier entries and limits: ADR-0019.
@@ -11,7 +11,7 @@
 
 ## Context
 
-Competitors enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
+The wallets reviewed on 2026-11-10 (Zipher and Kage, unversioned; research note) enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
 
 ## Decision
 
