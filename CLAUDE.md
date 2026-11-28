@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**Zenvoy402** is a local-first Rust daemon (`zenvoyd`) that lets AI agents pay HTTP 402 / x402 paywalls with **shielded Zcash (Ironwood pool)**. The property this project is built around (see [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md)):
+**Zenvoy402** is a local-first Rust daemon (`zenvoyd`) that lets AI agents pay HTTP 402 / x402 paywalls with **shielded Zcash (Ironwood pool)**. The property this project is built around (see the [ecosystem research](docs/research/2026-11-10-competitive-analysis.md)):
 
 > A hijacked agent with shell access **cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments** — because those live behind an OS-level boundary (separate service user / container), not behind code the agent can bypass.
 >
@@ -14,7 +14,7 @@ Everything else (x402 v2, CipherPay-compatible wire format, memo-bound anti-repl
 
 **Status:** see [docs/roadmap.md](docs/roadmap.md) for what is done and what is open, and [docs/AUDIT.md](docs/AUDIT.md) for the evidence behind each claim. Zenvoy402 is **buyer side only** (holds spending keys, decides whether to pay); seller-side code (mock merchant) exists only for demos. [spikes/](spikes/) holds throwaway code that must never be imported into the product. Follow-ups live as GitHub issues (labels: dependencies, security, tech-debt, privacy): when you defer something, open an issue rather than leaving a TODO.
 
-Measured baseline to design against (i7-8750H, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s (n=1), full-tx memo decryption 60–73 ms (n=2), constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
+Measured baseline to design against (i7-8750H under WSL2, see [results/](results/) and [docs/PROOF.md](docs/PROOF.md)): proving-key build ≈ 2.1 s **once per process** (zenvoyd pre-warms it at startup), proof ≈ 1.7 s per 2-action payment, prove+sign ≈ 1.8 s with a warm key, broadcast → mined ≈ 36 s (n=1), full-tx memo decryption 60–73 ms (n=2), constant 9,166-byte v6 transactions. Never quote the old "4.0 s" figure without saying it included key build.
 
 ## Non-negotiable project rules
 
@@ -94,7 +94,7 @@ zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → res
 zenvoyd agent status | fetch [--dry-run] <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
-Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>` (run it on another machine) (Argon2id PoW; zcash-faucet 1.2.1, pinned 2026-11-18, used in the gate 2 run of 2026-11-20: results/20261120T0115Z-gate2-cipherpay-transcript.txt). The Valar faucet failed when tested after NU7, on 2026-11-10 ([phase 0 results](docs/research/2026-11-10-phase0-results.md)).
+Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>`, third-party code, so run it on another machine or in a throwaway container (Argon2id PoW). Version 1.2.1 was pinned on 2026-11-18 and used in the gate 2 run of 2026-11-20 (results/20261120T0115Z-gate2-cipherpay-transcript.txt). The Valar faucet failed when tested after NU7, on 2026-11-10 ([docs/research/2026-11-10-phase0-results.md](docs/research/2026-11-10-phase0-results.md)).
 
 ## Architecture (see ADRs for rationale)
 
@@ -122,7 +122,7 @@ Target architecture:
 Demo (DEMO ONLY code, never product):
 - [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
 - [demo/local-playground.sh](demo/local-playground.sh) — one-user playground behind [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md): `setup` / `start` / `address` / `try` / `mcp` / `info`, data in `~/.zenvoy-playground`, merchant on :443 (the guard pins hosts without ports, so non-443 merchants are refused). No isolation by design. Don't edit the script while a `start` is running: bash reads scripts lazily.
-- [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root on native Linux from a root-owned clone (ADR-0023; WSL is fine for trying it but outside the claim), with `SRC_TARGET=<root-owned release dir>` and `PASSFILE=…`; the scripts refuse when the preconditions they can check are false. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both. The demo passed on native Linux on 2026-11-24 (#32, [transcript](results/20261124T1326Z-native-linux-demo-transcript.txt)), recorded on a Vercel Sandbox microVM (own kernel, not WSL); root on that host is reachable by the sandbox provider's control plane, which the agent account cannot reach; the loop check (A4) got `budget_exhausted` from attempt 1, because the fresh wallet's note split counted in the same 24 h budget. The earlier WSL2 run (results/*phase4-demo-transcript.txt) is outside the claim.
+- [demo/setup-isolation.sh](demo/setup-isolation.sh) + [demo/run-demo.sh](demo/run-demo.sh) — reference isolated deployment (ADR-0012) and the PASS/FAIL attack demo; run as root on native Linux from a root-owned clone (ADR-0023; WSL is fine for trying it but outside the claim), with `SRC_TARGET=<root-owned release dir>` and `PASSFILE=…`; the scripts refuse when the preconditions they can check are false. WSL wipes `/run` and regenerates `/etc/hosts` on restart; run-demo.sh recreates both. The demo passed on native Linux on 2026-11-24 (#32): 20/20 checks, built from cc80b33, on a Vercel Sandbox microVM (own kernel, not WSL); in the maintainers' assessment, not tested by the demo, root on that host is reachable by the sandbox provider's control plane and not by the agent account; the repeated-payment loop check (A4) got `budget_exhausted` from attempt 1. Transcript: [results/20261124T1326Z-native-linux-demo-transcript.txt](results/20261124T1326Z-native-linux-demo-transcript.txt); details in README.md and [docs/AUDIT.md](docs/AUDIT.md). The earlier WSL2 run is outside the claim.
 - systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
@@ -135,7 +135,7 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - librustzcash current releases (crates.io, 2026-11-10): `zcash_client_backend` 0.25, `zcash_client_sqlite` 0.23, `zcash_protocol` 0.11, `zcash_primitives`/`zcash_proofs` 0.31, `orchard` 0.16; MSRV 1.89. Ironwood is wired through proposals, input selection, fees and scanning (no `ironwood` feature flag; it rides on `orchard`). `create_proposed_transactions` still takes Sapling provers, so Sapling params are needed. Open issues (#2617, #2630) → Phase 0 spike.
 - De facto Zcash x402 format: CipherPay `scheme: "exact"`, `network: "zcash:mainnet" | "zcash:testnet"`, amount in zatoshis, payload `{txid}`, x402 v2 headers. Upstream PR x402-foundation/x402#1634 is open and unreviewed (as of 2026-11-28). It has **no request binding** (our memo-nonce extension fills this).
 - Use **lightwalletd** endpoints; Zaino not yet reliable for wallet serving. lightwalletd exposes `GetMempoolTx` / `GetMempoolStream`.
-- Details and sources: [docs/research/2026-11-10-competitive-analysis.md](docs/research/2026-11-10-competitive-analysis.md).
+- Details and sources: [ecosystem research](docs/research/2026-11-10-competitive-analysis.md).
 
 ## Docs map
 
