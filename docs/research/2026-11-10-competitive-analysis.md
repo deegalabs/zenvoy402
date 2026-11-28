@@ -44,4 +44,4 @@ Note (2026-11-28): the projects below were read at commits that were not recorde
 
 ## Gap Zenvoy402 targets
 
-All working competitors keep key and policy under the agent's OS user. None binds payment to request in the dominant format; none uses Tor on the agent path; all serialize payments; none publishes payment latency. → OS-level isolation + tamper-resistant guard + memo binding (compatible extension) + Tor + concurrency, proven by attack demos.
+Both projects read with working payment code (Zipher, Kage) keep key and policy under the agent's OS user. None binds payment to request in the dominant format; none uses Tor on the agent path; all serialize payments; none publishes payment latency. → OS-level isolation + tamper-resistant guard + memo binding (compatible extension) + Tor + concurrency, proven by attack demos.
