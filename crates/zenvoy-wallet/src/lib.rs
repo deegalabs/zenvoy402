@@ -150,7 +150,7 @@ impl NoteSplit {
     /// payment, and zcash_client_backend's `SplitPolicy::split_count` counts down from the
     /// target one by one on every proposal (about 4 ns a step), while the fee for that many
     /// actions overflows `Zatoshis` above about 4.2 × 10^11; 1,000 notes cost about 5,000,000
-    /// zats of ZIP 317 fee and a negligible countdown (#146 review I-1).
+    /// zats of ZIP 317 fee and a negligible countdown (#146).
     pub const MAX_TARGET_NOTES: usize = 1_000;
     /// The note counts `new` accepts, inclusive: 1 to `MAX_TARGET_NOTES`.
     /// `zenvoyd` parses `--target-notes` / `--notes` with these bounds (#146).
@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(min_z, 0);
     }
 
-    /// #146 review I-1: the note count has a real maximum, 1,000, enforced by `new` itself, so
+    /// #146: the note count has a real maximum, 1,000, enforced by `new` itself, so
     /// the change of every payment is shaped with a bounded count (the split countdown walks
     /// down one by one; huge counts overflow the fee).
     #[test]

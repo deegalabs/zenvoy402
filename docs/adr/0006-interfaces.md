@@ -5,7 +5,7 @@
 
 ## Context
 
-A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a local CA), which contradicts the sovereignty thesis. In the Zcash agent wallets reviewed on 2026-11-10 (research note; unversioned), the wallet engine runs inside the MCP server process, so the LLM-facing process holds the seed.
+A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a local CA), which contradicts the sovereignty thesis. In Zipher (unversioned; read 2026-11-10; research note), the wallet engine runs inside the MCP server process, so the LLM-facing process holds the seed.
 
 ## Decision
 
@@ -17,7 +17,7 @@ A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a 
 ## Alternatives rejected
 
 - MITM proxy with local CA: large attack surface, breaks sovereignty claim.
-- Engine-in-MCP: the LLM-facing process would hold the seed (the arrangement in the wallets reviewed on 2026-11-10).
+- Engine-in-MCP: the LLM-facing process would hold the seed (the arrangement in Zipher as read on 2026-11-10).
 
 ## Security and privacy trade-offs
 

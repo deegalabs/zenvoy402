@@ -9,7 +9,7 @@
 
 ## Context
 
-Candidates: librustzcash `zcash_client_backend` + `zcash_client_sqlite` (reference light-client stack; 0.24/0.22 released 2026-08-19 with Ironwood scanning; used by Kage and Zipher as read on 2026-11-10), or zingolib (unversioned; no current comparison found). Open librustzcash issues (#2617, #2630) show Ironwood spend paths are not fully covered by the shared test suite.
+Candidates: librustzcash `zcash_client_backend` + `zcash_client_sqlite` (reference light-client stack; 0.24/0.22 released 2026-08-19 with Ironwood scanning; used by Zipher as read on 2026-11-10), or zingolib (unversioned; no current comparison found). Open librustzcash issues (#2617, #2630) show Ironwood spend paths are not fully covered by the shared test suite.
 
 ## Decision
 
@@ -18,7 +18,7 @@ Use `zcash_client_backend` + `zcash_client_sqlite`, pinned exact versions, behin
 ## Alternatives rejected
 
 - zingolib: Ironwood status unverified (as of 2026-11-10); re-evaluate only if Phase 0 fails.
-- Zakura forks (used by Zipher as read on 2026-11-10): fork dependency adds supply-chain and maintenance risk.
+- Zakura forks: fork dependency adds supply-chain and maintenance risk.
 - Zallet RPC: alpha as of 2026-11-10 (research note), and would add an external process holding keys.
 
 ## Security and privacy trade-offs

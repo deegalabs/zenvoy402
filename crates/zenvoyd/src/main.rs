@@ -2165,7 +2165,7 @@ mod tests {
         assert_eq!(status(&["zenvoyd", "status"]).ok(), Some(1_000_000));
     }
 
-    /// #146 review M-1: the second check `run` and `split` make before the passphrase refuses
+    /// #146: the second check `run` and `split` make before the passphrase refuses
     /// what the wallet refuses. This pins the function; its place before the prompt cannot be
     /// observed while the parser holds the same bounds.
     #[test]

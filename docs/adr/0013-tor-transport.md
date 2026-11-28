@@ -47,7 +47,7 @@ Verified facts (crate sources in `~/.cargo/registry`, read 2026-11-11):
   - the birthday that `GetTreeState` reveals to lightwalletd (#7);
   - a merchant that fingerprints the request itself (User-Agent, header order, timing);
   - lightwalletd linking our own sync sessions over time. The same blocks are requested from the same wallet birthday, and the same isolated client is reused for the whole run.
-- **New attack surface:** the Arti dependency tree: 234 more crates (Cargo.lock went from 503 to 737 packages). `cargo deny` runs on it in CI. Arti is the Tor Project's official Rust client, but it is a large codebase that we do not audit.
+- **New attack surface:** the Arti dependency tree: 234 more crates (Cargo.lock went from 503 to 737 packages). `cargo deny` runs on it in CI. Arti (`arti-client` 0.43.0) is a large codebase that we do not audit.
 - **Fail-closed cost:** if the Tor network is unreachable, no payments are made, which is an availability loss. The operator can drop `--tor` and accept the privacy loss explicitly.
 
 ## Consequences

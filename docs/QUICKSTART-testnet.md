@@ -103,7 +103,7 @@ npx zcash-faucet@1.2.1 utest1…
 
 Pin an exact version you have looked at, and run it on a different machine from the wallet: it is third-party code that the project has not reviewed. The faucet needs only the address.
 
-In our run of 2026-11-12, `zcash-faucet` 1.2.1 solved a proof-of-work for about 30 seconds and sent **0.1 TAZ** (10,000,000 zats).
+In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proof-of-work for 28 s and sent **0.1 TAZ** (10,000,000 zats). The pinned 1.2.1 was used in the gate 2 run of 2026-11-20 ([transcript](../results/20261120T0115Z-gate2-cipherpay-transcript.txt)).
 
 **Then wait.** This is the slow part, and it is normal:
 
