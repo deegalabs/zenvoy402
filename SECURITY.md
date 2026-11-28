@@ -2,9 +2,11 @@
 
 ## Reporting a vulnerability
 
-Once the repository `deegalabs/zenvoy402` is public and GitHub private vulnerability reporting is enabled on it, report vulnerabilities through that form: open the repository's **Security** tab and choose **Report a vulnerability**. That form is then the only reporting channel.
+Once the repository `deegalabs/zenvoy402` is public and GitHub private vulnerability reporting is enabled on it, the preferred channel is that form: open the repository's **Security** tab and choose **Report a vulnerability**.
 
-The repository is private at the moment, so only its collaborators can read this file. Until it is public, collaborators report vulnerabilities to the maintainers through the repository's private channels, not through issues.
+You can also email security@deegalabs.com. This address works now and after the repository is public.
+
+GitHub does not offer private vulnerability reporting while a repository is private; it is enabled when the repository goes public. Until the form exists, report by email to security@deegalabs.com or, if you are a collaborator, through the repository's private channels, not through issues.
 
 Please do not open public issues, pull requests or discussions for unfixed vulnerabilities.
 
