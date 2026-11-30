@@ -24,6 +24,7 @@ use zeroize::Zeroize;
 mod data_dir;
 mod doctor;
 mod errors;
+mod export;
 mod flow;
 mod http;
 mod ipc;
@@ -262,6 +263,21 @@ enum LedgerCmd {
     Reset {
         #[arg(long)]
         confirm_budget_reset: bool,
+    },
+    /// Write the ledger's decisions and the wallet's spends, each classified, to a new file
+    /// (ADR-0037). Read-only: appends nothing to the ledger, does not sync the wallet. Refused
+    /// while the daemon runs. Requires the passphrase. The file holds payment metadata (hosts,
+    /// amounts, payees, txids): it is created with mode 0600 and never overwrites. Exits 2 when
+    /// a wallet spend matches no guard decision.
+    Export {
+        /// The file to create; it must not exist.
+        #[arg(long)]
+        out: PathBuf,
+        /// Leave out rows and spends dated before this Unix time (seconds).
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long, value_enum, default_value = "csv")]
+        format: export::Format,
     },
 }
 
@@ -764,6 +780,56 @@ async fn run(cli: Cli) -> Result<()> {
                     "payment {} was sent but the ledger could not record it; it keeps counting and is recorded at the next `zenvoyd run`",
                     paid.txid
                 );
+            }
+        }
+        Cmd::Ledger {
+            cmd: LedgerCmd::Export { out, since, format },
+        } => {
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            // The ledger first: a running daemon or a broken chain refuses before anything else.
+            let ledger = export::open_ledger(&dir, ledger_key(&seed)?)?;
+            drop(seed);
+            // The policy is read for its digest and fee ceiling, never recorded.
+            let (policy, policy_sha256) =
+                Policy::load_with_hash(&dir.join(POLICY_FILE), network_name(cli.network))?;
+            let wallet = Wallet::open(&dir, cli.network)?;
+            let now = unix_now();
+            let since = since.unwrap_or(0);
+            let (window, chain_time) =
+                service::audit_window(&wallet, since, now, policy.max_fee_zats)?;
+            let s = export::write(
+                ledger,
+                export::Inputs {
+                    network: network_name(cli.network),
+                    policy,
+                    policy_sha256,
+                    wallet: window,
+                    chain_time,
+                    now,
+                    since,
+                    format,
+                },
+                &out,
+            )?;
+            println!(
+                "wrote {} ledger rows and {} wallet spends to {}; it holds payment metadata (hosts, amounts, payees, txids): keep it private",
+                s.rows,
+                s.spends,
+                out.display()
+            );
+            if s.policy_changed {
+                println!("the policy file (sha256 {}) differs from the last one the ledger recorded; it is recorded on the next `zenvoyd run`", s.policy_sha256);
+            }
+            if !s.complete {
+                println!("INCOMPLETE: the wallet's chain view is not within 2 h of the clock (or the ledger); spends after the last sync are missing. Sync (start `zenvoyd run`, then stop it) and export again");
+            }
+            if s.unconfirmed > 0 {
+                println!("{} committed payment(s) the wallet does not hold: see the rows with wallet \"unconfirmed\"", s.unconfirmed);
+            }
+            if s.unauthorised > 0 {
+                eprintln!("{}", export::UnauthorisedSpends(s.unauthorised));
+                std::process::exit(2);
             }
         }
         Cmd::Ledger {
@@ -1923,6 +1989,31 @@ mod tests {
             check_keystore(&data, &pass_b).is_err(),
             "the keystore at the path's new target was read"
         );
+    }
+
+    #[test]
+    fn ledger_export_requires_an_output_file() {
+        // Rows never go to stdout: without --out the command does not parse.
+        assert!(Cli::try_parse_from(["zenvoyd", "ledger", "export"]).is_err());
+        assert!(Cli::try_parse_from(["zenvoyd", "ledger", "export", "--format", "json"]).is_err());
+        assert!(Cli::try_parse_from([
+            "zenvoyd", "ledger", "export", "--out", "f", "--format", "xml"
+        ])
+        .is_err());
+        let cli = Cli::try_parse_from([
+            "zenvoyd", "ledger", "export", "--out", "f", "--since", "5", "--format", "json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Ledger {
+                cmd: LedgerCmd::Export {
+                    since: Some(5),
+                    format: export::Format::Json,
+                    ..
+                }
+            }
+        ));
     }
 
     #[test]

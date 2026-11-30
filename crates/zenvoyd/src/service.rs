@@ -337,6 +337,24 @@ pub fn load_wallet_view(guard: &mut Guard, wallet: &Wallet, now: u64) -> Result<
     Ok(())
 }
 
+/// The wallet's spends for `zenvoyd ledger export` (ADR-0037): from `since` minus the match
+/// slack (so a spend near the start can still match its reservation), expired ones included,
+/// cut at the guard's clock as [`wallet_view`] does. Returns the chain view with it. Read-only.
+pub fn audit_window(
+    wallet: &Wallet,
+    since: u64,
+    now: u64,
+    fallback_fee_zats: u64,
+) -> Result<(WalletWindow, Option<u64>)> {
+    let chain_time = wallet.chain_time()?;
+    let at = chain_time.map_or(now, |chain| {
+        now.min(chain.saturating_add(zenvoy_guard::CLOCK_TOLERANCE_SECS))
+    });
+    let from = since.saturating_sub(zenvoy_guard::RECONCILE_SLACK_SECS);
+    let payments = wallet.outgoing_since(from, at, Expired::Include)?;
+    Ok((window_of(from, payments, fallback_fee_zats), chain_time))
+}
+
 fn wallet_window(
     wallet: &Wallet,
     now: u64,
