@@ -61,9 +61,123 @@ pub struct Policy {
     /// payment can take out of the wallet is `max_per_call_zats + max_fee_zats`.
     #[serde(default = "default_max_fee")]
     pub max_fee_zats: u64,
+    /// When the policy stops authorizing anything (ADR-0010 amendment, #183): from this second
+    /// on the guard approves no payment and no internal operation and fetches nothing. A TOML
+    /// offset date-time in UTC (`Z` suffix only), unquoted. Absent: no expiry. A binary that
+    /// predates the key refuses the file (unknown field).
+    #[serde(default)]
+    pub expires_at: Option<PolicyExpiry>,
     /// Allowlisted domains keyed by lowercase ASCII host name.
     #[serde(default)]
     pub domains: BTreeMap<String, DomainRule>,
+}
+
+/// The farthest an `expires_at` may lie after the time the policy is loaded: five years of
+/// 365 days plus two leap days.
+pub const MAX_EXPIRY_HORIZON_SECS: u64 = (5 * 365 + 2) * 86_400;
+
+/// A policy expiry: the first second (unix time, UTC) at which the policy authorizes nothing.
+/// Read from a TOML offset date-time whose offset is `Z`; fractional seconds are dropped, so
+/// the expiry never moves later than written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyExpiry(u64);
+
+impl PolicyExpiry {
+    /// The expiry as unix seconds.
+    pub fn unix_secs(self) -> u64 {
+        self.0
+    }
+
+    /// The expiry in RFC 3339 UTC form, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub fn to_utc_string(self) -> String {
+        utc_string(self.0)
+    }
+
+    fn from_datetime(dt: &toml::value::Datetime) -> Result<Self, String> {
+        use toml::value::Offset;
+        let (Some(date), Some(time)) = (dt.date, dt.time) else {
+            return Err(
+                "expires_at must be a full date and time, such as 2027-03-01T00:00:00Z".into(),
+            );
+        };
+        if dt.offset != Some(Offset::Z) {
+            return Err(
+                "expires_at must be in UTC with the `Z` suffix, such as 2027-03-01T00:00:00Z"
+                    .into(),
+            );
+        }
+        if date.year < 1970 {
+            return Err("expires_at must be after 1970".into());
+        }
+        let leap = date.year % 4 == 0 && (date.year % 100 != 0 || date.year % 400 == 0);
+        let month_days = match date.month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if date.month == 0 || date.month > 12 || date.day == 0 || date.day > month_days {
+            return Err("expires_at is not a calendar date".into());
+        }
+        let days = days_from_civil(i64::from(date.year), date.month, date.day);
+        let secs = days * 86_400
+            + i64::from(time.hour) * 3_600
+            + i64::from(time.minute) * 60
+            + i64::from(time.second);
+        u64::try_from(secs)
+            .map(PolicyExpiry)
+            .map_err(|_| "expires_at must be after 1970".into())
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyExpiry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let dt = toml::value::Datetime::deserialize(d)?;
+        Self::from_datetime(&dt).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Where a policy stands against its expiry at a given time ([`Policy::expiry_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpiryState {
+    /// The policy has no `expires_at`.
+    None,
+    /// The policy expires in `remaining` seconds (at least 1).
+    Active { at: PolicyExpiry, remaining: u64 },
+    /// The policy expired at `at`; it authorizes nothing.
+    Expired { at: PolicyExpiry },
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let (m, d) = (i64::from(month), i64::from(day));
+    let y = if m <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (H. Hinnant's `civil_from_days`).
+pub fn utc_string(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX / 2);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
 }
 
 /// The fee ceiling applied when `policy.toml` has no `max_fee_zats`: 5,000 zats (the ZIP 317
@@ -186,6 +300,37 @@ impl Policy {
         Ok(())
     }
 
+    /// Where the policy stands against its `expires_at` at `now` (unix seconds): the one rule
+    /// for the guard, `policy-check` and the startup log (#183). The expiry second itself is
+    /// already expired. The guard passes its chain-checked decision time (ADR-0031); callers
+    /// without a chain view pass the raw clock, and their answer is advisory.
+    pub fn expiry_at(&self, now: u64) -> ExpiryState {
+        match self.expires_at {
+            None => ExpiryState::None,
+            Some(at) if now >= at.0 => ExpiryState::Expired { at },
+            Some(at) => ExpiryState::Active {
+                at,
+                remaining: at.0 - now,
+            },
+        }
+    }
+
+    /// Load-time check of `expires_at` against the clock: no later than
+    /// [`MAX_EXPIRY_HORIZON_SECS`] after `now`. A past value is accepted (the daemon starts and
+    /// refuses everything). Kept out of [`Policy::from_toml`] so parsing stays clock-free.
+    pub fn check_expiry_horizon(&self, now: u64) -> Result<(), PolicyError> {
+        match self.expires_at {
+            Some(at) if at.0 > now.saturating_add(MAX_EXPIRY_HORIZON_SECS) => {
+                Err(PolicyError::Invalid(format!(
+                    "expires_at {} is more than 5 years away; pick an earlier date (an expiry is \
+                     a stop for a deployment nobody watches, not a far-off formality)",
+                    at.to_utc_string()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The domains whose `allow_private_addresses` is set, in key order.
     pub fn private_address_domains(&self) -> Vec<&str> {
         self.domains
@@ -209,6 +354,9 @@ impl Policy {
              # budgets, a note split counts this; the wallet refuses to build above it.\n\
              # 25000 = 5 actions x 5000 (a 4-way change split). Must be in 1..=daily_budget_zats.\n\
              max_fee_zats = {DEFAULT_MAX_FEE_ZATS}\n\
+             # Optional: from this UTC time on, nothing is paid and nothing is fetched until the\n\
+             # operator edits this file and restarts the daemon (at most 5 years ahead).\n\
+             # expires_at = 2027-03-01T00:00:00Z\n\
              \n\
              # [domains.\"api.example.com\"]\n\
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
@@ -422,6 +570,111 @@ daily_budget_zats = 200000
         assert!(Policy::from_toml(toml, "testnet").is_err());
         // Valid punycode and ordinary names are unchanged.
         assert!(normalize_host("xn--80ak6aa92e.com").is_some());
+    }
+
+    /// `GOOD` with `expires_at = <value>` as a top-level key (before the domain tables).
+    fn with_expiry(value: &str) -> String {
+        GOOD.replacen(
+            "max_payments_per_minute = 10\n",
+            &format!("max_payments_per_minute = 10\nexpires_at = {value}\n"),
+            1,
+        )
+    }
+
+    const T0: u64 = 1_800_000_000; // 2027-01-15T08:00:00Z
+
+    // #183: no `expires_at` means no expiry at any date.
+    #[test]
+    fn no_expires_at_means_no_expiry() {
+        let p = Policy::from_toml(GOOD, "testnet").unwrap();
+        assert_eq!(p.expires_at, None);
+        for now in [0, T0, u64::MAX] {
+            assert_eq!(p.expiry_at(now), ExpiryState::None);
+        }
+        assert!(p.check_expiry_horizon(T0).is_ok());
+    }
+
+    // #183: the expiry second itself is expired; one second before is active.
+    #[test]
+    fn expiry_state_turns_at_the_expiry_second() {
+        let p = Policy::from_toml(&with_expiry("2027-03-01T00:00:00Z"), "testnet").unwrap();
+        let at = p.expires_at.unwrap();
+        assert_eq!(at.unix_secs(), 1_803_859_200);
+        assert_eq!(at.to_utc_string(), "2027-03-01T00:00:00Z");
+        assert_eq!(
+            p.expiry_at(1_803_859_199),
+            ExpiryState::Active { at, remaining: 1 }
+        );
+        assert_eq!(p.expiry_at(1_803_859_200), ExpiryState::Expired { at });
+        assert_eq!(p.expiry_at(u64::MAX), ExpiryState::Expired { at });
+    }
+
+    // #183: only a full date-time with the `Z` suffix is accepted, unquoted; anything else is
+    // a parse error, so the daemon does not start.
+    #[test]
+    fn expires_at_accepts_only_a_utc_date_time() {
+        for ok in [
+            "2027-03-01T00:00:00Z",
+            "2027-03-01 00:00:00Z",
+            "2027-03-01T00:00:00.999Z",
+        ] {
+            let p = Policy::from_toml(&with_expiry(ok), "testnet").unwrap();
+            assert_eq!(p.expires_at.unwrap().unix_secs(), 1_803_859_200, "{ok}");
+        }
+        for bad in [
+            "2027-03-01T00:00:00+00:00",
+            "2027-03-01T00:00:00-03:00",
+            "2027-03-01T00:00:00",
+            "2027-03-01",
+            "00:00:00",
+            "\"2027-03-01T00:00:00Z\"",
+            "1803859200",
+            "1969-12-31T23:59:59Z",
+            "2027-02-30T00:00:00Z",
+            "true",
+        ] {
+            let err = Policy::from_toml(&with_expiry(bad), "testnet").unwrap_err();
+            assert!(matches!(err, PolicyError::Parse(_)), "{bad}: {err}");
+        }
+    }
+
+    // #183: the horizon is a load-time check with the clock passed in; parsing is clock-free.
+    #[test]
+    fn an_expiry_beyond_five_years_is_refused_at_load() {
+        let p = Policy::from_toml(&with_expiry("2027-03-01T00:00:00Z"), "testnet").unwrap();
+        let at = p.expires_at.unwrap().unix_secs();
+        assert!(p.check_expiry_horizon(at - MAX_EXPIRY_HORIZON_SECS).is_ok());
+        let err = p
+            .check_expiry_horizon(at - MAX_EXPIRY_HORIZON_SECS - 1)
+            .unwrap_err();
+        assert!(matches!(err, PolicyError::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("5 years"), "{err}");
+        // A past expiry is accepted: the daemon starts and refuses everything.
+        assert!(p.check_expiry_horizon(at + 1).is_ok());
+        assert!(p.check_expiry_horizon(u64::MAX).is_ok());
+    }
+
+    #[test]
+    fn utc_strings_round_trip_through_the_parser() {
+        for t in [0u64, 951_782_400, 1_709_164_800, T0, 4_102_444_799] {
+            let text = with_expiry(&utc_string(t));
+            let p = Policy::from_toml(&text, "testnet").unwrap();
+            assert_eq!(p.expires_at.unwrap().unix_secs(), t, "{}", utc_string(t));
+        }
+        assert_eq!(utc_string(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    // The default policy shows the key commented out, and uncommenting it keeps it valid.
+    #[test]
+    fn the_default_policy_documents_expires_at() {
+        let text = Policy::default_toml("testnet");
+        assert!(text.contains("# expires_at = 2027-03-01T00:00:00Z"));
+        let p =
+            Policy::from_toml(&text.replace("# expires_at =", "expires_at ="), "testnet").unwrap();
+        assert_eq!(
+            p.expires_at.unwrap().to_utc_string(),
+            "2027-03-01T00:00:00Z"
+        );
     }
 
     #[cfg(unix)]

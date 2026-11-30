@@ -613,10 +613,10 @@ proptest! {
                 g.check(&pin_intent(&host, PAY_TO_B, 10), T0),
                 Err(Denial::PayToMismatch { host: "a.example.com".into() })
             );
-            prop_assert_eq!(g.host_allowed(&host), Ok(()));
+            prop_assert_eq!(g.host_allowed(&host, T0), Ok(()));
         } else {
             prop_assert_eq!(verdict, Err(Denial::InvalidHost), "{}", host);
-            prop_assert_eq!(g.host_allowed(&host), Err(Denial::InvalidHost));
+            prop_assert_eq!(g.host_allowed(&host, T0), Err(Denial::InvalidHost));
         }
     }
 

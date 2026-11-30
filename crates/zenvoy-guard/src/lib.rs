@@ -3,8 +3,8 @@
 //!
 //! Evaluation order (first failure wins): kill switch → HTTPS → host → allowlist → payee pin →
 //! amount → per-call cap → per-resource price cap → wallet cross-check and chain view loaded,
-//! clock within the tolerance of the chain view (ADR-0031) → rate limit → domain budget →
-//! global budget. Approved amounts are *reserved* immediately and count against budgets until
+//! clock within the tolerance of the chain view (ADR-0031) → policy expiry, on that decision
+//! time (#183) → rate limit → domain budget → global budget. Approved amounts are *reserved* immediately and count against budgets until
 //! released.
 
 pub mod ledger;
@@ -16,7 +16,8 @@ pub use ledger::{
     Event, HoldsLedgerLock, Ledger, LedgerError, LedgerKey, LedgerLock, Repair, LEDGER_FILE,
 };
 pub use policy::{
-    normalize_host, DomainRule, Policy, PolicyError, DEFAULT_MAX_FEE_ZATS, POLICY_FILE,
+    normalize_host, utc_string, DomainRule, ExpiryState, Policy, PolicyError, PolicyExpiry,
+    DEFAULT_MAX_FEE_ZATS, MAX_EXPIRY_HORIZON_SECS, POLICY_FILE,
 };
 
 const DAY_SECS: u64 = 86_400;
@@ -117,6 +118,8 @@ pub enum Denial {
     /// The clock agrees with the chain view, but the ledger's last entry is dated more than the
     /// tolerance after it (ADR-0031).
     LedgerAhead,
+    /// The policy's `expires_at` has passed, on the guard's clock (#183).
+    PolicyExpired,
 }
 
 impl fmt::Display for Denial {
@@ -166,6 +169,10 @@ impl fmt::Display for Denial {
                 f,
                 "denied: the system clock is more than 2 h behind the wallet's chain view; correct the clock, or, if the clock is right, the block times lightwalletd served are ahead of it: check the lightwalletd server the daemon uses"
             ),
+            Denial::PolicyExpired => write!(
+                f,
+                "denied: the policy expired (expires_at in policy.toml); nothing is paid or fetched until the operator sets a later expires_at, or removes it, and restarts the daemon"
+            ),
             Denial::LedgerAhead => write!(
                 f,
                 "denied: the spend ledger's last entry is dated more than 2 h after the wallet's chain view (the clock agrees with the chain view; the entry was written while the clock, or the block times lightwalletd served, ran ahead); payments resume when the chain reaches that time (`zenvoyd ledger verify` shows how far), or stop the daemon and start a new ledger with `zenvoyd ledger reset --confirm-budget-reset`"
@@ -192,6 +199,7 @@ impl Denial {
             Denial::InternalLimit => "internal_limit",
             Denial::InvalidFeeCeiling => "invalid_request",
             Denial::Paused => "paused",
+            Denial::PolicyExpired => "policy_expired",
             Denial::UnknownReservation(_)
             | Denial::Ledger(_)
             | Denial::ClockAhead
@@ -825,19 +833,29 @@ impl Guard {
     }
 
     /// Pre-network check (ADR-0011 amendment): may the daemon contact `host` at all for an
-    /// agent? True only while the kill switch is off and the host is a valid name (never an
-    /// address literal) listed in the policy. Reads state only: records nothing, reserves
-    /// nothing, so an agent cannot grow the ledger by calling it. It decides nothing about a
-    /// payment; [`Guard::evaluate`] still does, after the challenge is known.
-    pub fn host_allowed(&self, host: &str) -> Result<(), Denial> {
+    /// agent at `now`? True only while the kill switch is off, the host is a valid name (never
+    /// an address literal) listed in the policy, and the policy has not expired on the guard's
+    /// clock ([`Guard::time`], #183). An unlisted host is refused as such even when the policy
+    /// expired. Reads state only: records nothing, reserves nothing, so an agent cannot grow
+    /// the ledger by calling it. It decides nothing about a payment; [`Guard::evaluate`] still
+    /// does, after the challenge is known.
+    pub fn host_allowed(&self, host: &str, now: u64) -> Result<(), Denial> {
         if self.is_paused() {
             return Err(Denial::Paused);
         }
         let host = merchant_host(host)?;
-        if self.policy.domains.contains_key(&host) {
-            Ok(())
-        } else {
-            Err(Denial::DomainNotAllowed(host))
+        if !self.policy.domains.contains_key(&host) {
+            return Err(Denial::DomainNotAllowed(host));
+        }
+        self.unexpired(self.time(now))
+    }
+
+    /// Refuses once the policy's `expires_at` is reached at `at`, a time the guard's clock
+    /// gave ([`Guard::decision_time`] or [`Guard::time`]).
+    fn unexpired(&self, at: u64) -> Result<(), Denial> {
+        match self.policy.expiry_at(at) {
+            ExpiryState::Expired { .. } => Err(Denial::PolicyExpired),
+            ExpiryState::None | ExpiryState::Active { .. } => Ok(()),
         }
     }
 
@@ -880,6 +898,8 @@ impl Guard {
         // One clock (ADR-0031): never behind the ledger (a clock set back cannot reopen
         // budgets), never more than the tolerance ahead of the chain view (refused instead).
         let now = self.decision_time(now)?;
+        // The expiry is compared with the decision time, known only here (#183).
+        self.unexpired(now)?;
         let usage = self.usage(now);
         if usage.payments_last_minute >= u64::from(self.policy.max_payments_per_minute) {
             return Err(Denial::RateLimited {
@@ -948,6 +968,7 @@ impl Guard {
             return Err(Denial::InvalidFeeCeiling);
         }
         let now = self.decision_time(now)?;
+        self.unexpired(now)?;
         let since = now.saturating_sub(DAY_SECS);
         let count = self
             .ledger
@@ -1313,9 +1334,12 @@ mod tests {
     const FEE: u64 = 10_000;
 
     fn policy() -> Policy {
-        Policy::from_toml(
-            &format!(
-                r#"
+        Policy::from_toml(&policy_toml(), "testnet").unwrap()
+    }
+
+    fn policy_toml() -> String {
+        format!(
+            r#"
 network = "testnet"
 max_per_call_zats = 100000
 daily_budget_zats = 300000
@@ -1332,10 +1356,7 @@ daily_budget_zats = 160000
 pay_to = "utest1other"
 max_price_zats = 100000
 "#
-            ),
-            "testnet",
         )
-        .unwrap()
     }
 
     /// Tests of rules other than the clock floor: a chain view that follows the clock each call
@@ -2061,14 +2082,160 @@ max_price_zats = 100000
     }
 
     // I-108: the pre-network question. It reads state only.
+    /// The expiry of the expiring test policy: 1,000 s after `T0`.
+    const EXPIRY: u64 = T0 + 1_000;
+
+    /// The test guard (chain view following the clock) with `expires_at` = [`EXPIRY`].
+    fn expiring_guard() -> (tempfile::TempDir, Guard) {
+        let text = policy_toml().replacen(
+            "max_fee_zats = 10000\n",
+            &format!(
+                "max_fee_zats = 10000\nexpires_at = {}\n",
+                utc_string(EXPIRY)
+            ),
+            1,
+        );
+        let p = Policy::from_toml(&text, "testnet").unwrap();
+        assert_eq!(p.expires_at.map(PolicyExpiry::unix_secs), Some(EXPIRY));
+        let (d, mut g) = guard();
+        g.policy = p;
+        (d, g)
+    }
+
+    fn denied_codes(g: &Guard) -> Vec<String> {
+        g.ledger
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Denied { code, .. } => Some(code.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // #183: without `expires_at` nothing changes, at any date the clock agrees with.
+    #[test]
+    fn without_an_expiry_payments_are_approved_at_any_date() {
+        let (_d, mut g) = guard();
+        for t in [T0, T0 + 400 * DAY_SECS, T0 + 4_000 * DAY_SECS] {
+            let r = g
+                .evaluate(&intent("api.example.com", PAY_TO, 1_000), t)
+                .unwrap();
+            g.release(r, "test", t).unwrap();
+            assert_eq!(g.host_allowed("api.example.com", t), Ok(()));
+        }
+    }
+
+    // #183: approved before the expiry; at the expiry second and after, `policy_expired`, one
+    // ordinary `Denied` row, nothing reserved; internal operations and the dry run too.
+    #[test]
+    fn an_expired_policy_approves_nothing_and_records_the_denial() {
+        let (_d, mut g) = expiring_guard();
+        let pay = intent("api.example.com", PAY_TO, 1_000);
+        let r = g.evaluate(&pay, EXPIRY - 1).unwrap();
+        g.release(r, "test", EXPIRY - 1).unwrap();
+        let id = g.authorize_internal("split", FEE, EXPIRY - 1).unwrap();
+        g.release_internal(id, "test", EXPIRY - 1).unwrap();
+        let before = g.ledger.events().len();
+        let usage = g.usage(EXPIRY).total;
+
+        for t in [EXPIRY, EXPIRY + 1, EXPIRY + 30 * DAY_SECS] {
+            let refused = g.evaluate(&pay, t);
+            assert_eq!(refused, Err(Denial::PolicyExpired), "at {t}");
+            assert_eq!(refused.unwrap_err().code(), "policy_expired");
+            assert_eq!(g.check(&pay, t), Err(Denial::PolicyExpired));
+            assert_eq!(
+                g.authorize_internal("split", FEE, t),
+                Err(Denial::PolicyExpired)
+            );
+        }
+        // One Denied row (the per-minute pair rule holds back the repeat at EXPIRY + 1), then
+        // one more a month later; no Reserve and no Internal entry.
+        assert_eq!(denied_codes(&g), ["policy_expired", "policy_expired"]);
+        assert!(g.ledger.events()[before..]
+            .iter()
+            .all(|e| matches!(e, Event::Denied { .. })));
+        assert_eq!(g.usage(EXPIRY).total, usage);
+    }
+
+    // #183: the pre-network check refuses a listed host as `policy_expired` and an unlisted
+    // one as `merchant_not_allowed`, records nothing, and the kill switch still comes first.
+    #[test]
+    fn an_expired_policy_fetches_nothing_and_still_names_an_unlisted_host() {
+        let (_d, mut g) = expiring_guard();
+        assert_eq!(g.host_allowed("api.example.com", EXPIRY - 1), Ok(()));
+        let before = g.ledger.events().len();
+        for t in [EXPIRY, EXPIRY + DAY_SECS] {
+            assert_eq!(
+                g.host_allowed("api.example.com", t),
+                Err(Denial::PolicyExpired)
+            );
+            assert_eq!(
+                g.host_allowed("other.example.com", t),
+                Err(Denial::DomainNotAllowed("other.example.com".into()))
+            );
+            assert_eq!(g.host_allowed("127.0.0.1", t), Err(Denial::InvalidHost));
+        }
+        assert_eq!(
+            g.ledger.events().len(),
+            before,
+            "host_allowed records nothing"
+        );
+        g.pause("drill", EXPIRY).unwrap();
+        assert_eq!(
+            g.host_allowed("api.example.com", EXPIRY),
+            Err(Denial::Paused)
+        );
+    }
+
+    // #183, ADR-0031: the expiry is read on the guard's clock. A clock set back by less than
+    // the tolerance moves the stop by less than the tolerance; further back, the clock-state
+    // refusal applies.
+    #[test]
+    fn a_clock_set_back_moves_the_stop_by_at_most_the_tolerance() {
+        let (_d, g) = expiring_guard();
+        let pay = intent("api.example.com", PAY_TO, 1_000);
+        // Real time (the chain view) is past the expiry; the clock is set back.
+        let real = EXPIRY + 100;
+        let mut g = g.with_chain_view(real);
+        let back_within = real - (CLOCK_TOLERANCE_SECS - 1);
+        assert!(back_within < EXPIRY);
+        let r = g.evaluate(&pay, back_within);
+        assert!(r.is_ok(), "within the tolerance the clock decides: {r:?}");
+        g.release(r.unwrap(), "test", back_within).unwrap();
+        // Once real time is the tolerance past the expiry, no clock within the tolerance of
+        // the chain pays: the stop moved by at most CLOCK_TOLERANCE_SECS.
+        let mut g = g.with_chain_view(EXPIRY + CLOCK_TOLERANCE_SECS);
+        assert_eq!(
+            g.evaluate(&pay, EXPIRY - 1),
+            Err(Denial::ClockBehind),
+            "further back than the tolerance: the clock-state refusal"
+        );
+        assert_eq!(
+            g.authorize_internal("split", FEE, EXPIRY - 1),
+            Err(Denial::ClockBehind)
+        );
+        assert_eq!(g.evaluate(&pay, EXPIRY), Err(Denial::PolicyExpired));
+        assert_eq!(
+            g.authorize_internal("split", FEE, EXPIRY),
+            Err(Denial::PolicyExpired)
+        );
+        // The pre-network check reads the guard's clock: never earlier than the ledger's last
+        // entry, which the refusal above dated at the expiry.
+        assert_eq!(
+            g.host_allowed("api.example.com", EXPIRY - 1),
+            Err(Denial::PolicyExpired)
+        );
+    }
+
     #[test]
     fn host_allowed_is_the_kill_switch_and_the_allowlist_and_records_nothing() {
         let (_d, mut g) = guard();
         let events = g.ledger.events().len();
-        assert_eq!(g.host_allowed("api.example.com"), Ok(()));
-        assert_eq!(g.host_allowed("API.Example.COM."), Ok(()));
+        assert_eq!(g.host_allowed("api.example.com", T0), Ok(()));
+        assert_eq!(g.host_allowed("API.Example.COM.", T0), Ok(()));
         assert_eq!(
-            g.host_allowed("other.example.com"),
+            g.host_allowed("other.example.com", T0),
             Err(Denial::DomainNotAllowed("other.example.com".into()))
         );
         for bad in [
@@ -2078,12 +2245,12 @@ max_price_zats = 100000
             "[::1]",
             "é.com",
         ] {
-            assert_eq!(g.host_allowed(bad), Err(Denial::InvalidHost), "{bad:?}");
+            assert_eq!(g.host_allowed(bad, T0), Err(Denial::InvalidHost), "{bad:?}");
         }
         g.pause("incident", T0).unwrap();
         let paused = g.ledger.events().len();
-        assert_eq!(g.host_allowed("api.example.com"), Err(Denial::Paused));
-        assert_eq!(g.host_allowed("other.example.com"), Err(Denial::Paused));
+        assert_eq!(g.host_allowed("api.example.com", T0), Err(Denial::Paused));
+        assert_eq!(g.host_allowed("other.example.com", T0), Err(Denial::Paused));
         assert_eq!(g.ledger.events().len(), paused, "records nothing");
         assert_eq!(paused, events + 1, "only the pause itself was recorded");
     }
@@ -2101,7 +2268,7 @@ max_price_zats = 100000
             "127.0.0.0x1",
             "1.2.3.4.",
         ] {
-            assert_eq!(g.host_allowed(ip), Err(Denial::InvalidHost), "{ip}");
+            assert_eq!(g.host_allowed(ip, T0), Err(Denial::InvalidHost), "{ip}");
             assert_eq!(
                 g.check(&intent(ip, PAY_TO, 1000), T0),
                 Err(Denial::InvalidHost),
@@ -2110,11 +2277,11 @@ max_price_zats = 100000
         }
         // Names that merely contain digits stay valid names.
         assert_eq!(
-            g.host_allowed("1password.example"),
+            g.host_allowed("1password.example", T0),
             Err(Denial::DomainNotAllowed("1password.example".into()))
         );
         assert_eq!(
-            g.host_allowed("api.example.com"),
+            g.host_allowed("api.example.com", T0),
             Ok(()),
             "a listed name is unaffected"
         );

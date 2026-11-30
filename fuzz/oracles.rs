@@ -170,7 +170,7 @@ pub fn url_host(data: &[u8]) {
     assert!(!t.host.is_empty());
     assert!(!t.host.contains(['@', '/', '?', '#']));
     assert!(t.https == text.starts_with("https://"));
-    let name = HOST_GUARD.with(|g| match g.guard.host_allowed(&t.host) {
+    let name = HOST_GUARD.with(|g| match g.guard.host_allowed(&t.host, 1_800_000_000) {
         Err(zenvoy_guard::Denial::DomainNotAllowed(h)) => Some(h),
         Err(zenvoy_guard::Denial::InvalidHost) => None,
         other => panic!("unexpected answer for an empty allowlist: {other:?}"),

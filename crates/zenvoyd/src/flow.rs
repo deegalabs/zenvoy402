@@ -757,12 +757,12 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             ));
         }
         // The daemon contacts only hosts the operator listed, and only while payments are not
-        // paused: the guard says so before any request leaves (ADR-0011). Nothing is
-        // recorded, so this cannot be used to grow the ledger.
+        // paused and the policy has not expired: the guard says so before any request leaves
+        // (ADR-0011, #183). Nothing is recorded, so this cannot be used to grow the ledger.
         self.guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .host_allowed(&target.host)
+            .host_allowed(&target.host, (self.now)())
             .map_err(|d| {
                 warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(&target.host)), "request refused before any network access");
                 AgentError::new(d.code(), "the request was refused by the operator's policy")
