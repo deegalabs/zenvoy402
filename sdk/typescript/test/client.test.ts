@@ -113,6 +113,7 @@ test("error codes map to typed errors", async () => {
     ["payee_mismatch", PolicyDenied],
     ["budget_exhausted", PolicyDenied],
     ["paused", PolicyDenied],
+    ["policy_expired", PolicyDenied],
     ["payment_failed", PaymentFailed],
     ["fetch_failed", MerchantError],
     ["response_too_large", MerchantError],

@@ -85,6 +85,15 @@
       ]
     },
     {
+      "code": "policy_expired",
+      "sdk_class": "PolicyDenied",
+      "money_moved": "no",
+      "fallback": { "retryable": false, "owner_action": true },
+      "cases": [
+        { "when": "always", "retryable": false, "owner_action": true }
+      ]
+    },
+    {
       "code": "payment_failed",
       "sdk_class": "PaymentFailed",
       "money_moved": "maybe",

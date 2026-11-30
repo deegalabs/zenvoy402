@@ -41,6 +41,7 @@ const CODES: &[(&str, Contract)] = &[
     ("rate_limited", c(true, false)),
     ("budget_exhausted", c(true, false)),
     ("paused", c(false, true)),
+    ("policy_expired", c(false, true)),
     ("payment_failed", c(true, true)),
     ("not_accepted", c(true, false)),
     ("fetch_failed", c(true, false)),

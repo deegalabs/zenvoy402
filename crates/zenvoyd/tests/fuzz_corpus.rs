@@ -348,6 +348,20 @@ fn seeds_reach_the_accept_and_refuse_paths() {
         .expect("policy seed");
     let text = String::from_utf8(valid.1).unwrap();
     assert!(zenvoy_guard::Policy::from_toml(&text, "testnet").is_ok());
+    // #183: the expiry seeds reach both sides of the expires_at parser.
+    let policy_seed = |name: &str| {
+        let (_, bytes) = inputs("seeds", "policy")
+            .into_iter()
+            .find(|(n, _)| n.ends_with(name))
+            .expect("policy seed");
+        zenvoy_guard::Policy::from_toml(&String::from_utf8(bytes).unwrap(), "testnet")
+    };
+    assert!(policy_seed("expires-at-utc.toml")
+        .unwrap()
+        .expires_at
+        .is_some());
+    assert!(policy_seed("expires-at-offset.toml").is_err());
+    assert!(policy_seed("expires-at-local.toml").is_err());
     use zenvoy_x402::{parse_payment_required, select_option, ZcashNetwork};
     let (name, spec) = &inputs("seeds", "x402_challenge")
         .into_iter()

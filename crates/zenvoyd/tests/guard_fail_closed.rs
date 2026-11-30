@@ -1096,3 +1096,109 @@ fn the_unisolated_flag_exists_only_on_run() {
         assert!(text.contains("unexpected argument"), "{args:?}: {text}");
     }
 }
+
+/// #183: `policy.toml` with `expires_at` = `at` (UTC), written 0600 with a top-level key placed
+/// before the domain tables.
+#[cfg(unix)]
+fn write_expiring_policy(dir: &Path, network: &str, at: Option<u64>) {
+    use std::os::unix::fs::PermissionsExt;
+    let expiry = at
+        .map(|t| format!("expires_at = {}\n", zenvoy_guard::utc_string(t)))
+        .unwrap_or_default();
+    let text = format!(
+        "network = \"{network}\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
+         max_payments_per_minute = 10\n{expiry}\n[domains.\"api.example.com\"]\n\
+         pay_to = \"{ADDR}\"\nmax_price_zats = 50000\n"
+    );
+    let path = dir.join("policy.toml");
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// #183: `policy-check` prints the expiry: none, a future one with the days left, or a past
+/// one with exit status 1. On mainnet, a policy without one gets an info line and the exit
+/// status does not change.
+#[cfg(unix)]
+#[test]
+fn policy_check_prints_the_expiry() {
+    let check = |network: &str, at: Option<u64>| {
+        let d = support::data_tempdir();
+        write_expiring_policy(d.path(), network, at);
+        let args: &[&str] = if network == "mainnet" {
+            &["--network", "mainnet", "--allow-mainnet", "policy-check"]
+        } else {
+            &["policy-check"]
+        };
+        let out = zenvoyd(d.path(), args, "");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr(&out),
+        )
+    };
+    const INFO: &str = "info: no expiry set; consider expires_at for an unattended deployment";
+
+    let (code, stdout, err) = check("testnet", None);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        stdout.contains("expires: none") && !stdout.contains(INFO),
+        "{stdout}"
+    );
+
+    let (code, stdout, err) = check("mainnet", None);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        stdout.contains("expires: none") && stdout.contains(INFO),
+        "{stdout}"
+    );
+
+    let at = now() + 10 * 86_400 + 3_600;
+    let (code, stdout, err) = check("mainnet", Some(at));
+    assert_eq!(code, Some(0), "{err}");
+    let line = format!("expires: {} (in 10 days)", zenvoy_guard::utc_string(at));
+    assert!(stdout.contains(&line) && !stdout.contains(INFO), "{stdout}");
+
+    let at = now() - 60;
+    let (code, stdout, err) = check("testnet", Some(at));
+    assert_eq!(code, Some(EXIT_ERROR), "{stdout}");
+    assert!(
+        stdout.contains(&format!("expired at {}", zenvoy_guard::utc_string(at))),
+        "{stdout}"
+    );
+    assert!(err.contains("the policy expired"), "{err}");
+
+    // Beyond the 5-year horizon: a policy error.
+    let (code, _, err) = check("testnet", Some(now() + 6 * 366 * 86_400));
+    assert_eq!(code, Some(EXIT_ERROR), "{err}");
+    assert!(err.contains("5 years"), "{err}");
+}
+
+/// #183: an expired policy does not stop the daemon from opening its guard (one warning), and
+/// the guard refuses the payment before any network access; an expiry beyond the horizon is
+/// refused at start.
+#[cfg(unix)]
+#[test]
+fn an_expired_policy_opens_and_refuses_before_the_network() {
+    let d = support::data_tempdir();
+    init(d.path());
+    write_expiring_policy(d.path(), "testnet", Some(now() - 60));
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "denied: the policy expired");
+    assert_eq!(
+        stderr(&out)
+            .matches("all payments and fetches are refused")
+            .count(),
+        1,
+        "one start warning: {}",
+        stderr(&out)
+    );
+    let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
+    assert!(
+        ledger.contains("\"policy_expired\"") && !ledger.contains("\"kind\":\"reserve\""),
+        "{ledger}"
+    );
+
+    write_expiring_policy(d.path(), "testnet", Some(now() + 6 * 366 * 86_400));
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "5 years");
+}
