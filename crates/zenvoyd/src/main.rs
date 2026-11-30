@@ -1600,6 +1600,46 @@ fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
 }
 
 #[cfg(test)]
+mod expiry_line_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::expiry_line;
+    use zenvoy_guard::Policy;
+
+    const AT: u64 = 1_803_859_200; // 2027-03-01T00:00:00Z
+
+    fn line(expiry: Option<&str>, now: u64) -> String {
+        let extra = expiry
+            .map(|e| format!("expires_at = {e}\n"))
+            .unwrap_or_default();
+        let text = format!(
+            "network = \"testnet\"\nmax_per_call_zats = 1\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 1\n{extra}"
+        );
+        expiry_line(Policy::from_toml(&text, "testnet").unwrap().expiry_at(now))
+    }
+
+    // #183: the days left are whole days, rounded down; the expiry second itself is expired.
+    #[test]
+    fn the_expiry_line_counts_whole_days_left() {
+        let e = Some("2027-03-01T00:00:00Z");
+        assert_eq!(line(None, AT), "expires: none");
+        assert_eq!(
+            line(e, AT - 1),
+            "expires: 2027-03-01T00:00:00Z (in less than 1 day)"
+        );
+        assert_eq!(
+            line(e, AT - 86_400),
+            "expires: 2027-03-01T00:00:00Z (in 1 day)"
+        );
+        assert_eq!(
+            line(e, AT - 2 * 86_400 - 5),
+            "expires: 2027-03-01T00:00:00Z (in 2 days)"
+        );
+        assert_eq!(line(e, AT), "expired at 2027-03-01T00:00:00Z");
+    }
+}
+
+#[cfg(test)]
 mod hygiene_tests {
     use super::*;
 

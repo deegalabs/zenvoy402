@@ -834,9 +834,9 @@ impl Guard {
 
     /// Pre-network check (ADR-0011 amendment): may the daemon contact `host` at all for an
     /// agent at `now`? True only while the kill switch is off, the host is a valid name (never
-    /// an address literal) listed in the policy, and the policy has not expired on the guard's
-    /// clock ([`Guard::time`], #183). An unlisted host is refused as such even when the policy
-    /// expired. Reads state only: records nothing, reserves nothing, so an agent cannot grow
+    /// an address literal) listed in the policy, and the policy has not expired at the latest
+    /// time the guard knows: the clock, the chain view or the ledger's last entry (#183). An
+    /// unlisted host is refused as such even when the policy expired. Reads state only: records nothing, reserves nothing, so an agent cannot grow
     /// the ledger by calling it. It decides nothing about a payment; [`Guard::evaluate`] still
     /// does, after the challenge is known.
     pub fn host_allowed(&self, host: &str, now: u64) -> Result<(), Denial> {
@@ -847,7 +847,13 @@ impl Guard {
         if !self.policy.domains.contains_key(&host) {
             return Err(Denial::DomainNotAllowed(host));
         }
-        self.unexpired(self.time(now))
+        // No clock-state refusal here (a fetch moves no money), so the expiry is read at the
+        // latest time the guard knows: neither a clock set back nor a chain view that stopped
+        // moving reopens fetches after it; disagreeing clocks can only stop them earlier.
+        let latest = now
+            .max(self.chain_at(now).unwrap_or(0))
+            .max(self.ledger.last_ts());
+        self.unexpired(latest)
     }
 
     /// Refuses once the policy's `expires_at` is reached at `at`, a time the guard's clock
@@ -2226,6 +2232,33 @@ max_price_zats = 100000
             g.host_allowed("api.example.com", EXPIRY - 1),
             Err(Denial::PolicyExpired)
         );
+    }
+
+    // #183: the pre-network check has no clock-state refusal, so it reads the expiry at the
+    // latest time the guard knows. Neither a clock set back far on an idle ledger nor a chain
+    // view that stopped moving reopens fetches after the expiry.
+    #[test]
+    fn a_clock_set_back_or_a_stalled_chain_view_fetches_nothing_after_the_expiry() {
+        let (_d, g) = expiring_guard();
+        let g = g.with_chain_view(EXPIRY + CLOCK_TOLERANCE_SECS);
+        assert!(g.ledger.last_ts() < EXPIRY);
+        for back in [T0, EXPIRY - 1, 0] {
+            assert_eq!(
+                g.host_allowed("api.example.com", back),
+                Err(Denial::PolicyExpired),
+                "clock at {back}"
+            );
+        }
+        // A chain view that stopped moving (lightwalletd stalled) does not hold the clock back
+        // past the expiry either.
+        let g = g.with_chain_view(EXPIRY - 3 * 3600);
+        assert_eq!(
+            g.host_allowed("api.example.com", EXPIRY),
+            Err(Denial::PolicyExpired)
+        );
+        // Before the expiry on every clock the guard knows, fetches go on.
+        let g = g.with_chain_view(EXPIRY - 1);
+        assert_eq!(g.host_allowed("api.example.com", EXPIRY - 1), Ok(()));
     }
 
     #[test]
