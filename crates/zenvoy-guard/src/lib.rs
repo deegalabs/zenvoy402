@@ -7,6 +7,7 @@
 //! global budget. Approved amounts are *reserved* immediately and count against budgets until
 //! released.
 
+pub mod audit;
 pub mod ledger;
 pub mod policy;
 
@@ -27,7 +28,7 @@ const MAX_RESOURCE_BYTES: usize = 256;
 const UNLISTED_HOST_LABEL: &str = "<unlisted>";
 /// How far before its reservation a wallet spend may be dated and still match it: a mined
 /// spend carries the miner's block time, which can trail the local clock.
-const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
+pub const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
 /// Recorded as the txid when a matching wallet spend has no known txid.
 const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";
 /// How far the clock may run ahead of the wallet's chain view (the time of the newest block
@@ -1118,39 +1119,16 @@ impl Guard {
         now: u64,
     ) -> Result<ReconcileReport, Denial> {
         let events = self.ledger.events();
-        let committed_txids: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match e {
-                Event::Commit { txid, .. } => Some(txid.as_str()),
-                _ => None,
-            })
-            .collect();
         // A wallet that lacks a payment the ledger committed inside its window is not the
         // database (or not the whole database) the payments were built in: it cannot show
         // that a stale payment was never built, so nothing is released against it.
-        let wallet_txids: Vec<&str> = wallet
-            .spends
-            .iter()
-            .filter_map(|s| s.txid.as_deref())
-            .collect();
         let wallet_complete = events.iter().all(|e| match e {
-            Event::Commit { ts, txid, .. }
-                if *ts >= wallet.since.saturating_add(RECONCILE_SLACK_SECS)
-                    && txid != UNKNOWN_TXID =>
-            {
-                wallet_txids.contains(&txid.as_str())
+            Event::Commit { ts, txid, .. } if commit_in_window(*ts, txid, wallet.since) => {
+                wallet_holds(wallet, txid)
             }
             _ => true,
         });
-        let mut claimed: Vec<bool> = wallet
-            .spends
-            .iter()
-            .map(|s| {
-                s.txid
-                    .as_deref()
-                    .is_some_and(|t| committed_txids.contains(&t))
-            })
-            .collect();
+        let mut claimed = claimed_by_commits(events, &wallet.spends);
         // ADR-0032: a release needs the ledger to show that the database read now was already
         // the one in use when the reservation was made: the last database record written
         // before the reservation, in ledger order, names it. A missing record, or an unknown
@@ -1184,33 +1162,15 @@ impl Guard {
             })
             .filter(|(id, ..)| !self.in_flight.contains(id) && self.ensure_open(*id).is_ok())
             .collect();
-
-        // Two passes so an unknown-payee spend is only used once exact matches are assigned.
-        let mut matched: Vec<Option<usize>> = vec![None; stale.len()];
-        for exact in [true, false] {
-            for (slot, (_, ts, pay_to, amount)) in matched.iter_mut().zip(&stale) {
-                if slot.is_some() {
-                    continue;
-                }
-                let earliest = ts.saturating_sub(RECONCILE_SLACK_SECS);
-                let found = wallet.spends.iter().enumerate().position(|(i, s)| {
-                    !claimed.get(i).copied().unwrap_or(true)
-                        && s.amount_zats == *amount
-                        && if exact {
-                            s.pay_to == *pay_to
-                        } else {
-                            s.pay_to.is_empty()
-                        }
-                        && s.ts >= earliest
-                });
-                if let Some(i) = found {
-                    if let Some(c) = claimed.get_mut(i) {
-                        *c = true;
-                    }
-                    *slot = Some(i);
-                }
-            }
-        }
+        let candidates: Vec<PaymentCandidate<'_>> = stale
+            .iter()
+            .map(|(_, ts, pay_to, amount)| PaymentCandidate {
+                reserved_at: *ts,
+                pay_to,
+                amount_zats: *amount,
+            })
+            .collect();
+        let matched = assign_spends(&wallet.spends, &mut claimed, &candidates);
 
         let mut report = ReconcileReport::default();
         for ((id, ts, ..), slot) in stale.into_iter().zip(matched) {
@@ -1245,6 +1205,11 @@ impl Guard {
         Ok(report)
     }
 
+    /// The ledger's entries in order, for read-only views ([`audit::classify`], [`audit::rows`]).
+    pub fn ledger_events(&self) -> &[Event] {
+        self.ledger.events()
+    }
+
     /// Ids of reservations not yet committed or released, oldest first.
     pub fn open_reservations(&self) -> Vec<u64> {
         self.open_reserves().into_iter().map(|(id, _)| id).collect()
@@ -1276,6 +1241,85 @@ impl Guard {
             Err(Denial::UnknownReservation(id))
         }
     }
+}
+
+/// A reservation as the match rule sees it: when it was made, its payee and its price.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PaymentCandidate<'a> {
+    pub(crate) reserved_at: u64,
+    pub(crate) pay_to: &'a str,
+    pub(crate) amount_zats: u64,
+}
+
+/// The one match predicate between a wallet spend and a reservation, shared by
+/// [`Guard::reconcile_stale`] and the audit classifier ([`audit::classify`]): the amount is
+/// equal, the payee is equal (`exact`) or unknown (not `exact`), and the spend is dated no
+/// more than [`RECONCILE_SLACK_SECS`] before the reservation.
+fn could_be_payment(spend: &ObservedSpend, candidate: &PaymentCandidate<'_>, exact: bool) -> bool {
+    spend.amount_zats == candidate.amount_zats
+        && if exact {
+            spend.pay_to == candidate.pay_to
+        } else {
+            spend.pay_to.is_empty()
+        }
+        && spend.ts >= candidate.reserved_at.saturating_sub(RECONCILE_SLACK_SECS)
+}
+
+/// For each spend, whether a `Commit` already records it by txid (so no reservation may match
+/// it by amount).
+fn claimed_by_commits(events: &[Event], spends: &[ObservedSpend]) -> Vec<bool> {
+    spends
+        .iter()
+        .map(|s| {
+            s.txid.as_deref().is_some_and(|t| {
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::Commit { txid, .. } if txid == t))
+            })
+        })
+        .collect()
+}
+
+/// Assigns unclaimed spends to `candidates`, oldest candidate first, in two passes so an
+/// unknown-payee spend is only used once exact-payee matches are assigned. Marks each spend it
+/// assigns in `claimed`; returns, per candidate, the index of its spend.
+fn assign_spends(
+    spends: &[ObservedSpend],
+    claimed: &mut [bool],
+    candidates: &[PaymentCandidate<'_>],
+) -> Vec<Option<usize>> {
+    let mut matched: Vec<Option<usize>> = vec![None; candidates.len()];
+    for exact in [true, false] {
+        for (slot, candidate) in matched.iter_mut().zip(candidates) {
+            if slot.is_some() {
+                continue;
+            }
+            let found = spends.iter().enumerate().position(|(i, s)| {
+                !claimed.get(i).copied().unwrap_or(true) && could_be_payment(s, candidate, exact)
+            });
+            if let Some(i) = found {
+                if let Some(c) = claimed.get_mut(i) {
+                    *c = true;
+                }
+                *slot = Some(i);
+            }
+        }
+    }
+    matched
+}
+
+/// Whether a commit falls where a wallet window read from `since` must hold it: dated at or
+/// after `since` plus the slack, with a txid the ledger actually knows.
+fn commit_in_window(ts: u64, txid: &str, since: u64) -> bool {
+    ts >= since.saturating_add(RECONCILE_SLACK_SECS) && txid != UNKNOWN_TXID
+}
+
+/// Whether the wallet window holds a spend with this txid.
+fn wallet_holds(wallet: &WalletWindow, txid: &str) -> bool {
+    wallet
+        .spends
+        .iter()
+        .any(|s| s.txid.as_deref() == Some(txid))
 }
 
 fn add_to(per_host: &mut Vec<(String, u64)>, host: &str, v: u64) {
@@ -3140,5 +3184,315 @@ max_price_zats = 100000
             g.evaluate(&intent("data.example.org", "utest1other", 20_000), T0 + 1),
             Err(Denial::ExceedsDailyBudget)
         );
+    }
+
+    // ----- Audit export (#184): classification and rows, read-only -----
+
+    use crate::audit::{classify, rows, Row, Settlement, SpendClass};
+
+    fn classes(g: &Guard, w: &WalletWindow) -> Vec<SpendClass> {
+        classify(g.ledger_events(), w)
+            .spends
+            .into_iter()
+            .map(|s| s.class)
+            .collect()
+    }
+
+    #[test]
+    fn a_wallet_spend_with_no_reservation_is_unauthorised() {
+        let (_d, g) = guard_db();
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")]);
+        let c = classify(g.ledger_events(), &w);
+        assert_eq!(c.spends[0].class, SpendClass::Unauthorised);
+        assert_eq!(c.unauthorised(), 1);
+    }
+
+    #[test]
+    fn a_committed_payment_matches_its_wallet_spend_by_txid() {
+        let (_d, mut g) = guard_db();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let id = r.id();
+        g.commit(r, "aa11", T0 + 5).unwrap();
+        // Another amount: only the txid can match it.
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 7, "aa11")]);
+        assert_eq!(
+            classes(&g, &w),
+            vec![SpendClass::Matched { reservation: id }]
+        );
+        assert!(classify(g.ledger_events(), &w).unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn a_commit_the_wallet_does_not_hold_is_unconfirmed() {
+        let (_d, mut g) = guard_db();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + SLACK)
+            .unwrap();
+        let id = r.id();
+        g.commit(r, "aa11", T0 + SLACK + 5).unwrap();
+        let w = WalletWindow {
+            since: T0,
+            ..window(LATER, vec![])
+        };
+        assert_eq!(classify(g.ledger_events(), &w).unconfirmed, vec![id]);
+        // A commit too close to the window's start (within the slack) is not judged.
+        let w = WalletWindow {
+            since: T0 + 10,
+            ..w
+        };
+        assert!(classify(g.ledger_events(), &w).unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn a_commit_with_the_unknown_txid_marker_is_matched_by_amount() {
+        let (d, mut g) = guard_db();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let w = window(LATER, vec![spent(T0 + 40, PAY_TO, 50_000)]);
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        assert_eq!(rep.committed, vec![(r.id, UNKNOWN_TXID.to_string())]);
+        assert_eq!(
+            classes(&g, &w),
+            vec![SpendClass::MatchedByAmount { reservation: r.id }]
+        );
+        let paid = rows(g.ledger_events(), FEE)
+            .into_iter()
+            .find_map(|row| match row {
+                Row::Payment { settlement, .. } => Some(settlement),
+                _ => None,
+            });
+        assert!(matches!(paid, Some(Settlement::PaidMatchedByAmount { .. })));
+        // The marker is never a txid: it is not reported unconfirmed.
+        assert!(classify(g.ledger_events(), &window(LATER, vec![]))
+            .unconfirmed
+            .is_empty());
+    }
+
+    #[test]
+    fn a_released_payment_the_wallet_shows_is_unauthorised() {
+        let (_d, mut g) = guard_db();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.release(r, "not sent", T0 + 1).unwrap();
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "z9")]);
+        assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised]);
+    }
+
+    #[test]
+    fn wallet_spends_before_the_genesis_are_before_ledger_not_unauthorised() {
+        // A reset ledger: new genesis at T0, wallet spends from before it.
+        let (_d, g) = guard_db();
+        let w = WalletWindow {
+            since: 0,
+            ..window(
+                LATER,
+                vec![
+                    spent_tx(T0 - 3_600, PAY_TO, 50_000, "old"),
+                    spent_tx(T0 + 10, PAY_TO, 50_000, "new"),
+                ],
+            )
+        };
+        assert_eq!(
+            classes(&g, &w),
+            vec![SpendClass::BeforeLedger, SpendClass::Unauthorised]
+        );
+    }
+
+    /// The ledger after `build`, restarted so every reservation is stale, classified and then
+    /// reconciled against `spends`: the spends the export assigns by amount are exactly the
+    /// ones reconciliation commits, to the same reservations.
+    fn assert_export_agrees_with_reconcile(
+        case: &str,
+        build: impl FnOnce(&mut Guard),
+        spends: Vec<ObservedSpend>,
+    ) {
+        let (d, mut g) = guard_db();
+        build(&mut g);
+        let mut g = restarted(&d, g);
+        let w = window(LATER, spends);
+        let by_amount: Vec<(u64, Option<String>)> = classify(g.ledger_events(), &w)
+            .spends
+            .into_iter()
+            .filter_map(|s| match s.class {
+                SpendClass::MatchedByAmount { reservation } => Some((reservation, s.spend.txid)),
+                _ => None,
+            })
+            .collect();
+        let rep = g.reconcile_stale(&w, LATER, LATER).unwrap();
+        let mut committed: Vec<(u64, Option<String>)> = rep
+            .committed
+            .into_iter()
+            .map(|(id, txid)| (id, (txid != UNKNOWN_TXID).then_some(txid)))
+            .collect();
+        let mut by_amount = by_amount;
+        by_amount.sort();
+        committed.sort();
+        assert_eq!(by_amount, committed, "{case}");
+    }
+
+    #[test]
+    fn the_export_matches_by_amount_exactly_what_reconciliation_commits() {
+        let pay = |g: &mut Guard, host: &str, to: &'static str, amount: u64, ts: u64| {
+            g.evaluate(&intent(host, to, amount), ts).unwrap()
+        };
+        assert_export_agrees_with_reconcile(
+            "one open reservation, one matching spend",
+            |g| {
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0);
+            },
+            vec![spent_tx(T0 + 40, PAY_TO, 50_000, "e1")],
+        );
+        assert_export_agrees_with_reconcile(
+            "spend dated more than the slack before the reservation",
+            |g| {
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0 + SLACK + 10);
+            },
+            vec![spent_tx(T0, PAY_TO, 50_000, "e2")],
+        );
+        assert_export_agrees_with_reconcile(
+            "another payee, another amount",
+            |g| {
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0);
+            },
+            vec![
+                spent_tx(T0 + 40, "utest1other", 50_000, "e3"),
+                spent_tx(T0 + 41, PAY_TO, 50_001, "e4"),
+            ],
+        );
+        assert_export_agrees_with_reconcile(
+            "exact payee assigned before unknown payee",
+            |g| {
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0);
+                let _ = pay(g, "data.example.org", "utest1other", 50_000, T0 + 1);
+            },
+            vec![
+                spent(T0 + 40, "", 50_000),
+                spent_tx(T0 + 41, "utest1other", 50_000, "e5"),
+            ],
+        );
+        assert_export_agrees_with_reconcile(
+            "two reservations, one spend",
+            |g| {
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0);
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0 + 1);
+            },
+            vec![spent_tx(T0 + 40, PAY_TO, 50_000, "e6")],
+        );
+        assert_export_agrees_with_reconcile(
+            "a spend a commit already records is not matched again",
+            |g| {
+                let r = pay(g, "api.example.com", PAY_TO, 50_000, T0);
+                g.commit(r, "e7", T0 + 2).unwrap();
+                let _ = pay(g, "api.example.com", PAY_TO, 50_000, T0 + 3);
+            },
+            vec![spent_tx(T0 + 40, PAY_TO, 50_000, "e7")],
+        );
+    }
+
+    #[test]
+    fn rows_list_every_decision_kind_with_its_fields() {
+        let (_d, mut g) = guard_db();
+        assert!(g.record_policy("p1", T0).unwrap());
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 1)
+            .unwrap();
+        let paid_id = paid.id();
+        g.commit(paid, "aa11", T0 + 2).unwrap();
+        let released = g
+            .evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 3)
+            .unwrap();
+        let released_id = released.id();
+        g.release(released, "not sent", T0 + 4).unwrap();
+        let open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 2_000), T0 + 5)
+            .unwrap();
+        let internal = g.authorize_internal("note split", 7_000, T0 + 6).unwrap();
+        assert!(g
+            .evaluate(&intent("evil.example.net", PAY_TO, 1), T0 + 7)
+            .is_err());
+        assert!(g.record_policy("p2", T0 + 8).unwrap());
+        g.pause("operator", T0 + 9).unwrap();
+        g.resume(T0 + 10).unwrap();
+
+        let p1 = Some("p1".to_string());
+        let rs = rows(g.ledger_events(), FEE);
+        assert_eq!(rs.len(), 9, "{rs:?}");
+        assert_eq!(
+            rs[0],
+            Row::PolicyLoaded {
+                ts: T0,
+                sha256: "p1".into()
+            }
+        );
+        assert!(
+            matches!(&rs[1], Row::Payment { id, host, pay_to, amount_zats: 50_000, resource, fee_ceiling, settlement: Settlement::Paid { ts, txid }, policy_sha256, ts: _ }
+            if *id == paid_id && host == "api.example.com" && pay_to == PAY_TO && resource == "/data"
+            && fee_ceiling.zats == FEE && !fee_ceiling.from_current_policy && *ts == T0 + 2 && txid == "aa11" && *policy_sha256 == p1)
+        );
+        assert!(
+            matches!(&rs[2], Row::Payment { id, settlement: Settlement::Released { ts, reason }, .. }
+            if *id == released_id && *ts == T0 + 4 && reason == "not sent")
+        );
+        assert!(
+            matches!(&rs[3], Row::Payment { id, settlement: Settlement::Open, .. } if *id == open.id())
+        );
+        assert!(
+            matches!(&rs[4], Row::Internal { id, purpose, fee_ceiling, .. }
+            if *id == internal && purpose == "note split" && fee_ceiling.zats == 7_000)
+        );
+        assert!(
+            matches!(&rs[5], Row::Refused { host, unlisted: true, code, suppressed: 0, policy_sha256, .. }
+            if host == UNLISTED_HOST_LABEL && !code.is_empty() && *policy_sha256 == p1)
+        );
+        assert_eq!(
+            rs[6],
+            Row::PolicyLoaded {
+                ts: T0 + 8,
+                sha256: "p2".into()
+            }
+        );
+        assert!(matches!(&rs[7], Row::Pause { reason, .. } if reason == "operator"));
+        assert!(matches!(rs[8], Row::Resume { .. }));
+    }
+
+    #[test]
+    fn a_format_1_line_exports_with_the_current_fee_ceiling_and_says_so() {
+        let events = vec![
+            Event::Genesis {
+                created_at: T0,
+                format: None,
+            },
+            Event::Reserve {
+                id: 1,
+                ts: T0 + 1,
+                host: "api.example.com".into(),
+                pay_to: PAY_TO.into(),
+                amount_zats: 5,
+                resource: "/data".into(),
+                fee_ceiling_zats: None,
+            },
+        ];
+        assert!(
+            matches!(&rows(&events, 1_234)[0], Row::Payment { fee_ceiling, .. }
+            if fee_ceiling.zats == 1_234 && fee_ceiling.from_current_policy)
+        );
+    }
+
+    #[test]
+    fn classifying_and_listing_append_nothing() {
+        let (_d, mut g) = guard_db();
+        let _ = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let before = g.ledger_events().to_vec();
+        let w = window(LATER, vec![spent(T0 + 40, PAY_TO, 50_000)]);
+        let _ = classify(g.ledger_events(), &w);
+        let _ = rows(g.ledger_events(), FEE);
+        assert_eq!(g.ledger_events(), before.as_slice());
     }
 }
