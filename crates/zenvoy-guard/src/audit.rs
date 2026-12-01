@@ -156,7 +156,13 @@ pub fn classify(events: &[Event], wallet: &WalletWindow) -> Classification {
             let fits = reserves.get(&id).is_some_and(|r| {
                 s.amount_zats == r.amount_zats && (s.pay_to.is_empty() || s.pay_to == r.pay_to)
             });
-            (fits && used.insert(id)).then_some(SpendClass::Matched { reservation: id })
+            // A spend under a committed txid that does not fit is unauthorised whatever its
+            // date: the ledger names its txid, so it is never `before_ledger`.
+            Some(if fits && used.insert(id) {
+                SpendClass::Matched { reservation: id }
+            } else {
+                SpendClass::Unauthorised
+            })
         })
         .collect();
     for group in [&open, &by_amount] {

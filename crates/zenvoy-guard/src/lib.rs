@@ -3275,6 +3275,13 @@ max_price_zats = 100000
             .unwrap();
         let w = window(LATER, vec![spent_tx(T0 + 60, PAY_TO, 7, "aa11")]);
         assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised]);
+        // Nor does a date before the genesis excuse it: the ledger names its txid, so it is
+        // not a spend the ledger knows nothing about.
+        let w = WalletWindow {
+            since: 0,
+            ..window(LATER, vec![spent_tx(T0 - 3_600, PAY_TO, 7, "aa11")])
+        };
+        assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised]);
     }
 
     #[test]
