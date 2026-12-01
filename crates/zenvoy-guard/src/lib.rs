@@ -415,6 +415,8 @@ pub struct Guard {
     chain_view: Option<u64>,
     /// The last [`Guard::clock_state`] given out by [`Guard::clock_transition`].
     clock_reported: ClockState,
+    /// Whether [`Guard::expiry_report`] last reported the policy expired (#189).
+    expiry_reported: bool,
     /// Unit tests of the other rules: the chain view follows the clock each call passes, as a
     /// wallet that syncs would. Any explicit chain view turns it off. Never in a build.
     #[cfg(test)]
@@ -432,6 +434,7 @@ impl Guard {
             suppressed_denials: 0,
             chain_view: None,
             clock_reported: ClockState::Agrees,
+            expiry_reported: false,
             #[cfg(test)]
             chain_follows_clock: false,
         }
@@ -528,6 +531,17 @@ impl Guard {
             self.clock_reported = state;
             state
         })
+    }
+
+    /// Whether the policy has expired at the guard's clock `now` ([`Policy::expiry_at`], #183):
+    /// `Some(true)` the first time it is reported expired, `Some(false)` on later reports,
+    /// `None` while it has not expired. Lets the daemon stop its internal operations and log
+    /// that once (#189); decisions still go through [`Guard::authorize_internal`].
+    pub fn expiry_report(&mut self, now: u64) -> Option<bool> {
+        let expired = self.unexpired(self.time(now)).is_err();
+        let first = expired && !self.expiry_reported;
+        self.expiry_reported = expired;
+        expired.then_some(first)
     }
 
     /// Loads the wallet's own view of outgoing payments. Budgets then use the larger of the
