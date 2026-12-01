@@ -513,76 +513,19 @@ impl Wallet {
         now_fallback: u64,
         expired: Expired,
     ) -> Result<Vec<OutgoingPayment>, WalletError> {
-        let conn = rusqlite::Connection::open_with_flags(
-            &self.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(db_err)?;
-        let sql = match expired {
-            Expired::Exclude => format!("{OUTGOING_SQL}{NOT_EXPIRED_SQL}"),
-            Expired::Include => OUTGOING_SQL.to_string(),
-        };
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<Vec<u8>>>(4)?,
-                ))
-            })
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (to, value, fee, ts, txid) = row.map_err(db_err)?;
-            let txid = txid
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .map(|b| TxId::from_bytes(b).to_string());
-            let ts = ts
-                .and_then(|t| u64::try_from(t).ok())
-                .unwrap_or(now_fallback);
-            if ts < since {
-                continue;
-            }
-            let zats = u64::try_from(value).map_err(|_| db_err("negative output value"))?;
-            out.push(OutgoingPayment {
-                ts,
-                to: to.unwrap_or_default(),
-                zats,
-                fee_zats: fee.and_then(|f| u64::try_from(f).ok()),
-                txid,
-            });
-        }
-        Ok(out)
+        outgoing_at(&self.path, since, now_fallback, expired)
     }
 
     /// The wallet's chain view (ADR-0031): the header time (unix seconds) of the highest block
     /// its sync has scanned, as lightwalletd served it, or `None` when it has scanned none. The
     /// sync stores every block it scans (`blocks`), so this moves only when the sync does.
     pub fn chain_time(&self) -> Result<Option<u64>, WalletError> {
-        use rusqlite::OptionalExtension;
-        let conn = rusqlite::Connection::open_with_flags(
-            &self.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(db_err)?;
-        let time: Option<i64> = conn
-            .query_row(
-                "SELECT time FROM blocks ORDER BY height DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        // A negative time is not a time: no chain view (the guard then refuses, fail closed).
-        Ok(time.and_then(|t| u64::try_from(t).ok()))
+        chain_time_at(&self.path)
     }
 
     /// Test fixture (feature `test-support`): records a block at `height` with header time
     /// `time` as the sync would after scanning it (the chain view's source).
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_scanned_block(&self, height: u32, time: u64) -> Result<(), WalletError> {
         let conn = rusqlite::Connection::open(&self.path).map_err(db_err)?;
         conn.execute(
@@ -894,6 +837,137 @@ fn restrict_db_file(path: &Path) -> Result<(), WalletError> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+fn outgoing_at(
+    path: &Path,
+    since: u64,
+    now_fallback: u64,
+    expired: Expired,
+) -> Result<Vec<OutgoingPayment>, WalletError> {
+    let conn = read_only(path)?;
+    let sql = match expired {
+        Expired::Exclude => format!("{OUTGOING_SQL}{NOT_EXPIRED_SQL}"),
+        Expired::Include => OUTGOING_SQL.to_string(),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<Vec<u8>>>(4)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (to, value, fee, ts, txid) = row.map_err(db_err)?;
+        let txid = txid
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(|b| TxId::from_bytes(b).to_string());
+        let ts = ts
+            .and_then(|t| u64::try_from(t).ok())
+            .unwrap_or(now_fallback);
+        if ts < since {
+            continue;
+        }
+        let zats = u64::try_from(value).map_err(|_| db_err("negative output value"))?;
+        out.push(OutgoingPayment {
+            ts,
+            to: to.unwrap_or_default(),
+            zats,
+            fee_zats: fee.and_then(|f| u64::try_from(f).ok()),
+            txid,
+        });
+    }
+    Ok(out)
+}
+
+fn chain_time_at(path: &Path) -> Result<Option<u64>, WalletError> {
+    use rusqlite::OptionalExtension;
+    let conn = read_only(path)?;
+    let time: Option<i64> = conn
+        .query_row(
+            "SELECT time FROM blocks ORDER BY height DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    // A negative time is not a time: no chain view (the guard then refuses, fail closed).
+    Ok(time.and_then(|t| u64::try_from(t).ok()))
+}
+
+/// Opens the wallet database at `path` read-only; a missing file is an error, never created.
+fn read_only(path: &Path) -> Result<rusqlite::Connection, WalletError> {
+    rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db_err)
+}
+
+/// A read-only view of an existing wallet database, for the ledger export (ADR-0037): it
+/// never creates, migrates or writes the database, unlike [`Wallet::open`]. A database that
+/// does not exist, or whose schema the queries do not match, is an error (fail closed).
+#[derive(Debug)]
+pub struct WalletReader {
+    path: PathBuf,
+}
+
+impl WalletReader {
+    pub fn open(dir: &Path) -> Result<Self, WalletError> {
+        let path = db_path(dir);
+        read_only(&path)?;
+        Ok(Self { path })
+    }
+
+    /// As [`Wallet::outgoing_since`].
+    pub fn outgoing_since(
+        &self,
+        since: u64,
+        now_fallback: u64,
+        expired: Expired,
+    ) -> Result<Vec<OutgoingPayment>, WalletError> {
+        outgoing_at(&self.path, since, now_fallback, expired)
+    }
+
+    /// As [`Wallet::chain_time`].
+    pub fn chain_time(&self) -> Result<Option<u64>, WalletError> {
+        chain_time_at(&self.path)
+    }
+
+    /// As [`Wallet::database_id`], read with a plain query over the accounts table.
+    pub fn database_id(&self) -> Result<Option<String>, WalletError> {
+        let conn = read_only(&self.path)?;
+        let mut stmt = conn.prepare("SELECT uuid FROM accounts").map_err(db_err)?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(match ids.as_slice() {
+            [id] => uuid_text(id),
+            _ => None,
+        })
+    }
+}
+
+/// A 16-byte UUID in its hyphenated lower-case form; `None` for any other length.
+fn uuid_text(bytes: &[u8]) -> Option<String> {
+    let b: [u8; 16] = bytes.try_into().ok()?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        hex.get(0..8)?,
+        hex.get(8..12)?,
+        hex.get(12..16)?,
+        hex.get(16..20)?,
+        hex.get(20..32)?
+    ))
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -1339,6 +1413,65 @@ mod tests {
             .unwrap();
         assert_eq!(w.database_id().unwrap(), None);
         assert!(w.has_account().unwrap());
+    }
+
+    // ADR-0037: the export's reader shows the same identity as the wallet, and never creates,
+    // migrates or writes the database.
+    #[test]
+    fn the_read_only_reader_shows_the_wallet_identity_and_writes_nothing() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                zcash_protocol::consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        let missing = tempfile::tempdir().unwrap();
+        assert!(WalletReader::open(missing.path()).is_err());
+        assert!(
+            !db_path(missing.path()).exists(),
+            "a missing database is never created"
+        );
+
+        let (k1, k2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (s1, s2) = (test_seed(k1.path()), test_seed(k2.path()));
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let reader = WalletReader::open(dir.path()).unwrap();
+        assert_eq!(reader.database_id().unwrap(), None, "no account");
+        w.db.create_account("a", s1.as_secret(), &birthday, None)
+            .unwrap();
+        w.fixture_scanned_block(4_600_010, 1_800_000_000).unwrap();
+        let id = w.database_id().unwrap();
+        assert!(id.is_some());
+        drop(w);
+        let before = std::fs::read(db_path(dir.path())).unwrap();
+        let reader = WalletReader::open(dir.path()).unwrap();
+        assert_eq!(reader.database_id().unwrap(), id);
+        assert_eq!(reader.chain_time().unwrap(), Some(1_800_000_000));
+        assert!(reader
+            .outgoing_since(0, 1, Expired::Include)
+            .unwrap()
+            .is_empty());
+        drop(reader);
+        assert_eq!(
+            std::fs::read(db_path(dir.path())).unwrap(),
+            before,
+            "the database is byte-identical after reading"
+        );
+
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        w.db.create_account("b", s2.as_secret(), &birthday, None)
+            .unwrap();
+        assert_eq!(
+            WalletReader::open(dir.path())
+                .unwrap()
+                .database_id()
+                .unwrap(),
+            None,
+            "several accounts show no identity, as the wallet does"
+        );
     }
 
     #[test]
