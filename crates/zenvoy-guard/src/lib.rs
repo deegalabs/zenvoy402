@@ -413,6 +413,9 @@ pub struct Guard {
     /// The time of the newest block the wallet has scanned (ADR-0031), `None` until loaded;
     /// payments are refused until then, like without the wallet cross-check.
     chain_view: Option<u64>,
+    /// The newest chain view this guard has loaded; never lowered, kept when the chain view is
+    /// forgotten, read only by the pre-network expiry check (#183).
+    chain_seen: u64,
     /// The last [`Guard::clock_state`] given out by [`Guard::clock_transition`].
     clock_reported: ClockState,
     /// Whether [`Guard::expiry_report`] last reported the policy expired (#189).
@@ -433,6 +436,7 @@ impl Guard {
             in_flight: Vec::new(),
             suppressed_denials: 0,
             chain_view: None,
+            chain_seen: 0,
             clock_reported: ClockState::Agrees,
             expiry_reported: false,
             #[cfg(test)]
@@ -444,6 +448,7 @@ impl Guard {
     /// has scanned, as its sync recorded it, or `None` when it has scanned none (ADR-0031).
     pub fn set_chain_view(&mut self, block_time: Option<u64>) {
         self.chain_view = block_time;
+        self.chain_seen = self.chain_seen.max(block_time.unwrap_or(0));
         #[cfg(test)]
         {
             self.chain_follows_clock = false;
@@ -849,9 +854,10 @@ impl Guard {
     /// Pre-network check (ADR-0011 amendment): may the daemon contact `host` at all for an
     /// agent at `now`? True only while the kill switch is off, the host is a valid name (never
     /// an address literal) listed in the policy, and the policy has not expired at the latest
-    /// time the guard knows: the clock, the chain view or the ledger's last entry (#183). An
-    /// unlisted host is refused as such even when the policy expired. Reads state only: records nothing, reserves nothing, so an agent cannot grow
-    /// the ledger by calling it. It decides nothing about a payment; [`Guard::evaluate`] still
+    /// time the guard knows: the clock, the newest chain view it has loaded or the ledger's last
+    /// entry (#183). An unlisted host is refused as such even when the policy expired. Reads
+    /// state only: records nothing, reserves nothing, so an agent cannot grow the ledger by
+    /// calling it. It decides nothing about a payment; [`Guard::evaluate`] still
     /// does, after the challenge is known.
     pub fn host_allowed(&self, host: &str, now: u64) -> Result<(), Denial> {
         if self.is_paused() {
@@ -866,6 +872,7 @@ impl Guard {
         // moving reopens fetches after it; disagreeing clocks can only stop them earlier.
         let latest = now
             .max(self.chain_at(now).unwrap_or(0))
+            .max(self.chain_seen)
             .max(self.ledger.last_ts());
         self.unexpired(latest)
     }
@@ -2265,14 +2272,30 @@ max_price_zats = 100000
         }
         // A chain view that stopped moving (lightwalletd stalled) does not hold the clock back
         // past the expiry either.
+        let (_d, g) = expiring_guard();
         let g = g.with_chain_view(EXPIRY - 3 * 3600);
         assert_eq!(
             g.host_allowed("api.example.com", EXPIRY),
             Err(Denial::PolicyExpired)
         );
         // Before the expiry on every clock the guard knows, fetches go on.
+        let (_d, g) = expiring_guard();
         let g = g.with_chain_view(EXPIRY - 1);
         assert_eq!(g.host_allowed("api.example.com", EXPIRY - 1), Ok(()));
+    }
+
+    // #183: a chain view the guard once saw still holds fetches after the expiry when the
+    // wallet read fails later and the chain view is forgotten.
+    #[test]
+    fn a_forgotten_chain_view_does_not_reopen_fetches_after_the_expiry() {
+        let (_d, g) = expiring_guard();
+        let mut g = g.with_chain_view(EXPIRY + 60);
+        g.clear_observed_spends();
+        assert!(g.ledger.last_ts() < EXPIRY);
+        assert_eq!(
+            g.host_allowed("api.example.com", T0),
+            Err(Denial::PolicyExpired)
+        );
     }
 
     #[test]
