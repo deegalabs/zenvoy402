@@ -538,12 +538,13 @@ impl Guard {
         })
     }
 
-    /// Whether the policy has expired at the guard's clock `now` ([`Policy::expiry_at`], #183):
+    /// Whether the policy has expired at the time the fetch check reads it
+    /// ([`Guard::latest_time`], [`Policy::expiry_at`], #183):
     /// `Some(true)` the first time it is reported expired, `Some(false)` on later reports,
     /// `None` while it has not expired. Lets the daemon stop its internal operations and log
     /// that once (#189); decisions still go through [`Guard::authorize_internal`].
     pub fn expiry_report(&mut self, now: u64) -> Option<bool> {
-        let expired = self.unexpired(self.time(now)).is_err();
+        let expired = self.unexpired(self.latest_time(now)).is_err();
         let first = expired && !self.expiry_reported;
         self.expiry_reported = expired;
         expired.then_some(first)
@@ -868,13 +869,18 @@ impl Guard {
             return Err(Denial::DomainNotAllowed(host));
         }
         // No clock-state refusal here (a fetch moves no money), so the expiry is read at the
-        // latest time the guard knows: neither a clock set back nor a chain view that stopped
-        // moving reopens fetches after it; disagreeing clocks can only stop them earlier.
-        let latest = now
-            .max(self.chain_at(now).unwrap_or(0))
+        // latest time the guard knows.
+        self.unexpired(self.latest_time(now))
+    }
+
+    /// The latest time the guard knows: the clock, the newest chain view it has loaded and the
+    /// ledger's last entry (#183). Neither a clock set back nor a chain view that stopped moving
+    /// or was forgotten lowers it; disagreeing clocks can only make it later. Read only for
+    /// the expiry before any fetch and for the operator's expiry report.
+    fn latest_time(&self, now: u64) -> u64 {
+        now.max(self.chain_at(now).unwrap_or(0))
             .max(self.chain_seen)
-            .max(self.ledger.last_ts());
-        self.unexpired(latest)
+            .max(self.ledger.last_ts())
     }
 
     /// Refuses once the policy's `expires_at` is reached at `at`, a time the guard's clock
@@ -2282,6 +2288,19 @@ max_price_zats = 100000
         let (_d, g) = expiring_guard();
         let g = g.with_chain_view(EXPIRY - 1);
         assert_eq!(g.host_allowed("api.example.com", EXPIRY - 1), Ok(()));
+    }
+
+    // #183/#189: the operator's report reads the expiry at the same time as the fetch check,
+    // so a chain view past the expiry that stops fetches is also logged.
+    #[test]
+    fn the_expiry_report_uses_the_same_time_as_the_fetch_check() {
+        let (_d, g) = expiring_guard();
+        let mut g = g.with_chain_view(EXPIRY + 60);
+        assert_eq!(
+            g.host_allowed("api.example.com", T0),
+            Err(Denial::PolicyExpired)
+        );
+        assert_eq!(g.expiry_report(T0), Some(true));
     }
 
     // #183: a chain view the guard once saw still holds fetches after the expiry when the
