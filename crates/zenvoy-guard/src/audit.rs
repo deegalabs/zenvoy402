@@ -8,9 +8,11 @@
 //! `assign_spends`): a spend reconciliation would commit to a reservation is `MatchedByAmount`
 //! here, and the reverse.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{
-    assign_spends, claimed_by_commits, commit_in_window, wallet_holds, Event, ObservedSpend,
-    PaymentCandidate, WalletWindow, UNKNOWN_TXID, UNLISTED_HOST_LABEL,
+    assign_spends, claimed_by_commits, commit_in_window, Event, ObservedSpend, PaymentCandidate,
+    WalletWindow, UNKNOWN_TXID, UNLISTED_HOST_LABEL,
 };
 
 /// What accounts for one wallet spend.
@@ -84,58 +86,77 @@ pub fn genesis_time(events: &[Event]) -> u64 {
     }
 }
 
-/// Classifies every spend of `wallet` against `events`. Read-only.
+/// Classifies every spend of `wallet` against `events`. Read-only; linear in the number of
+/// events and spends (a running daemon calls it under the guard's lock, #186).
 ///
-/// Order: a spend whose txid a `Commit` records is `Matched`. The remaining spends are then
-/// assigned, with the reconciliation rule, first to the reservations still open (exactly as
-/// [`crate::Guard::reconcile_stale`] would assign them, so the two agree), then to reservations
-/// committed with the unknown-txid marker. A spend left over is `BeforeLedger` when dated
-/// before the genesis, otherwise `Unauthorised`. Released reservations account for nothing:
-/// a payment the ledger released that the wallet nonetheless shows is unauthorised.
+/// Order: a spend whose txid a `Commit` records is `Matched` when it pays that reservation's
+/// payee its price (an empty payee, which the wallet shows for some outputs, is accepted);
+/// each commit accounts for one spend only. A spend whose txid a commit records but which
+/// does not fit it (another payee, another amount, a second output) is never matched by
+/// amount either: it is unauthorised. The remaining spends are then assigned, with the
+/// reconciliation rule, first to the reservations still open (exactly as
+/// [`crate::Guard::reconcile_stale`] would assign them, so the two agree), then to
+/// reservations committed with the unknown-txid marker. A spend left over is `BeforeLedger`
+/// when dated before the genesis, otherwise `Unauthorised`. Released reservations account for
+/// nothing: a payment the ledger released that the wallet nonetheless shows is unauthorised.
 pub fn classify(events: &[Event], wallet: &WalletWindow) -> Classification {
     let mut claimed = claimed_by_commits(events, &wallet.spends);
-    let settled = |id: u64| {
-        events.iter().find_map(|e| match e {
-            Event::Commit { id: i, txid, .. } if *i == id => Some(Some(txid.as_str())),
-            Event::Release { id: i, .. } if *i == id => Some(None),
-            _ => None,
-        })
-    };
-    // (reservation id, candidate) for reservations still open, then for unknown-txid commits.
+    // First settlement of each reservation: `Some(txid)` for a commit, `None` for a release.
+    let mut settled: HashMap<u64, Option<&str>> = HashMap::new();
+    // The reservation the first commit of each txid settles.
+    let mut by_txid: HashMap<&str, u64> = HashMap::new();
+    let mut reserves: HashMap<u64, PaymentCandidate<'_>> = HashMap::new();
+    for e in events {
+        match e {
+            Event::Commit { id, txid, .. } => {
+                settled.entry(*id).or_insert(Some(txid.as_str()));
+                by_txid.entry(txid.as_str()).or_insert(*id);
+            }
+            Event::Release { id, .. } => {
+                settled.entry(*id).or_insert(None);
+            }
+            Event::Reserve {
+                id,
+                ts,
+                pay_to,
+                amount_zats,
+                ..
+            } => {
+                reserves.entry(*id).or_insert(PaymentCandidate {
+                    reserved_at: *ts,
+                    pay_to,
+                    amount_zats: *amount_zats,
+                });
+            }
+            _ => {}
+        }
+    }
+    // (reservation id, candidate) for reservations still open, then for unknown-txid commits,
+    // in ledger order.
     let mut open: Vec<(u64, PaymentCandidate<'_>)> = Vec::new();
     let mut by_amount: Vec<(u64, PaymentCandidate<'_>)> = Vec::new();
     for e in events {
-        if let Event::Reserve {
-            id,
-            ts,
-            pay_to,
-            amount_zats,
-            ..
-        } = e
-        {
-            let candidate = PaymentCandidate {
-                reserved_at: *ts,
-                pay_to,
-                amount_zats: *amount_zats,
+        if let Event::Reserve { id, .. } = e {
+            let Some(candidate) = reserves.get(id) else {
+                continue;
             };
-            match settled(*id) {
-                None => open.push((*id, candidate)),
-                Some(Some(UNKNOWN_TXID)) => by_amount.push((*id, candidate)),
+            match settled.get(id) {
+                None => open.push((*id, *candidate)),
+                Some(Some(UNKNOWN_TXID)) => by_amount.push((*id, *candidate)),
                 Some(_) => {}
             }
         }
     }
+    let mut used: HashSet<u64> = HashSet::new();
     let mut class: Vec<Option<SpendClass>> = wallet
         .spends
         .iter()
         .map(|s| {
-            let txid = s.txid.as_deref()?;
-            events.iter().find_map(|e| match e {
-                Event::Commit { id, txid: t, .. } if t == txid => {
-                    Some(SpendClass::Matched { reservation: *id })
-                }
-                _ => None,
-            })
+            let id = *by_txid.get(s.txid.as_deref()?)?;
+            let fits = reserves.get(&id).is_some_and(|r| {
+                s.amount_zats == r.amount_zats && (s.pay_to.is_empty() || s.pay_to == r.pay_to)
+            });
+            (fits && used.insert(id)).then_some(SpendClass::Matched { reservation: id })
         })
         .collect();
     for group in [&open, &by_amount] {
@@ -164,11 +185,16 @@ pub fn classify(events: &[Event], wallet: &WalletWindow) -> Classification {
             }),
         })
         .collect();
+    let held: HashSet<&str> = wallet
+        .spends
+        .iter()
+        .filter_map(|s| s.txid.as_deref())
+        .collect();
     let unconfirmed = events
         .iter()
         .filter_map(|e| match e {
             Event::Commit { id, ts, txid }
-                if commit_in_window(*ts, txid, wallet.since) && !wallet_holds(wallet, txid) =>
+                if commit_in_window(*ts, txid, wallet.since) && !held.contains(txid.as_str()) =>
             {
                 Some(*id)
             }
@@ -282,26 +308,34 @@ impl Row {
 /// database records are not rows. `current_fee_ceiling` is the policy's `max_fee_zats`, for
 /// lines written before ADR-0019. Read-only.
 pub fn rows(events: &[Event], current_fee_ceiling: u64) -> Vec<Row> {
-    let settlement = |id: u64| {
-        events
-            .iter()
-            .find_map(|e| match e {
-                Event::Commit { id: i, ts, txid } if *i == id => Some(if txid == UNKNOWN_TXID {
-                    Settlement::PaidMatchedByAmount { ts: *ts }
-                } else {
-                    Settlement::Paid {
-                        ts: *ts,
-                        txid: txid.clone(),
+    // First commit or release of each reservation, in one pass.
+    let mut settlements: HashMap<u64, Settlement> = HashMap::new();
+    for e in events {
+        match e {
+            Event::Commit { id, ts, txid } => {
+                settlements.entry(*id).or_insert_with(|| {
+                    if txid == UNKNOWN_TXID {
+                        Settlement::PaidMatchedByAmount { ts: *ts }
+                    } else {
+                        Settlement::Paid {
+                            ts: *ts,
+                            txid: txid.clone(),
+                        }
                     }
-                }),
-                Event::Release { id: i, ts, reason } if *i == id => Some(Settlement::Released {
-                    ts: *ts,
-                    reason: reason.clone(),
-                }),
-                _ => None,
-            })
-            .unwrap_or(Settlement::Open)
-    };
+                });
+            }
+            Event::Release { id, ts, reason } => {
+                settlements
+                    .entry(*id)
+                    .or_insert_with(|| Settlement::Released {
+                        ts: *ts,
+                        reason: reason.clone(),
+                    });
+            }
+            _ => {}
+        }
+    }
+    let settlement = |id: u64| settlements.get(&id).cloned().unwrap_or(Settlement::Open);
     let mut policy: Option<String> = None;
     let mut out = Vec::new();
     for e in events {

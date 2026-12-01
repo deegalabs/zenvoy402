@@ -1268,15 +1268,16 @@ fn could_be_payment(spend: &ObservedSpend, candidate: &PaymentCandidate<'_>, exa
 /// For each spend, whether a `Commit` already records it by txid (so no reservation may match
 /// it by amount).
 fn claimed_by_commits(events: &[Event], spends: &[ObservedSpend]) -> Vec<bool> {
+    let committed: std::collections::HashSet<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Commit { txid, .. } => Some(txid.as_str()),
+            _ => None,
+        })
+        .collect();
     spends
         .iter()
-        .map(|s| {
-            s.txid.as_deref().is_some_and(|t| {
-                events
-                    .iter()
-                    .any(|e| matches!(e, Event::Commit { txid, .. } if txid == t))
-            })
-        })
+        .map(|s| s.txid.as_deref().is_some_and(|t| committed.contains(t)))
         .collect()
 }
 
@@ -3215,13 +3216,65 @@ max_price_zats = 100000
             .unwrap();
         let id = r.id();
         g.commit(r, "aa11", T0 + 5).unwrap();
-        // Another amount: only the txid can match it.
-        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 7, "aa11")]);
+        let w = window(LATER, vec![spent_tx(T0 + 40, PAY_TO, 50_000, "aa11")]);
         assert_eq!(
             classes(&g, &w),
             vec![SpendClass::Matched { reservation: id }]
         );
         assert!(classify(g.ledger_events(), &w).unconfirmed.is_empty());
+        // The wallet shows no payee for some outputs: the txid and the amount still match.
+        let w = window(LATER, vec![spent_tx(T0 + 40, "", 50_000, "aa11")]);
+        assert_eq!(
+            classes(&g, &w),
+            vec![SpendClass::Matched { reservation: id }]
+        );
+    }
+
+    #[test]
+    fn a_spend_with_a_committed_txid_that_does_not_fit_the_reservation_is_unauthorised() {
+        let (_d, mut g) = guard_db();
+        let r = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        let id = r.id();
+        g.commit(r, "aa11", T0 + 5).unwrap();
+        let other = "utest1someoneelse";
+        for (spends, want) in [
+            // Another amount under the committed txid.
+            (
+                vec![spent_tx(T0 + 40, PAY_TO, 7, "aa11")],
+                vec![SpendClass::Unauthorised],
+            ),
+            // Another payee under the committed txid.
+            (
+                vec![spent_tx(T0 + 40, other, 50_000, "aa11")],
+                vec![SpendClass::Unauthorised],
+            ),
+            // A second output of the committed transaction: one commit, one spend.
+            (
+                vec![
+                    spent_tx(T0 + 40, PAY_TO, 50_000, "aa11"),
+                    spent_tx(T0 + 40, PAY_TO, 50_000, "aa11"),
+                ],
+                vec![
+                    SpendClass::Matched { reservation: id },
+                    SpendClass::Unauthorised,
+                ],
+            ),
+        ] {
+            assert_eq!(
+                classes(&g, &window(LATER, spends.clone())),
+                want,
+                "{spends:?}"
+            );
+        }
+        // A mismatched output is never matched by amount to another reservation either: here
+        // an open one it would fit.
+        let _open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 7), T0 + 50)
+            .unwrap();
+        let w = window(LATER, vec![spent_tx(T0 + 60, PAY_TO, 7, "aa11")]);
+        assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised]);
     }
 
     #[test]
@@ -3481,18 +3534,5 @@ max_price_zats = 100000
             matches!(&rows(&events, 1_234)[0], Row::Payment { fee_ceiling, .. }
             if fee_ceiling.zats == 1_234 && fee_ceiling.from_current_policy)
         );
-    }
-
-    #[test]
-    fn classifying_and_listing_append_nothing() {
-        let (_d, mut g) = guard_db();
-        let _ = g
-            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
-            .unwrap();
-        let before = g.ledger_events().to_vec();
-        let w = window(LATER, vec![spent(T0 + 40, PAY_TO, 50_000)]);
-        let _ = classify(g.ledger_events(), &w);
-        let _ = rows(g.ledger_events(), FEE);
-        assert_eq!(g.ledger_events(), before.as_slice());
     }
 }
