@@ -341,7 +341,7 @@ pub fn load_wallet_view(guard: &mut Guard, wallet: &Wallet, now: u64) -> Result<
 /// slack (so a spend near the start can still match its reservation), expired ones included,
 /// cut at the guard's clock as [`wallet_view`] does. Returns the chain view with it. Read-only.
 pub fn audit_window(
-    wallet: &Wallet,
+    wallet: &zenvoy_wallet::WalletReader,
     since: u64,
     now: u64,
     fallback_fee_zats: u64,
@@ -1060,6 +1060,26 @@ mod tests {
             )
             .unwrap();
         (dir, wallet, guard, id, now)
+    }
+
+    // ADR-0037: the export's window is read from the database through the read-only reader,
+    // from `since` minus the match slack, so a spend just before `--since` can still match its
+    // reservation; one older than that is left out.
+    #[test]
+    fn the_audit_window_reaches_back_by_the_slack_and_reads_read_only() {
+        let (d, wallet, _guard, _id, now) = crashed_payment_with_a_wallet_record();
+        drop(wallet);
+        let reader = zenvoy_wallet::WalletReader::open(d.path()).unwrap();
+        let spend_ts = now - 100;
+        let slack = zenvoy_guard::RECONCILE_SLACK_SECS;
+        let (w, _) = audit_window(&reader, spend_ts + slack - 10, now, 10_000).unwrap();
+        assert_eq!(w.since, spend_ts - 10);
+        let [s] = w.spends.as_slice() else {
+            panic!("expected the spend inside the slack, got {w:?}");
+        };
+        assert_eq!((s.amount_zats, s.fee_zats), (50_000, 10_000));
+        let (w, _) = audit_window(&reader, spend_ts + slack + 10, now, 10_000).unwrap();
+        assert!(w.spends.is_empty(), "{w:?}");
     }
 
     // I-111: the real window (the wallet database read, not the pure conversion) reaches
