@@ -6,7 +6,7 @@
 //! running daemon makes the command refuse. Nothing is appended to the ledger (the policy
 //! change is reported, never recorded) and the wallet database is opened read-only (never
 //! created or migrated). Rows go only to the file: created exclusively, mode 0600, never
-//! through a link, never overwritten.
+//! through a link in its last path component, never overwritten.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -364,12 +364,12 @@ impl Document<'_> {
         self.since.max(self.genesis)
     }
 
-    /// The classified wallet spends inside the export's range.
+    /// The classified wallet spends inside the export's range. An unauthorised spend
+    /// under a txid the ledger committed is always in range, whatever its date.
     fn spends(&self) -> impl Iterator<Item = &audit::ClassifiedSpend> {
-        self.classification
-            .spends
-            .iter()
-            .filter(|s| s.spend.ts >= self.since)
+        self.classification.spends.iter().filter(|s| {
+            s.spend.ts >= self.since || (s.committed && s.class == SpendClass::Unauthorised)
+        })
     }
 
     /// What the wallet shows for a committed payment.
@@ -957,6 +957,33 @@ max_price_zats = 60000
         assert!(csv.contains(&format!("# window_start: {}\n", T0 + 2)));
     }
 
+    #[test]
+    fn an_extra_output_under_a_committed_txid_is_kept_whatever_since() {
+        let d = tempfile::tempdir().unwrap();
+        ledger_with_payment(d.path());
+        let ledger = open_ledger(d.path(), key()).unwrap();
+        let out = d.path().join("out");
+        let mut extra = spend(T0 + 1, 900_000, "aa11");
+        extra.pay_to = "utest1other".into();
+        let s = write(
+            ledger,
+            Inputs {
+                since: T0 + 2,
+                ..inputs(
+                    vec![spend(T0 + 1, 50_000, "aa11"), extra],
+                    Some(T0),
+                    Format::Csv,
+                )
+            },
+            &out,
+        )
+        .unwrap();
+        let csv = std::fs::read_to_string(out).unwrap();
+        assert_eq!(s.unauthorised, 1, "{csv}");
+        assert_eq!(exit_code(&s), 2);
+        assert!(csv.contains("\nwallet_spend,"), "{csv}");
+    }
+
     fn summary(unauthorised: usize) -> Summary {
         Summary {
             rows: 0,
@@ -1155,10 +1182,12 @@ max_price_zats = 60000
                 audit::ClassifiedSpend {
                     spend: spend(T0 + 60, 5, "t1"),
                     class: SpendClass::Matched { reservation: 1 },
+                    committed: true,
                 },
                 audit::ClassifiedSpend {
                     spend: spend(T0 + 61, 5, "t2"),
                     class: SpendClass::MatchedByAmount { reservation: 2 },
+                    committed: false,
                 },
             ],
             unconfirmed: vec![5],

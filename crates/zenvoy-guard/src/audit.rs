@@ -58,6 +58,8 @@ impl SpendClass {
 pub struct ClassifiedSpend {
     pub spend: ObservedSpend,
     pub class: SpendClass,
+    /// The spend's txid is one a commit in the ledger records, whatever the spend's date.
+    pub committed: bool,
 }
 
 /// The result of [`classify`].
@@ -183,6 +185,7 @@ pub fn classify(events: &[Event], wallet: &WalletWindow) -> Classification {
         .iter()
         .zip(class)
         .map(|(s, c)| ClassifiedSpend {
+            committed: s.txid.as_deref().is_some_and(|t| by_txid.contains_key(t)),
             spend: s.clone(),
             class: c.unwrap_or(if s.ts < genesis {
                 SpendClass::BeforeLedger

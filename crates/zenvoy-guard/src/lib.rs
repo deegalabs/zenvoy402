@@ -3282,6 +3282,28 @@ max_price_zats = 100000
             ..window(LATER, vec![spent_tx(T0 - 3_600, PAY_TO, 7, "aa11")])
         };
         assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised]);
+        // The same for a second output of the committed transaction.
+        let w = WalletWindow {
+            since: 0,
+            ..window(
+                LATER,
+                vec![
+                    spent_tx(T0 - 3_600, PAY_TO, 50_000, "aa11"),
+                    spent_tx(T0 - 3_600, other, 900_000, "aa11"),
+                ],
+            )
+        };
+        assert_eq!(
+            classes(&g, &w),
+            vec![
+                SpendClass::Matched { reservation: id },
+                SpendClass::Unauthorised
+            ]
+        );
+        assert!(classify(g.ledger_events(), &w)
+            .spends
+            .iter()
+            .all(|s| s.committed));
     }
 
     #[test]
