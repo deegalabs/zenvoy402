@@ -26,6 +26,7 @@ export const ERROR_CODES: Record<string, [string, boolean, boolean]> = {
   rate_limited: ["PolicyDenied", true, false],
   budget_exhausted: ["PolicyDenied", true, false],
   paused: ["PolicyDenied", false, true],
+  policy_expired: ["PolicyDenied", false, true],
   payment_failed: ["PaymentFailed", false, true],
   not_accepted: ["NotAccepted", true, false],
   fetch_failed: ["MerchantError", true, false],

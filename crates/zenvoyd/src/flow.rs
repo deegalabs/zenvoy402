@@ -757,12 +757,12 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             ));
         }
         // The daemon contacts only hosts the operator listed, and only while payments are not
-        // paused: the guard says so before any request leaves (ADR-0011). Nothing is
-        // recorded, so this cannot be used to grow the ledger.
+        // paused and the policy has not expired: the guard says so before any request leaves
+        // (ADR-0011, #183). Nothing is recorded, so this cannot be used to grow the ledger.
         self.guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .host_allowed(&target.host)
+            .host_allowed(&target.host, (self.now)())
             .map_err(|d| {
                 warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(&target.host)), "request refused before any network access");
                 AgentError::new(d.code(), "the request was refused by the operator's policy")
@@ -3677,6 +3677,47 @@ mod tests {
         assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
     }
 
+    /// [`policy`] with `expires_at` at the flow's clock (`1_800_000_000`), so it has expired
+    /// for every request the test flows make (#183).
+    fn expired_policy() -> Policy {
+        Policy::from_toml(
+            &format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\nexpires_at = 2027-01-15T08:00:00Z\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\n"),
+            "testnet",
+        )
+        .unwrap()
+    }
+
+    // #183: an expired policy answers `policy_expired` before any request leaves, pays
+    // nothing, and the flow keeps serving: the next call gets the same answer.
+    #[tokio::test]
+    async fn an_expired_policy_makes_no_request_and_pays_nothing() {
+        let (d, merchant, payer, mut flow) =
+            setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        drop(flow.guard);
+        let ledger = Ledger::open(
+            &d.path().join(LEDGER_FILE),
+            LedgerKey::derive(&[5u8; 64]).unwrap(),
+        )
+        .unwrap();
+        flow.guard = Arc::new(Mutex::new(
+            Guard::new(expired_policy(), ledger)
+                .with_observed_spends(vec![])
+                .with_chain_view(CHAIN_VIEW),
+        ));
+        for _ in 0..2 {
+            let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+            assert_eq!(err.code, "policy_expired");
+            assert_eq!(err.txid, None);
+        }
+        let err = flow
+            .pay_and_fetch(get("https://other.example.com/x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "merchant_not_allowed");
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+    }
+
     // An address literal is never a merchant name, even if a policy lists one.
     #[tokio::test]
     async fn an_ip_literal_host_gets_no_request_even_when_listed() {
@@ -5522,6 +5563,35 @@ mod tests {
         let g = flow.guard.lock().unwrap();
         let report = startup_check(flow.pending.store(), &LoadReport::default(), &*g, 1, false);
         assert_eq!(report.committed_same.len(), 1, "{report:?}");
+    }
+
+    // #183: a payment left pending by one run is not delivered after the policy expired: no
+    // request to the merchant, nothing paid, the entry kept (the operator may move the expiry).
+    #[tokio::test]
+    async fn a_pending_payment_is_not_delivered_after_the_policy_expired() {
+        let (d, merchant, _p, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 10_000, false, 60_000);
+        let _ = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(flow.pending.store().len(), 1);
+        drop(flow);
+        let fetches = merchant.fetches.load(Ordering::SeqCst);
+        let again = fresh_payer();
+        let flow = reopen_with(
+            d.path(),
+            merchant.clone(),
+            again.clone(),
+            1_800_000_010,
+            expired_policy(),
+        );
+        let err = flow.pay_and_fetch(post(URL)).await.unwrap_err();
+        assert_eq!(err.code, "policy_expired");
+        assert_eq!(
+            merchant.fetches.load(Ordering::SeqCst),
+            fetches,
+            "merchant contacted after expiry"
+        );
+        assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(flow.pending.store().len(), 1, "the entry is kept");
     }
 
     fn policy_with(domains: &str) -> Policy {

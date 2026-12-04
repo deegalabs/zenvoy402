@@ -62,6 +62,7 @@ ERROR_CODES: Dict[str, Tuple[str, bool, bool]] = {
     "rate_limited": ("PolicyDenied", True, False),
     "budget_exhausted": ("PolicyDenied", True, False),
     "paused": ("PolicyDenied", False, True),
+    "policy_expired": ("PolicyDenied", False, True),
     "payment_failed": ("PaymentFailed", False, True),
     "not_accepted": ("NotAccepted", True, False),
     "fetch_failed": ("MerchantError", True, False),

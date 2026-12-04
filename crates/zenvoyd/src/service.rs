@@ -71,6 +71,20 @@ pub(crate) fn log_clock_transition(guard: &mut Guard, now: u64) {
     }
 }
 
+/// #189: whether the policy's expiry (#183) stops the daemon's internal operations at `now`.
+/// Rounds then end after sync, so `status` stays current, without calling
+/// `authorize_internal`; the stop is logged once, not every round.
+fn internal_stopped_by_expiry(guard: &mut Guard, now: u64) -> bool {
+    match guard.expiry_report(now) {
+        Some(true) => {
+            warn!("the policy expired (expires_at in policy.toml): the note split and other internal operations are stopped; sync goes on");
+            true
+        }
+        Some(false) => true,
+        None => false,
+    }
+}
+
 enum Command {
     Pay {
         to: String,
@@ -608,9 +622,15 @@ pub async fn round(
     log_synced(&s, took);
     refresh_observed(wallet, guard)?;
 
-    if guard.lock().unwrap_or_else(|e| e.into_inner()).is_paused() {
-        // Kill switch engaged: no internal operations either; nothing to warn about.
-        return Ok(());
+    {
+        let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_paused() {
+            // Kill switch engaged: no internal operations either; nothing to warn about.
+            return Ok(());
+        }
+        if internal_stopped_by_expiry(&mut g, crate::unix_now()) {
+            return Ok(());
+        }
     }
     let target = split.target_notes.get();
     let needed = (target as u64)
@@ -1491,6 +1511,55 @@ mod tests {
             }
             assert!(!line.contains("api.example.com"), "{line}");
         }
+    }
+
+    // #189: after the policy's expiry, every round stops before the note split, so no round
+    // calls `authorize_internal` or fails with a warning; the stop is logged once, without
+    // the expiry or the time.
+    #[test]
+    fn an_expired_policy_stops_the_split_and_logs_it_once() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        let policy = Policy::from_toml(
+            "network = \"testnet\"\nmax_per_call_zats = 1000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\nmax_fee_zats = 25000\nmax_internal_per_day = 24\n\
+             expires_at = 2026-01-01T00:00:00Z\n",
+            "testnet",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, crate::unix_now()).unwrap();
+        let mut g = Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            .with_chain_view(chain_now());
+        let ledger_len = || {
+            std::fs::read_to_string(dir.path().join(LEDGER_FILE))
+                .unwrap()
+                .len()
+        };
+        let before = ledger_len();
+        for _ in 0..4 {
+            assert!(internal_stopped_by_expiry(&mut g, crate::unix_now()));
+        }
+        assert_eq!(ledger_len(), before, "nothing reserved or denied");
+        let logs = thread_logs();
+        assert_eq!(
+            logs.matches("internal operations are stopped").count(),
+            1,
+            "{logs}"
+        );
+        assert!(!logs.contains("2026-01-01"), "{logs}");
+        // Without an expiry, rounds go on to the split as before, silently.
+        let (_d, mut g) = split_guard();
+        assert!(!internal_stopped_by_expiry(&mut g, crate::unix_now()));
+        assert_eq!(
+            thread_logs()
+                .matches("internal operations are stopped")
+                .count(),
+            1
+        );
     }
 
     // A note split (daemon round or operator command) is refused while the clock is ahead,

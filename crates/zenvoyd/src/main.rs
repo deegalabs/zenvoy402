@@ -41,7 +41,8 @@ mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
-    ClockState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE, POLICY_FILE,
+    ClockState, ExpiryState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE,
+    POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
 use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
@@ -912,6 +913,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::PolicyCheck => {
             let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
+            // This machine's clock, not the daemon's chain-checked one: the answer is advisory
+            // (#183).
+            let now = unix_now();
+            p.check_expiry_horizon(now)?;
             println!(
                 "policy OK: per-call {} zats, 24h budget {} zats, fee ceiling {} zats per transaction, {} payments/min, {} allowlisted domain(s)",
                 p.max_per_call_zats,
@@ -932,11 +937,41 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 );
             }
+            let expiry = p.expiry_at(now);
+            println!("{}", expiry_line(expiry));
+            if expiry == ExpiryState::None && cli.network == NetworkKind::Mainnet {
+                println!("info: no expiry set; consider expires_at for an unattended deployment");
+            }
+            if let ExpiryState::Expired { .. } = expiry {
+                bail!(
+                    "the policy expired: the daemon pays and fetches nothing until expires_at is set later, or removed, and the daemon restarted"
+                );
+            }
         }
         // Dispatched in main() before this function; never reached.
         Cmd::Doctor(_) => bail!("doctor is dispatched before the daemon runtime"),
     }
     Ok(())
+}
+
+/// How long before the policy's expiry `zenvoyd run` warns at start (#183).
+const EXPIRY_WARNING_SECS: u64 = 7 * 86_400;
+
+/// The `policy-check` line for the policy's expiry (#183).
+fn expiry_line(state: ExpiryState) -> String {
+    match state {
+        ExpiryState::None => "expires: none".into(),
+        ExpiryState::Expired { at } => format!("expired at {}", at.to_utc_string()),
+        ExpiryState::Active { at, remaining } => {
+            let days = remaining / 86_400;
+            let left = match days {
+                0 => "less than 1 day".to_string(),
+                1 => "1 day".to_string(),
+                n => format!("{n} days"),
+            };
+            format!("expires: {} (in {left})", at.to_utc_string())
+        }
+    }
 }
 
 fn network_name(n: NetworkKind) -> &'static str {
@@ -1089,6 +1124,21 @@ fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {
 /// Loads the policy and verifies the ledger. Any failure means: do not pay.
 fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<Guard> {
     let (policy, sha256) = Policy::load_with_hash(&dir.join(POLICY_FILE), network_name(network))?;
+    let now = unix_now();
+    // An expiry beyond the horizon is a policy error (#183); a past one starts the daemon in
+    // the refused state, so the operator can still read status and the ledger.
+    policy.check_expiry_horizon(now)?;
+    match policy.expiry_at(now) {
+        ExpiryState::Expired { at } => warn!(
+            expires_at = %at.to_utc_string(),
+            "the policy expired: all payments and fetches are refused until expires_at is set later, or removed, and the daemon restarted"
+        ),
+        ExpiryState::Active { at, remaining } if remaining <= EXPIRY_WARNING_SECS => warn!(
+            expires_at = %at.to_utc_string(),
+            "the policy expires within 7 days: after that all payments and fetches are refused"
+        ),
+        ExpiryState::Active { .. } | ExpiryState::None => {}
+    }
     let ledger = Ledger::open(&dir.join(LEDGER_FILE), ledger_key(seed)?)?;
     let mut guard = Guard::new(policy, ledger);
     if guard.record_policy(&sha256, unix_now())? {
@@ -1547,6 +1597,46 @@ fn read_passphrase(prompt: &str) -> Result<Passphrase> {
 
 fn same_passphrase(a: &Passphrase, b: &Passphrase) -> bool {
     zenvoy_keystore::passphrases_match(a, b)
+}
+
+#[cfg(test)]
+mod expiry_line_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::expiry_line;
+    use zenvoy_guard::Policy;
+
+    const AT: u64 = 1_803_859_200; // 2027-03-01T00:00:00Z
+
+    fn line(expiry: Option<&str>, now: u64) -> String {
+        let extra = expiry
+            .map(|e| format!("expires_at = {e}\n"))
+            .unwrap_or_default();
+        let text = format!(
+            "network = \"testnet\"\nmax_per_call_zats = 1\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 1\n{extra}"
+        );
+        expiry_line(Policy::from_toml(&text, "testnet").unwrap().expiry_at(now))
+    }
+
+    // #183: the days left are whole days, rounded down; the expiry second itself is expired.
+    #[test]
+    fn the_expiry_line_counts_whole_days_left() {
+        let e = Some("2027-03-01T00:00:00Z");
+        assert_eq!(line(None, AT), "expires: none");
+        assert_eq!(
+            line(e, AT - 1),
+            "expires: 2027-03-01T00:00:00Z (in less than 1 day)"
+        );
+        assert_eq!(
+            line(e, AT - 86_400),
+            "expires: 2027-03-01T00:00:00Z (in 1 day)"
+        );
+        assert_eq!(
+            line(e, AT - 2 * 86_400 - 5),
+            "expires: 2027-03-01T00:00:00Z (in 2 days)"
+        );
+        assert_eq!(line(e, AT), "expired at 2027-03-01T00:00:00Z");
+    }
 }
 
 #[cfg(test)]

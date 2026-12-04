@@ -9,7 +9,9 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::json;
-use zenvoy_guard::{normalize_host, Guard, Ledger, LedgerKey, Policy, LEDGER_FILE};
+use zenvoy_guard::{
+    normalize_host, utc_string, ExpiryState, Guard, Ledger, LedgerKey, Policy, LEDGER_FILE,
+};
 use zenvoy_x402::{
     memo_for_nonce, parse_payment_required, parse_settlement_response, select_option,
     PaymentRequired, ZcashNetwork,
@@ -81,6 +83,20 @@ pub fn policy(data: &[u8]) {
             assert!(p.max_per_call_zats >= 1 && p.max_per_call_zats <= p.daily_budget_zats);
             if net == "mainnet" {
                 assert!(p.private_address_domains().is_empty());
+            }
+            // #183: an accepted expiry is a whole UTC second that prints and parses back to
+            // itself, and it is expired from that second on, never before.
+            if let Some(at) = p.expires_at {
+                let t = at.unix_secs();
+                assert_eq!(at.to_utc_string(), utc_string(t));
+                assert!(at.to_utc_string().ends_with('Z'));
+                assert_eq!(p.expiry_at(t), ExpiryState::Expired { at });
+                if let Some(before) = t.checked_sub(1) {
+                    assert_eq!(
+                        p.expiry_at(before),
+                        ExpiryState::Active { at, remaining: 1 }
+                    );
+                }
             }
             for (host, r) in &p.domains {
                 assert_eq!(normalize_host(host).as_deref(), Some(host.as_str()));
@@ -170,7 +186,7 @@ pub fn url_host(data: &[u8]) {
     assert!(!t.host.is_empty());
     assert!(!t.host.contains(['@', '/', '?', '#']));
     assert!(t.https == text.starts_with("https://"));
-    let name = HOST_GUARD.with(|g| match g.guard.host_allowed(&t.host) {
+    let name = HOST_GUARD.with(|g| match g.guard.host_allowed(&t.host, 1_800_000_000) {
         Err(zenvoy_guard::Denial::DomainNotAllowed(h)) => Some(h),
         Err(zenvoy_guard::Denial::InvalidHost) => None,
         other => panic!("unexpected answer for an empty allowlist: {other:?}"),
