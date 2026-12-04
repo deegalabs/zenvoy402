@@ -26,7 +26,7 @@ The six security invariants are in the repository's CLAUDE.md. [INVARIANTS.md](I
 | Demo isolation scripts | `demo/setup-isolation.sh`, `demo/run-demo.sh`, `demo/lib-isolation-checks.sh`, `demo/test-isolation-checks.sh` | shell | **Yes** | They enforce the checkable parts of the ADR-0023 precondition in the reference deployment |
 | Benchmarks, demo merchant, other demo code, spikes | `crates/zenvoy-bench`, `demo/merchant`, `demo/gate2-cipherpay` and the rest of `demo/`, `spikes/` | — | **No** | Demo or measurement code; it is never on the payment path of a real deployment |
 
-Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the six reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
+Upstream crates (librustzcash, orchard, Arti, age, rustls, tokio) are out of scope, except for *how we use them*. The pinned versions and the seven reviewed advisory exceptions are in `Cargo.toml` and `deny.toml`.
 
 ## 3. Trust boundaries
 
@@ -106,7 +106,7 @@ These are stated so reviewers can confirm, refute, or rate them.
 - **Tor fingerprinting:** a constant generic User-Agent (`http-client`), a new TLS connection per request, and the daemon's 15 s sync cadence reveals its uptime (ADR-0013, #19).
 - **The anonymity set of the birthday bucket** is limited to wallets that bucket identically (ADR-0015).
 - **Merchant trust:** a merchant can take the payment and refuse to serve. x402 has no escrow. The memo nonce binds a payment to one challenge; it does not force delivery.
-- **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste, humantime via Arti): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18, #66.
+- **Advisory exceptions** (crypto-bigint via age, bundled SQLite CVE, basic-toml, rsa Marvin via Arti, paste, humantime via Arti, curve25519-dalek AVX-512 via Arti and age): the reasoning is in `deny.toml`, tracked in #1–#3, #17, #18, #66, #188.
 - **Single account; no seed-restore flow** yet. When one is added, it must not ask for an exact birthday (ADR-0015).
 - `unlock-service` checks the data directory before it creates or opens anything and before the passphrase prompt (`doctor::trust::unlock_data_dir`, the doctor's FILE-01 and FILE-02 rule with the directory's owner as the service account): an existing directory, not a link, with no group or other bits, every directory above it owned by root or that owner with no group or other write. It never creates the data directory or changes its mode, and reads the keystore through a handle of the checked directory, without following a link (ADR-0014, amendment 2026-11-21; I-180). Residual: the keystore file's owner and mode are left to the doctor's FILE-03.
 - The other operator commands take `--dir` as the directory itself: a link in its last component is refused for every uid, the owner is checked before anything changes, and the mode is set through a handle of the checked directory. Run as root, they also apply `unlock-service`'s data-directory rule, refuse a directory that fails it without changing it, and create its missing levels one at a time only under root-controlled directories (`data_dir::prepare`; ADR-0021, amendment 2026-11-21; I-181). The playground runs as root and obeys this rule. Residual: files in the directory are opened by path after the check, and the root path is tested with a fake view, not as root; the suite has not been run as root.

@@ -27,6 +27,27 @@ ignore = [
   # humantime-serde (Tor configuration and directory parsing). No known vulnerability, no
   # patched release; chrono is not in our tree. Tracked in #66. Reviewed 2026-11-17.
   { id = "RUSTSEC-2026-0542", reason = "unmaintained, no known vulnerability; transitive via Arti" },
+  # curve25519-dalek AVX-512 backend scalar multiplication bug (#188). The lock holds 4.1.3 only,
+  # via tor-llcrypto 0.43 (directly and through ed25519-dalek 2.2.0) and x25519-dalek 2.0.1
+  # (age 0.12.1, tor-llcrypto); Arti arrives with zcash_client_backend 0.25 `tor` and pins it.
+  # Why it does not apply: in 4.1.3 the AVX-512 backend is compiled only under `cfg(nightly)`,
+  # which the crate's build.rs sets when rustc reports the nightly channel; it is then picked at
+  # run time on avx512ifma+avx512vl CPUs. Every build of this lock uses the stable rustc pinned in
+  # rust-toolchain.toml (1.99.1): CI, release.yml (RUSTFLAGS: --remap-path-prefix only),
+  # deploy/docker/Dockerfile and demo/gate2-cipherpay/docker/tools.Dockerfile (`rustup show`
+  # from the pin). There is no .cargo/config, target-cpu, target-feature or
+  # curve25519_dalek_backend cfg in the repository. The nightly fuzz job builds fuzz/, whose
+  # lock has no curve25519-dalek. x25519 (age, Tor ntor) is x-only and never affected.
+  # Seen on 2026-12-04: the crate's build-script output in a local debug and release build of this
+  # lock carries curve25519_dalek_backend="simd" and bits="64", and no `nightly` cfg.
+  # No bump exists: the fix is curve25519-dalek >= 5.1.0, which needs ed25519-dalek and
+  # x25519-dalek 3.0 in tor-llcrypto and age. Checked 2026-12-04.
+  # Look again if: the lock carries any other curve25519-dalek version (5.0.0 is affected on
+  # stable with target-cpu/target-feature, and this id would silence it; the [bans] entry below
+  # makes that fail), or a build of this lock moves to nightly, RUSTC_BOOTSTRAP, a backend cfg,
+  # target-cpu or target-feature.
+  # Remove when: ed25519-dalek and x25519-dalek are 3.x with curve25519-dalek >= 5.1.0 in the lock.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.1.3 is nightly-only; every build uses the pinned stable rustc; no patched release reachable" },
 ]
 
 [licenses]
@@ -51,6 +72,18 @@ confidence-threshold = 0.9
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Pairs with the RUSTSEC-2026-0620 ignore above: that ignore is reasoned for 4.1.3 only, so every
+# curve25519-dalek in the lock must be exactly 4.1.3 or >= 5.1.0 (patched). Anything else fails here.
+deny = [
+  # `name:req` keeps the comparators as written (`name@req` would make the first one exact).
+  # Semver ranges skip pre-releases, so the affected pre-release lines are listed on their own.
+  { crate = "curve25519-dalek:<4.1.3", reason = "RUSTSEC-2026-0620 ignore covers 4.1.3 only (#188)" },
+  { crate = "curve25519-dalek:>4.1.3, <5.1.0", reason = "RUSTSEC-2026-0620 ignore covers 4.1.3 only; 5.0.0 is affected on stable (#188)" },
+  { crate = "curve25519-dalek:>=4.0.0-0, <4.0.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
+  { crate = "curve25519-dalek:>=4.2.0-0, <4.2.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
+  { crate = "curve25519-dalek:>=5.0.0-0, <5.0.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
+  { crate = "curve25519-dalek:>=5.1.0-0, <5.1.0", reason = "pre-release of the patched line, not covered by the advisory's >= 5.1.0 (#188)" },
+]
 
 [sources]
 unknown-registry = "deny"
