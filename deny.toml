@@ -43,10 +43,15 @@ ignore = [
   # No bump exists: the fix is curve25519-dalek >= 5.1.0, which needs ed25519-dalek and
   # x25519-dalek 3.0 in tor-llcrypto and age. Checked 2026-12-04.
   # Look again if: the lock carries any other curve25519-dalek version (5.0.0 is affected on
-  # stable with target-cpu/target-feature, and this id would silence it; the [bans] entry below
-  # makes that fail), or a build of this lock moves to nightly, RUSTC_BOOTSTRAP, a backend cfg,
-  # target-cpu or target-feature.
-  # Remove when: ed25519-dalek and x25519-dalek are 3.x with curve25519-dalek >= 5.1.0 in the lock.
+  # stable with target-cpu/target-feature, and this id would silence it; the [bans] entries below
+  # make that fail, and would also block a patched 4.1.x until they are updated), or a build of
+  # this lock moves to a nightly rustc or passes `--cfg nightly` (with RUSTC_BOOTSTRAP; on its own
+  # RUSTC_BOOTSTRAP does not change the channel build.rs reads). Builds outside the repository,
+  # such as an operator compiling on nightly, are not covered; the worst case there is a failed
+  # Tor fetch, so no payment, not a wrong one.
+  # Remove when: no curve25519-dalek below 5.1.0 is in the lock (tor-llcrypto depends on it
+  # directly, as well as through ed25519-dalek and x25519-dalek 3.x); remove the [bans] entries
+  # below in the same commit.
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend of curve25519-dalek 4.1.3 is nightly-only; every build uses the pinned stable rustc; no patched release reachable" },
 ]
 
@@ -73,12 +78,15 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 # Pairs with the RUSTSEC-2026-0620 ignore above: that ignore is reasoned for 4.1.3 only, so every
-# curve25519-dalek in the lock must be exactly 4.1.3 or >= 5.1.0 (patched). Anything else fails here.
+# curve25519-dalek in the lock must be exactly 4.1.3 or >= 5.1.0 (patched). Stable versions
+# outside that set fail here; pre-releases fail only on the lines listed below (semver ranges
+# skip pre-releases of other versions), so add a line if a new pre-release series is published.
 deny = [
   # `name:req` keeps the comparators as written (`name@req` would make the first one exact).
   # Semver ranges skip pre-releases, so the affected pre-release lines are listed on their own.
   { crate = "curve25519-dalek:<4.1.3", reason = "RUSTSEC-2026-0620 ignore covers 4.1.3 only (#188)" },
   { crate = "curve25519-dalek:>4.1.3, <5.1.0", reason = "RUSTSEC-2026-0620 ignore covers 4.1.3 only; 5.0.0 is affected on stable (#188)" },
+  { crate = "curve25519-dalek:>=2.0.0-0, <2.0.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
   { crate = "curve25519-dalek:>=4.0.0-0, <4.0.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
   { crate = "curve25519-dalek:>=4.2.0-0, <4.2.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
   { crate = "curve25519-dalek:>=5.0.0-0, <5.0.0", reason = "affected pre-release (RUSTSEC-2026-0620, #188)" },
