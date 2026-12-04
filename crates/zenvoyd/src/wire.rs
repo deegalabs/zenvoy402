@@ -482,6 +482,7 @@ mod tests {
         "send",
         "split",
         "ledger",
+        "export",
         "policy",
         "policy-check",
         "reset",

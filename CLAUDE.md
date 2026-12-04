@@ -85,6 +85,7 @@ zenvoyd split --notes 4 --min-note-zats 1000000
 zenvoyd send --url https://<allowlisted-host>/<path> --to <pinned utest1…> --zats <n> --memo "<text>"   # guard-checked; operator-only manual payment
 zenvoyd policy-check                      # validate policy.toml (deny-all by default; written by init)
 zenvoyd ledger verify                     # verify HMAC chain, print 24h usage
+zenvoyd ledger export --out <new-file> [--since <ts>] [--format csv|json]   # operator-only, daemon stopped; read-only; ledger rows + classified wallet spends to a new 0600 file; exit 2 = unauthorised spend (ADR-0037)
 zenvoyd ledger repair                     # operator-only; verifies the chain, removes an incomplete last line left by a crash (ADR-0021)
 zenvoyd ledger reset --confirm-budget-reset   # operator-only; refuses while the daemon runs, carries an engaged pause (ADR-0021); moves old ledger and pending.json aside (wallet-observed spends of the last 24 h still count, #8)
 zenvoyd pending discard --confirm-may-pay-again   # operator-only; refuses while the daemon runs; moves pending.json aside (a retry of those requests pays again; ADR-0021 amendment 2026-11-23)
