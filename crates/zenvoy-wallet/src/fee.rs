@@ -165,6 +165,33 @@ mod tests {
         assert_eq!(m(&test, u32::MAX), 1_000);
     }
 
+    /// A regtest network whose NU7 activates at `nu7`.
+    #[derive(Clone, Copy)]
+    struct Regtest {
+        nu7: Option<BlockHeight>,
+    }
+
+    impl Parameters for Regtest {
+        fn network_type(&self) -> NetworkType {
+            NetworkType::Regtest
+        }
+        fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+            match nu {
+                NetworkUpgrade::Nu7 => self.nu7,
+                _ => Some(h(1)),
+            }
+        }
+    }
+
+    /// On regtest the schedule follows NU7 activation, as upstream; without NU7 it never applies.
+    #[test]
+    fn on_regtest_the_schedule_follows_nu7_activation() {
+        let at = |nu7, t| marginal_fee_at(&Regtest { nu7 }, h(t)).into_u64();
+        assert_eq!(at(Some(h(100)), 99), 5_000);
+        assert_eq!(at(Some(h(100)), 100), 1_000);
+        assert_eq!(at(None, u32::MAX), 5_000);
+    }
+
     /// The rule prices by the height the builder passes, and its dust-threshold marginal fee is
     /// the one at the height it was created for.
     #[test]

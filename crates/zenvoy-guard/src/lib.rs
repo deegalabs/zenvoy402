@@ -1408,7 +1408,8 @@ mod tests {
     const PAY_TO: &str = "utest1merchant";
     const T0: u64 = 1_800_000_000;
     /// The `max_fee_zats` of the test policy: every approval also counts this much. A realistic
-    /// value (the ZIP 317 fee of a 2-action transaction), so that arithmetic mistakes show.
+    /// value (the ZIP 317 fee of a 2-action transaction before the ZIP 2009 height, ADR-0038), so
+    /// that arithmetic mistakes show.
     const FEE: u64 = 10_000;
 
     fn policy() -> Policy {

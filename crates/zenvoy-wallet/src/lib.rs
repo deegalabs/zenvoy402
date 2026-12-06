@@ -153,7 +153,8 @@ impl NoteSplit {
     /// payment, and zcash_client_backend's `SplitPolicy::split_count` counts down from the
     /// target one by one on every proposal (about 4 ns a step), while the fee for that many
     /// actions overflows `Zatoshis` above about 4.2 × 10^11; 1,000 notes cost about 5,000,000
-    /// zats of ZIP 317 fee and a negligible countdown (#146).
+    /// zats of ZIP 317 fee before the ZIP 2009 height and about 1,000,000 from it (ADR-0038), and
+    /// a negligible countdown (#146).
     pub const MAX_TARGET_NOTES: usize = 1_000;
     /// The note counts `new` accepts, inclusive: 1 to `MAX_TARGET_NOTES`.
     /// `zenvoyd` parses `--target-notes` / `--notes` with these bounds (#146).
@@ -1217,7 +1218,8 @@ mod tests {
         let seed = test_seed(dir.path());
         let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
         let proposal = proposal_with_fee_rule_at(&seed, 1_000, 25_000, 3);
-        let refused = w.build_proposal(&seed, &proposal, 25_000);
+        // A ceiling below the fee: the height check must answer first.
+        let refused = w.build_proposal(&seed, &proposal, 10_000);
         assert!(
             matches!(&refused, Err(WalletError::Proposal(m)) if m.contains("target height")),
             "{refused:?}"
@@ -1705,7 +1707,19 @@ mod tests {
             Zatoshis::const_from_u64(100_000),
         )])
         .unwrap();
-        w.propose(request, NoteSplit::new(change_notes, 100_000).unwrap())
+        let proposal = w.propose(request, NoteSplit::new(change_notes, 100_000).unwrap())?;
+        // The rule (and so the dust threshold) is made at the proposal's target height, tip + 1.
+        assert_eq!(
+            proposal.fee_rule().target_height(),
+            proposal.min_target_height()
+        );
+        assert_eq!(
+            u32::from(zcash_protocol::consensus::BlockHeight::from(
+                proposal.min_target_height()
+            )),
+            tip + 1
+        );
+        Ok(proposal)
     }
 
     /// #197: the dust threshold of the change follows the marginal fee at the target height, as
