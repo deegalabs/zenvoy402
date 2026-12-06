@@ -1,6 +1,6 @@
 # ADR-0038: Pay the ZIP 2009 fee at the target height, before librustzcash releases it
 
-- **Status:** Accepted; testnet evidence pending (one mined payment at the new fee, see Consequences)
+- **Status:** Accepted
 - **Date:** 2026-12-06
 
 ## Context
@@ -31,7 +31,7 @@ The network accepts the lower fee. Zebra 7.2.0, which runs on testnet.zec.rocks 
 (probed 2026-12-04), relays transactions that pay at least 400 zats per logical action (at least
 800 per transaction), and its `getstandardfee` recommends 1,000 (v7.2.0 release notes,
 2026-12-01; we read the notes, not the code). A mined testnet transaction at the new fee had not been observed at the time of
-writing; see Consequences.
+writing; see Consequences for the payment made since.
 
 ## Decision
 
@@ -109,7 +109,7 @@ writing; see Consequences.
     fee below 5,000 "might cause transactions built with it to fail". The 0.31.0 builder sets no
     minimum fee of its own, so the warning is about the network. The network rule above (Zebra
     7.2.0 relays from 400 zats per action) answers it, and the testnet payment in Consequences
-    will confirm it.
+    confirms it.
   - **A sync between reading the tip and proposing.** In `zenvoyd run` the service task owns the
     wallet, so no sync runs between the two. The height-equality check (decision 3) makes this an
     enforced property, not an assumption.
@@ -125,8 +125,11 @@ writing; see Consequences.
   and its siblings, which run through `propose` at controlled tips) unchanged, as regression tests
   that the bump changes no fee. Add a selection test: a note of 1,001 to 5,000 zats becomes
   selectable after the bump (the note-selection limit above). Tracked in #197.
-- **Testnet evidence.** Done for this ADR requires one mined testnet payment at 2,000 zats; it
-  needs Daniel's OK. Until then, acceptance by the network rests on the Zebra relay rule above.
+- **Testnet evidence.** On 2026-12-06, with Daniel's OK, a guard-checked `zenvoyd send` from
+  this branch paid a 2,000-zat fee for a 2-action payment, mined at testnet height 4,704,402
+  (txid `16c3ce37…1352`). The same wallet's 4-way note split paid 5,000 for 5 actions, mined at
+  4,704,396. Both are in docs/PROOF.md. This is one payment on testnet through
+  testnet.zec.rocks; it does not show mainnet acceptance.
 - ADR-0019 gets a dated amendment, and its arithmetic stays valid as an upper bound. ADR-0009
   gets a pointer.
 - Budgets reserve `max_fee_zats` per payment and never true it up (ADR-0019). The real fee is now
