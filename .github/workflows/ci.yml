@@ -1,22 +1,24 @@
 name: CI
 
 # Cost rules (issue #42; numbers in CONTRIBUTING.md#ci):
-# - Pull requests run Linux only. macOS and Windows run on pushes to main that touch code, on v*
-#   tags, on the weekly schedule and on manual dispatch.
+# - Triggers: pull requests and manual dispatch only (Daniel, 2026-12-06: no runs on pushes to
+#   main, tags or a schedule). Pull requests run Linux only; macOS and Windows run on manual
+#   dispatch.
 # - The `changes` job (.github/ci/changes.sh, classify.sh) decides what to run: docs-only changes
 #   skip every Rust job, SDK-only changes run only the SDK job, anything else runs everything.
-#   Scheduled, tag and manual runs run everything.
+#   Manual runs run everything.
 # - `ci-ok` (.github/ci/ci-ok.sh) always reports. It fails unless every job ended exactly as its
 #   gate says (success when the gate's `changes` outputs are all 'true', skipped otherwise), so
 #   branch protection can require that one check (protection is off today: GET
 #   branches/main/protection returns 404).
-# - Rust caches are saved from main only and restored by pull requests.
+# - Rust caches are saved from main only and restored by pull requests; with no runs on main, only
+#   a manual run on main saves one.
 # - New-job rule (the same text is in CONTRIBUTING.md#ci): every job other than `changes` and
 #   `ci-ok` has exactly `needs: changes` (no other dependency), one job-level gate of the form
 #   `if: needs.changes.outputs.<x> == 'true'` (optionally `&& ...` more of the same), no job-level
 #   `continue-on-error`, and an entry in the one-line `ci-ok.needs`. A job that costs more than a few minutes (e.g. `fuzz`, PR #90)
 #   uses `if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'`, so it
-#   runs on main, weekly, tags and manual runs only.
+#   runs on manual runs only.
 # - .github/ci/check-workflows.sh enforces that rule and refuses unpinned actions, `uses` in forms
 #   it cannot read, local actions and non-YAML files under workflows/. A separate workflow file
 #   that is pinned but ignores the gate is outside what it checks.
@@ -25,20 +27,14 @@ name: CI
 # Third-party actions are pinned by full commit SHA; the comment names the tag the SHA was read from.
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
-  schedule:
-    - cron: "23 3 * * 1" # Mondays 03:23 UTC: full matrix even when nothing was pushed
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per PR: a new push cancels the superseded run. Every other run (main, tags, schedule,
-# dispatch) gets its own group, so no run on main is ever cancelled or replaced while pending: each
-# push is classified against its own `before` and tested.
+# One run per PR: a new push cancels the superseded run. A manual run gets its own group, so it is
+# never cancelled or replaced while pending.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
