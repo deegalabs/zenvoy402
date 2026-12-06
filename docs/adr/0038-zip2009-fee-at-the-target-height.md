@@ -1,6 +1,6 @@
 # ADR-0038: Pay the ZIP 2009 fee at the target height, before librustzcash releases it
 
-- **Status:** Accepted
+- **Status:** Accepted; testnet evidence pending (one mined payment at the new fee, see Consequences)
 - **Date:** 2026-12-06
 
 ## Context
@@ -14,8 +14,8 @@ height of the block in which the transaction is expected to be mined". Its priva
 wallets SHOULD switch at the activation height, not when a release ships. Source: zcash/zips
 `zips/zip-2009.md`, last commit 5c2b8b4e (2026-10-21), status Proposed; read 2026-12-06.
 
-Both heights have passed: Mainnet reached 3,590,000 around 2026-11-19 and Testnet NU7 activated
-earlier. Until this change, every Zenvoy transaction paid five times the fee the ZIP sets (10,000
+Testnet passed 4,465,026 when NU7 activated there. That Mainnet passed 3,590,000 (around
+2026-11-19 by the 25 s block target from NU7) is UNVERIFIED here: no tip read is recorded. Until this change, every Zenvoy transaction paid five times the fee the ZIP sets (10,000
 zats for a 2-action payment instead of 2,000).
 
 librustzcash implements the rule on `main` in commit 9435e486 (2026-11-20):
@@ -30,7 +30,7 @@ predates it and `zcash_client_backend` is at 0.25.0 (2026-10-21); checked 2026-1
 The network accepts the lower fee. Zebra 7.2.0, which runs on testnet.zec.rocks and zec.rocks
 (probed 2026-12-04), relays transactions that pay at least 400 zats per logical action (at least
 800 per transaction), and its `getstandardfee` recommends 1,000 (v7.2.0 release notes,
-2026-12-01). A mined testnet transaction at the new fee had not been observed at the time of
+2026-12-01; we read the notes, not the code). A mined testnet transaction at the new fee had not been observed at the time of
 writing; see Consequences.
 
 ## Decision
