@@ -651,6 +651,8 @@ pub async fn round(
         }
     }
     let target = split.target_notes.get();
+    // Headroom for the split's own fee. It does not price the split: the wallet's proposal sets
+    // the fee (ZIP 317 with the ZIP 2009 schedule, ADR-0038) and `max_fee_zats` bounds it.
     let needed = (target as u64)
         .saturating_mul(split.min_note_value.into_u64())
         .saturating_add(20_000);
