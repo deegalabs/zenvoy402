@@ -98,10 +98,18 @@ writing; see Consequences.
     notes (wallet/common.rs). Notes of 1,001 to 5,000 zats, which upstream will treat as
     economic, stay unselectable for now. The fee and the dust threshold match upstream; note
     selection does not.
-  - **Orchard to Ironwood crossings.** `canonical_crossing_fee` in `zcash_client_backend` 0.25.0
-    uses the standard rule: 15,000 zats where the new rule would price the step at 3,000. It
-    applies only to Orchard-to-Ironwood crossing steps, which only a wallet that still holds Orchard
-    notes from before NU6.3 makes. The ceiling still bounds it.
+  - **Orchard to Ironwood crossings.** `zcash_client_backend` 0.25.0 recognises a canonical
+    crossing (ZIP 318) by comparing the step's fee with `canonical_crossing_fee`, which always asks
+    the standard rule (15,000 zats). Under our rule such a step costs 3,000, so it is never
+    recognised as canonical and the wallet makes an ordinary crossing instead
+    (`data_api/wallet.rs`, around lines 834-838 and 994). It costs privacy, not money, and
+    only for a wallet that still holds Orchard notes from before NU6.3; a wallet that
+    `zenvoyd init` creates now holds none.
+  - **The warning on `FeeRule::non_standard`.** `zcash_primitives` 0.31.0 warns that a marginal
+    fee below 5,000 "might cause transactions built with it to fail". The 0.31.0 builder sets no
+    minimum fee of its own, so the warning is about the network. The network rule above (Zebra
+    7.2.0 relays from 400 zats per action) answers it, and the testnet payment in Consequences
+    will confirm it.
   - **A sync between reading the tip and proposing.** In `zenvoyd run` the service task owns the
     wallet, so no sync runs between the two. The height-equality check (decision 3) makes this an
     enforced property, not an assumption.
