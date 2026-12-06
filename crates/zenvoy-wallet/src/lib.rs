@@ -6,6 +6,7 @@
 //! [`UnlockedSeed`] only for the duration of a build call and are never stored.
 
 mod cache;
+mod fee;
 
 use std::{
     num::NonZeroUsize,
@@ -30,7 +31,7 @@ use zcash_client_backend::{
         Account, AccountBirthday, InputSource, MaxSpendMode, NoteFilter, TargetValue, WalletRead,
         WalletWrite,
     },
-    fees::{standard::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
+    fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy},
     proposal::Proposal,
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
@@ -49,6 +50,8 @@ use zcash_protocol::{
 use zip321::{Payment, TransactionRequest};
 
 use zenvoy_keystore::UnlockedSeed;
+
+use fee::Zip2009FeeRule;
 
 pub use cache::MemBlockCache;
 
@@ -665,15 +668,27 @@ impl Wallet {
 
     /// Proposes the transactions that pay `request`, with change split per `split`. No key is
     /// touched here; [`Self::build_proposal`] proves and signs.
+    ///
+    /// The fee follows ZIP 317 with the ZIP 2009 schedule at the target height (chain tip + 1,
+    /// the height the proposal is built for; #197, ADR-0038). Without a known chain tip the
+    /// wallet refuses (fail closed) rather than guess a height.
     fn propose(
         &mut self,
         request: TransactionRequest,
         split: NoteSplit,
-    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
+    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
+        let confirmations = ConfirmationsPolicy::default();
+        let (target_height, _) = self
+            .db
+            .get_target_and_anchor_heights(confirmations.trusted())
+            .map_err(db_err)?
+            .ok_or(WalletError::NotSynced)?;
+        let fee_rule = Zip2009FeeRule::new(&params, target_height.into())
+            .ok_or_else(|| WalletError::Proposal("invalid fee rule parameters".into()))?;
         let change_strategy = MultiOutputChangeStrategy::new(
-            StandardFeeRule::Zip317,
+            fee_rule,
             None,
             ShieldedPool::Ironwood,
             DustOutputPolicy::default(),
@@ -686,7 +701,7 @@ impl Wallet {
             &GreedyInputSelector::new(),
             &change_strategy,
             request,
-            ConfirmationsPolicy::default(),
+            confirmations,
             &SpendPolicy::default(),
             None,
             None,
@@ -698,12 +713,15 @@ impl Wallet {
     /// Proves, signs and stores the transactions of `proposal`. The proposal's network fee is
     /// checked against `max_fee_zats` first, before the spending key is derived: every spend
     /// path (payments and note splits) goes through here with the ceiling the guard accounted.
+    /// The fee rule must have been created for the proposal's own target height, so the fee,
+    /// the dust threshold and the builder all use one height (ADR-0038).
     fn build_proposal(
         &mut self,
         seed: &UnlockedSeed,
-        proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
+        proposal: &Proposal<Zip2009FeeRule, ReceivedNoteId>,
         max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
+        ensure_fee_rule_height(proposal)?;
         ensure_fee_within(proposal_fee_zats(proposal)?, max_fee_zats)?;
 
         let params = self.network.params();
@@ -779,6 +797,17 @@ fn proposal_fee_zats<R, N>(proposal: &Proposal<R, N>) -> Result<u64, WalletError
         })
         .map(Zatoshis::into_u64)
         .ok_or_else(|| WalletError::Proposal("fee overflow".into()))
+}
+
+/// Fails closed when the fee rule of a proposal was created for another target height than the
+/// proposal's: its dust threshold would then come from a different height than its fee.
+fn ensure_fee_rule_height<N>(proposal: &Proposal<Zip2009FeeRule, N>) -> Result<(), WalletError> {
+    if proposal.fee_rule().target_height() != proposal.min_target_height() {
+        return Err(WalletError::Proposal(
+            "the fee rule was created for another target height than the proposal".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Fails closed when a proposed fee is above the ceiling the guard accounted for.
@@ -1089,12 +1118,24 @@ mod tests {
     }
 
     /// A one-step proposal paying `value` to a fresh address of the test seed, funded by one
-    /// transparent input, with exactly `fee` as the network fee and no change.
+    /// transparent input, with exactly `fee` as the network fee and no change. It targets height
+    /// 2, with a fee rule created for that height.
     fn proposal_with_fee(
         seed: &UnlockedSeed,
         value: u64,
         fee: u64,
-    ) -> Proposal<StandardFeeRule, ReceivedNoteId> {
+    ) -> Proposal<Zip2009FeeRule, ReceivedNoteId> {
+        proposal_with_fee_rule_at(seed, value, fee, 2)
+    }
+
+    /// [`proposal_with_fee`] with its fee rule created for `rule_height` instead of the
+    /// proposal's target height (2).
+    fn proposal_with_fee_rule_at(
+        seed: &UnlockedSeed,
+        value: u64,
+        fee: u64,
+        rule_height: u32,
+    ) -> Proposal<Zip2009FeeRule, ReceivedNoteId> {
         use std::collections::BTreeMap;
         use zcash_client_backend::{fees::TransactionBalance, wallet::WalletTransparentOutput};
         use zcash_protocol::{consensus::BlockHeight, PoolType};
@@ -1132,7 +1173,7 @@ mod tests {
             None,
             BlockHeight::from_u32(1),
             TransactionBalance::new(vec![], Zatoshis::from_u64(fee).unwrap()).unwrap(),
-            StandardFeeRule::Zip317,
+            Zip2009FeeRule::new(&params, BlockHeight::from_u32(rule_height)).unwrap(),
             TargetHeight::from(BlockHeight::from_u32(2)),
             ConfirmationsPolicy::default(),
             false,
@@ -1165,6 +1206,22 @@ mod tests {
             w.build_proposal(&seed, &proposal, 25_000),
             Err(WalletError::NoAccount)
         ));
+    }
+
+    /// #197 / ADR-0038: a proposal whose fee rule was created for another target height than the
+    /// proposal's is refused before the fee check and before any key is derived, so the fee and
+    /// the dust threshold cannot come from two heights.
+    #[test]
+    fn a_proposal_priced_for_another_height_is_refused_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let proposal = proposal_with_fee_rule_at(&seed, 1_000, 25_000, 3);
+        let refused = w.build_proposal(&seed, &proposal, 25_000);
+        assert!(
+            matches!(&refused, Err(WalletError::Proposal(m)) if m.contains("target height")),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -1622,12 +1679,25 @@ mod tests {
     /// 2,000,000 zats, on `network` with the chain tip at `tip` (so the transaction targets
     /// `tip + 1`), with the change split into `change_notes` notes of at least 100,000 zats.
     fn proposed_fee(network: NetworkKind, tip: u32, change_notes: usize) -> u64 {
+        let proposal = propose_payment(network, tip, 2_000_000, change_notes).unwrap();
+        assert_eq!(proposal.steps().len(), 1);
+        proposal_fee_zats(&proposal).unwrap()
+    }
+
+    /// Proposes a payment of 100,000 zats from one Ironwood note of `note_value` zats, on
+    /// `network` with the chain tip at `tip`.
+    fn propose_payment(
+        network: NetworkKind,
+        tip: u32,
+        note_value: u64,
+        change_notes: usize,
+    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
         let dir = tempfile::tempdir().unwrap();
         let mut w = wallet_fixture(
             dir.path(),
             network,
             tip,
-            &[(tip - 100, 2_000_000, true, rho(1))],
+            &[(tip - 100, note_value, true, rho(1))],
         );
         let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
         let request = TransactionRequest::new(vec![Payment::without_memo(
@@ -1635,10 +1705,60 @@ mod tests {
             Zatoshis::const_from_u64(100_000),
         )])
         .unwrap();
-        let split = NoteSplit::new(change_notes, 100_000).unwrap();
-        let proposal = w.propose(request, split).unwrap();
-        assert_eq!(proposal.steps().len(), 1);
-        proposal_fee_zats(&proposal).unwrap()
+        w.propose(request, NoteSplit::new(change_notes, 100_000).unwrap())
+    }
+
+    /// #197: the dust threshold of the change follows the marginal fee at the target height, as
+    /// upstream's change strategies do. Above the fee reduction height a 1,500-zat change
+    /// (above the 1,000-zat threshold) is kept as a change output; below it a 1,500-zat change is
+    /// under the 5,000-zat threshold and the proposal fails for want of funds.
+    #[test]
+    fn the_change_dust_threshold_follows_the_target_height() {
+        let kept = propose_payment(NetworkKind::Testnet, TIP, 100_000 + 2_000 + 1_500, 1).unwrap();
+        let balance = kept.steps().first().balance();
+        assert_eq!(balance.fee_required().into_u64(), 2_000);
+        let change: Vec<u64> = balance
+            .proposed_change()
+            .iter()
+            .map(|c| c.value().into_u64())
+            .collect();
+        assert_eq!(change, vec![1_500]);
+
+        let below = propose_payment(NetworkKind::Mainnet, 3_589_998, 100_000 + 10_000 + 1_500, 1);
+        assert!(
+            matches!(&below, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
+            "{below:?}"
+        );
+    }
+
+    /// #197 / ADR-0038: without a known chain tip there is no target height to price at; the
+    /// wallet refuses to propose (fail closed) instead of guessing one.
+    #[test]
+    fn a_wallet_without_a_chain_tip_refuses_to_propose() {
+        use zcash_client_backend::data_api::chain::ChainState;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(
+                consensus::BlockHeight::from_u32(4_600_000),
+                zcash_primitives::block::BlockHash([0u8; 32]),
+            ),
+            None,
+        );
+        w.db.create_account("fixture", seed.as_secret(), &birthday, None)
+            .unwrap();
+        let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to,
+            Zatoshis::const_from_u64(1_000),
+        )])
+        .unwrap();
+        let refused = w.propose(request, NoteSplit::new(1, 0).unwrap());
+        assert!(
+            matches!(refused, Err(WalletError::NotSynced)),
+            "{refused:?}"
+        );
     }
 
     /// #197 / ZIP 2009: from the activation height (testnet 4,465,026) a 2-action Ironwood
