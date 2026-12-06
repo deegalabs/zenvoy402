@@ -659,6 +659,17 @@ impl Wallet {
         split: NoteSplit,
         max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
+        let proposal = self.propose(request, split)?;
+        self.build_proposal(seed, &proposal, max_fee_zats)
+    }
+
+    /// Proposes the transactions that pay `request`, with change split per `split`. No key is
+    /// touched here; [`Self::build_proposal`] proves and signs.
+    fn propose(
+        &mut self,
+        request: TransactionRequest,
+        split: NoteSplit,
+    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
         let change_strategy = MultiOutputChangeStrategy::new(
@@ -681,8 +692,7 @@ impl Wallet {
             None,
         )
         .map_err(|e| WalletError::Proposal(e.to_string()))?;
-
-        self.build_proposal(seed, &proposal, max_fee_zats)
+        Ok(proposal)
     }
 
     /// Proves, signs and stores the transactions of `proposal`. The proposal's network fee is
@@ -760,7 +770,7 @@ impl Wallet {
 }
 
 /// The network fee of a proposal: the sum over its steps (one transaction each).
-fn proposal_fee_zats<N>(proposal: &Proposal<StandardFeeRule, N>) -> Result<u64, WalletError> {
+fn proposal_fee_zats<R, N>(proposal: &Proposal<R, N>) -> Result<u64, WalletError> {
     proposal
         .steps()
         .iter()
@@ -1039,8 +1049,12 @@ mod tests {
     }
 
     fn usk(seed: &UnlockedSeed) -> UnifiedSpendingKey {
+        usk_on(NetworkKind::Testnet, seed)
+    }
+
+    fn usk_on(network: NetworkKind, seed: &UnlockedSeed) -> UnifiedSpendingKey {
         UnifiedSpendingKey::from_seed(
-            &NetworkKind::Testnet.params(),
+            &network.params(),
             seed.as_secret().expose_secret(),
             zip32::AccountId::ZERO,
         )
@@ -1507,19 +1521,31 @@ mod tests {
     /// the schema of zcash_client_sqlite 0.23 (a bump of that crate may require updating them).
     /// `notes` is `(mined_height, value, witness_stabilized, rho)` for each note.
     fn status_fixture(dir: &Path, notes: &[(u32, u64, bool, [u8; 32])]) -> Wallet {
+        wallet_fixture(dir, NetworkKind::Testnet, TIP, notes)
+    }
+
+    /// [`status_fixture`] on `network` with its chain tip at `tip`: the birthday is 200 blocks
+    /// below the tip and the scan queue covers the blocks above it.
+    fn wallet_fixture(
+        dir: &Path,
+        network: NetworkKind,
+        tip: u32,
+        notes: &[(u32, u64, bool, [u8; 32])],
+    ) -> Wallet {
         use zcash_client_backend::data_api::chain::ChainState;
         let seed = test_seed(dir);
-        let mut w = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        let mut w = Wallet::open(dir, network).unwrap();
+        let birthday_height = tip - 200;
         let birthday = AccountBirthday::from_parts(
             ChainState::empty(
-                consensus::BlockHeight::from_u32(4_600_000),
+                consensus::BlockHeight::from_u32(birthday_height),
                 zcash_primitives::block::BlockHash([0u8; 32]),
             ),
             None,
         );
         w.db.create_account("fixture", seed.as_secret(), &birthday, None)
             .unwrap();
-        let fvk = orchard::keys::FullViewingKey::from(usk(&seed).orchard());
+        let fvk = orchard::keys::FullViewingKey::from(usk_on(network, &seed).orchard());
         let diversifier = fvk
             .address_at(0u32, orchard::keys::Scope::External)
             .diversifier()
@@ -1531,8 +1557,8 @@ mod tests {
             .unwrap();
         conn.execute(
             "INSERT INTO scan_queue (block_range_start, block_range_end, priority)
-             VALUES (4600001, ?1, 10)",
-            [TIP + 1],
+             VALUES (?1, ?2, 10)",
+            [birthday_height + 1, tip + 1],
         )
         .unwrap();
         // Anchor: the newest checkpoint at or below target (TIP + 1) minus the confirmations of the
@@ -1540,7 +1566,7 @@ mod tests {
         // default policy (3 confirmations) and at TIP under a 1-confirmation policy, so a test can
         // tell the two policies apart.
         for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
-            for height in [TIP - 2, TIP - 1, TIP] {
+            for height in [tip - 2, tip - 1, tip] {
                 conn.execute(
                     &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
                     [height],
@@ -1590,6 +1616,59 @@ mod tests {
             .unwrap();
         }
         w
+    }
+
+    /// The network fee `propose` prices for a payment of 100,000 zats from one Ironwood note of
+    /// 2,000,000 zats, on `network` with the chain tip at `tip` (so the transaction targets
+    /// `tip + 1`), with the change split into `change_notes` notes of at least 100,000 zats.
+    fn proposed_fee(network: NetworkKind, tip: u32, change_notes: usize) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = wallet_fixture(
+            dir.path(),
+            network,
+            tip,
+            &[(tip - 100, 2_000_000, true, rho(1))],
+        );
+        let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to,
+            Zatoshis::const_from_u64(100_000),
+        )])
+        .unwrap();
+        let split = NoteSplit::new(change_notes, 100_000).unwrap();
+        let proposal = w.propose(request, split).unwrap();
+        assert_eq!(proposal.steps().len(), 1);
+        proposal_fee_zats(&proposal).unwrap()
+    }
+
+    /// #197 / ZIP 2009: from the activation height (testnet 4,465,026) a 2-action Ironwood
+    /// payment (one spend; payment and change outputs) pays 1,000 zats per action.
+    #[test]
+    fn a_two_action_payment_above_the_fee_reduction_height_pays_the_zip2009_fee() {
+        assert_eq!(proposed_fee(NetworkKind::Testnet, TIP, 1), 2_000);
+    }
+
+    /// #197: the marginal fee applies per action above the grace actions too: a payment whose
+    /// change is split into 4 notes has 5 outputs, 5 actions, 5,000 zats.
+    #[test]
+    fn a_five_action_payment_above_the_fee_reduction_height_pays_1000_per_action() {
+        assert_eq!(proposed_fee(NetworkKind::Testnet, TIP, 4), 5_000);
+    }
+
+    /// #197: the rule is chosen by the target height (tip + 1). The block before the mainnet
+    /// activation (3,590,000) still pays ZIP 317 at 5,000 per action.
+    #[test]
+    fn a_payment_targeting_the_block_before_the_fee_reduction_height_pays_zip317() {
+        assert_eq!(proposed_fee(NetworkKind::Mainnet, 3_589_998, 1), 10_000);
+        assert_eq!(proposed_fee(NetworkKind::Testnet, 4_465_024, 1), 10_000);
+    }
+
+    /// #197: the boundary is inclusive: a transaction targeting the activation height itself
+    /// pays the reduced fee, on both networks.
+    #[test]
+    fn a_payment_targeting_the_fee_reduction_height_itself_pays_the_zip2009_fee() {
+        assert_eq!(proposed_fee(NetworkKind::Mainnet, 3_589_999, 1), 2_000);
+        assert_eq!(proposed_fee(NetworkKind::Testnet, 4_465_025, 1), 2_000);
     }
 
     /// A valid Orchard `rho` (a small field element), distinct per note.
