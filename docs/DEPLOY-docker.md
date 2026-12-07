@@ -2,6 +2,10 @@
 
 Decisions: [ADR-0016](adr/0016-docker-deployment.md), [ADR-0020](adr/0020-compose-hardening.md). Testnet.
 
+## Scope of the isolation claim
+
+The isolation claim ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)) covers the systemd reference deployment. The Docker Compose shapes described here are outside that claim until they are reviewed again. The hardening below still applies; it is not evidence for the claim.
+
 ## The one condition
 
 Control of the Docker daemon is root on the host. The isolation between agent and daemon holds only if the agent's OS user **cannot reach Docker**. There is no isolation if the agent runs as a user that is in the `docker` group, owns a rootless Docker daemon, is the Docker Desktop user, or can use `/var/run/docker.sock`. Never mount that socket into an agent container. Docker Desktop on macOS and Windows therefore gives no agent isolation when the agent runs as the logged-in user.
