@@ -16,7 +16,7 @@
 #   docker attach --detach-keys="ctrl-q,ctrl-q" zenvoy402-zenvoyd-1   # type the passphrase ONCE, then detach
 #   docker compose -f deploy/docker/compose.yaml --profile agent run --rm agent status
 #
-# Mnemonic and passphrase prompts (init, backup, resume, ledger, policy-check) go through the
+# Mnemonic and passphrase prompts (init, backup, resume, ledger, policy-check, policy-accept) go through the
 # `operator` service, whose log driver is `none`: everything a TTY prints is handed to the log
 # driver, so the zenvoyd service must never be used to print a mnemonic. Do not type the passphrase
 # into an already unlocked daemon: the TTY echoes it into that log.
@@ -78,7 +78,7 @@ services:
       - zenvoy-data:/data          # keystore, policy, ledger, wallet DB: daemon only
       - zenvoy-sock:/run/zenvoy    # the agent socket: the only shared object
 
-  # Operator one-shots that print or read secrets (init, backup, resume, ledger, policy-check).
+  # Operator one-shots that print or read secrets (init, backup, resume, ledger, policy-check, policy-accept).
   # Never logged. Stop zenvoyd first: the ledger lock refuses a second process.
   operator:
     <<: *hardening

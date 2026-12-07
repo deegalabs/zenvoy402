@@ -69,7 +69,8 @@ write_policy() {
   fi
   (umask 077; cat > "$policy" <<EOF
 $MARKER
-# One merchant, its pinned address, small caps. Edit and restart the daemon to experiment;
+# One merchant, its pinned address, small caps. To experiment: stop the daemon, edit, run
+# zenvoyd policy-check and policy-accept --sha256 <hex> (ADR-0039), start it again;
 # the agent can never change this file through the API.
 network = "testnet"
 max_per_call_zats = 100000        # no single payment above 0.001 TAZ
@@ -109,7 +110,13 @@ cmd_setup() {
 
   say "Spend policy (operator side)"
   write_policy "$(cat "$MERCHANT/address.txt")"
-  zd policy-check
+  local sha
+  sha="$(zd policy-check | tee /dev/stderr | sed -n 's/^sha256: //p')"
+  [ -n "$sha" ] || die "policy-check printed no sha256"
+  # DEMO ONLY: the script accepts the policy it just wrote. In a real deployment the operator
+  # reads the summary above and runs 'zenvoyd policy-accept --sha256 <hex>' (ADR-0039).
+  note "Accepting the policy above (asks the passphrase; stop a running '$ME start' first)."
+  zd policy-accept --sha256 "$sha" || die "policy not accepted (is the daemon still running? stop it and run '$ME setup' again)"
 
   say "Next"
   note "1. $ME start     (this terminal; asks the passphrase and keeps running)"
