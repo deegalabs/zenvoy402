@@ -443,6 +443,20 @@ pub struct Guard {
     chain_follows_clock: bool,
 }
 
+/// The operator's acceptance of a policy, as the ledger records it (ADR-0039).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyAcceptance {
+    /// The last accepted policy is this one.
+    Accepted,
+    /// The ledger records no accepted policy.
+    NeverAccepted,
+    /// The ledger records another policy as the last accepted one.
+    Changed {
+        /// The digest of the policy last accepted.
+        accepted: String,
+    },
+}
+
 impl Guard {
     /// Payments stay refused until [`Guard::set_observed_spends`] is called (fail closed).
     pub fn new(policy: Policy, ledger: Ledger) -> Self {
@@ -710,14 +724,23 @@ impl Guard {
         Ok(())
     }
 
-    /// Records the hash of the loaded policy if it differs from the last recorded one, so
-    /// every policy change made between runs is visible in the ledger. Returns true if recorded.
-    pub fn record_policy(&mut self, sha256: &str, now: u64) -> Result<bool, Denial> {
-        let last = self.ledger.events().iter().rev().find_map(|e| match e {
-            Event::PolicyLoaded { sha256, .. } => Some(sha256.as_str()),
-            _ => None,
-        });
-        if last == Some(sha256) {
+    /// Whether the policy with digest `sha256` is the one the operator last accepted
+    /// (ADR-0039). Only an accepted policy may spend; anything else is refused by the caller.
+    pub fn policy_acceptance(&self, sha256: &str) -> PolicyAcceptance {
+        match self.ledger.accepted_policy() {
+            Some(last) if last == sha256 => PolicyAcceptance::Accepted,
+            Some(last) => PolicyAcceptance::Changed {
+                accepted: last.to_string(),
+            },
+            None => PolicyAcceptance::NeverAccepted,
+        }
+    }
+
+    /// Records the operator's acceptance of the policy with digest `sha256` (a `policy_loaded`
+    /// entry), unless it is already the accepted one. Only `init` (for the default policy it
+    /// wrote) and `policy-accept` call it (ADR-0039). Returns true if recorded.
+    pub fn accept_policy(&mut self, sha256: &str, now: u64) -> Result<bool, Denial> {
+        if self.ledger.accepted_policy() == Some(sha256) {
             return Ok(false);
         }
         let ts = self.time(now);
@@ -1901,7 +1924,7 @@ max_price_zats = 100000
         let _ = g.evaluate(&intent("api.example.com", PAY_TO, 1_000), jumped);
         g.pause("test", jumped).unwrap();
         g.resume(jumped).unwrap();
-        assert!(g.record_policy("other", jumped).unwrap());
+        assert!(g.accept_policy("other", jumped).unwrap());
         assert!(g.ledger.events().iter().all(|e| e.ts() <= cap));
         assert!(g.ledger.events().iter().any(|e| e.ts() == cap));
         // The denial window: a second identical refusal in the same capped minute is not written.
@@ -2007,7 +2030,7 @@ max_price_zats = 100000
         let (_d, mut g) = guard();
         g.set_chain_view(None);
         let ahead = T0 + 30 * 3_600;
-        assert!(g.record_policy("changed", ahead).unwrap());
+        assert!(g.accept_policy("changed", ahead).unwrap());
         let now = T0 + 100;
         g.set_chain_view(Some(now));
         let i = intent("api.example.com", PAY_TO, 1_000);
@@ -2786,16 +2809,38 @@ max_price_zats = 100000
     }
 
     #[test]
+    fn only_the_last_accepted_policy_counts_as_accepted() {
+        let (_d, mut g) = guard();
+        assert_eq!(g.policy_acceptance("aaaa"), PolicyAcceptance::NeverAccepted);
+        g.accept_policy("aaaa", T0).unwrap();
+        assert_eq!(g.policy_acceptance("aaaa"), PolicyAcceptance::Accepted);
+        assert_eq!(
+            g.policy_acceptance("bbbb"),
+            PolicyAcceptance::Changed {
+                accepted: "aaaa".into()
+            }
+        );
+        g.accept_policy("bbbb", T0 + 1).unwrap();
+        assert_eq!(
+            g.policy_acceptance("aaaa"),
+            PolicyAcceptance::Changed {
+                accepted: "bbbb".into()
+            },
+            "an earlier acceptance does not carry over to a later change back"
+        );
+    }
+
+    #[test]
     fn policy_changes_are_recorded_once_per_change() {
         let (_d, mut g) = guard();
-        assert!(g.record_policy("aaaa", T0).unwrap());
+        assert!(g.accept_policy("aaaa", T0).unwrap());
         assert!(
-            !g.record_policy("aaaa", T0 + 1).unwrap(),
+            !g.accept_policy("aaaa", T0 + 1).unwrap(),
             "same hash: no new entry"
         );
-        assert!(g.record_policy("bbbb", T0 + 2).unwrap());
+        assert!(g.accept_policy("bbbb", T0 + 2).unwrap());
         assert!(
-            g.record_policy("aaaa", T0 + 3).unwrap(),
+            g.accept_policy("aaaa", T0 + 3).unwrap(),
             "reverting is also a change"
         );
     }
@@ -3876,7 +3921,7 @@ max_price_zats = 100000
     #[test]
     fn rows_list_every_decision_kind_with_its_fields() {
         let (_d, mut g) = guard_db();
-        assert!(g.record_policy("p1", T0).unwrap());
+        assert!(g.accept_policy("p1", T0).unwrap());
         let paid = g
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 1)
             .unwrap();
@@ -3894,7 +3939,7 @@ max_price_zats = 100000
         assert!(g
             .evaluate(&intent("evil.example.net", PAY_TO, 1), T0 + 7)
             .is_err());
-        assert!(g.record_policy("p2", T0 + 8).unwrap());
+        assert!(g.accept_policy("p2", T0 + 8).unwrap());
         g.pause("operator", T0 + 9).unwrap();
         g.resume(T0 + 10).unwrap();
 

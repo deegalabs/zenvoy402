@@ -674,7 +674,7 @@ max_price_zats = 60000
         let mut g = Guard::new(policy(), ledger)
             .with_observed_spends(vec![])
             .with_chain_view(T0);
-        g.record_policy("p1", T0).unwrap();
+        g.accept_policy("p1", T0).unwrap();
         g.record_wallet_database(Some(DB), T0).unwrap();
         let r = g
             .evaluate(

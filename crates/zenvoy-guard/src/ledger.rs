@@ -308,6 +308,10 @@ pub struct ResetReport {
     /// The kill-switch reason carried into the new ledger (the old one was paused, or could not
     /// be read and so could not be shown not to be).
     pub carried_pause: Option<String>,
+    /// The digest of the last policy the operator accepted, carried into the new ledger
+    /// (ADR-0039); `None` when the old ledger recorded none or could not be verified, and then
+    /// the daemon refuses to spend until `policy-accept`.
+    pub carried_policy: Option<String>,
 }
 
 /// How much of the file a load accepted.
@@ -438,22 +442,35 @@ impl Ledger {
         if old_exists && backup.exists() {
             return Err(LedgerError::AlreadyExists(backup.display().to_string()));
         }
-        let carried_pause = if old_exists {
+        let (carried_pause, carried_policy) = if old_exists {
             let old_key = LedgerKey(Zeroizing::new(*key.0));
             match Self::load_locked(path, old_key) {
-                Ok(l) if l.ledger.events.is_empty() => {
-                    Some("ledger reset: the previous ledger had no complete entry".into())
-                }
-                Ok(l) if l.torn_bytes > 0 => Some(l.ledger.pause_reason().map_or_else(
-                    || "ledger reset: the previous ledger ended in an incomplete line".into(),
-                    str::to_owned,
-                )),
-                Ok(l) => l.ledger.pause_reason().map(str::to_owned),
+                Ok(l) if l.ledger.events.is_empty() => (
+                    Some("ledger reset: the previous ledger had no complete entry".into()),
+                    None,
+                ),
+                Ok(l) if l.torn_bytes > 0 => (
+                    Some(l.ledger.pause_reason().map_or_else(
+                        || "ledger reset: the previous ledger ended in an incomplete line".into(),
+                        str::to_owned,
+                    )),
+                    l.ledger.accepted_policy().map(str::to_owned),
+                ),
+                Ok(l) => (
+                    l.ledger.pause_reason().map(str::to_owned),
+                    l.ledger.accepted_policy().map(str::to_owned),
+                ),
                 Err(LedgerError::Io(e)) => return Err(LedgerError::Io(e)),
-                Err(_) => Some("ledger reset: the previous ledger could not be verified".into()),
+                Err(_) => (
+                    Some("ledger reset: the previous ledger could not be verified".into()),
+                    None,
+                ),
             }
         } else {
-            Some("ledger reset: there was no previous ledger".into())
+            (
+                Some("ledger reset: there was no previous ledger".into()),
+                None,
+            )
         };
         let tmp = path.with_extension("new");
         // Leftover of an earlier failed reset: safe to replace, the lock is held.
@@ -463,6 +480,12 @@ impl Ledger {
             Err(e) => return Err(LedgerError::Io(e)),
         }
         let mut ledger = Self::create_locked(&tmp, key, now, lock, Some(LEDGER_FORMAT))?;
+        if let Some(sha256) = &carried_policy {
+            ledger.append(Event::PolicyLoaded {
+                ts: now,
+                sha256: sha256.clone(),
+            })?;
+        }
         if let Some(reason) = &carried_pause {
             ledger.append(Event::Pause {
                 ts: now,
@@ -477,8 +500,18 @@ impl Ledger {
         let report = ResetReport {
             backup: old_exists.then(|| backup.to_path_buf()),
             carried_pause,
+            carried_policy,
         };
         Ok((ledger, report))
+    }
+
+    /// The digest of the last `policy_loaded` entry: the policy the operator last accepted
+    /// (ADR-0039; entries written before it record a policy that was loaded).
+    pub fn accepted_policy(&self) -> Option<&str> {
+        self.events.iter().rev().find_map(|e| match e {
+            Event::PolicyLoaded { sha256, .. } => Some(sha256.as_str()),
+            _ => None,
+        })
     }
 
     /// The reason of the engaged kill switch, if the last pause/resume entry is a pause.
@@ -1224,6 +1257,37 @@ mod tests {
             Ledger::open(&path, key()).unwrap().pause_reason(),
             Some("stop")
         );
+    }
+
+    #[test]
+    fn reset_carries_the_last_accepted_policy_and_only_from_a_verified_ledger() {
+        let (d, path) = setup();
+        let mut l = Ledger::open(&path, key()).unwrap();
+        for (ts, sha) in [(2000, "first"), (2001, "second")] {
+            l.append(Event::PolicyLoaded {
+                ts,
+                sha256: sha.into(),
+            })
+            .unwrap();
+        }
+        drop(l);
+        let (l, report) = Ledger::reset(&path, &d.path().join("b"), key(), 3000).unwrap();
+        assert_eq!(report.carried_policy.as_deref(), Some("second"));
+        assert_eq!(l.accepted_policy(), Some("second"));
+        drop(l);
+        assert_eq!(
+            Ledger::open(&path, key()).unwrap().accepted_policy(),
+            Some("second")
+        );
+
+        // A ledger that does not verify vouches for nothing: no acceptance is carried.
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("second", "forged");
+        std::fs::write(&path, text).unwrap();
+        let (l, report) = Ledger::reset(&path, &d.path().join("c"), key(), 4000).unwrap();
+        assert!(report.carried_policy.is_none());
+        assert_eq!(l.accepted_policy(), None);
     }
 
     #[test]

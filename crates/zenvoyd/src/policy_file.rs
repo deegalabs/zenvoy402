@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use zenvoy_guard::{Policy, PolicyError, POLICY_FILE};
+use zenvoy_guard::{DomainRule, Policy, PolicyError, POLICY_FILE};
 use zenvoy_wallet::{ensure_ironwood_recipient, NetworkKind, WalletError};
 
 /// Loads, checks and validates `<dir>/policy.toml`; returns it with the SHA-256 of its bytes.
@@ -38,6 +38,59 @@ fn check_pins(policy: &Policy, network: NetworkKind) -> Result<(), PolicyError> 
         }
     }
     Ok(())
+}
+
+/// What `policy-check` and `policy-accept` show the operator before acceptance (ADR-0039): every
+/// field of the policy and of each domain except `expires_at`, which the caller prints against its
+/// clock. The patterns name every field, so a field added to `Policy` or `DomainRule` does not
+/// compile until it is shown here.
+pub fn summary(policy: &Policy) -> Vec<String> {
+    let Policy {
+        network,
+        max_per_call_zats,
+        daily_budget_zats,
+        max_payments_per_minute,
+        max_internal_per_day,
+        max_fee_zats,
+        expires_at: _,
+        domains,
+    } = policy;
+    let mut lines = vec![
+        format!(
+            "policy OK: per-call {max_per_call_zats} zats, 24h budget {daily_budget_zats} zats, fee ceiling {max_fee_zats} zats per transaction, {max_payments_per_minute} payments/min, {} allowlisted domain(s)",
+            domains.len()
+        ),
+        format!("network {network}; at most {max_internal_per_day} internal self-transfers (note splits) per day"),
+    ];
+    for (host, rule) in domains {
+        let DomainRule {
+            pay_to,
+            max_price_zats,
+            daily_budget_zats,
+            allow_private_addresses,
+            paths,
+            methods,
+        } = rule;
+        let list = |v: &Option<Vec<String>>| {
+            v.as_ref()
+                .map_or_else(|| "any".to_string(), |v| v.join(", "))
+        };
+        lines.push(format!(
+            "  {host} -> {pay_to} (max {max_price_zats} zats{})",
+            if *allow_private_addresses {
+                "; private addresses allowed (ADR-0034)"
+            } else {
+                ""
+            }
+        ));
+        lines.push(format!(
+            "    24h budget: {}; paths: {}; methods: {}",
+            daily_budget_zats.map_or_else(|| "none".to_string(), |b| format!("{b} zats")),
+            list(paths),
+            list(methods)
+        ));
+    }
+    lines
 }
 
 pub fn network_name(n: NetworkKind) -> &'static str {

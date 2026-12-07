@@ -57,12 +57,18 @@ This does four things:
 1. **Builds** `zenvoyd` and the demo merchant. The first release build takes several minutes. From WSL, it builds into `~/zenvoy-target/ws`, because building on the Windows drive is slow.
 2. **Creates the demo merchant**: its keys, a local certificate authority and a TLS certificate. It also adds `api.zenvoy-demo.test` to `/etc/hosts`.
 3. **Creates your wallet.** You type a **passphrase** twice (at least 12 characters). It encrypts the key on disk, and you type it every time the daemon starts. It is never stored in plain text, in an environment variable or in a command line.
-4. **Writes the spend policy** and validates it:
+4. **Writes the spend policy**, validates it and accepts it:
 
    ```
    policy OK: per-call 100000 zats, 24h budget 300000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
+   network testnet; at most 24 internal self-transfers (note splits) per day
      api.zenvoy-demo.test -> utest1… (max 60000 zats; private addresses allowed (ADR-0034))
+       24h budget: none; paths: any; methods: any
+   expires: none
+   sha256: 3f5a…
    ```
+
+   The daemon spends only under the policy the operator last accepted ([ADR-0039](adr/0039-policy-changes-need-acceptance.md)). Outside the playground, you read that summary and accept the file yourself, with the daemon stopped: `zenvoyd policy-accept --sha256 <the sha256 above>`. As a demo, the script runs that step for you right after writing the policy, which a real deployment should not do.
 
    The demo merchant runs on this machine (127.0.0.1), so the policy sets `allow_private_addresses = true` on its domain. Without that key zenvoyd refuses to connect to a merchant name that resolves to a loopback, private, link-local or other non-public address: the agent gets `fetch_failed` and the daemon's log says "fetch refused: the merchant's address is not publicly routable". Set the key only for your own local or private test merchant; it is refused on mainnet ([ADR-0034](adr/0034-merchant-address-policy.md)).
 

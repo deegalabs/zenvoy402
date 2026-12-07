@@ -2,6 +2,25 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-07: a changed policy needs the operator's acceptance (#201)
+
+**What changed.** `run`, `send` and `split` now start only under the policy the operator last accepted (ADR-0039, I-206). After editing `policy.toml`, review it and accept it, with the daemon stopped:
+
+```sh
+zenvoyd policy-check                          # prints the summary and "sha256: <hex>"
+zenvoyd policy-accept --sha256 <hex>          # prints the summary again, asks for the passphrase
+```
+
+**Configurations that started before and are now refused** (fail closed: the daemon does not start, nothing is paid; the error names both digests):
+
+- A deployment whose `policy.toml` changed since the daemon last started. The last digest an older build recorded counts as accepted, so an unchanged deployment keeps starting.
+- A data directory where `policy.toml` existed before `init` (the scripts that write their own policy first, or copy one in): `init` no longer accepts it.
+- A ledger recreated by `ledger reset` from an old ledger that did not verify: no acceptance is carried.
+
+`pause`, `resume` and `ledger verify` keep working under an unaccepted policy and print a warning. A systemd start under an unaccepted policy fails and the journal shows why; accept the policy, then run `unlock-service` again.
+
+**Rollback.** An older binary ignores acceptance: it records the digest of whatever policy it loads, as before.
+
 ## 2026-12-07: who may own and read the policy file, and pins checked at load (#202)
 
 **What changed.** On Unix the daemon now refuses to load `policy.toml` (the command stops with "policy file … is not trusted") unless it is a regular file, owned by the user the daemon runs as, with no group or other permission bits (I-204). Every pin must be a Unified Address with an Orchard receiver for the daemon's network, or the whole policy is refused (I-205). This applies to `run`, `send`, `split`, `pause`, `resume`, `ledger verify`, `ledger export` and `policy-check`.

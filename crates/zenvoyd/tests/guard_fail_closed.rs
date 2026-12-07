@@ -154,13 +154,50 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 
-fn allow(dir: &Path, host: &str, pay_to: &str, max: u64) {
+/// Appends a domain rule to `policy.toml` without accepting the result (ADR-0039).
+fn write_rule(dir: &Path, host: &str, pay_to: &str, max: u64) {
     let path = dir.join("policy.toml");
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str(&format!(
         "\n[domains.\"{host}\"]\npay_to = \"{pay_to}\"\nmax_price_zats = {max}\n"
     ));
     std::fs::write(path, text).unwrap();
+}
+
+/// Appends a domain rule and accepts the policy, as an operator would after reviewing it.
+fn allow(dir: &Path, host: &str, pay_to: &str, max: u64) {
+    write_rule(dir, host, pay_to, max);
+    accept(dir);
+}
+
+/// The sha256 `policy-check` prints for the policy on disk (also for an expired one, which
+/// exits 1).
+fn policy_sha256(dir: &Path) -> String {
+    let out = zenvoyd(dir, &["policy-check"], "");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("sha256: ").map(str::to_owned))
+        .unwrap_or_else(|| panic!("no sha256 from policy-check: {}", stderr(&out)))
+}
+
+fn policy_accept(dir: &Path, sha256: &str) -> Output {
+    zenvoyd(
+        dir,
+        &["policy-accept", "--sha256", sha256],
+        &format!("{PASS}\n"),
+    )
+}
+
+fn accept(dir: &Path) {
+    let out = policy_accept(dir, &policy_sha256(dir));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+fn policy_records(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("ledger.jsonl"))
+        .unwrap()
+        .matches("\"kind\":\"policy_loaded\"")
+        .count()
 }
 
 #[test]
@@ -705,7 +742,7 @@ fn a_policy_file_others_may_read_or_write_fails_closed() {
 fn a_pin_the_wallet_cannot_pay_refuses_the_policy_before_any_network_access() {
     let d = support::data_tempdir();
     init(d.path());
-    allow(d.path(), "api.example.com", "utest1attackeraddress", 50_000);
+    write_rule(d.path(), "api.example.com", "utest1attackeraddress", 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
     assert_refused(&out, "the whole policy is refused");
     let check = zenvoyd(d.path(), &["policy-check"], "");
@@ -738,21 +775,118 @@ fn kill_switch_denies_until_resumed() {
     );
 }
 
+// #201: commands that spend nothing still run under a changed policy (the kill switch must
+// work during an incident), warn, and do not turn the change into an acceptance.
 #[test]
-fn policy_edits_between_runs_are_recorded() {
+fn commands_that_spend_nothing_run_under_a_changed_policy_and_never_accept_it() {
     let d = support::data_tempdir();
     init(d.path());
-    let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
-    assert!(out.status.success(), "{}", stderr(&out));
-    allow(d.path(), "api.example.com", ADDR, 50_000);
-    let out = zenvoyd(d.path(), &["ledger", "verify"], &format!("{PASS}\n"));
-    assert!(out.status.success(), "{}", stderr(&out));
-    let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
     assert_eq!(
-        ledger.matches("\"kind\":\"policy_loaded\"").count(),
-        2,
-        "{ledger}"
+        policy_records(d.path()),
+        1,
+        "init accepts the default it wrote"
     );
+    write_rule(d.path(), "api.example.com", ADDR, 50_000);
+    for args in [&["ledger", "verify"][..], &["pause"], &["resume"]] {
+        let out = zenvoyd(d.path(), args, &format!("{PASS}\n"));
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("changed since it was accepted"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(policy_records(d.path()), 1);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "changed since it was accepted");
+}
+
+// #201: a policy edited after acceptance pays nothing, through any spending command, until the
+// operator accepts that exact file.
+#[test]
+fn a_policy_changed_after_acceptance_pays_nothing_until_that_file_is_accepted() {
+    let d = support::data_tempdir();
+    init(d.path());
+    write_rule(d.path(), "api.example.com", ADDR, 50_000);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "changed since it was accepted");
+    let split = zenvoyd(
+        d.path(),
+        &["split", "--notes", "2", "--min-note-zats", "1000000"],
+        &format!("{PASS}\n"),
+    );
+    assert_refused(&split, "changed since it was accepted");
+    let run = zenvoyd(d.path(), &["run"], &format!("{PASS}\n"));
+    assert_refused(&run, "changed since it was accepted");
+    let ledger = std::fs::read_to_string(d.path().join("ledger.jsonl")).unwrap();
+    assert!(!ledger.contains("\"kind\":\"reserve\""), "{ledger}");
+
+    // A digest that is not the file's accepts nothing.
+    let wrong = "0".repeat(64);
+    let out = policy_accept(d.path(), &wrong);
+    assert_eq!(out.status.code(), Some(EXIT_ERROR), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("not the policy reviewed"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(policy_records(d.path()), 1);
+
+    // policy-accept shows the operator what is accepted before recording it.
+    let out = policy_accept(d.path(), &policy_sha256(d.path()));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        shown.contains(&format!("api.example.com -> {ADDR} (max 50000 zats")),
+        "{shown}"
+    );
+    assert_eq!(policy_records(d.path()), 2);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
+}
+
+// #201: a ledger that records no accepted policy pays nothing; `init` accepts only the default
+// policy it wrote itself, never a file that was already there.
+#[cfg(unix)]
+#[test]
+fn init_accepts_only_the_default_it_wrote_and_an_unaccepted_ledger_pays_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = support::data_tempdir();
+    let path = d.path().join("policy.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\n\
+             pay_to = \"{ADDR}\"\nmax_price_zats = 50000\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    init(d.path());
+    assert_eq!(policy_records(d.path()), 0);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "records no accepted policy");
+    accept(d.path());
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
+}
+
+// #201: `ledger reset` keeps the operator's acceptance; it does not reopen the policy to change.
+#[test]
+fn ledger_reset_carries_the_accepted_policy() {
+    let d = support::data_tempdir();
+    init(d.path());
+    allow(d.path(), "api.example.com", ADDR, 50_000);
+    let out = zenvoyd(
+        d.path(),
+        &["ledger", "reset", "--confirm-budget-reset"],
+        &format!("{PASS}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(policy_records(d.path()), 1);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
 }
 
 #[test]
@@ -1207,6 +1341,7 @@ fn an_expired_policy_opens_and_refuses_before_the_network() {
     let d = support::data_tempdir();
     init(d.path());
     write_expiring_policy(d.path(), "testnet", Some(now() - 60));
+    accept(d.path());
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
     assert_refused(&out, "denied: the policy expired");
     assert_eq!(

@@ -1962,7 +1962,7 @@ mod tests {
         // A ledger ahead of the chain view with a correct clock: its own line and the way out.
         let (_d, mut g) = split_guard();
         g.set_chain_view(None);
-        g.record_policy("changed", now + 30 * 3_600).unwrap();
+        g.accept_policy("changed", now + 30 * 3_600).unwrap();
         g.set_chain_view(Some(now));
         log_clock_transition(&mut g, now);
         let logs = thread_logs();
