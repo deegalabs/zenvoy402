@@ -184,7 +184,7 @@ impl fmt::Display for Denial {
             ),
             Denial::PolicyExpired => write!(
                 f,
-                "denied: the policy expired (expires_at in policy.toml); nothing is paid or fetched until the operator sets a later expires_at, or removes it, and restarts the daemon"
+                "denied: the policy expired (expires_at in policy.toml); nothing is paid or fetched until the operator sets a later expires_at, or removes it, accepts the edited file with zenvoyd policy-accept and restarts the daemon"
             ),
             Denial::LedgerAhead => write!(
                 f,

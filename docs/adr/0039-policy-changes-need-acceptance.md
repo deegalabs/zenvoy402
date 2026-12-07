@@ -33,7 +33,8 @@ say what the human must see, and there is no reload yet: every change goes throu
    unless the digest given equals the file's, and appends `policy_loaded`. The summary is one
    function (`zenvoyd::policy_file::summary`) that destructures every field of `Policy` and
    `DomainRule`, so a new field does not compile until it is shown. Guides do not compute the
-   digest in the same command that accepts it; the playground script does, as a demo, and says so.
+   digest in the same command that accepts it; the demo scripts (`local-playground.sh`, `run-demo.sh`,
+   `gate2-cipherpay/run.sh`) do, as demos, each accepting only the file it has just written.
 4. **No implicit first acceptance.** `init` accepts the default policy only when the file on disk
    is exactly the bytes it wrote; a `policy.toml` already present is neither loaded nor accepted,
    with a warning, so a file the daemon would refuse does not stop `init` halfway. `ledger reset` carries the last accepted digest into the new ledger, as it carries an

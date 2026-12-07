@@ -619,7 +619,8 @@ impl Policy {
              # ZIP 2009 height the wallet pays 1000 per action). Must be in 1..=daily_budget_zats.\n\
              max_fee_zats = {DEFAULT_MAX_FEE_ZATS}\n\
              # Optional: from this UTC time on, nothing is paid and nothing is fetched until the\n\
-             # operator edits this file and restarts the daemon (at most 5 years ahead).\n\
+             # operator edits this file, accepts it with zenvoyd policy-accept and restarts the daemon\n\
+             # (at most 5 years ahead).\n\
              # expires_at = 2027-03-01T00:00:00Z\n\
              \n\
              # [domains.\"api.example.com\"]\n\

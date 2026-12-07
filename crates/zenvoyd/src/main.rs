@@ -1044,7 +1044,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if let ExpiryState::Expired { .. } = expiry {
                 bail!(
-                    "the policy expired: the daemon pays and fetches nothing until expires_at is set later, or removed, and the daemon restarted"
+                    "the policy expired: the daemon pays and fetches nothing until expires_at is set later, or removed, the file accepted with policy-accept and the daemon restarted"
                 );
             }
         }
@@ -1262,7 +1262,7 @@ fn open_guard(
     match policy.expiry_at(now) {
         ExpiryState::Expired { at } => warn!(
             expires_at = %at.to_utc_string(),
-            "the policy expired: all payments and fetches are refused until expires_at is set later, or removed, and the daemon restarted"
+            "the policy expired: all payments and fetches are refused until expires_at is set later, or removed, the file accepted with policy-accept and the daemon restarted"
         ),
         ExpiryState::Active { at, remaining } if remaining <= EXPIRY_WARNING_SECS => warn!(
             expires_at = %at.to_utc_string(),
