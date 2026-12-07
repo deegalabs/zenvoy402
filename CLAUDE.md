@@ -127,7 +127,7 @@ Demo (DEMO ONLY code, never product):
 - systemd: `StandardInput=` also applies to `ExecStartPre=`, so the unit must have none (it would eat the one-shot passphrase); test the unit with demo-independent names (see results/*systemd-unit-transcript.txt).
 - The ledger holds an exclusive lock: operator commands (`pause`, `send`, `ledger verify`, …) fail with "in use" while `zenvoyd run` is live — use `kill -USR1 <pid>` to pause a running daemon.
 
-Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks, in order, the kill switch, HTTPS, allowlist, payee pin, price caps, the wallet cross-check gate, the policy expiry, rate limit and budgets (ADR-0010) → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
+Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks, in order, the kill switch, HTTPS, allowlist (host, then the domain's optional path and method scope), payee pin, price caps, the wallet cross-check gate, the policy expiry, rate limit and budgets (ADR-0010) → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
 
 ## Verified ecosystem facts (as of 2026-11-10 — re-verify if stale)
 
@@ -147,6 +147,7 @@ Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 4
 - [docs/research/](docs/research/) — dated, sourced research notes
 - [docs/INVARIANTS.md](docs/INVARIANTS.md) — numbered invariants (I-xxx) ↔ tests ↔ attacks; add a row whenever you add a guarantee
 - [docs/AUDIT.md](docs/AUDIT.md) — guide for external reviewers (scope, risk-ordered review map, evidence, known weaknesses); [docs/MAINNET-READINESS.md](docs/MAINNET-READINESS.md) — open mainnet blockers
+- [docs/MIGRATIONS.md](docs/MIGRATIONS.md) — what an operator must change, or know, when a change refuses a configuration that loaded before
 - [docs/PROOF.md](docs/PROOF.md) — testnet txids behind every on-chain claim
 - [docs/GLOSSARY.md](docs/GLOSSARY.md) — shared DeegaLabs terms (operator, agent, merchant, allowlist, kill switch)
 - [docs/QUICKSTART-testnet.md](docs/QUICKSTART-testnet.md) — hands-on testnet walkthrough (playground, faucet, agent scenarios, Claude Code over MCP)

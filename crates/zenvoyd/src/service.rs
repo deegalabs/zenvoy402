@@ -963,6 +963,7 @@ mod tests {
             https: true,
             host: "api.example.com",
             resource: "/r",
+            method: None,
             pay_to: PAY_TO,
             amount_zats,
         }

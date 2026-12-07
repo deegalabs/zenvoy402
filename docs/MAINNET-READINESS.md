@@ -32,5 +32,6 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 
 1. Run the isolated deployment ([ADR-0012](adr/0012-isolated-reference-deployment.md)); `run` needs `--socket-mode 660` on mainnet, and `--allow-unisolated-mainnet` is for an operator who knowingly accepts no boundary ([ADR-0036](adr/0036-refuse-mainnet-without-isolation.md)). Without OS separation, a compromised agent can read the keystore. The deployment must also meet the requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md).
 2. Keep `policy.toml` caps and the daily budget at amounts you can afford to lose. The budget counts each payment at its price plus `max_fee_zats` (default 25000, ADR-0019); set the ceiling deliberately and check it with `zenvoyd policy-check`. From block 3,590,000 the wallet pays the ZIP 2009 fee of 1,000 zats per action, so a two-action payment costs 2,000 ([ADR-0038](adr/0038-zip2009-fee-at-the-target-height.md)).
-3. Fund the wallet with only what the policy can spend.
-4. Back up the mnemonic (`zenvoyd backup`) on a terminal, offline.
+3. Give every domain the narrowest `paths` and `methods` its merchant needs (I-203, [MIGRATIONS.md](MIGRATIONS.md)). Without them a listed domain may be fetched and paid at any path with any method; requiring them on mainnet is proposed as a follow-up.
+4. Fund the wallet with only what the policy can spend.
+5. Back up the mnemonic (`zenvoyd backup`) on a terminal, offline.

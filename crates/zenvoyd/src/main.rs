@@ -780,6 +780,7 @@ async fn run(cli: Cli) -> Result<()> {
                 https: target.https,
                 host: &target.host,
                 resource: &target.resource,
+                method: None,
                 pay_to: &to,
                 amount_zats: zats,
             };

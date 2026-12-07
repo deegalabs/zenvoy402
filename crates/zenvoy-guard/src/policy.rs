@@ -39,6 +39,87 @@ pub struct DomainRule {
     /// loads on mainnet. A binary that predates the key refuses the file (unknown field).
     #[serde(default)]
     pub allow_private_addresses: bool,
+    /// The path prefixes this domain may be fetched and paid at (#200). Absent: the whole host.
+    /// A prefix ending in `/` covers what lies under it; any other prefix covers itself and what
+    /// lies under it as a further segment (`/api` covers `/api` and `/api/x`, not `/apix`). With
+    /// a list, a request path outside [`path_in_scope_grammar`] is refused, so the path the guard
+    /// compares is the path both HTTP clients send. A binary that predates the key refuses the
+    /// file (unknown field).
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// The HTTP methods this domain may be fetched and paid with, from [`FETCH_METHODS`], in
+    /// upper case (#200). Absent: every method the daemon fetches with. A binary that predates
+    /// the key refuses the file (unknown field).
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+}
+
+/// The HTTP methods the daemon fetches with: the clearnet fetcher sends exactly these, the Tor
+/// fetcher a subset (GET and POST), and a policy's `methods` names only these (#200).
+pub const FETCH_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE"];
+
+impl DomainRule {
+    /// Whether this rule lets the daemon fetch and pay `resource` (the request target as the
+    /// URL gives it: path, then any query or fragment) with `method` (#200). The query and
+    /// fragment are not compared, and an empty path is `/`. `method` is `None` only for the
+    /// operator's manual payment, which fetches nothing; every agent request has one.
+    pub fn permits(&self, resource: &str, method: Option<&str>) -> bool {
+        if let (Some(allowed), Some(m)) = (&self.methods, method) {
+            if !allowed.iter().any(|a| a.eq_ignore_ascii_case(m)) {
+                return false;
+            }
+        }
+        let Some(prefixes) = &self.paths else {
+            return true;
+        };
+        let path = request_path(resource);
+        path_in_scope_grammar(path) && prefixes.iter().any(|p| prefix_covers(p, path))
+    }
+}
+
+/// The path part of a request target: cut at the first `?` or `#`, empty read as `/`.
+fn request_path(resource: &str) -> &str {
+    let end = resource.find(['?', '#']).unwrap_or(resource.len());
+    match &resource[..end] {
+        "" => "/",
+        path => path,
+    }
+}
+
+/// The paths a scoped domain may be asked for (#200): they start with `/`; hold only letters,
+/// digits and `- . _ ~ / : @ + , =`; and have no `.` or `..` segment and no empty segment
+/// except the last (a trailing `/`). The two HTTP clients read such a path as it is written,
+/// with nothing to decode, strip or resolve, so the prefix compared is the path sent. Anything
+/// else (`%`, `;`, `\`, spaces, control characters, non-ASCII) is refused, not normalized.
+pub fn path_in_scope_grammar(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let chars_ok = rest.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+            )
+    });
+    if !chars_ok {
+        return false;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    segments
+        .iter()
+        .enumerate()
+        .all(|(i, s)| *s != "." && *s != ".." && (!s.is_empty() || i == last))
+}
+
+/// Whether the policy prefix `prefix` covers the request path `path` at a segment boundary.
+fn prefix_covers(prefix: &str, path: &str) -> bool {
+    if prefix.ends_with('/') {
+        return path.starts_with(prefix);
+    }
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -291,6 +372,26 @@ impl Policy {
                      only (ADR-0034)"
                 ));
             }
+            if let Some(paths) = &rule.paths {
+                if paths.is_empty() || !paths.iter().all(|p| path_in_scope_grammar(p)) {
+                    return invalid(format!(
+                        "domain {host:?}: paths must be a non-empty list of path prefixes, each \
+                         starting with `/` and made of letters, digits and `- . _ ~ / : @ + , =` \
+                         only, with no `.`, `..` or empty segment (use [\"/\"] for the whole \
+                         host, or remove the domain to deny it)"
+                    ));
+                }
+            }
+            if let Some(methods) = &rule.methods {
+                if methods.is_empty()
+                    || !methods.iter().all(|m| FETCH_METHODS.contains(&m.as_str()))
+                {
+                    return invalid(format!(
+                        "domain {host:?}: methods must be a non-empty list of {FETCH_METHODS:?}, \
+                         in upper case"
+                    ));
+                }
+            }
             if let Some(b) = rule.daily_budget_zats {
                 if b == 0 || b > self.daily_budget_zats {
                     return invalid(format!(
@@ -365,7 +466,9 @@ impl Policy {
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
              # max_price_zats = 50000\n\
              # daily_budget_zats = 200000     # optional per-domain cap\n\
-             # allow_private_addresses = true # testnet only: a local or private test merchant\n"
+             # allow_private_addresses = true # testnet only: a local or private test merchant\n\
+             # paths = [\"/v1/reports/\"]       # optional: only these path prefixes (default: whole host)\n\
+             # methods = [\"GET\"]              # optional: only these methods (default: all)\n"
         )
     }
 }
@@ -694,5 +797,190 @@ daily_budget_zats = 200000
         ));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(Policy::load(&path, "testnet").is_ok());
+    }
+
+    // #200: a domain's `paths` and `methods` narrow what the daemon fetches and pays there.
+    fn scoped(paths: &str, methods: &str) -> DomainRule {
+        let text = format!("{GOOD}paths = {paths}\nmethods = {methods}\n");
+        Policy::from_toml(&text, "testnet").unwrap().domains["api.example.com"].clone()
+    }
+
+    #[test]
+    fn a_domain_without_paths_or_methods_is_the_whole_host() {
+        let rule = Policy::from_toml(GOOD, "testnet").unwrap().domains["api.example.com"].clone();
+        assert_eq!((rule.paths.as_ref(), rule.methods.as_ref()), (None, None));
+        for (resource, method) in [("/", "GET"), ("/a%20b", "PUT"), ("/x/../y", "DELETE")] {
+            assert!(rule.permits(resource, Some(method)), "{resource} {method}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_domain_permits_only_what_lies_under_its_prefixes() {
+        let rule = scoped(r#"["/v1/paid/", "/report"]"#, r#"["GET", "POST"]"#);
+        for ok in [
+            "/v1/paid/",
+            "/v1/paid/x",
+            "/v1/paid/x/y.json",
+            "/v1/paid/x?q=../../free",
+            "/v1/paid/x#frag",
+            "/report",
+            "/report/",
+            "/report/2026-12",
+            "/report?year=2026",
+        ] {
+            assert!(rule.permits(ok, Some("GET")), "{ok}");
+        }
+        for out in [
+            "/",
+            "",
+            "?q=1",
+            "#f",
+            "/v1/paid",
+            "/v1/paidx",
+            "/v1/free",
+            "/reports",
+            "/report.json",
+            "/REPORT",
+            "/v1/Paid/x",
+        ] {
+            assert!(!rule.permits(out, Some("GET")), "{out:?}");
+        }
+        // A whole-host scope written out: everything in the grammar.
+        let all = scoped(r#"["/"]"#, r#"["GET"]"#);
+        assert!(all.permits("", Some("GET")) && all.permits("?q", Some("GET")));
+        assert!(all.permits("/any/thing", Some("GET")));
+    }
+
+    #[test]
+    fn a_scoped_domain_refuses_a_path_an_http_client_would_rewrite() {
+        let rule = scoped(r#"["/v1/paid/"]"#, r#"["GET"]"#);
+        for bad in [
+            "/v1/paid/../free",
+            "/v1/paid/./x",
+            "/v1/paid/.\t./free",
+            "/v1/paid/.\r./free",
+            "/v1/paid/.\n./free",
+            "/v1/paid/\t../free",
+            "/v1/paid/x ",
+            "/v1/paid/ x",
+            "/v1/paid/..;/free",
+            "/v1/paid/x;y",
+            "/v1/paid/%2e%2e/free",
+            "/v1/paid/%2E%2E/free",
+            "/v1/paid/%25",
+            "/v1/paid/%2f..",
+            "/v1/paid\\..\\free",
+            "/v1/paid/\\../free",
+            "/v1/paid//free",
+            "/v1/paid/x\0",
+            "/v1/paid/\u{7f}",
+            "/v1/paid/caf\u{e9}",
+            "/v1/paid/x|y",
+            "/v1/paid/x\"y",
+        ] {
+            assert!(!rule.permits(bad, Some("GET")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_domain_permits_only_its_methods() {
+        let rule = scoped(r#"["/v1/"]"#, r#"["GET"]"#);
+        assert!(rule.permits("/v1/x", Some("GET")));
+        assert!(
+            rule.permits("/v1/x", Some("get")),
+            "the fetchers send it upper-cased"
+        );
+        for m in ["POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS", ""] {
+            assert!(!rule.permits("/v1/x", Some(m)), "{m:?}");
+        }
+        // The operator's manual payment fetches nothing and carries no method.
+        assert!(rule.permits("/v1/x", None));
+        assert!(!rule.permits("/v2/x", None), "the path still applies to it");
+        // Methods alone: every path, those methods only.
+        let only = Policy::from_toml(&format!("{GOOD}methods = [\"POST\"]\n"), "testnet").unwrap();
+        let only = &only.domains["api.example.com"];
+        assert!(only.permits("/a%20b", Some("POST")) && !only.permits("/", Some("GET")));
+    }
+
+    #[test]
+    fn invalid_paths_or_methods_refuse_the_policy() {
+        for (key, value) in [
+            ("paths", "[]"),
+            ("paths", r#"["v1/"]"#),
+            ("paths", r#"["/v1/../x"]"#),
+            ("paths", r#"["/v1/%2e"]"#),
+            ("paths", r#"["/v1//"]"#),
+            ("paths", r#"["/v1?x"]"#),
+            ("paths", r#"["/v1 "]"#),
+            ("paths", r#"["/a", ""]"#),
+            ("paths", r#""/v1/""#),
+            ("methods", "[]"),
+            ("methods", r#"["get"]"#),
+            ("methods", r#"["PATCH"]"#),
+            ("methods", r#"["OPTIONS"]"#),
+            ("methods", r#"["GET", "TRACE"]"#),
+            ("methods", r#""GET""#),
+        ] {
+            let text = format!("{GOOD}{key} = {value}\n");
+            let err = Policy::from_toml(&text, "testnet").unwrap_err();
+            assert!(err.to_string().contains(key), "{key} = {value}: {err}");
+        }
+        for (key, value) in [
+            ("paths", r#"["/"]"#),
+            ("paths", r#"["/v1/", "/a:b@c+d,e=f~g_h.i-j"]"#),
+            ("methods", r#"["GET", "HEAD", "POST", "PUT", "DELETE"]"#),
+        ] {
+            let text = format!("{GOOD}{key} = {value}\n");
+            assert!(
+                Policy::from_toml(&text, "testnet").is_ok(),
+                "{key} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_policy_shows_paths_and_methods_commented_out() {
+        let text = Policy::default_toml("testnet");
+        assert!(text.contains("# paths = [") && text.contains("# methods = ["));
+        // The commented-out domain example, uncommented, is a valid rule.
+        let (head, example) = text.split_once("# [domains.").unwrap();
+        let example: String = format!("# [domains.{example}")
+            .lines()
+            .map(|l| l.strip_prefix("# ").unwrap_or(l).to_string() + "\n")
+            .collect();
+        let uncommented = format!("{head}{}", example.replace("utest1...", "utest1abc"));
+        let p = Policy::from_toml(&uncommented, "testnet").unwrap();
+        let rule = &p.domains["api.example.com"];
+        assert!(rule.permits("/v1/reports/x", Some("GET")) && !rule.permits("/v1/x", Some("GET")));
+    }
+
+    mod scope_grammar {
+        use super::super::path_in_scope_grammar;
+        use proptest::prelude::*;
+
+        proptest! {
+            // Every path the scope grammar accepts is the path the clearnet client sends: the
+            // `url` crate (reqwest's parser) reads it back unchanged, with nothing decoded,
+            // stripped or resolved (#200). The Tor client's parser is checked in zenvoyd.
+            #[test]
+            fn an_accepted_path_is_sent_as_written(
+                path in "/[A-Za-z0-9._~/:@+,=%;\\\\ \t\r\n?#-]{0,24}",
+            ) {
+                if path_in_scope_grammar(&path) {
+                    let url = url::Url::parse(&format!("https://h.example{path}")).unwrap();
+                    prop_assert_eq!(url.path(), path.as_str());
+                }
+            }
+
+            #[test]
+            fn dot_segments_are_never_accepted(
+                head in "/[a-z/]{0,6}",
+                dots in "\\.{1,2}",
+                tail in "(/[a-z]{0,4})?",
+            ) {
+                let path = format!("{}{}{dots}{tail}", head, if head.ends_with('/') { "" } else { "/" });
+                prop_assert!(!path_in_scope_grammar(&path), "{}", path);
+            }
+        }
     }
 }
