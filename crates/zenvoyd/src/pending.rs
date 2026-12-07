@@ -468,6 +468,20 @@ pub(crate) enum Tamper {
     Unopenable,
 }
 
+/// What the last write on exit did ([`PendingStore::write_on_exit`]).
+#[derive(Debug)]
+pub enum ExitWrite {
+    /// The file already held what memory holds.
+    NotNeeded,
+    /// The store was degraded and the write succeeded.
+    Written,
+    /// A panic happened while the store was locked; its memory is not trusted, the file is
+    /// left as it is.
+    Poisoned,
+    /// The write failed again (or an entry kept only in memory could not be written).
+    Failed(PendingError),
+}
+
 /// What one sweep did. Counts only.
 #[derive(Debug)]
 pub struct Swept {
@@ -887,6 +901,24 @@ impl PendingStore {
     pub fn retry_write(&self) -> Result<(), PendingError> {
         let mut inner = self.lock();
         self.persist(&mut inner)
+    }
+
+    /// The last write before the daemon exits, whatever stopped it: a store left degraded by a
+    /// failed write holds entries the file does not, and they would be lost with the process.
+    /// Skipped when the file is already up to date, and after a panic while the store was
+    /// locked (its memory may be half updated; the file stays whole, ADR-0030).
+    pub fn write_on_exit(&self) -> ExitWrite {
+        let mut inner = self.lock();
+        if inner.poisoned {
+            return ExitWrite::Poisoned;
+        }
+        if !inner.degraded {
+            return ExitWrite::NotNeeded;
+        }
+        match self.persist(&mut inner) {
+            Ok(()) => ExitWrite::Written,
+            Err(e) => ExitWrite::Failed(e),
+        }
     }
 
     pub fn len(&self) -> usize {

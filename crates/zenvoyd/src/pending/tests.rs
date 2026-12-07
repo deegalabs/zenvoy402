@@ -2441,3 +2441,60 @@ fn measure_the_whole_file_rewrite() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The last write on exit
+
+// A daemon that stops while its store is degraded writes the store once more, so an entry
+// kept only in memory after a failed write is on disk at the next start and a retry of that
+// request presents the same proof instead of paying again.
+#[test]
+fn the_exit_write_saves_an_entry_whose_earlier_write_failed() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    add(&s, id_of(3), 4, TXID, Some(b"p")).unwrap_err();
+    assert!(s.is_degraded());
+    assert!(matches!(s.write_on_exit(), ExitWrite::Written));
+    drop(s);
+    let again = fx.store();
+    let e = again
+        .get(&id_of(3), Instant::now())
+        .expect("the entry kept only in memory was lost on exit");
+    assert_eq!((e.reservation, e.txid.as_deref()), (4, Some(TXID)));
+}
+
+// A store whose file already matches memory is not written again on exit.
+#[test]
+fn the_exit_write_skips_a_store_that_is_up_to_date() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    assert!(matches!(s.write_on_exit(), ExitWrite::NotNeeded));
+    FAIL.with(|f| f.set(None));
+}
+
+// After a panic while the store was locked its memory may be half updated: the exit leaves
+// the file as it is rather than write that state.
+#[test]
+fn the_exit_write_leaves_the_file_alone_after_a_panic_in_the_store() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    add(&s, id_of(3), 4, TXID, Some(b"p")).unwrap_err();
+    let before = fx.raw();
+    s.poison_for_tests();
+    assert!(matches!(s.write_on_exit(), ExitWrite::Poisoned));
+    assert_eq!(fx.raw(), before);
+}
+
+// A write that fails again on exit is reported, so `run` can end with an error.
+#[test]
+fn a_failed_exit_write_is_reported() {
+    let fx = Fx::new();
+    let s = two_entries(&fx);
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    add(&s, id_of(3), 4, TXID, Some(b"p")).unwrap_err();
+    FAIL.with(|f| f.set(Some(Fail::Write)));
+    assert!(matches!(s.write_on_exit(), ExitWrite::Failed(_)));
+}

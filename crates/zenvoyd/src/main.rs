@@ -649,8 +649,12 @@ async fn run(cli: Cli) -> Result<()> {
             sweep_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
+            // After the pay steps ended: whatever a failed write left only in memory goes to
+            // disk once more before the process ends (ADR-0030).
+            let written = last_pending_write(&pending_store);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
             stop.exit()?;
+            written?;
         }
         Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
@@ -1059,6 +1063,26 @@ impl Stop {
             );
         }
         Ok(())
+    }
+}
+
+/// The pending store's last write before `run` returns, whatever stopped it. An error when the
+/// write failed, so a supervisor sees that a retry of the requests it held may pay again.
+fn last_pending_write(store: &pending::PendingStore) -> Result<()> {
+    match store.write_on_exit() {
+        pending::ExitWrite::NotNeeded => Ok(()),
+        pending::ExitWrite::Written => {
+            info!("pending-payment store written on exit");
+            Ok(())
+        }
+        pending::ExitWrite::Poisoned => {
+            tracing::error!("pending-payment store not written on exit: a bug interrupted it earlier; the file keeps its last good state");
+            Ok(())
+        }
+        pending::ExitWrite::Failed(e) => {
+            tracing::error!(error = %e, "pending-payment store could not be written on exit");
+            bail!("the pending-payment store could not be written on exit ({e}); a retry of a request paid since the last good write may pay again")
+        }
     }
 }
 
