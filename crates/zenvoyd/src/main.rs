@@ -673,8 +673,12 @@ async fn run(cli: Cli) -> Result<()> {
             // disk once more before the process ends (ADR-0030).
             let written = last_pending_write(&pending_store);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
-            stop.exit()?;
-            written?;
+            // Both reasons reach the exit status: a failed write may make a retry pay again.
+            match (stop.exit(), written) {
+                (Err(stopped), Err(unwritten)) => bail!("{stopped:#}; also: {unwritten:#}"),
+                (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
+                (Ok(()), Ok(())) => {}
+            }
         }
         Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
