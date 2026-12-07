@@ -1307,11 +1307,19 @@ fn accept_default_policy(
     ledger: Ledger,
     written: Option<&str>,
 ) -> Result<()> {
+    // A policy that was already there is neither loaded nor accepted here: init must not stop
+    // halfway, after the keystore and ledger exist, because of a file it did not write.
+    let Some(written) = written else {
+        warn!(
+            "policy.toml was already there and is not accepted: review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept --sha256 <its sha256>`"
+        );
+        return Ok(());
+    };
     let (policy, sha256) = policy_file::load(dir, network)?;
-    if written != Some(sha256.as_str()) {
+    if written != sha256 {
         warn!(
             policy_sha256 = %sha256,
-            "policy.toml was already there and is not accepted: review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept --sha256 <its sha256>`"
+            "policy.toml changed after init wrote it and is not accepted: review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept --sha256 <its sha256>`"
         );
         return Ok(());
     }

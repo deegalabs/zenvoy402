@@ -13,7 +13,7 @@ zenvoyd policy-accept --sha256 <hex>          # prints the summary again, asks f
 
 **Configurations that started before and are now refused** (fail closed: the daemon does not start, nothing is paid; the error names both digests):
 
-- A deployment whose `policy.toml` changed since the daemon last started. The last digest an older build recorded counts as accepted, so an unchanged deployment keeps starting.
+- A deployment whose `policy.toml` changed since the daemon last started. The last digest an older build recorded counts as accepted, so an unchanged deployment keeps starting. That digest meant "loaded", not "reviewed": after upgrading, run `policy-check` and `policy-accept` once anyway, so the accepted policy is one you read.
 - A data directory where `policy.toml` existed before `init` (the scripts that write their own policy first, or copy one in): `init` no longer accepts it.
 - A ledger recreated by `ledger reset` from an old ledger that did not verify: no acceptance is carried.
 

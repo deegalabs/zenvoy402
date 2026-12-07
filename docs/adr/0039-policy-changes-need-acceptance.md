@@ -35,8 +35,8 @@ say what the human must see, and there is no reload yet: every change goes throu
    `DomainRule`, so a new field does not compile until it is shown. Guides do not compute the
    digest in the same command that accepts it; the playground script does, as a demo, and says so.
 4. **No implicit first acceptance.** `init` accepts the default policy only when the file on disk
-   is exactly the bytes it wrote; a `policy.toml` already present is left unaccepted, with a
-   warning. `ledger reset` carries the last accepted digest into the new ledger, as it carries an
+   is exactly the bytes it wrote; a `policy.toml` already present is neither loaded nor accepted,
+   with a warning, so a file the daemon would refuse does not stop `init` halfway. `ledger reset` carries the last accepted digest into the new ledger, as it carries an
    engaged kill switch (ADR-0021), but only from an old ledger whose chain verifies; otherwise the
    new ledger records no acceptance and the daemon spends nothing until `policy-accept`.
 5. **Meaning of `policy_loaded`.** Entries written by a build with this ADR mean "accepted by the
@@ -74,9 +74,11 @@ say what the human must see, and there is no reload yet: every change goes throu
 ## Consequences
 
 - Every deployment gains a step after editing the policy: `policy-check`, then `policy-accept`.
-  Scripts and guides that write their own policy run it (demo/setup-isolation.sh,
-  demo/local-playground.sh, demo/gate2-cipherpay/run.sh, docs/DEPLOY-docker.md,
-  docs/QUICKSTART-testnet.md). Migration in [MIGRATIONS.md](../MIGRATIONS.md).
+  Guides that edit the policy say so (docs/DEPLOY-docker.md, docs/QUICKSTART-testnet.md); the demo
+  scripts that write their own policy (demo/run-demo.sh for the policy demo/setup-isolation.sh
+  writes, demo/local-playground.sh, demo/gate2-cipherpay/run.sh) need the step too. The native-Linux
+  isolation demo evidence (results/20261124T1326Z) predates this ADR and does not carry to a build
+  with it until the demo is run again. Migration in [MIGRATIONS.md](../MIGRATIONS.md).
 - A systemd start under an unaccepted policy fails, and the journal shows the error; nothing is
   paid.
 - Rule 7 of ADR-0018 becomes concrete for restarts: any change, tightening or loosening, needs

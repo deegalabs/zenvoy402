@@ -872,6 +872,58 @@ fn init_accepts_only_the_default_it_wrote_and_an_unaccepted_ledger_pays_nothing(
     assert_approved_then_network_failed(&out);
 }
 
+// #201/#202: a policy.toml already present that the daemon would refuse (here, readable by
+// others) does not stop `init` halfway: the keystore and ledger are created, nothing is accepted,
+// and spending stays refused until the file is fixed and accepted.
+#[cfg(unix)]
+#[test]
+fn init_completes_beside_a_policy_it_would_refuse_and_pays_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = support::data_tempdir();
+    let path = d.path().join("policy.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
+             max_payments_per_minute = 10\n\n[domains.\"api.example.com\"]\n\
+             pay_to = \"{ADDR}\"\nmax_price_zats = 50000\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    init(d.path());
+    assert!(d.path().join("keystore.age").exists());
+    assert_eq!(policy_records(d.path()), 0);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "has group or other bits");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_refused(&out, "records no accepted policy");
+    accept(d.path());
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
+}
+
+// #201: the digest given to `policy-accept` may differ from `policy-check`'s output only in case
+// and surrounding whitespace; an empty or shortened digest accepts nothing.
+#[test]
+fn policy_accept_needs_the_whole_digest_in_any_case() {
+    let d = support::data_tempdir();
+    init(d.path());
+    write_rule(d.path(), "api.example.com", ADDR, 50_000);
+    let sha = policy_sha256(d.path());
+    for wrong in ["", &sha[..sha.len() - 1], &sha[1..]] {
+        let out = policy_accept(d.path(), wrong);
+        assert!(!out.status.success(), "accepted {wrong:?}");
+        assert_eq!(policy_records(d.path()), 1, "accepted {wrong:?}");
+    }
+    let out = policy_accept(d.path(), &format!("  {}\t", sha.to_uppercase()));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(policy_records(d.path()), 2);
+    let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+    assert_approved_then_network_failed(&out);
+}
+
 // #201: `ledger reset` keeps the operator's acceptance; it does not reopen the policy to change.
 #[test]
 fn ledger_reset_carries_the_accepted_policy() {
