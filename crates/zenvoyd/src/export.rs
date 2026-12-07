@@ -14,10 +14,8 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use zenvoy_guard::audit::{self, Classification, Row, Settlement, SpendClass};
-use zenvoy_guard::{
-    ClockState, Guard, Ledger, LedgerKey, Policy, WalletWindow, LEDGER_FILE, POLICY_FILE,
-};
-use zenvoy_wallet::WalletReader;
+use zenvoy_guard::{ClockState, Guard, Ledger, LedgerKey, Policy, WalletWindow, LEDGER_FILE};
+use zenvoy_wallet::{NetworkKind, WalletReader};
 
 /// Version of the export layout, written in its header.
 pub const EXPORT_FORMAT: &str = "zenvoy-ledger-export/1";
@@ -49,7 +47,7 @@ pub fn open_ledger(dir: &Path, key: LedgerKey) -> Result<Ledger> {
 /// export to `out`. Appends nothing to the ledger and writes nothing to the wallet.
 pub fn run(
     dir: &Path,
-    network: &str,
+    network: NetworkKind,
     key: LedgerKey,
     out: &Path,
     since: Option<u64>,
@@ -57,7 +55,7 @@ pub fn run(
     now: u64,
 ) -> Result<Summary> {
     let ledger = open_ledger(dir, key)?;
-    let (policy, policy_sha256) = Policy::load_with_hash(&dir.join(POLICY_FILE), network)
+    let (policy, policy_sha256) = crate::policy_file::load(dir, network)
         .context("ledger export refused: the policy file could not be read; nothing was written")?;
     let wallet = WalletReader::open(dir).context(
         "ledger export refused: the wallet database could not be opened read-only (run `zenvoyd run` once to create it); nothing was written",
@@ -69,7 +67,7 @@ pub fn run(
     write(
         ledger,
         Inputs {
-            network,
+            network: crate::policy_file::network_name(network),
             policy,
             policy_sha256,
             wallet: window,

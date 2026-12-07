@@ -32,6 +32,8 @@ mod level;
 mod mainnet_gate;
 mod merchant_addr;
 mod pending;
+mod policy_file;
+use policy_file::network_name;
 mod redact;
 mod sd_notify;
 mod service;
@@ -803,15 +805,7 @@ async fn run(cli: Cli) -> Result<()> {
             drop(seed);
             // The key moves into the ledger and is dropped (zeroized) when `run` returns, so
             // nothing secret is left when the process exits with status 2 below.
-            let s = export::run(
-                &dir,
-                network_name(cli.network),
-                key,
-                &out,
-                since,
-                format,
-                unix_now(),
-            )?;
+            let s = export::run(&dir, cli.network, key, &out, since, format, unix_now())?;
             println!(
                 "wrote {} ledger rows and {} wallet spends to {}; it holds payment metadata (hosts, amounts, payees, txids): keep it private",
                 s.rows,
@@ -978,7 +972,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::PolicyCheck => {
-            let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
+            let (p, _) = policy_file::load(&dir, cli.network)?;
             // This machine's clock, not the daemon's chain-checked one: the answer is advisory
             // (#183).
             let now = unix_now();
@@ -1037,13 +1031,6 @@ fn expiry_line(state: ExpiryState) -> String {
             };
             format!("expires: {} (in {left})", at.to_utc_string())
         }
-    }
-}
-
-fn network_name(n: NetworkKind) -> &'static str {
-    match n {
-        NetworkKind::Testnet => "testnet",
-        NetworkKind::Mainnet => "mainnet",
     }
 }
 
@@ -1209,7 +1196,7 @@ fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {
 
 /// Loads the policy and verifies the ledger. Any failure means: do not pay.
 fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<Guard> {
-    let (policy, sha256) = Policy::load_with_hash(&dir.join(POLICY_FILE), network_name(network))?;
+    let (policy, sha256) = policy_file::load(dir, network)?;
     let now = unix_now();
     // An expiry beyond the horizon is a policy error (#183); a past one starts the daemon in
     // the refused state, so the operator can still read status and the ledger.

@@ -154,6 +154,19 @@ impl NetworkKind {
     }
 }
 
+/// The payee rule: a Unified Address for `network` with an Orchard receiver, so the payment
+/// lands in the Ironwood pool. Transparent and Sapling-only addresses are refused
+/// (`UnshieldedRecipient`), as is anything that does not decode for this network
+/// (`InvalidAddress`). The wallet applies it before building a payment and the daemon when it
+/// loads a policy's pins (#202).
+pub fn ensure_ironwood_recipient(network: NetworkKind, to: &str) -> Result<(), WalletError> {
+    match zcash_keys::address::Address::decode(&network.params(), to) {
+        Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
+        Some(_) => Err(WalletError::UnshieldedRecipient),
+        None => Err(WalletError::InvalidAddress),
+    }
+}
+
 impl FromStr for NetworkKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -691,11 +704,7 @@ impl Wallet {
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
-        match zcash_keys::address::Address::decode(&self.network.params(), to) {
-            Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
-            Some(_) => Err(WalletError::UnshieldedRecipient),
-            None => Err(WalletError::InvalidAddress),
-        }
+        ensure_ironwood_recipient(self.network, to)
     }
 
     /// Splits the spendable balance into `split.target_notes` notes by paying a minimal amount

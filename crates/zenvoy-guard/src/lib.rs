@@ -17,9 +17,9 @@ pub use ledger::{
     Event, HoldsLedgerLock, Ledger, LedgerError, LedgerKey, LedgerLock, Repair, LEDGER_FILE,
 };
 pub use policy::{
-    normalize_host, path_in_scope_grammar, utc_string, DomainRule, ExpiryState, Policy,
-    PolicyError, PolicyExpiry, DEFAULT_MAX_FEE_ZATS, FETCH_METHODS, MAX_EXPIRY_HORIZON_SECS,
-    POLICY_FILE,
+    data_file_problems, normalize_host, path_in_scope_grammar, utc_string, DomainRule, ExpiryState,
+    FileFacts, FileKind, FileProblem, Policy, PolicyError, PolicyExpiry, DEFAULT_MAX_FEE_ZATS,
+    FETCH_METHODS, MAX_EXPIRY_HORIZON_SECS, POLICY_FILE,
 };
 
 const DAY_SECS: u64 = 86_400;

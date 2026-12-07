@@ -238,19 +238,22 @@ fn file03(sys: &dyn Sys, opts: &Options, svc: &Result<u32, Why>) -> Check {
                 continue;
             }
         };
-        let mut bad = Vec::new();
-        if m.kind != Kind::File {
-            bad.push("not a regular file".to_string());
-        }
-        if m.uid != svc {
-            bad.push(format!("owned by uid {}, not uid {svc}", m.uid));
-        }
-        if m.mode & 0o077 != 0 {
-            bad.push(format!("mode {:04o} has group or other bits", m.mode));
-        }
-        if m.kind == Kind::File && m.nlink != 1 {
-            bad.push(format!("{} hard links (expected 1)", m.nlink));
-        }
+        // The rule the policy loader applies too (#202), with hard links reported here only.
+        let facts = zenvoy_guard::FileFacts {
+            kind: match m.kind {
+                Kind::File => zenvoy_guard::FileKind::File,
+                Kind::Dir => zenvoy_guard::FileKind::Dir,
+                Kind::Symlink => zenvoy_guard::FileKind::Symlink,
+                Kind::Socket | Kind::Other => zenvoy_guard::FileKind::Other,
+            },
+            uid: m.uid,
+            mode: m.mode,
+            nlink: m.nlink,
+        };
+        let bad: Vec<String> = zenvoy_guard::data_file_problems(&facts, svc)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         if bad.is_empty() {
             ok.push(name);
         } else {

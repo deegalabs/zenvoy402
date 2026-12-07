@@ -14,6 +14,9 @@ use std::{
 };
 
 const PASS: &str = "integration test passphrase";
+/// A mainnet Unified Address with an Orchard receiver: account 0 of the public test seed
+/// `[0x2a; 32]` (no funds, nobody's wallet). A mainnet policy must pin mainnet addresses (#202).
+const MAINNET_ADDR: &str = "u19wrskym4z4z2nnavhqpac2g9fpj8dywlu95qnsk72qcnlhsmxqugd0yvlh43esdwth75l6m5gfcxuunq6tw5ea7xqu9d6jff6u4ms6n9";
 const ADDR: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
 // Unroutable server: any test that reaches the network fails with a connection error,
 // which the assertions below distinguish from a guard denial.
@@ -679,18 +682,35 @@ fn repair_keeps_a_whole_last_entry_that_only_lacks_its_newline() {
 
 #[cfg(unix)]
 #[test]
-fn group_writable_policy_fails_closed() {
+fn a_policy_file_others_may_read_or_write_fails_closed() {
     use std::os::unix::fs::PermissionsExt;
     let d = support::data_tempdir();
     init(d.path());
     allow(d.path(), "api.example.com", ADDR, 50_000);
-    std::fs::set_permissions(
-        d.path().join("policy.toml"),
-        std::fs::Permissions::from_mode(0o666),
-    )
-    .unwrap();
+    // 0640 and 0644 loaded before #202; only the service account may read its policy now.
+    for mode in [0o666, 0o644, 0o640] {
+        std::fs::set_permissions(
+            d.path().join("policy.toml"),
+            std::fs::Permissions::from_mode(mode),
+        )
+        .unwrap();
+        let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
+        assert_refused(&out, "has group or other bits");
+    }
+}
+
+// #202: a pin the wallet would never pay refuses the policy, for every command that reads it.
+#[cfg(unix)]
+#[test]
+fn a_pin_the_wallet_cannot_pay_refuses_the_policy_before_any_network_access() {
+    let d = support::data_tempdir();
+    init(d.path());
+    allow(d.path(), "api.example.com", "utest1attackeraddress", 50_000);
     let out = send(d.path(), "https://api.example.com/data", ADDR, "1000");
-    assert_refused(&out, "writable by group or others");
+    assert_refused(&out, "the whole policy is refused");
+    let check = zenvoyd(d.path(), &["policy-check"], "");
+    assert_eq!(check.status.code(), Some(EXIT_ERROR), "{}", stderr(&check));
+    assert!(stderr(&check).contains("the whole policy is refused"));
 }
 
 #[test]
@@ -1105,10 +1125,15 @@ fn write_expiring_policy(dir: &Path, network: &str, at: Option<u64>) {
     let expiry = at
         .map(|t| format!("expires_at = {}\n", zenvoy_guard::utc_string(t)))
         .unwrap_or_default();
+    let pay_to = if network == "mainnet" {
+        MAINNET_ADDR
+    } else {
+        ADDR
+    };
     let text = format!(
         "network = \"{network}\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\n\
          max_payments_per_minute = 10\n{expiry}\n[domains.\"api.example.com\"]\n\
-         pay_to = \"{ADDR}\"\nmax_price_zats = 50000\n"
+         pay_to = \"{pay_to}\"\nmax_price_zats = 50000\n"
     );
     let path = dir.join("policy.toml");
     std::fs::write(&path, text).unwrap();

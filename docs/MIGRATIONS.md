@@ -2,6 +2,21 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-07: who may own and read the policy file, and pins checked at load (#202)
+
+**What changed.** On Unix the daemon now refuses to load `policy.toml` (the command stops with "policy file … is not trusted") unless it is a regular file, owned by the user the daemon runs as, with no group or other permission bits (I-204). Every pin must be a Unified Address with an Orchard receiver for the daemon's network, or the whole policy is refused (I-205). This applies to `run`, `send`, `split`, `pause`, `resume`, `ledger verify`, `ledger export` and `policy-check`.
+
+**Configurations that loaded before and are now refused** (fail closed: the daemon does not start, nothing is paid):
+
+- A policy with mode 0640 or 0644 (group or others may read it). Fix: `chmod 600 policy.toml`.
+- A policy owned by another user, root included (for example written by root and left root-owned, readable by the service). Fix: `chown <service user> policy.toml`.
+- A symlink at `policy.toml`. Fix: replace the link with the file itself.
+- A `pay_to` that is not a Unified Address with an Orchard receiver for this network (a typo, a transparent or Sapling-only address, a testnet address on mainnet). Before, it loaded and every payment to that domain was denied; now no domain runs until it is fixed. Fix: pin the merchant's Unified Address, or remove the domain.
+
+The reference deployments already comply (`init` writes 0600; `demo/setup-isolation.sh`, `demo/gate2-cipherpay/run.sh` and docs/DEPLOY-docker.md chown the policy to the service account and chmod 600). `zenvoyd doctor` FILE-03, run as root, names the same problems, and also a second hard link, which the daemon does not refuse.
+
+**Rollback.** Older binaries accept every file the new one accepts.
+
 ## 2026-12-07: path and method scope per domain (#200)
 
 **What changed.** A `[domains."<host>"]` rule may carry two optional keys (ADR-0010 amendment 2026-12-07, I-203):

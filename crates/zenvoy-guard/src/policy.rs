@@ -11,8 +11,12 @@ pub const POLICY_FILE: &str = "policy.toml";
 pub enum PolicyError {
     #[error("policy file not found at {0}")]
     NotFound(String),
-    #[error("policy file {0} is writable by group or others; refusing to load (chmod 600)")]
-    InsecurePermissions(String),
+    #[error(
+        "policy file {path} is not trusted: {problems}; refusing to load (it must be a regular \
+         file, not a symlink, owned by the user the daemon runs as, mode 600: replace a symlink \
+         with the file, then chown it to that user and chmod 600)"
+    )]
+    Untrusted { path: String, problems: String },
     #[error("policy file is invalid: {0}")]
     Parse(String),
     #[error("policy is inconsistent: {0}")]
@@ -276,6 +280,152 @@ fn default_internal_per_day() -> u32 {
     24
 }
 
+/// What a file is, read without following a symlink (or from an open handle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    /// A socket, a FIFO or a device node.
+    Other,
+}
+
+/// The facts the data-file rule judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    pub kind: FileKind,
+    pub uid: u32,
+    /// Permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    pub nlink: u64,
+}
+
+impl FileFacts {
+    #[cfg(unix)]
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let t = m.file_type();
+        let kind = if t.is_symlink() {
+            FileKind::Symlink
+        } else if t.is_file() {
+            FileKind::File
+        } else if t.is_dir() {
+            FileKind::Dir
+        } else {
+            FileKind::Other
+        };
+        FileFacts {
+            kind,
+            uid: m.uid(),
+            mode: m.mode() & 0o7777,
+            nlink: m.nlink(),
+        }
+    }
+}
+
+/// One way a data file breaks the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileProblem {
+    NotRegular,
+    Owner {
+        actual: u32,
+        expected: u32,
+    },
+    GroupOrOtherBits(u32),
+    HardLinks(u64),
+    /// The file read is not the file checked (it was replaced in between).
+    Replaced,
+}
+
+impl FileProblem {
+    /// Whether the policy loader refuses a file for this problem. A hard link gives nobody a
+    /// write the inode's owner and mode do not already give, and refusing one would stop a
+    /// daemon whose directory is backed up by hard links, so only the doctor reports it.
+    pub fn refuses_load(&self) -> bool {
+        !matches!(self, FileProblem::HardLinks(_))
+    }
+}
+
+impl std::fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileProblem::NotRegular => write!(f, "not a regular file"),
+            FileProblem::Owner { actual, expected } => {
+                write!(f, "owned by uid {actual}, not uid {expected}")
+            }
+            FileProblem::GroupOrOtherBits(mode) => {
+                write!(f, "mode {mode:04o} has group or other bits")
+            }
+            FileProblem::HardLinks(n) => write!(f, "{n} hard links (expected 1)"),
+            FileProblem::Replaced => write!(f, "replaced while it was being read"),
+        }
+    }
+}
+
+/// The rule for a file in the daemon's data directory (#202), one owner for the policy loader
+/// and the doctor's FILE-03: a regular file, owned by `expected_owner`, no group or other
+/// permission bits, one hard link. A file owned by root is refused too: the service account
+/// must own what it reads from its data directory (ADR-0018's "service user or root" is about
+/// the unit file, not this directory).
+pub fn data_file_problems(facts: &FileFacts, expected_owner: u32) -> Vec<FileProblem> {
+    let mut problems = Vec::new();
+    if facts.kind != FileKind::File {
+        problems.push(FileProblem::NotRegular);
+    }
+    if facts.uid != expected_owner {
+        problems.push(FileProblem::Owner {
+            actual: facts.uid,
+            expected: expected_owner,
+        });
+    }
+    if facts.mode & 0o077 != 0 {
+        problems.push(FileProblem::GroupOrOtherBits(facts.mode));
+    }
+    if facts.kind == FileKind::File && facts.nlink != 1 {
+        problems.push(FileProblem::HardLinks(facts.nlink));
+    }
+    problems
+}
+
+/// Refuses a file that breaks the rule when looked at without following a link (`linked`) or
+/// through the handle that will be read (`opened`), or when the two are different files.
+#[cfg(unix)]
+fn check_trusted(
+    path: &Path,
+    linked: &std::fs::Metadata,
+    opened: &std::fs::Metadata,
+    expected_owner: u32,
+) -> Result<(), PolicyError> {
+    let mut problems: Vec<FileProblem> = Vec::new();
+    for m in [linked, opened] {
+        for p in data_file_problems(&FileFacts::of(m), expected_owner) {
+            if p.refuses_load() && !problems.contains(&p) {
+                problems.push(p);
+            }
+        }
+    }
+    if problems.is_empty() && !same_file(linked, opened) {
+        problems.push(FileProblem::Replaced);
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(PolicyError::Untrusted {
+        path: path.display().to_string(),
+        problems: problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    })
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
 impl Policy {
     pub fn from_toml(text: &str, expected_network: &str) -> Result<Self, PolicyError> {
         let policy: Policy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
@@ -288,30 +438,40 @@ impl Policy {
         Ok(policy)
     }
 
-    /// Loads and validates the policy file, refusing group/world-writable files on Unix.
-    pub fn load(path: &Path, expected_network: &str) -> Result<Self, PolicyError> {
-        Self::load_with_hash(path, expected_network).map(|(p, _)| p)
-    }
-
-    /// Like [`Policy::load`], also returning the SHA-256 (hex) of the exact file bytes so the
-    /// daemon can record policy changes in the ledger.
+    /// Loads and validates the policy file and returns it with the SHA-256 (hex) of the exact
+    /// bytes read, so the daemon can record which policy it runs.
+    ///
+    /// On Unix the file must pass [`data_file_problems`] for `expected_owner` (the uid the
+    /// daemon runs as), hard links aside: a regular file, not a symlink, owned by that uid, no
+    /// group or other permission bits (#202). The facts are taken without following a link,
+    /// then again from the opened handle, and the two must name the same file (device and
+    /// inode), so a file swapped between the check and the read is refused. The rule holds
+    /// only together with the data directory's (`zenvoyd`'s `data_dir`): a parent directory
+    /// another user may write lets that user replace the file. Elsewhere `expected_owner` is
+    /// ignored and no file rule applies.
     pub fn load_with_hash(
         path: &Path,
         expected_network: &str,
+        expected_owner: u32,
     ) -> Result<(Self, String), PolicyError> {
         use sha2::{Digest, Sha256};
-        if !path.exists() {
-            return Err(PolicyError::NotFound(path.display().to_string()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode();
-            if mode & 0o022 != 0 {
-                return Err(PolicyError::InsecurePermissions(path.display().to_string()));
+        let linked = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PolicyError::NotFound(path.display().to_string()));
             }
-        }
-        let bytes = std::fs::read(path)?;
+            Err(e) => return Err(e.into()),
+        };
+        // Judged before opening too: opening a FIFO would block.
+        #[cfg(unix)]
+        check_trusted(path, &linked, &linked, expected_owner)?;
+        let mut file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        check_trusted(path, &linked, &file.metadata()?, expected_owner)?;
+        #[cfg(not(unix))]
+        let _ = (linked, expected_owner);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| PolicyError::Parse("policy file is not valid UTF-8".into()))?;
         let policy = Self::from_toml(text, expected_network)?;
@@ -602,7 +762,9 @@ daily_budget_zats = 200000
         let hash = |text: &str| {
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            Policy::load_with_hash(&path, "testnet").unwrap().1
+            Policy::load_with_hash(&path, "testnet", my_uid(dir.path()))
+                .unwrap()
+                .1
         };
         let without = hash(GOOD);
         let with = hash(&format!("{GOOD}allow_private_addresses = true\n"));
@@ -784,19 +946,158 @@ daily_budget_zats = 200000
     }
 
     #[cfg(unix)]
-    #[test]
-    fn refuses_group_writable_policy_file() {
+    fn my_uid(dir: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).unwrap().uid()
+    }
+
+    #[cfg(unix)]
+    fn write_policy(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, GOOD).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn untrusted(r: Result<(Policy, String), PolicyError>) -> String {
+        match r {
+            Err(PolicyError::Untrusted { problems, .. }) => problems,
+            other => panic!("expected an untrusted-file refusal, got {other:?}"),
+        }
+    }
+
+    // #202: the daemon runs only a policy file its own user owns and nobody else can read or
+    // write.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_any_other_user_may_read_or_write_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(POLICY_FILE);
-        std::fs::write(&path, GOOD).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let me = my_uid(dir.path());
+        for mode in [0o664, 0o644, 0o640, 0o604, 0o620, 0o602, 0o601] {
+            write_policy(&path, mode);
+            let problems = untrusted(Policy::load_with_hash(&path, "testnet", me));
+            assert!(
+                problems.contains("group or other bits"),
+                "{mode:o}: {problems}"
+            );
+        }
+        write_policy(&path, 0o600);
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+        write_policy(&path, 0o400);
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_owned_by_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        write_policy(&path, 0o600);
+        let me = my_uid(dir.path());
+        let other = me.wrapping_add(1);
+        let problems = untrusted(Policy::load_with_hash(&path, "testnet", other));
+        assert!(
+            problems.contains(&format!("owned by uid {me}, not uid {other}")),
+            "{problems}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_policy_file_is_refused_even_when_its_target_is_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        write_policy(&target, 0o600);
+        let me = my_uid(dir.path());
+        assert!(Policy::load_with_hash(&target, "testnet", me).is_ok());
+        let link = dir.path().join(POLICY_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let problems = untrusted(Policy::load_with_hash(&link, "testnet", me));
+        assert!(problems.contains("not a regular file"), "{problems}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_directory_at_the_policy_path_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = my_uid(dir.path());
+        let sub = dir.path().join("as-dir");
+        std::fs::create_dir(&sub).unwrap();
+        let problems = untrusted(Policy::load_with_hash(&sub, "testnet", me));
+        assert!(problems.contains("not a regular file"), "{problems}");
+        let fifo = dir.path().join("as-fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            let problems = untrusted(Policy::load_with_hash(&fifo, "testnet", me));
+            assert!(problems.contains("not a regular file"), "{problems}");
+        }
+    }
+
+    // A hard link gives nobody a write the inode does not already give; the doctor reports it,
+    // the loader does not refuse it (a backup by hard links must not stop the daemon).
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_policy_file_loads_and_the_doctor_rule_still_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        write_policy(&path, 0o600);
+        std::fs::hard_link(&path, dir.path().join("backup.toml")).unwrap();
+        let me = my_uid(dir.path());
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+        let facts = FileFacts::of(&std::fs::symlink_metadata(&path).unwrap());
+        assert_eq!(
+            data_file_problems(&facts, me),
+            vec![FileProblem::HardLinks(2)]
+        );
+    }
+
+    #[test]
+    fn the_data_file_rule_names_every_problem_and_hard_links_only_for_the_doctor() {
+        let good = FileFacts {
+            kind: FileKind::File,
+            uid: 7,
+            mode: 0o600,
+            nlink: 1,
+        };
+        assert!(data_file_problems(&good, 7).is_empty());
+        let bad = FileFacts {
+            kind: FileKind::File,
+            uid: 0,
+            mode: 0o640,
+            nlink: 3,
+        };
+        let problems = data_file_problems(&bad, 7);
+        assert_eq!(
+            problems,
+            vec![
+                FileProblem::Owner {
+                    actual: 0,
+                    expected: 7
+                },
+                FileProblem::GroupOrOtherBits(0o640),
+                FileProblem::HardLinks(3),
+            ]
+        );
+        let refused: Vec<_> = problems.iter().filter(|p| p.refuses_load()).collect();
+        assert_eq!(refused.len(), 2);
+        for kind in [FileKind::Dir, FileKind::Symlink, FileKind::Other] {
+            let p = data_file_problems(&FileFacts { kind, ..good }, 7);
+            assert_eq!(p, vec![FileProblem::NotRegular], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_policy_file_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            Policy::load(&path, "testnet"),
-            Err(PolicyError::InsecurePermissions(_))
+            Policy::load_with_hash(&dir.path().join(POLICY_FILE), "testnet", 0),
+            Err(PolicyError::NotFound(_))
         ));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(Policy::load(&path, "testnet").is_ok());
     }
 
     // #200: a domain's `paths` and `methods` narrow what the daemon fetches and pays there.
