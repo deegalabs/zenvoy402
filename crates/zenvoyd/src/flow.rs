@@ -668,6 +668,24 @@ pub(crate) async fn sweep_pending(store: Arc<PendingStore>, interval: Duration) 
     }
 }
 
+/// What an agent's request asks the guard to approve. The method is always the request's own,
+/// so a scoped domain's `methods` apply to every agent payment (#200); only the operator's
+/// manual payment, which fetches nothing, passes none.
+fn agent_intent<'a>(
+    target: &'a UrlTarget,
+    method: &'a str,
+    option: &'a zenvoy_x402::SelectedOption,
+) -> SpendIntent<'a> {
+    SpendIntent {
+        https: target.https,
+        host: &target.host,
+        resource: &target.resource,
+        method: Some(method),
+        pay_to: &option.pay_to,
+        amount_zats: option.amount_zats,
+    }
+}
+
 /// The URL as the pending key holds it (spec section 4, #109): `https://`, the host as the
 /// guard normalises it (lower case, one trailing dot removed: `normalize_host`), then the path
 /// and query byte for byte, with an empty path read as `/` and the fragment left out (neither
@@ -756,13 +774,13 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 "a GET or HEAD request cannot carry a body",
             ));
         }
-        // The daemon contacts only hosts the operator listed, and only while payments are not
-        // paused and the policy has not expired: the guard says so before any request leaves
-        // (ADR-0011, #183). Nothing is recorded, so this cannot be used to grow the ledger.
+        // The daemon contacts only hosts the operator listed, at the paths and with the methods
+        // listed for them, and only while payments are not paused and the policy has not
+        // expired: the guard says so before any request leaves (ADR-0011, #183, #200). Nothing is recorded, so this cannot be used to grow the ledger.
         self.guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .host_allowed(&target.host, (self.now)())
+            .request_allowed(&target.host, &target.resource, &req.method, (self.now)())
             .map_err(|d| {
                 warn!(detail = %Meta(clip(&d.to_string())), host = %Meta(clip(&target.host)), "request refused before any network access");
                 AgentError::new(d.code(), "the request was refused by the operator's policy")
@@ -813,22 +831,16 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
     /// pending payments. Any other answer is returned as `pay_and_fetch` returns it. The verdict
     /// covers only the challenge received in this call and can change before a real payment.
     pub async fn dry_run(&self, req: HttpRequest) -> Result<DryRunOutcome, AgentError> {
-        let (target, option, first) = match self.first_answer(req).await? {
+        let (target, req, option, first) = match self.first_answer(req).await? {
             FirstAnswer::Done(response) => {
                 return Ok(DryRunOutcome {
                     response,
                     verdict: None,
                 })
             }
-            FirstAnswer::Challenge(c) => (c.target, c.option, c.first),
+            FirstAnswer::Challenge(c) => (c.target, c.req, c.option, c.first),
         };
-        let intent = SpendIntent {
-            https: target.https,
-            host: &target.host,
-            resource: &target.resource,
-            pay_to: &option.pay_to,
-            amount_zats: option.amount_zats,
-        };
+        let intent = agent_intent(&target, &req.method, &option);
         // The real call's clock rule (ADR-0031): the same decision, and the same once-per-change
         // log line when the clock and the chain view start or stop agreeing (memory only).
         let decision = {
@@ -928,7 +940,8 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
                 let slot = store
                     .reserve_slot((self.pending.clock)())
                     .map_err(|e| store_refusal(&e))?;
-                self.pay(&target, &option, id, slot, step).await?
+                self.pay(&target, &req.method, &option, id, slot, step)
+                    .await?
             }
         };
         drop(key_lock);
@@ -1068,6 +1081,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
     async fn pay(
         &self,
         target: &UrlTarget,
+        method: &str,
         option: &zenvoy_x402::SelectedOption,
         id: EntryId,
         slot: Slot<'_>,
@@ -1079,13 +1093,7 @@ impl<F: Fetcher, P: Payer> Flow<F, P> {
             .enter()
             .ok_or_else(|| AgentError::new("unavailable", SHUTTING_DOWN_UNPAID))?;
         step.set(Stage::Paying);
-        let intent = SpendIntent {
-            https: target.https,
-            host: &target.host,
-            resource: &target.resource,
-            pay_to: &option.pay_to,
-            amount_zats: option.amount_zats,
-        };
+        let intent = agent_intent(target, method, option);
         let result =
             reserve_pay_settle(&self.guard, &self.payer, &intent, option.memo(), self.now).await;
         // Between the payer returning and the pending entry being stored there is no
@@ -1594,7 +1602,10 @@ mod tests {
     }
 
     fn guard(dir: &std::path::Path, max_price: u64) -> Arc<Mutex<Guard>> {
-        let policy = policy(max_price);
+        guard_with(dir, policy(max_price))
+    }
+
+    fn guard_with(dir: &std::path::Path, policy: Policy) -> Arc<Mutex<Guard>> {
         let ledger = Ledger::create(
             &dir.join(LEDGER_FILE),
             LedgerKey::derive(&[5u8; 64]).unwrap(),
@@ -1616,6 +1627,10 @@ mod tests {
     );
 
     fn setup(challenge: String, accept_after: usize, fail: bool, max_price: u64) -> Setup {
+        setup_with(challenge, accept_after, fail, policy(max_price))
+    }
+
+    fn setup_with(challenge: String, accept_after: usize, fail: bool, policy: Policy) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let merchant = Arc::new(FakeMerchant {
             challenge,
@@ -1637,7 +1652,7 @@ mod tests {
             fee_ceilings: Mutex::new(vec![]),
             fail,
         });
-        let g = guard(dir.path(), max_price);
+        let g = guard_with(dir.path(), policy);
         let flow = Flow {
             fetcher: merchant.clone(),
             payer: payer.clone(),
@@ -2634,6 +2649,44 @@ mod tests {
         assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
     }
 
+    // #200: a domain scoped to some paths and methods is fetched and paid only there. Anything
+    // else is refused before any request leaves, with the same code as an unlisted domain.
+    #[tokio::test]
+    async fn a_request_outside_the_domains_paths_or_methods_is_never_sent() {
+        let text = format!("network = \"testnet\"\nmax_per_call_zats = 100000\ndaily_budget_zats = 1000000\nmax_payments_per_minute = 10\nmax_fee_zats = 12345\n\n[domains.\"api.example.com\"]\npay_to = \"{PAY_TO}\"\nmax_price_zats = 60000\npaths = [\"/report\"]\nmethods = [\"GET\"]\n");
+        let policy = Policy::from_toml(&text, "testnet").unwrap();
+        let (_d, merchant, payer, flow) =
+            setup_with(challenge(PAY_TO, "50000", json!({})), 1, false, policy);
+        let outside = [
+            get("https://api.example.com/free"),
+            get("https://api.example.com/reports"),
+            get("https://api.example.com/report/.\t./free"),
+            get("https://api.example.com/report/%2e%2e/free"),
+            get("https://api.example.com/report/..;/free"),
+            get("https://api.example.com?report"),
+            post(URL),
+            HttpRequest {
+                method: "DELETE".into(),
+                ..get(URL)
+            },
+        ];
+        for req in outside {
+            let what = format!("{} {}", req.method, req.url);
+            let err = flow.pay_and_fetch(req.clone()).await.unwrap_err();
+            assert_eq!(err.code, "merchant_not_allowed", "{what}");
+            let err = flow.dry_run(req).await.unwrap_err();
+            assert_eq!(err.code, "merchant_not_allowed", "dry run: {what}");
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0, "nothing sent");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        let out = flow
+            .pay_and_fetch(get(&format!("{URL}?year=2026")))
+            .await
+            .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn unlisted_merchant_is_refused() {
         let (_d, _m, payer, flow) = setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
@@ -3397,6 +3450,7 @@ mod tests {
             https: true,
             host: "api.example.com",
             resource: "/r",
+            method: None,
             pay_to: PAY_TO,
             amount_zats: amount,
         }

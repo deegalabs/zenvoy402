@@ -2,6 +2,10 @@
 
 Decisions: [ADR-0016](adr/0016-docker-deployment.md), [ADR-0020](adr/0020-compose-hardening.md). Testnet.
 
+## Scope of the isolation claim
+
+The isolation claim ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)) covers the systemd reference deployment. The Docker Compose shapes described here are outside that claim until they are reviewed again. The hardening below still applies; it is not evidence for the claim.
+
 ## The one condition
 
 Control of the Docker daemon is root on the host. The isolation between agent and daemon holds only if the agent's OS user **cannot reach Docker**. There is no isolation if the agent runs as a user that is in the `docker` group, owns a rootless Docker daemon, is the Docker Desktop user, or can use `/var/run/docker.sock`. Never mount that socket into an agent container. Docker Desktop on macOS and Windows therefore gives no agent isolation when the agent runs as the logged-in user.
@@ -38,6 +42,7 @@ Stop the daemon first for anything that touches the ledger: `$C stop zenvoyd`.
     sh -c 'vi /data/testnet/policy.toml && chown 10499:10499 /data/testnet/policy.toml && chmod 0600 /data/testnet/policy.toml'
   $C --profile operator run --rm operator policy-check
   ```
+  Then accept it, with the daemon stopped (`$C stop zenvoyd`): read the summary `policy-check` printed and copy its `sha256` into `$C --profile operator run --rm operator policy-accept --sha256 <hex>`, which prints the summary again and asks for the passphrase. The daemon starts only under the policy last accepted ([ADR-0039](adr/0039-policy-changes-need-acceptance.md)); an unaccepted one makes `zenvoyd` exit with both digests in its error.
 - **Run any other one-off container on the data volume** with `--log-driver none --network none` too (the keystore and the policy are the content). Do not bind-mount the data into a home directory.
 - **Upgrading to a build with ADR-0025 (stricter domain keys):** a `policy.toml` domain key is now refused at load if the HTTP client's URL parser would not read it unchanged: a label starting with `xn--` that is not valid punycode, or a last label that is all digits or a `0x` number (the name is an address; a dotted quad such as `192.0.2.1` still loads, but the guard never pays an address host). Before restarting the daemon on the new image, run `policy-check` with the new binary (`$C --profile operator run --rm operator policy-check`); it names the offending key. A daemon that is restarted without this check refuses to start on such a key (fail closed).
 - **Upgrading from the earlier image (uid 65532):** a volume that already holds files keeps their owner, and the daemon (now 10499) refuses to start. Fix the owner once, with the same restricted flags as the policy recipe, and no group bits:

@@ -364,7 +364,11 @@ allow_private_addresses = true   # the seller is on a private Docker network (te
 EOF
   cat "$S/policy.toml"
   cmd "zenvoyd policy-check"
-  operator policy-check </dev/null
+  local sha
+  sha=$(operator policy-check </dev/null | tee /dev/stderr | sed -n 's/^sha256: //p')
+  [ -n "$sha" ] || die "policy-check printed no sha256"
+  cmd "cat passphrase | zenvoyd policy-accept --sha256 $sha"
+  operator policy-accept --sha256 "$sha" < "$PASSFILE"
   done_stage wallet
 }
 

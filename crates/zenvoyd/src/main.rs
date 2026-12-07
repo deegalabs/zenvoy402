@@ -32,6 +32,8 @@ mod level;
 mod mainnet_gate;
 mod merchant_addr;
 mod pending;
+mod policy_file;
+use policy_file::network_name;
 mod redact;
 mod sd_notify;
 mod service;
@@ -42,11 +44,11 @@ mod unlock_watch;
 mod wire;
 
 use zenvoy_guard::{
-    ClockState, ExpiryState, Guard, Ledger, LedgerKey, Policy, Repair, SpendIntent, LEDGER_FILE,
-    POLICY_FILE,
+    ClockState, ExpiryState, Guard, Ledger, LedgerKey, Policy, PolicyAcceptance, Repair,
+    SpendIntent, LEDGER_FILE, POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
-use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
+use zenvoy_wallet::{NetworkKind, NoteSplit, Transport, Wallet};
 
 #[derive(Parser)]
 #[command(
@@ -192,8 +194,17 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PendingCmd,
     },
-    /// Validate policy.toml and print a summary (no passphrase needed).
+    /// Validate policy.toml and print a summary and its sha256 (no passphrase needed).
     PolicyCheck,
+    /// Accept the current policy.toml after reviewing it (ADR-0039): prints the summary, refuses
+    /// unless `--sha256` is the file's digest (copy it from `policy-check`), then records it in
+    /// the ledger. The daemon refuses to spend under any other policy. Operator only; the daemon
+    /// must be stopped.
+    PolicyAccept {
+        /// The policy's sha256, as `policy-check` printed it.
+        #[arg(long)]
+        sha256: String,
+    },
     /// Kill switch: deny every payment and internal operation until `resume`. Operator only.
     Pause {
         #[arg(long, default_value = "operator pause")]
@@ -439,10 +450,11 @@ async fn run(cli: Cli) -> Result<()> {
             let factor = zenvoy_keystore::work_factor(&keystore)?
                 .map_or_else(|| "unknown".to_string(), |n| n.to_string());
             info!(path = %keystore.display(), "keystore created (scrypt N=2^{factor}); run `zenvoyd backup` on a terminal to record the mnemonic");
-            write_default_policy(&dir, cli.network)?;
-            Ledger::create(&dir.join(LEDGER_FILE), ledger_key(&seed)?, unix_now())?;
+            let written = write_default_policy(&dir, cli.network)?;
+            let ledger = Ledger::create(&dir.join(LEDGER_FILE), ledger_key(&seed)?, unix_now())?;
+            accept_default_policy(&dir, cli.network, ledger, written.as_deref())?;
             info!(
-                "spend ledger created; edit policy.toml to allowlist domains (deny-all by default)"
+                "spend ledger created; edit policy.toml to allowlist domains (deny-all by default), then review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept`"
             );
         }
         Cmd::Backup { allow_container } => {
@@ -504,7 +516,12 @@ async fn run(cli: Cli) -> Result<()> {
             drop(pass);
             announce_unlocked(&echo);
             // Fail closed: no daemon without a valid policy and an intact ledger.
-            let guard = Arc::new(Mutex::new(open_guard(&dir, cli.network, &seed)?));
+            let guard = Arc::new(Mutex::new(open_guard(
+                &dir,
+                cli.network,
+                &seed,
+                GuardUse::Spend,
+            )?));
             // Fail closed as well: payments made and not yet delivered are known before the
             // agent API exists, so a retry after a restart reuses them (ADR-0030).
             let (pending_store, pending_load, missing_warned) = {
@@ -550,15 +567,18 @@ async fn run(cli: Cli) -> Result<()> {
             sd_notify::ready();
             let transport = base_transport(cli.tor, &dir).await?;
             // lightwalletd and merchants never share circuits (ADR-0013).
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: transport.isolated(),
-            };
-            let mut client = lwd.connect().await?;
+            let lwd = service::Lightwalletd::new(server.clone(), transport.isolated());
+            let limit = lwd.deadlines.round;
+            let mut client = service::within_deadline(limit, "connect", lwd.connect()).await?;
             // Creates the account if needed and records the database before the agent API
-            // exists (ADR-0032).
+            // exists (ADR-0032). A silent lightwalletd ends the start at the deadline.
             service::create_account_and_record(&mut wallet, &guard, unix_now(), async |w| {
-                Ok(w.create_account(&mut client, &seed).await?)
+                service::within_deadline(
+                    limit,
+                    "account creation",
+                    w.create_account(&mut client, &seed),
+                )
+                .await
             })
             .await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, max_response_bytes, "daemon started");
@@ -649,8 +669,16 @@ async fn run(cli: Cli) -> Result<()> {
             sweep_task.abort();
             #[cfg(unix)]
             let _ = std::fs::remove_file(&endpoint);
+            // After the pay steps ended: whatever a failed write left only in memory goes to
+            // disk once more before the process ends (ADR-0030).
+            let written = last_pending_write(&pending_store);
             // The seed lives inside the wallet task and is zeroized when it is dropped.
-            stop.exit()?;
+            // Both reasons reach the exit status: a failed write may make a retry pay again.
+            match (stop.exit(), written) {
+                (Err(stopped), Err(unwritten)) => bail!("{stopped:#}; also: {unwritten:#}"),
+                (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
+                (Ok(()), Ok(())) => {}
+            }
         }
         Cmd::Agent { timeout, cmd } => {
             let endpoint = ipc::endpoint(&dir, network_name(cli.network), cli.socket.as_deref());
@@ -709,14 +737,12 @@ async fn run(cli: Cli) -> Result<()> {
             let split = note_split(notes, min_note_zats)?;
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let mut guard = open_guard(&dir, cli.network, &seed, GuardUse::Spend)?;
             let mut wallet = Wallet::open(&dir, cli.network)?;
             // Cross-check and chain view (ADR-0031) as the wallet holds them before this sync.
             service::load_wallet_view(&mut guard, &wallet, unix_now())?;
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: base_transport(cli.tor, &dir).await?,
-            };
+            let lwd =
+                service::Lightwalletd::new(server.clone(), base_transport(cli.tor, &dir).await?);
             // The split's fee ceiling counts against the budget; the wallet enforces it too.
             // Everything up to the built transactions: a failure there sends nothing, so the
             // ceiling is given back to the budget.
@@ -725,13 +751,17 @@ async fn run(cli: Cli) -> Result<()> {
                 &guard,
                 "operator split",
                 async |max_fee_zats| {
-                    let mut client = lwd.connect().await?;
-                    wallet.sync(&mut client).await?;
+                    let (client, _) = service::within_deadline(
+                        lwd.deadlines.round,
+                        "connect and sync",
+                        service::connect_and_sync(&mut wallet, &lwd),
+                    )
+                    .await?;
                     let txs = wallet.build_split(&seed, split, max_fee_zats)?;
                     Ok((client, txs))
                 },
                 async |client, tx| {
-                    let ms = broadcast(client, tx).await?;
+                    let ms = service::broadcast_within(client, tx, lwd.deadlines.broadcast).await?;
                     println!(
                         "split txid {} (prove+sign {} ms, broadcast {} ms)",
                         tx.txid,
@@ -752,7 +782,7 @@ async fn run(cli: Cli) -> Result<()> {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
             drop(pass);
-            let guard = open_guard(&dir, cli.network, &seed)?;
+            let guard = open_guard(&dir, cli.network, &seed, GuardUse::Spend)?;
             let wallet = Wallet::open(&dir, cli.network)?;
             // Cross-check loaded and database recorded before the guard can reserve (ADR-0032).
             let guard = service::send_guard(guard, &wallet, unix_now())?;
@@ -771,6 +801,7 @@ async fn run(cli: Cli) -> Result<()> {
                 https: target.https,
                 host: &target.host,
                 resource: &target.resource,
+                method: None,
                 pay_to: &to,
                 amount_zats: zats,
             };
@@ -793,15 +824,7 @@ async fn run(cli: Cli) -> Result<()> {
             drop(seed);
             // The key moves into the ledger and is dropped (zeroized) when `run` returns, so
             // nothing secret is left when the process exits with status 2 below.
-            let s = export::run(
-                &dir,
-                network_name(cli.network),
-                key,
-                &out,
-                since,
-                format,
-                unix_now(),
-            )?;
+            let s = export::run(&dir, cli.network, key, &out, since, format, unix_now())?;
             println!(
                 "wrote {} ledger rows and {} wallet spends to {}; it holds payment metadata (hosts, amounts, payees, txids): keep it private",
                 s.rows,
@@ -828,7 +851,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let mut guard = open_guard(&dir, cli.network, &seed, GuardUse::Inspect)?;
             let wallet = Wallet::open(&dir, cli.network)?;
             let now = unix_now();
             service::load_wallet_view(&mut guard, &wallet, now)?;
@@ -885,6 +908,14 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(reason) = &report.carried_pause {
                 warn!(reason = %reason, "kill switch carried into the new ledger; `zenvoyd resume` releases it");
             }
+            match &report.carried_policy {
+                Some(sha256) => {
+                    info!(policy_sha256 = %sha256, "accepted policy carried into the new ledger")
+                }
+                None => warn!(
+                    "the previous ledger recorded no accepted policy, or could not be verified: the daemon spends nothing until `zenvoyd policy-accept`"
+                ),
+            }
             warn!("new spend ledger created by operator; budget history reset");
             let moved = pending_after_reset(pending)?;
             report_pending_moved(moved.as_ref());
@@ -929,10 +960,36 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Cmd::PolicyAccept { sha256: reviewed } => {
+            let (p, sha256) = policy_file::load(&dir, cli.network)?;
+            let now = unix_now();
+            p.check_expiry_horizon(now)?;
+            for line in policy_file::summary(&p) {
+                println!("{line}");
+            }
+            println!("{}", expiry_line(p.expiry_at(now)));
+            println!("sha256: {sha256}");
+            if !reviewed.trim().eq_ignore_ascii_case(&sha256) {
+                bail!(
+                    "policy.toml is not the policy reviewed: its sha256 is {sha256}, not {}; review it again with `zenvoyd policy-check`; nothing was accepted",
+                    reviewed.trim()
+                );
+            }
+            let pass = read_passphrase("Keystore passphrase: ")?;
+            let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
+            let ledger = Ledger::open(&dir.join(LEDGER_FILE), ledger_key(&seed)?)?;
+            let mut guard = Guard::new(p, ledger);
+            if guard.accept_policy(&sha256, now)? {
+                info!(policy_sha256 = %sha256, "policy accepted by the operator");
+                println!("policy accepted: {sha256}");
+            } else {
+                println!("this policy is already the accepted one; nothing changed");
+            }
+        }
         Cmd::Pause { reason } => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let mut guard = open_guard(&dir, cli.network, &seed, GuardUse::Inspect)?;
             guard.pause(&reason, unix_now())?;
             warn!(reason = %reason, "kill switch engaged: all payments denied");
             println!("paused");
@@ -940,7 +997,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Resume => {
             let pass = read_passphrase("Keystore passphrase: ")?;
             let seed = zenvoy_keystore::unlock(&keystore, &pass)?;
-            let mut guard = open_guard(&dir, cli.network, &seed)?;
+            let mut guard = open_guard(&dir, cli.network, &seed, GuardUse::Inspect)?;
             guard.resume(unix_now())?;
             info!("kill switch released");
             println!("resumed");
@@ -968,39 +1025,26 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::PolicyCheck => {
-            let p = Policy::load(&dir.join(POLICY_FILE), network_name(cli.network))?;
+            let (p, sha256) = policy_file::load(&dir, cli.network)?;
             // This machine's clock, not the daemon's chain-checked one: the answer is advisory
             // (#183).
             let now = unix_now();
             p.check_expiry_horizon(now)?;
-            println!(
-                "policy OK: per-call {} zats, 24h budget {} zats, fee ceiling {} zats per transaction, {} payments/min, {} allowlisted domain(s)",
-                p.max_per_call_zats,
-                p.daily_budget_zats,
-                p.max_fee_zats,
-                p.max_payments_per_minute,
-                p.domains.len()
-            );
-            for (host, rule) in &p.domains {
-                println!(
-                    "  {host} -> {} (max {} zats{})",
-                    rule.pay_to,
-                    rule.max_price_zats,
-                    if rule.allow_private_addresses {
-                        "; private addresses allowed (ADR-0034)"
-                    } else {
-                        ""
-                    }
-                );
+            for line in policy_file::summary(&p) {
+                println!("{line}");
             }
             let expiry = p.expiry_at(now);
             println!("{}", expiry_line(expiry));
+            println!("sha256: {sha256}");
+            println!(
+                "the daemon spends only under the policy last accepted; to accept this one, stop the daemon and run `zenvoyd policy-accept --sha256 <the sha256 above>`"
+            );
             if expiry == ExpiryState::None && cli.network == NetworkKind::Mainnet {
                 println!("info: no expiry set; consider expires_at for an unattended deployment");
             }
             if let ExpiryState::Expired { .. } = expiry {
                 bail!(
-                    "the policy expired: the daemon pays and fetches nothing until expires_at is set later, or removed, and the daemon restarted"
+                    "the policy expired: the daemon pays and fetches nothing until expires_at is set later, or removed, the file accepted with policy-accept and the daemon restarted"
                 );
             }
         }
@@ -1030,13 +1074,6 @@ fn expiry_line(state: ExpiryState) -> String {
     }
 }
 
-fn network_name(n: NetworkKind) -> &'static str {
-    match n {
-        NetworkKind::Testnet => "testnet",
-        NetworkKind::Mainnet => "mainnet",
-    }
-}
-
 /// Why `zenvoyd run` stopped serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -1059,6 +1096,26 @@ impl Stop {
             );
         }
         Ok(())
+    }
+}
+
+/// The pending store's last write before `run` returns, whatever stopped it. An error when the
+/// write failed, so a supervisor sees that a retry of the requests it held may pay again.
+fn last_pending_write(store: &pending::PendingStore) -> Result<()> {
+    match store.write_on_exit() {
+        pending::ExitWrite::NotNeeded => Ok(()),
+        pending::ExitWrite::Written => {
+            info!("pending-payment store written on exit");
+            Ok(())
+        }
+        pending::ExitWrite::Poisoned => {
+            tracing::error!("pending-payment store not written on exit: a bug interrupted it earlier; the file keeps its last good state");
+            Ok(())
+        }
+        pending::ExitWrite::Failed(e) => {
+            tracing::error!(error = %e, "pending-payment store could not be written on exit");
+            bail!("the pending-payment store could not be written on exit ({e}); a retry of a request paid since the last good write may pay again")
+        }
     }
 }
 
@@ -1177,9 +1234,27 @@ fn ledger_key(seed: &UnlockedSeed) -> Result<LedgerKey> {
     Ok(LedgerKey::derive(seed.as_secret().expose_secret())?)
 }
 
-/// Loads the policy and verifies the ledger. Any failure means: do not pay.
-fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<Guard> {
-    let (policy, sha256) = Policy::load_with_hash(&dir.join(POLICY_FILE), network_name(network))?;
+/// What a command opens the guard for (ADR-0039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardUse {
+    /// The command may spend (`run`, `send`, `split`): it refuses unless the policy on disk is
+    /// the one the operator last accepted.
+    Spend,
+    /// The command spends nothing (`pause`, `resume`, `ledger verify`): it runs under any
+    /// policy, so the kill switch and inspection keep working, and warns when the policy is not
+    /// the accepted one. It records nothing about the policy.
+    Inspect,
+}
+
+/// Loads the policy and verifies the ledger. Any failure means: do not pay. Only `init` and
+/// `policy-accept` record a policy; this never does.
+fn open_guard(
+    dir: &Path,
+    network: NetworkKind,
+    seed: &UnlockedSeed,
+    usage: GuardUse,
+) -> Result<Guard> {
+    let (policy, sha256) = policy_file::load(dir, network)?;
     let now = unix_now();
     // An expiry beyond the horizon is a policy error (#183); a past one starts the daemon in
     // the refused state, so the operator can still read status and the ledger.
@@ -1187,7 +1262,7 @@ fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<G
     match policy.expiry_at(now) {
         ExpiryState::Expired { at } => warn!(
             expires_at = %at.to_utc_string(),
-            "the policy expired: all payments and fetches are refused until expires_at is set later, or removed, and the daemon restarted"
+            "the policy expired: all payments and fetches are refused until expires_at is set later, or removed, the file accepted with policy-accept and the daemon restarted"
         ),
         ExpiryState::Active { at, remaining } if remaining <= EXPIRY_WARNING_SECS => warn!(
             expires_at = %at.to_utc_string(),
@@ -1196,9 +1271,25 @@ fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<G
         ExpiryState::Active { .. } | ExpiryState::None => {}
     }
     let ledger = Ledger::open(&dir.join(LEDGER_FILE), ledger_key(seed)?)?;
-    let mut guard = Guard::new(policy, ledger);
-    if guard.record_policy(&sha256, unix_now())? {
-        info!(policy_sha256 = %sha256, "policy change recorded in ledger");
+    let guard = Guard::new(policy, ledger);
+    let refusal = match guard.policy_acceptance(&sha256) {
+        PolicyAcceptance::Accepted => None,
+        PolicyAcceptance::NeverAccepted => Some(format!(
+            "the ledger records no accepted policy (policy.toml sha256 {sha256})"
+        )),
+        PolicyAcceptance::Changed { accepted } => Some(format!(
+            "policy.toml changed since it was accepted (accepted sha256 {accepted}, now {sha256})"
+        )),
+    };
+    if let Some(why) = refusal {
+        match usage {
+            GuardUse::Spend => bail!(
+                "{why}: nothing is paid under a policy the operator has not accepted; review it with `zenvoyd policy-check`, then, with the daemon stopped, run `zenvoyd policy-accept --sha256 <its sha256>`"
+            ),
+            GuardUse::Inspect => warn!(
+                "{why}: this command runs, but the daemon will not start or pay until the policy is accepted with `zenvoyd policy-accept`"
+            ),
+        }
     }
     if guard.is_paused() {
         warn!("kill switch is engaged: all payments are denied until `zenvoyd resume`");
@@ -1206,8 +1297,39 @@ fn open_guard(dir: &Path, network: NetworkKind, seed: &UnlockedSeed) -> Result<G
     Ok(guard)
 }
 
-/// Writes a deny-all default policy if none exists (never overwrites an operator's policy).
-fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
+/// Records `init`'s acceptance of the default policy it wrote (`written`, the digest of the bytes
+/// it wrote), when the file on disk is still exactly those bytes; otherwise, or when an
+/// operator's policy was already there, nothing is accepted and the operator must accept it
+/// (ADR-0039).
+fn accept_default_policy(
+    dir: &Path,
+    network: NetworkKind,
+    ledger: Ledger,
+    written: Option<&str>,
+) -> Result<()> {
+    // A policy that was already there is neither loaded nor accepted here: init must not stop
+    // halfway, after the keystore and ledger exist, because of a file it did not write.
+    let Some(written) = written else {
+        warn!(
+            "policy.toml was already there and is not accepted: review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept --sha256 <its sha256>`"
+        );
+        return Ok(());
+    };
+    let (policy, sha256) = policy_file::load(dir, network)?;
+    if written != sha256 {
+        warn!(
+            policy_sha256 = %sha256,
+            "policy.toml changed after init wrote it and is not accepted: review it with `zenvoyd policy-check` and accept it with `zenvoyd policy-accept --sha256 <its sha256>`"
+        );
+        return Ok(());
+    }
+    Guard::new(policy, ledger).accept_policy(&sha256, unix_now())?;
+    Ok(())
+}
+
+/// Writes a deny-all default policy if none exists (never overwrites an operator's policy) and
+/// returns the sha256 of what it wrote, `None` when a policy was already there.
+fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<Option<String>> {
     let path = dir.join(POLICY_FILE);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1218,10 +1340,13 @@ fn write_default_policy(dir: &Path, network: NetworkKind) -> Result<()> {
     }
     match opts.open(&path) {
         Ok(mut f) => {
-            f.write_all(Policy::default_toml(network_name(network)).as_bytes())?;
-            Ok(())
+            let text = Policy::default_toml(network_name(network));
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            use sha2::Digest as _;
+            Ok(Some(hex::encode(sha2::Sha256::digest(text.as_bytes()))))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(e) => Err(e.into()),
     }
 }

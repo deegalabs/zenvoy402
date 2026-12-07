@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-11-23
 
+**Amendment 2026-12-07 (#74):** before `zenvoyd run` returns, whatever stopped it, and after the pay steps have ended, the daemon writes a degraded store once more, so entries kept only in memory after a failed write reach the file. If that write fails, `run` exits with an error. Remaining limits: the write is skipped after a panic while the store was locked (its memory may be half updated and the file keeps its last good state); an entry the file cannot hold stays out of it, as before; a hard kill, a crash, `run --once` and a start that fails before serving run no last write. The rest of this ADR is unchanged.
+
 ## Context
 
 A payment the merchant has not accepted yet is a "pending payment": the daemon broadcast the

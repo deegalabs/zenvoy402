@@ -548,4 +548,32 @@ mod tests {
             );
         }
     }
+
+    // #200: a path the guard's scope grammar accepts is the path both fetchers send. The Tor
+    // fetcher builds its request from `tor_target`'s `hyper::Uri`, the clearnet one from
+    // reqwest's `Url`; both must read the path as written, and the guard must see the same path.
+    mod scope_paths {
+        use super::super::{parse_url, tor_target};
+        use proptest::prelude::*;
+        use zenvoy_guard::path_in_scope_grammar;
+
+        proptest! {
+            #[test]
+            fn an_accepted_path_reaches_both_fetchers_unchanged(
+                path in "/[A-Za-z0-9._~/:@+,=%;\\\\ \t\r\n#-]{0,24}",
+                query in "(\\?[a-z0-9=&./%]{0,8})?",
+            ) {
+                if path_in_scope_grammar(&path) {
+                    let url = format!("https://h.example{path}{query}");
+                    let (uri, host) = tor_target(&url).unwrap();
+                    prop_assert_eq!(uri.path(), path.as_str());
+                    prop_assert_eq!(host.as_str(), "h.example");
+                    let parsed = reqwest::Url::parse(&url).unwrap();
+                    prop_assert_eq!(parsed.path(), path.as_str());
+                    let target = parse_url(&url).unwrap();
+                    prop_assert!(target.resource.starts_with(path.as_str()));
+                }
+            }
+        }
+    }
 }

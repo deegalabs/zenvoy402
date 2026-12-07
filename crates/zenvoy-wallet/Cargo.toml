@@ -27,6 +27,9 @@ rand.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Deadlines on the lightwalletd connection (`tokio::time::timeout`). Already in the tree through
+# tonic and zcash_client_backend; no new crate.
+tokio.workspace = true
 
 [features]
 # Offline fixtures for other crates' tests (`Wallet::fixture_account_with_payment`). Never
@@ -36,7 +39,6 @@ test-support = []
 [dev-dependencies]
 tempfile.workspace = true
 tracing-subscriber.workspace = true
-tokio.workspace = true
 zip32 = "0.3"
 # Test-only: a transparent input lets a test build a proposal with a chosen fee. Same version
 # as the one already in the tree through zcash_client_backend (no new crate).

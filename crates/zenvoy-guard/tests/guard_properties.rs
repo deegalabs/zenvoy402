@@ -288,6 +288,7 @@ impl Run {
                     https: true,
                     host,
                     resource: "/r",
+                    method: None,
                     pay_to,
                     amount_zats: *amount,
                 };
@@ -426,6 +427,7 @@ impl Run {
                         https: true,
                         host: HOSTS[2],
                         resource: "/r",
+                        method: None,
                         pay_to: PAYEES[2],
                         amount_zats: 1,
                     };
@@ -543,7 +545,7 @@ proptest! {
                 2 => ("utest1flood", 0),       // zero amount
                 _ => ("utest1flood", 100_000), // over the per-call cap
             };
-            let _ = g.evaluate(&SpendIntent { https: true, host: &host, resource: "/r", pay_to, amount_zats: amount }, now);
+            let _ = g.evaluate(&SpendIntent { https: true, host: &host, resource: "/r", method: None, pay_to, amount_zats: amount }, now);
         }
         drop(g);
         let ledger = Ledger::open(&dir.path().join(LEDGER_FILE), key()).unwrap();
@@ -591,6 +593,7 @@ fn pin_intent<'a>(host: &'a str, pay_to: &'a str, amount: u64) -> SpendIntent<'a
         https: true,
         host,
         resource: "/r",
+        method: None,
         pay_to,
         amount_zats: amount,
     }

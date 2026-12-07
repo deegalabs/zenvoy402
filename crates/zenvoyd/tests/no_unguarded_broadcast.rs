@@ -63,13 +63,29 @@ fn broadcast_is_called_only_from_the_three_guarded_paths() {
             .chain(sites("zenvoyd", "broadcast(&mut client, tx)"))
             .collect::<Vec<_>>(),
         vec![
-            ("main.rs".to_string(), 1), // operator `split`, behind authorize_build_and_send_split
-            ("service.rs".to_string(), 1), // the daemon's note-split round, same function
+            ("service.rs".to_string(), 1), // inside `broadcast_within`, the splits' bounded broadcast
             ("service.rs".to_string(), 1), // `pay_once`, behind a guard reservation
         ]
     );
+    // `broadcast_within` is called by the two split paths only, each behind
+    // authorize_build_and_send_split.
+    assert_eq!(
+        sites("zenvoyd", "broadcast_within(client, tx,"),
+        vec![
+            ("main.rs".to_string(), 1),    // operator `split`
+            ("service.rs".to_string(), 1), // the daemon's note-split round
+        ]
+    );
     // Any other call shape (a renamed binding, a rebroadcast of a stored transaction) must be
-    // added to the list above on purpose.
+    // added to the lists above on purpose.
     let all: usize = sites("zenvoyd", "broadcast(").iter().map(|(_, n)| n).sum();
-    assert_eq!(all, 3, "unexpected extra broadcast call site");
+    assert_eq!(all, 2, "unexpected extra broadcast call site");
+    let bounded: usize = sites("zenvoyd", "broadcast_within(")
+        .iter()
+        .map(|(_, n)| n)
+        .sum();
+    assert_eq!(
+        bounded, 3,
+        "unexpected extra broadcast_within call site (definition + 2)"
+    );
 }

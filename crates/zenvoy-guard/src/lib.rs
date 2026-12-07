@@ -17,8 +17,9 @@ pub use ledger::{
     Event, HoldsLedgerLock, Ledger, LedgerError, LedgerKey, LedgerLock, Repair, LEDGER_FILE,
 };
 pub use policy::{
-    normalize_host, utc_string, DomainRule, ExpiryState, Policy, PolicyError, PolicyExpiry,
-    DEFAULT_MAX_FEE_ZATS, MAX_EXPIRY_HORIZON_SECS, POLICY_FILE,
+    data_file_problems, normalize_host, path_in_scope_grammar, utc_string, DomainRule, ExpiryState,
+    FileFacts, FileKind, FileProblem, Policy, PolicyError, PolicyExpiry, DEFAULT_MAX_FEE_ZATS,
+    FETCH_METHODS, MAX_EXPIRY_HORIZON_SECS, POLICY_FILE,
 };
 
 const DAY_SECS: u64 = 86_400;
@@ -78,6 +79,9 @@ pub struct SpendIntent<'a> {
     pub https: bool,
     pub host: &'a str,
     pub resource: &'a str,
+    /// The HTTP method of the request; `None` only for the operator's manual payment, which
+    /// fetches nothing (#200).
+    pub method: Option<&'a str>,
     pub pay_to: &'a str,
     pub amount_zats: u64,
 }
@@ -88,6 +92,10 @@ pub enum Denial {
     HttpsRequired,
     InvalidHost,
     DomainNotAllowed(String),
+    /// The domain is listed, but this path or method is outside its `paths` or `methods` (#200).
+    ResourceNotAllowed {
+        host: String,
+    },
     PayToMismatch {
         host: String,
     },
@@ -129,6 +137,10 @@ impl fmt::Display for Denial {
             Denial::HttpsRequired => write!(f, "denied: payments are only made for https URLs"),
             Denial::InvalidHost => write!(f, "denied: invalid or non-ASCII host"),
             Denial::DomainNotAllowed(h) => write!(f, "denied: domain {h} is not in the allowlist"),
+            Denial::ResourceNotAllowed { host } => write!(
+                f,
+                "denied: this path or method is outside the paths and methods allowed for {host}"
+            ),
             Denial::PayToMismatch { host } => write!(
                 f,
                 "denied: payment address does not match the address pinned for {host}"
@@ -172,7 +184,7 @@ impl fmt::Display for Denial {
             ),
             Denial::PolicyExpired => write!(
                 f,
-                "denied: the policy expired (expires_at in policy.toml); nothing is paid or fetched until the operator sets a later expires_at, or removes it, and restarts the daemon"
+                "denied: the policy expired (expires_at in policy.toml); nothing is paid or fetched until the operator sets a later expires_at, or removes it, accepts the edited file with zenvoyd policy-accept and restarts the daemon"
             ),
             Denial::LedgerAhead => write!(
                 f,
@@ -190,7 +202,11 @@ impl Denial {
     pub fn code(&self) -> &'static str {
         match self {
             Denial::HttpsRequired | Denial::InvalidHost => "invalid_request",
-            Denial::DomainNotAllowed(_) => "merchant_not_allowed",
+            // Same code as an unlisted domain: the agent learns that the request is not allowed,
+            // not which part of the rule refused it (it can still probe paths one by one).
+            Denial::DomainNotAllowed(_) | Denial::ResourceNotAllowed { .. } => {
+                "merchant_not_allowed"
+            }
             Denial::PayToMismatch { .. } => "payee_mismatch",
             Denial::ZeroAmount
             | Denial::ExceedsPerCall { .. }
@@ -425,6 +441,20 @@ pub struct Guard {
     /// wallet that syncs would. Any explicit chain view turns it off. Never in a build.
     #[cfg(test)]
     chain_follows_clock: bool,
+}
+
+/// The operator's acceptance of a policy, as the ledger records it (ADR-0039).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyAcceptance {
+    /// The last accepted policy is this one.
+    Accepted,
+    /// The ledger records no accepted policy.
+    NeverAccepted,
+    /// The ledger records another policy as the last accepted one.
+    Changed {
+        /// The digest of the policy last accepted.
+        accepted: String,
+    },
 }
 
 impl Guard {
@@ -694,14 +724,23 @@ impl Guard {
         Ok(())
     }
 
-    /// Records the hash of the loaded policy if it differs from the last recorded one, so
-    /// every policy change made between runs is visible in the ledger. Returns true if recorded.
-    pub fn record_policy(&mut self, sha256: &str, now: u64) -> Result<bool, Denial> {
-        let last = self.ledger.events().iter().rev().find_map(|e| match e {
-            Event::PolicyLoaded { sha256, .. } => Some(sha256.as_str()),
-            _ => None,
-        });
-        if last == Some(sha256) {
+    /// Whether the policy with digest `sha256` is the one the operator last accepted
+    /// (ADR-0039). Only an accepted policy may spend; anything else is refused by the caller.
+    pub fn policy_acceptance(&self, sha256: &str) -> PolicyAcceptance {
+        match self.ledger.accepted_policy() {
+            Some(last) if last == sha256 => PolicyAcceptance::Accepted,
+            Some(last) => PolicyAcceptance::Changed {
+                accepted: last.to_string(),
+            },
+            None => PolicyAcceptance::NeverAccepted,
+        }
+    }
+
+    /// Records the operator's acceptance of the policy with digest `sha256` (a `policy_loaded`
+    /// entry), unless it is already the accepted one. Only `init` (for the default policy it
+    /// wrote) and `policy-accept` call it (ADR-0039). Returns true if recorded.
+    pub fn accept_policy(&mut self, sha256: &str, now: u64) -> Result<bool, Denial> {
+        if self.ledger.accepted_policy() == Some(sha256) {
             return Ok(false);
         }
         let ts = self.time(now);
@@ -874,6 +913,25 @@ impl Guard {
         self.unexpired(self.latest_time(now))
     }
 
+    /// Pre-network check for an agent's request (ADR-0011 amendment, #200): [`Guard::host_allowed`]
+    /// for the host, then the domain's `paths` and `methods` for `resource` (path and query, as
+    /// the URL gives it) and `method`. Records nothing, like `host_allowed`.
+    pub fn request_allowed(
+        &self,
+        host: &str,
+        resource: &str,
+        method: &str,
+        now: u64,
+    ) -> Result<(), Denial> {
+        self.host_allowed(host, now)?;
+        let host = merchant_host(host)?;
+        match self.policy.domains.get(&host) {
+            Some(rule) if rule.permits(resource, Some(method)) => Ok(()),
+            Some(_) => Err(Denial::ResourceNotAllowed { host }),
+            None => Err(Denial::DomainNotAllowed(host)),
+        }
+    }
+
     /// The latest time the guard knows: the clock, the newest chain view it has loaded and the
     /// ledger's last entry (#183). Neither a clock set back nor a chain view that stopped moving
     /// or was forgotten lowers it; disagreeing clocks can only make it later. Read only for
@@ -908,6 +966,9 @@ impl Guard {
             .get(&host)
             .ok_or_else(|| Denial::DomainNotAllowed(host.clone()))?
             .clone();
+        if !rule.permits(intent.resource, intent.method) {
+            return Err(Denial::ResourceNotAllowed { host });
+        }
         if intent.pay_to != rule.pay_to {
             return Err(Denial::PayToMismatch { host });
         }
@@ -1540,6 +1601,7 @@ max_price_zats = 100000
             https: true,
             host: Box::leak(host.to_string().into_boxed_str()),
             resource: "/data",
+            method: None,
             pay_to,
             amount_zats: amount,
         }
@@ -1862,7 +1924,7 @@ max_price_zats = 100000
         let _ = g.evaluate(&intent("api.example.com", PAY_TO, 1_000), jumped);
         g.pause("test", jumped).unwrap();
         g.resume(jumped).unwrap();
-        assert!(g.record_policy("other", jumped).unwrap());
+        assert!(g.accept_policy("other", jumped).unwrap());
         assert!(g.ledger.events().iter().all(|e| e.ts() <= cap));
         assert!(g.ledger.events().iter().any(|e| e.ts() == cap));
         // The denial window: a second identical refusal in the same capped minute is not written.
@@ -1968,7 +2030,7 @@ max_price_zats = 100000
         let (_d, mut g) = guard();
         g.set_chain_view(None);
         let ahead = T0 + 30 * 3_600;
-        assert!(g.record_policy("changed", ahead).unwrap());
+        assert!(g.accept_policy("changed", ahead).unwrap());
         let now = T0 + 100;
         g.set_chain_view(Some(now));
         let i = intent("api.example.com", PAY_TO, 1_000);
@@ -2363,6 +2425,107 @@ max_price_zats = 100000
         );
     }
 
+    /// A guard whose `api.example.com` rule allows `GET` and `POST` under `/v1/paid/` only (#200).
+    fn scoped_guard() -> (tempfile::TempDir, Guard) {
+        let text = policy_toml().replace(
+            "daily_budget_zats = 160000\n",
+            "daily_budget_zats = 160000\npaths = [\"/v1/paid/\"]\nmethods = [\"GET\", \"POST\"]\n",
+        );
+        let policy = Policy::from_toml(&text, "testnet").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        let g = Guard::new(policy, ledger)
+            .with_observed_spends(vec![])
+            .following_clock();
+        (dir, g)
+    }
+
+    #[test]
+    fn a_request_outside_a_domains_paths_or_methods_is_refused_before_any_fetch() {
+        let (_d, mut g) = scoped_guard();
+        let events = g.ledger.events().len();
+        let host = "api.example.com";
+        assert_eq!(g.request_allowed(host, "/v1/paid/x?y", "GET", T0), Ok(()));
+        assert_eq!(
+            g.request_allowed("API.example.com.", "/v1/paid/x", "post", T0),
+            Ok(())
+        );
+        let out = Err(Denial::ResourceNotAllowed { host: host.into() });
+        for (resource, method) in [
+            ("/v1/free", "GET"),
+            ("/v1/paid", "GET"),
+            ("/v1/paid/.\t./free", "GET"),
+            ("/v1/paid/%2e%2e/free", "GET"),
+            ("?q", "GET"),
+            ("/v1/paid/x", "PUT"),
+            ("/v1/paid/x", "DELETE"),
+        ] {
+            assert_eq!(
+                g.request_allowed(host, resource, method, T0),
+                out,
+                "{resource} {method}"
+            );
+        }
+        assert_eq!(
+            Denial::ResourceNotAllowed { host: host.into() }.code(),
+            "merchant_not_allowed"
+        );
+        // A domain without a scope is the whole host, as before.
+        assert_eq!(
+            g.request_allowed("data.example.org", "/a%20b", "PUT", T0),
+            Ok(())
+        );
+        assert_eq!(
+            g.request_allowed("other.example.com", "/v1/paid/x", "GET", T0),
+            Err(Denial::DomainNotAllowed("other.example.com".into()))
+        );
+        assert_eq!(g.ledger.events().len(), events, "records nothing");
+        g.pause("incident", T0).unwrap();
+        assert_eq!(
+            g.request_allowed(host, "/v1/paid/x", "GET", T0),
+            Err(Denial::Paused)
+        );
+    }
+
+    #[test]
+    fn a_payment_outside_a_domains_paths_or_methods_is_refused() {
+        let (_d, mut g) = scoped_guard();
+        let at = |resource, method| SpendIntent {
+            resource,
+            method,
+            ..intent("api.example.com", PAY_TO, 1_000)
+        };
+        let host = "api.example.com".to_string();
+        for (resource, method) in [
+            ("/v1/free", Some("GET")),
+            ("/v1/paid/x", Some("PUT")),
+            ("/v1/paid/../free", Some("GET")),
+            ("/v1/free", None),
+        ] {
+            assert_eq!(
+                g.evaluate(&at(resource, method), T0).unwrap_err(),
+                Denial::ResourceNotAllowed { host: host.clone() },
+                "{resource} {method:?}"
+            );
+        }
+        // Checked before the payee pin: the scope refusal is what the operator sees.
+        let wrong_payee = SpendIntent {
+            pay_to: "utest1attacker",
+            ..at("/v1/free", Some("GET"))
+        };
+        assert_eq!(
+            g.evaluate(&wrong_payee, T0).unwrap_err(),
+            Denial::ResourceNotAllowed { host }
+        );
+        assert_eq!(g.usage(T0).total, 0, "nothing reserved");
+        let r = g.evaluate(&at("/v1/paid/x?q=1", Some("POST")), T0).unwrap();
+        g.commit(r, "tx", T0).unwrap();
+        // The operator's manual payment carries no method; the path still applies.
+        let r = g.evaluate(&at("/v1/paid/y", None), T0 + 1).unwrap();
+        g.commit(r, "tx2", T0 + 1).unwrap();
+    }
+
     #[test]
     fn host_allowed_is_the_kill_switch_and_the_allowlist_and_records_nothing() {
         let (_d, mut g) = guard();
@@ -2646,16 +2809,38 @@ max_price_zats = 100000
     }
 
     #[test]
+    fn only_the_last_accepted_policy_counts_as_accepted() {
+        let (_d, mut g) = guard();
+        assert_eq!(g.policy_acceptance("aaaa"), PolicyAcceptance::NeverAccepted);
+        g.accept_policy("aaaa", T0).unwrap();
+        assert_eq!(g.policy_acceptance("aaaa"), PolicyAcceptance::Accepted);
+        assert_eq!(
+            g.policy_acceptance("bbbb"),
+            PolicyAcceptance::Changed {
+                accepted: "aaaa".into()
+            }
+        );
+        g.accept_policy("bbbb", T0 + 1).unwrap();
+        assert_eq!(
+            g.policy_acceptance("aaaa"),
+            PolicyAcceptance::Changed {
+                accepted: "bbbb".into()
+            },
+            "an earlier acceptance does not carry over to a later change back"
+        );
+    }
+
+    #[test]
     fn policy_changes_are_recorded_once_per_change() {
         let (_d, mut g) = guard();
-        assert!(g.record_policy("aaaa", T0).unwrap());
+        assert!(g.accept_policy("aaaa", T0).unwrap());
         assert!(
-            !g.record_policy("aaaa", T0 + 1).unwrap(),
+            !g.accept_policy("aaaa", T0 + 1).unwrap(),
             "same hash: no new entry"
         );
-        assert!(g.record_policy("bbbb", T0 + 2).unwrap());
+        assert!(g.accept_policy("bbbb", T0 + 2).unwrap());
         assert!(
-            g.record_policy("aaaa", T0 + 3).unwrap(),
+            g.accept_policy("aaaa", T0 + 3).unwrap(),
             "reverting is also a change"
         );
     }
@@ -3736,7 +3921,7 @@ max_price_zats = 100000
     #[test]
     fn rows_list_every_decision_kind_with_its_fields() {
         let (_d, mut g) = guard_db();
-        assert!(g.record_policy("p1", T0).unwrap());
+        assert!(g.accept_policy("p1", T0).unwrap());
         let paid = g
             .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0 + 1)
             .unwrap();
@@ -3754,7 +3939,7 @@ max_price_zats = 100000
         assert!(g
             .evaluate(&intent("evil.example.net", PAY_TO, 1), T0 + 7)
             .is_err());
-        assert!(g.record_policy("p2", T0 + 8).unwrap());
+        assert!(g.accept_policy("p2", T0 + 8).unwrap());
         g.pause("operator", T0 + 9).unwrap();
         g.resume(T0 + 10).unwrap();
 

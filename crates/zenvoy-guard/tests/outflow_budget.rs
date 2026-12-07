@@ -38,6 +38,7 @@ fn intent(amount: u64) -> SpendIntent<'static> {
         https: true,
         host: "api.example.com",
         resource: "/r",
+        method: None,
         pay_to: PAY_TO,
         amount_zats: amount,
     }

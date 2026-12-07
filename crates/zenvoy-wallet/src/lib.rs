@@ -97,6 +97,34 @@ pub enum WalletError {
     UnshieldedRecipient,
     #[error("tor: {0}")]
     Tor(String),
+    #[error("lightwalletd did not answer within {0} s")]
+    Timeout(u64),
+}
+
+/// How long lightwalletd may take before a call gives up, so a server (or a path to it) that
+/// accepts a connection and then stays silent cannot hold the wallet, and with it every
+/// payment, forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadlines {
+    /// The whole connection: TCP, TLS and, over Tor, the circuit to the server.
+    pub connect: Duration,
+    /// Each call on a direct connection, up to its response headers (a streamed body is not
+    /// covered: the caller bounds a whole sync).
+    pub request: Duration,
+}
+
+impl Deadlines {
+    pub const DEFAULT_CONNECT: Duration = Duration::from_secs(60);
+    pub const DEFAULT_REQUEST: Duration = Duration::from_secs(60);
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            connect: Self::DEFAULT_CONNECT,
+            request: Self::DEFAULT_REQUEST,
+        }
+    }
 }
 
 fn db_err(e: impl std::fmt::Display) -> WalletError {
@@ -123,6 +151,19 @@ impl NetworkKind {
             NetworkKind::Testnet => "https://testnet.zec.rocks:443",
             NetworkKind::Mainnet => "https://zec.rocks:443",
         }
+    }
+}
+
+/// The payee rule: a Unified Address for `network` with an Orchard receiver, so the payment
+/// lands in the Ironwood pool. Transparent and Sapling-only addresses are refused
+/// (`UnshieldedRecipient`), as is anything that does not decode for this network
+/// (`InvalidAddress`). The wallet applies it before building a payment and the daemon when it
+/// loads a policy's pins (#202).
+pub fn ensure_ironwood_recipient(network: NetworkKind, to: &str) -> Result<(), WalletError> {
+    match zcash_keys::address::Address::decode(&network.params(), to) {
+        Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
+        Some(_) => Err(WalletError::UnshieldedRecipient),
+        None => Err(WalletError::InvalidAddress),
     }
 }
 
@@ -277,10 +318,26 @@ impl Transport {
         matches!(self, Transport::Tor(_))
     }
 
-    /// Opens a lightwalletd gRPC client over this transport.
+    /// Opens a lightwalletd gRPC client over this transport, within the default deadlines.
     pub async fn connect(&self, server: &str) -> Result<Client, WalletError> {
+        self.connect_within(server, Deadlines::default()).await
+    }
+
+    /// Opens a lightwalletd gRPC client over this transport; the whole connection ends with
+    /// [`WalletError::Timeout`] once `deadlines.connect` passes.
+    pub async fn connect_within(
+        &self,
+        server: &str,
+        deadlines: Deadlines,
+    ) -> Result<Client, WalletError> {
+        tokio::time::timeout(deadlines.connect, self.open(server, deadlines))
+            .await
+            .map_err(|_| WalletError::Timeout(deadlines.connect.as_secs()))?
+    }
+
+    async fn open(&self, server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
         match self {
-            Transport::Direct => connect(server).await,
+            Transport::Direct => connect_direct(server, deadlines).await,
             Transport::Tor(tor) => {
                 let uri = server
                     .parse::<tonic::transport::Uri>()
@@ -293,15 +350,30 @@ impl Transport {
     }
 }
 
-/// Direct (clearnet) connection to lightwalletd. Prefer [`Transport::connect`].
+/// Direct (clearnet) connection to lightwalletd, within the default deadlines. Prefer
+/// [`Transport::connect`].
 pub async fn connect(server: &str) -> Result<Client, WalletError> {
+    Transport::Direct.connect(server).await
+}
+
+/// Direct connection. Each call is bounded by `deadlines.request` up to its response headers,
+/// and HTTP/2 keepalive pings end a connection whose peer stopped answering mid-stream.
+async fn connect_direct(server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
         .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
         .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .connect_timeout(deadlines.connect)
+        .timeout(deadlines.request)
+        .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .connect()
         .await?;
     Ok(CompactTxStreamerClient::new(channel))
 }
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Wallet {
     db: Db,
@@ -632,11 +704,7 @@ impl Wallet {
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
-        match zcash_keys::address::Address::decode(&self.network.params(), to) {
-            Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
-            Some(_) => Err(WalletError::UnshieldedRecipient),
-            None => Err(WalletError::InvalidAddress),
-        }
+        ensure_ironwood_recipient(self.network, to)
     }
 
     /// Splits the spendable balance into `split.target_notes` notes by paying a minimal amount
@@ -1017,6 +1085,51 @@ fn db_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lightwalletd that accepts the connection and never answers (not even the TLS
+    /// handshake). Keeps every accepted socket open until the test ends.
+    async fn silent_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        (format!("https://{addr}"), task)
+    }
+
+    // A lightwalletd that never answers does not hold the caller forever: connecting ends with
+    // an error once the connect deadline passes.
+    #[tokio::test]
+    async fn connecting_to_a_silent_lightwalletd_ends_at_the_deadline() {
+        let (server, task) = silent_server().await;
+        let deadlines = Deadlines {
+            connect: Duration::from_millis(300),
+            request: Duration::from_millis(300),
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            Transport::Direct.connect_within(&server, deadlines),
+        )
+        .await
+        .expect("connecting to a silent lightwalletd did not end");
+        assert!(
+            matches!(res, Err(WalletError::Timeout(_))),
+            "{:?}",
+            res.err()
+        );
+        task.abort();
+    }
+
+    // The defaults are bounded, so a daemon that never sets them still gives up.
+    #[test]
+    fn the_default_deadlines_are_bounded() {
+        let d = Deadlines::default();
+        assert!(d.connect > Duration::ZERO && d.connect <= Duration::from_secs(120));
+        assert!(d.request > Duration::ZERO && d.request <= Duration::from_secs(120));
+    }
 
     /// #146: the bounds `zenvoyd` parses the note flags with are exactly what `new` accepts.
     #[test]

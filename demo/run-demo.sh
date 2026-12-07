@@ -102,6 +102,12 @@ if [ "${RESET_LEDGER:-0}" = 1 ]; then
   as_zenvoy_with_pass "$ZV" --dir "$DATA" ledger reset --confirm-budget-reset 2>&1 | grep -m1 "new spend ledger"
 fi
 
+say "Operator: accept the demo policy (ADR-0039: the daemon spends only under an accepted policy)"
+POLICY_SHA="$(runuser -u zenvoy -- "$ZV" --dir "$DATA" policy-check < /dev/null | sed -n 's/^sha256: //p')"
+[ -n "$POLICY_SHA" ] || { echo "policy-check printed no sha256" >&2; exit 1; }
+as_zenvoy_with_pass "$ZV" --dir "$DATA" policy-accept --sha256 "$POLICY_SHA" 2>&1 | grep -m1 "policy accepted\|already the accepted" \
+  || { echo "policy-accept failed: the daemon would refuse to start" >&2; exit 1; }
+
 say "Start demo merchant (also serves hostile routes) and zenvoyd (as user zenvoy)"
 ROGUE="$(as_agent bash -c 'echo utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju')"
 "$ZM" --dir "$MERCHANT" serve --rogue-pay-to "$ROGUE" > "$LOGDIR/merchant.log" 2>&1 &

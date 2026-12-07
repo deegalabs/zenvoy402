@@ -1,0 +1,59 @@
+# Migration notes
+
+What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
+
+## 2026-12-07: a changed policy needs the operator's acceptance (#201)
+
+**What changed.** `run`, `send` and `split` now start only under the policy the operator last accepted (ADR-0039, I-206). After editing `policy.toml`, review it and accept it, with the daemon stopped:
+
+```sh
+zenvoyd policy-check                          # prints the summary and "sha256: <hex>"
+zenvoyd policy-accept --sha256 <hex>          # prints the summary again, asks for the passphrase
+```
+
+**Configurations that started before and are now refused** (fail closed: the daemon does not start, nothing is paid; the error names both digests):
+
+- A deployment whose `policy.toml` changed since the daemon last started. The last digest an older build recorded counts as accepted, so an unchanged deployment keeps starting. That digest meant "loaded", not "reviewed": after upgrading, run `policy-check` and `policy-accept` once anyway, so the accepted policy is one you read.
+- A data directory where `policy.toml` existed before `init` (the scripts that write their own policy first, or copy one in): `init` no longer accepts it.
+- A ledger recreated by `ledger reset` from an old ledger that did not verify: no acceptance is carried.
+
+`pause`, `resume` and `ledger verify` keep working under an unaccepted policy and print a warning. A systemd start under an unaccepted policy fails and the journal shows why; accept the policy, then run `unlock-service` again.
+
+**Rollback.** An older binary ignores acceptance: it records the digest of whatever policy it loads, as before.
+
+## 2026-12-07: who may own and read the policy file, and pins checked at load (#202)
+
+**What changed.** On Unix the daemon now refuses to load `policy.toml` (the command stops with "policy file … is not trusted") unless it is a regular file, owned by the user the daemon runs as, with no group or other permission bits (I-204). Every pin must be a Unified Address with an Orchard receiver for the daemon's network, or the whole policy is refused (I-205). This applies to `run`, `send`, `split`, `pause`, `resume`, `ledger verify`, `ledger export` and `policy-check`.
+
+**Configurations that loaded before and are now refused** (fail closed: the daemon does not start, nothing is paid):
+
+- A policy with mode 0640 or 0644 (group or others may read it). Fix: `chmod 600 policy.toml`.
+- A policy owned by another user, root included (for example written by root and left root-owned, readable by the service). Fix: `chown <service user> policy.toml`.
+- A symlink at `policy.toml`. Fix: replace the link with the file itself.
+- A `pay_to` that is not a Unified Address with an Orchard receiver for this network (a typo, a transparent or Sapling-only address, a testnet address on mainnet). Before, it loaded and every payment to that domain was denied; now no domain runs until it is fixed. Fix: pin the merchant's Unified Address, or remove the domain.
+
+The reference deployments already comply (`init` writes 0600; `demo/setup-isolation.sh`, `demo/gate2-cipherpay/run.sh` and docs/DEPLOY-docker.md chown the policy to the service account and chmod 600). `zenvoyd doctor` FILE-03, run as root, names the same problems, and also a second hard link, which the daemon does not refuse.
+
+**Rollback.** Older binaries accept every file the new one accepts.
+
+## 2026-12-07: path and method scope per domain (#200)
+
+**What changed.** A `[domains."<host>"]` rule may carry two optional keys (ADR-0010 amendment 2026-12-07, I-203):
+
+```toml
+[domains."api.example.com"]
+pay_to = "utest1..."
+max_price_zats = 10000
+paths = ["/v1/reports/"]   # path prefixes; "/" means the whole host
+methods = ["GET"]          # from GET, HEAD, POST, PUT, DELETE, upper case
+```
+
+A prefix ending in `/` covers what lies under it; any other prefix covers itself and what lies under it at a `/` (`/api` covers `/api` and `/api/x`, not `/apix`). The query and fragment are not compared.
+
+**Existing policies.** Both keys are optional. A policy without them loads as before and covers the whole host with every method. No configuration that loaded before is refused.
+
+**New refusals, only for policies that use the keys.** The policy is refused at load (fail closed, the daemon does not start) when a list is empty, when a path is not in the scope grammar (it must start with `/`; only letters, digits and `- . _ ~ / : @ + , =`; no `.`, `..` or empty segment except a trailing `/`), or when a method is not one of the five above in upper case. At request time, a scoped domain refuses (`merchant_not_allowed`, nothing sent) any request path outside that grammar, including percent-encoded paths, even when it would fall under a prefix after decoding. If a merchant's URLs need `%`-encoding, leave that domain unscoped and say so in an issue.
+
+**Rollback.** A binary built before this change refuses a policy that uses `paths` or `methods` (unknown field), so the daemon does not start. Remove both keys before going back to an older binary.
+
+**Known limit.** An agent can learn which paths and methods are in scope by asking for them: each refusal comes before any request and writes no ledger line (the operator's log has it). It is bounded by the agent API's request limits (ADR-0017).

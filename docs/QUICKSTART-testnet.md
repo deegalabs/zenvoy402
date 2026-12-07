@@ -57,12 +57,18 @@ This does four things:
 1. **Builds** `zenvoyd` and the demo merchant. The first release build takes several minutes. From WSL, it builds into `~/zenvoy-target/ws`, because building on the Windows drive is slow.
 2. **Creates the demo merchant**: its keys, a local certificate authority and a TLS certificate. It also adds `api.zenvoy-demo.test` to `/etc/hosts`.
 3. **Creates your wallet.** You type a **passphrase** twice (at least 12 characters). It encrypts the key on disk, and you type it every time the daemon starts. It is never stored in plain text, in an environment variable or in a command line.
-4. **Writes the spend policy** and validates it:
+4. **Writes the spend policy**, validates it and accepts it:
 
    ```
    policy OK: per-call 100000 zats, 24h budget 300000 zats, fee ceiling 25000 zats per transaction, 10 payments/min, 1 allowlisted domain(s)
+   network testnet; at most 24 internal self-transfers (note splits) per day
      api.zenvoy-demo.test -> utest1… (max 60000 zats; private addresses allowed (ADR-0034))
+       24h budget: none; paths: any; methods: any
+   expires: none
+   sha256: 3f5a…
    ```
+
+   The daemon spends only under the policy the operator last accepted ([ADR-0039](adr/0039-policy-changes-need-acceptance.md)). Outside the playground, you read that summary and accept the file yourself, with the daemon stopped: `zenvoyd policy-accept --sha256 <the sha256 above>`. As a demo, the script runs that step for you right after writing the policy, which a real deployment should not do.
 
    The demo merchant runs on this machine (127.0.0.1), so the policy sets `allow_private_addresses = true` on its domain. Without that key zenvoyd refuses to connect to a merchant name that resolves to a loopback, private, link-local or other non-public address: the agent gets `fetch_failed` and the daemon's log says "fetch refused: the merchant's address is not publicly routable". Set the key only for your own local or private test merchant; it is refused on mainnet ([ADR-0034](adr/0034-merchant-address-policy.md)).
 
@@ -166,7 +172,7 @@ Remove it later with `claude mcp remove zenvoy402`.
 
 - **Budget:** repeat step 2 (or ask Claude several times). The 24 h budget is 300,000 zats and every payment counts its price (50,000) plus the fee ceiling (25,000) against it, so the 5th payment is refused with `budget_exhausted`. The real fee of a typical payment is lower; the ceiling is reserved anyway, so the budget is under-used by the difference (ADR-0019). A payment whose transaction would need a fee above the ceiling is refused by the wallet and the agent sees `payment_failed`; raise `max_fee_zats` in `policy.toml` if your wallet is fragmented into many notes.
 - **Kill switch:** in a third terminal, run `kill -USR1 $(pgrep -f 'zenvoyd .*run')`. Every payment is now refused with `paused`, and `status` shows `"paused": true`. To resume, stop the daemon (`Ctrl+C`), run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet resume`, and start it again.
-- **Change the policy:** stop the daemon and edit `~/.zenvoy-playground/wallet/policy.toml`. For example, lower `max_price_zats` to `40000` and watch `/premium/report` get refused. Then start the daemon again. Every policy change is recorded in the ledger.
+- **Change the policy:** stop the daemon and edit `~/.zenvoy-playground/wallet/policy.toml`. For example, lower `max_price_zats` to `40000` and watch `/premium/report` get refused. Run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet policy-check`, read the summary, and accept that file with `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet policy-accept --sha256 <the sha256 it printed>` (passphrase). Then start the daemon again: it refuses to start under a policy you have not accepted (ADR-0039), and each acceptance is recorded in the ledger.
 - **Audit trail:** with the daemon stopped, run `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet ledger verify`. It checks the HMAC chain and prints the 24 h usage.
 - **Paths and wallet status:** `bash demo/local-playground.sh info`.
 - **Deployment self-test:** `~/zenvoy-target/ws/release/zenvoyd --dir ~/.zenvoy-playground/wallet doctor --no-unit --agent-user "$USER"`. In the playground it prints `NO ISOLATION: same account`, which is the point: there is no boundary here. It writes nothing. Exit 0 needs a native Linux host (not WSL, not a container), root, `fs.suid_dumpable` 0 or 2, the reference systemd unit loaded with the daemon running under it, an agents group, an identified operator and `--allowed-not-checked` for the checks not built yet (OPER-04, MEM-01 to MEM-03, LOG-01); any other exit, or death by a signal, means not proven ([ADR-0028](adr/0028-deployment-self-test-doctor.md)).

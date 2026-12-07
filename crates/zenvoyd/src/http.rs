@@ -220,14 +220,13 @@ struct PlannedRequest<'a> {
 /// the headers by `outgoing_headers` plus the framing by `content_length`. An empty body is
 /// sent as no body bytes. The Tor path narrows the methods further (`plan_tor_request`).
 fn plan_request(req: &HttpRequest) -> Result<PlannedRequest<'_>, String> {
-    let method = match req.method.to_ascii_uppercase().as_str() {
-        "GET" => hyper::Method::GET,
-        "POST" => hyper::Method::POST,
-        "PUT" => hyper::Method::PUT,
-        "DELETE" => hyper::Method::DELETE,
-        "HEAD" => hyper::Method::HEAD,
-        other => return Err(format!("method {other} not supported")),
-    };
+    // The guard's list (#200): a policy's `methods` and the fetchers name the same methods.
+    let upper = req.method.to_ascii_uppercase();
+    let method = zenvoy_guard::FETCH_METHODS
+        .contains(&upper.as_str())
+        .then(|| hyper::Method::from_bytes(upper.as_bytes()).ok())
+        .flatten()
+        .ok_or_else(|| format!("method {upper} not supported"))?;
     let body = request_body(req)?;
     let mut headers = outgoing_headers(&req.headers)?;
     if let Some(len) = content_length(method.as_str(), body) {
@@ -2295,6 +2294,32 @@ mod tests {
             ["accept", "accept-language", "content-type", "authorization"]
         );
         assert_eq!(DAEMON_OWNED_HEADERS, ["payment-signature"]);
+        // A domain's `methods` scope compares the request's method (#200); a header that asks
+        // the merchant to read another method would step around it, so none may pass.
+        for over in [
+            "x-http-method-override",
+            "x-http-method",
+            "x-method-override",
+        ] {
+            assert!(!FORWARDED_REQUEST_HEADERS.contains(&over), "{over}");
+        }
+    }
+
+    #[test]
+    fn the_fetchers_send_exactly_the_methods_a_policy_can_name() {
+        let req = |url: &str, method: &str| HttpRequest {
+            url: url.into(),
+            method: method.into(),
+            headers: vec![],
+            body: None,
+        };
+        for m in zenvoy_guard::FETCH_METHODS {
+            let r = req("https://a.example/x", &m.to_ascii_lowercase());
+            assert_eq!(plan_request(&r).unwrap().method.as_str(), *m);
+        }
+        for m in ["PATCH", "OPTIONS", "TRACE", "CONNECT", ""] {
+            assert!(plan_request(&req("https://a.example/x", m)).is_err(), "{m}");
+        }
     }
 
     #[test]

@@ -11,8 +11,12 @@ pub const POLICY_FILE: &str = "policy.toml";
 pub enum PolicyError {
     #[error("policy file not found at {0}")]
     NotFound(String),
-    #[error("policy file {0} is writable by group or others; refusing to load (chmod 600)")]
-    InsecurePermissions(String),
+    #[error(
+        "policy file {path} is not trusted: {problems}; refusing to load (it must be a regular \
+         file, not a symlink, owned by the user the daemon runs as, mode 600: replace a symlink \
+         with the file, then chown it to that user and chmod 600)"
+    )]
+    Untrusted { path: String, problems: String },
     #[error("policy file is invalid: {0}")]
     Parse(String),
     #[error("policy is inconsistent: {0}")]
@@ -39,6 +43,87 @@ pub struct DomainRule {
     /// loads on mainnet. A binary that predates the key refuses the file (unknown field).
     #[serde(default)]
     pub allow_private_addresses: bool,
+    /// The path prefixes this domain may be fetched and paid at (#200). Absent: the whole host.
+    /// A prefix ending in `/` covers what lies under it; any other prefix covers itself and what
+    /// lies under it as a further segment (`/api` covers `/api` and `/api/x`, not `/apix`). With
+    /// a list, a request path outside [`path_in_scope_grammar`] is refused, so the path the guard
+    /// compares is the path both HTTP clients send. A binary that predates the key refuses the
+    /// file (unknown field).
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// The HTTP methods this domain may be fetched and paid with, from [`FETCH_METHODS`], in
+    /// upper case (#200). Absent: every method the daemon fetches with. A binary that predates
+    /// the key refuses the file (unknown field).
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+}
+
+/// The HTTP methods the daemon fetches with: the clearnet fetcher sends exactly these, the Tor
+/// fetcher a subset (GET and POST), and a policy's `methods` names only these (#200).
+pub const FETCH_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE"];
+
+impl DomainRule {
+    /// Whether this rule lets the daemon fetch and pay `resource` (the request target as the
+    /// URL gives it: path, then any query or fragment) with `method` (#200). The query and
+    /// fragment are not compared, and an empty path is `/`. `method` is `None` only for the
+    /// operator's manual payment, which fetches nothing; every agent request has one.
+    pub fn permits(&self, resource: &str, method: Option<&str>) -> bool {
+        if let (Some(allowed), Some(m)) = (&self.methods, method) {
+            if !allowed.iter().any(|a| a.eq_ignore_ascii_case(m)) {
+                return false;
+            }
+        }
+        let Some(prefixes) = &self.paths else {
+            return true;
+        };
+        let path = request_path(resource);
+        path_in_scope_grammar(path) && prefixes.iter().any(|p| prefix_covers(p, path))
+    }
+}
+
+/// The path part of a request target: cut at the first `?` or `#`, empty read as `/`.
+fn request_path(resource: &str) -> &str {
+    let end = resource.find(['?', '#']).unwrap_or(resource.len());
+    match &resource[..end] {
+        "" => "/",
+        path => path,
+    }
+}
+
+/// The paths a scoped domain may be asked for (#200): they start with `/`; hold only letters,
+/// digits and `- . _ ~ / : @ + , =`; and have no `.` or `..` segment and no empty segment
+/// except the last (a trailing `/`). The two HTTP clients read such a path as it is written,
+/// with nothing to decode, strip or resolve, so the prefix compared is the path sent. Anything
+/// else (`%`, `;`, `\`, spaces, control characters, non-ASCII) is refused, not normalized.
+pub fn path_in_scope_grammar(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let chars_ok = rest.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+            )
+    });
+    if !chars_ok {
+        return false;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    segments
+        .iter()
+        .enumerate()
+        .all(|(i, s)| *s != "." && *s != ".." && (!s.is_empty() || i == last))
+}
+
+/// Whether the policy prefix `prefix` covers the request path `path` at a segment boundary.
+fn prefix_covers(prefix: &str, path: &str) -> bool {
+    if prefix.ends_with('/') {
+        return path.starts_with(prefix);
+    }
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -195,6 +280,152 @@ fn default_internal_per_day() -> u32 {
     24
 }
 
+/// What a file is, read without following a symlink (or from an open handle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    /// A socket, a FIFO or a device node.
+    Other,
+}
+
+/// The facts the data-file rule judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts {
+    pub kind: FileKind,
+    pub uid: u32,
+    /// Permission bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    pub nlink: u64,
+}
+
+impl FileFacts {
+    #[cfg(unix)]
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let t = m.file_type();
+        let kind = if t.is_symlink() {
+            FileKind::Symlink
+        } else if t.is_file() {
+            FileKind::File
+        } else if t.is_dir() {
+            FileKind::Dir
+        } else {
+            FileKind::Other
+        };
+        FileFacts {
+            kind,
+            uid: m.uid(),
+            mode: m.mode() & 0o7777,
+            nlink: m.nlink(),
+        }
+    }
+}
+
+/// One way a data file breaks the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileProblem {
+    NotRegular,
+    Owner {
+        actual: u32,
+        expected: u32,
+    },
+    GroupOrOtherBits(u32),
+    HardLinks(u64),
+    /// The file read is not the file checked (it was replaced in between).
+    Replaced,
+}
+
+impl FileProblem {
+    /// Whether the policy loader refuses a file for this problem. A hard link gives nobody a
+    /// write the inode's owner and mode do not already give, and refusing one would stop a
+    /// daemon whose directory is backed up by hard links, so only the doctor reports it.
+    pub fn refuses_load(&self) -> bool {
+        !matches!(self, FileProblem::HardLinks(_))
+    }
+}
+
+impl std::fmt::Display for FileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileProblem::NotRegular => write!(f, "not a regular file"),
+            FileProblem::Owner { actual, expected } => {
+                write!(f, "owned by uid {actual}, not uid {expected}")
+            }
+            FileProblem::GroupOrOtherBits(mode) => {
+                write!(f, "mode {mode:04o} has group or other bits")
+            }
+            FileProblem::HardLinks(n) => write!(f, "{n} hard links (expected 1)"),
+            FileProblem::Replaced => write!(f, "replaced while it was being read"),
+        }
+    }
+}
+
+/// The rule for a file in the daemon's data directory (#202), one owner for the policy loader
+/// and the doctor's FILE-03: a regular file, owned by `expected_owner`, no group or other
+/// permission bits, one hard link. A file owned by root is refused too: the service account
+/// must own what it reads from its data directory (ADR-0018's "service user or root" is about
+/// the unit file, not this directory).
+pub fn data_file_problems(facts: &FileFacts, expected_owner: u32) -> Vec<FileProblem> {
+    let mut problems = Vec::new();
+    if facts.kind != FileKind::File {
+        problems.push(FileProblem::NotRegular);
+    }
+    if facts.uid != expected_owner {
+        problems.push(FileProblem::Owner {
+            actual: facts.uid,
+            expected: expected_owner,
+        });
+    }
+    if facts.mode & 0o077 != 0 {
+        problems.push(FileProblem::GroupOrOtherBits(facts.mode));
+    }
+    if facts.kind == FileKind::File && facts.nlink != 1 {
+        problems.push(FileProblem::HardLinks(facts.nlink));
+    }
+    problems
+}
+
+/// Refuses a file that breaks the rule when looked at without following a link (`linked`) or
+/// through the handle that will be read (`opened`), or when the two are different files.
+#[cfg(unix)]
+fn check_trusted(
+    path: &Path,
+    linked: &std::fs::Metadata,
+    opened: &std::fs::Metadata,
+    expected_owner: u32,
+) -> Result<(), PolicyError> {
+    let mut problems: Vec<FileProblem> = Vec::new();
+    for m in [linked, opened] {
+        for p in data_file_problems(&FileFacts::of(m), expected_owner) {
+            if p.refuses_load() && !problems.contains(&p) {
+                problems.push(p);
+            }
+        }
+    }
+    if problems.is_empty() && !same_file(linked, opened) {
+        problems.push(FileProblem::Replaced);
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(PolicyError::Untrusted {
+        path: path.display().to_string(),
+        problems: problems
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    })
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
 impl Policy {
     pub fn from_toml(text: &str, expected_network: &str) -> Result<Self, PolicyError> {
         let policy: Policy = toml::from_str(text).map_err(|e| PolicyError::Parse(e.to_string()))?;
@@ -207,30 +438,40 @@ impl Policy {
         Ok(policy)
     }
 
-    /// Loads and validates the policy file, refusing group/world-writable files on Unix.
-    pub fn load(path: &Path, expected_network: &str) -> Result<Self, PolicyError> {
-        Self::load_with_hash(path, expected_network).map(|(p, _)| p)
-    }
-
-    /// Like [`Policy::load`], also returning the SHA-256 (hex) of the exact file bytes so the
-    /// daemon can record policy changes in the ledger.
+    /// Loads and validates the policy file and returns it with the SHA-256 (hex) of the exact
+    /// bytes read, so the daemon can record which policy it runs.
+    ///
+    /// On Unix the file must pass [`data_file_problems`] for `expected_owner` (the uid the
+    /// daemon runs as), hard links aside: a regular file, not a symlink, owned by that uid, no
+    /// group or other permission bits (#202). The facts are taken without following a link,
+    /// then again from the opened handle, and the two must name the same file (device and
+    /// inode), so a file swapped between the check and the read is refused. The rule holds
+    /// only together with the data directory's (`zenvoyd`'s `data_dir`): a parent directory
+    /// another user may write lets that user replace the file. Elsewhere `expected_owner` is
+    /// ignored and no file rule applies.
     pub fn load_with_hash(
         path: &Path,
         expected_network: &str,
+        expected_owner: u32,
     ) -> Result<(Self, String), PolicyError> {
         use sha2::{Digest, Sha256};
-        if !path.exists() {
-            return Err(PolicyError::NotFound(path.display().to_string()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode();
-            if mode & 0o022 != 0 {
-                return Err(PolicyError::InsecurePermissions(path.display().to_string()));
+        let linked = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PolicyError::NotFound(path.display().to_string()));
             }
-        }
-        let bytes = std::fs::read(path)?;
+            Err(e) => return Err(e.into()),
+        };
+        // Judged before opening too: opening a FIFO would block.
+        #[cfg(unix)]
+        check_trusted(path, &linked, &linked, expected_owner)?;
+        let mut file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        check_trusted(path, &linked, &file.metadata()?, expected_owner)?;
+        #[cfg(not(unix))]
+        let _ = (linked, expected_owner);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| PolicyError::Parse("policy file is not valid UTF-8".into()))?;
         let policy = Self::from_toml(text, expected_network)?;
@@ -290,6 +531,26 @@ impl Policy {
                      daemon connect to non-public addresses and exists for local test merchants \
                      only (ADR-0034)"
                 ));
+            }
+            if let Some(paths) = &rule.paths {
+                if paths.is_empty() || !paths.iter().all(|p| path_in_scope_grammar(p)) {
+                    return invalid(format!(
+                        "domain {host:?}: paths must be a non-empty list of path prefixes, each \
+                         starting with `/` and made of letters, digits and `- . _ ~ / : @ + , =` \
+                         only, with no `.`, `..` or empty segment (use [\"/\"] for the whole \
+                         host, or remove the domain to deny it)"
+                    ));
+                }
+            }
+            if let Some(methods) = &rule.methods {
+                if methods.is_empty()
+                    || !methods.iter().all(|m| FETCH_METHODS.contains(&m.as_str()))
+                {
+                    return invalid(format!(
+                        "domain {host:?}: methods must be a non-empty list of {FETCH_METHODS:?}, \
+                         in upper case"
+                    ));
+                }
             }
             if let Some(b) = rule.daily_budget_zats {
                 if b == 0 || b > self.daily_budget_zats {
@@ -358,14 +619,17 @@ impl Policy {
              # ZIP 2009 height the wallet pays 1000 per action). Must be in 1..=daily_budget_zats.\n\
              max_fee_zats = {DEFAULT_MAX_FEE_ZATS}\n\
              # Optional: from this UTC time on, nothing is paid and nothing is fetched until the\n\
-             # operator edits this file and restarts the daemon (at most 5 years ahead).\n\
+             # operator edits this file, accepts it with zenvoyd policy-accept and restarts the daemon\n\
+             # (at most 5 years ahead).\n\
              # expires_at = 2027-03-01T00:00:00Z\n\
              \n\
              # [domains.\"api.example.com\"]\n\
              # pay_to = \"utest1...\"          # the ONLY address this domain may be paid at\n\
              # max_price_zats = 50000\n\
              # daily_budget_zats = 200000     # optional per-domain cap\n\
-             # allow_private_addresses = true # testnet only: a local or private test merchant\n"
+             # allow_private_addresses = true # testnet only: a local or private test merchant\n\
+             # paths = [\"/v1/reports/\"]       # optional: only these path prefixes (default: whole host)\n\
+             # methods = [\"GET\"]              # optional: only these methods (default: all)\n"
         )
     }
 }
@@ -499,7 +763,9 @@ daily_budget_zats = 200000
         let hash = |text: &str| {
             std::fs::write(&path, text).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            Policy::load_with_hash(&path, "testnet").unwrap().1
+            Policy::load_with_hash(&path, "testnet", my_uid(dir.path()))
+                .unwrap()
+                .1
         };
         let without = hash(GOOD);
         let with = hash(&format!("{GOOD}allow_private_addresses = true\n"));
@@ -681,18 +947,342 @@ daily_budget_zats = 200000
     }
 
     #[cfg(unix)]
-    #[test]
-    fn refuses_group_writable_policy_file() {
+    fn my_uid(dir: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).unwrap().uid()
+    }
+
+    #[cfg(unix)]
+    fn write_policy(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, GOOD).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn untrusted(r: Result<(Policy, String), PolicyError>) -> String {
+        match r {
+            Err(PolicyError::Untrusted { problems, .. }) => problems,
+            other => panic!("expected an untrusted-file refusal, got {other:?}"),
+        }
+    }
+
+    // #202: the daemon runs only a policy file its own user owns and nobody else can read or
+    // write.
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_any_other_user_may_read_or_write_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(POLICY_FILE);
-        std::fs::write(&path, GOOD).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let me = my_uid(dir.path());
+        for mode in [0o664, 0o644, 0o640, 0o604, 0o620, 0o602, 0o601] {
+            write_policy(&path, mode);
+            let problems = untrusted(Policy::load_with_hash(&path, "testnet", me));
+            assert!(
+                problems.contains("group or other bits"),
+                "{mode:o}: {problems}"
+            );
+        }
+        write_policy(&path, 0o600);
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+        write_policy(&path, 0o400);
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_policy_file_owned_by_another_user_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        write_policy(&path, 0o600);
+        let me = my_uid(dir.path());
+        let other = me.wrapping_add(1);
+        let problems = untrusted(Policy::load_with_hash(&path, "testnet", other));
+        assert!(
+            problems.contains(&format!("owned by uid {me}, not uid {other}")),
+            "{problems}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_policy_file_is_refused_even_when_its_target_is_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        write_policy(&target, 0o600);
+        let me = my_uid(dir.path());
+        assert!(Policy::load_with_hash(&target, "testnet", me).is_ok());
+        let link = dir.path().join(POLICY_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let problems = untrusted(Policy::load_with_hash(&link, "testnet", me));
+        assert!(problems.contains("not a regular file"), "{problems}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_directory_at_the_policy_path_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = my_uid(dir.path());
+        let sub = dir.path().join("as-dir");
+        std::fs::create_dir(&sub).unwrap();
+        let problems = untrusted(Policy::load_with_hash(&sub, "testnet", me));
+        assert!(problems.contains("not a regular file"), "{problems}");
+        let fifo = dir.path().join("as-fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if made {
+            let problems = untrusted(Policy::load_with_hash(&fifo, "testnet", me));
+            assert!(problems.contains("not a regular file"), "{problems}");
+        }
+    }
+
+    // A hard link gives nobody a write the inode does not already give; the doctor reports it,
+    // the loader does not refuse it (a backup by hard links must not stop the daemon).
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_policy_file_loads_and_the_doctor_rule_still_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_FILE);
+        write_policy(&path, 0o600);
+        std::fs::hard_link(&path, dir.path().join("backup.toml")).unwrap();
+        let me = my_uid(dir.path());
+        assert!(Policy::load_with_hash(&path, "testnet", me).is_ok());
+        let facts = FileFacts::of(&std::fs::symlink_metadata(&path).unwrap());
+        assert_eq!(
+            data_file_problems(&facts, me),
+            vec![FileProblem::HardLinks(2)]
+        );
+    }
+
+    #[test]
+    fn the_data_file_rule_names_every_problem_and_hard_links_only_for_the_doctor() {
+        let good = FileFacts {
+            kind: FileKind::File,
+            uid: 7,
+            mode: 0o600,
+            nlink: 1,
+        };
+        assert!(data_file_problems(&good, 7).is_empty());
+        let bad = FileFacts {
+            kind: FileKind::File,
+            uid: 0,
+            mode: 0o640,
+            nlink: 3,
+        };
+        let problems = data_file_problems(&bad, 7);
+        assert_eq!(
+            problems,
+            vec![
+                FileProblem::Owner {
+                    actual: 0,
+                    expected: 7
+                },
+                FileProblem::GroupOrOtherBits(0o640),
+                FileProblem::HardLinks(3),
+            ]
+        );
+        let refused: Vec<_> = problems.iter().filter(|p| p.refuses_load()).collect();
+        assert_eq!(refused.len(), 2);
+        for kind in [FileKind::Dir, FileKind::Symlink, FileKind::Other] {
+            let p = data_file_problems(&FileFacts { kind, ..good }, 7);
+            assert_eq!(p, vec![FileProblem::NotRegular], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_policy_file_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
         assert!(matches!(
-            Policy::load(&path, "testnet"),
-            Err(PolicyError::InsecurePermissions(_))
+            Policy::load_with_hash(&dir.path().join(POLICY_FILE), "testnet", 0),
+            Err(PolicyError::NotFound(_))
         ));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(Policy::load(&path, "testnet").is_ok());
+    }
+
+    // #200: a domain's `paths` and `methods` narrow what the daemon fetches and pays there.
+    fn scoped(paths: &str, methods: &str) -> DomainRule {
+        let text = format!("{GOOD}paths = {paths}\nmethods = {methods}\n");
+        Policy::from_toml(&text, "testnet").unwrap().domains["api.example.com"].clone()
+    }
+
+    #[test]
+    fn a_domain_without_paths_or_methods_is_the_whole_host() {
+        let rule = Policy::from_toml(GOOD, "testnet").unwrap().domains["api.example.com"].clone();
+        assert_eq!((rule.paths.as_ref(), rule.methods.as_ref()), (None, None));
+        for (resource, method) in [("/", "GET"), ("/a%20b", "PUT"), ("/x/../y", "DELETE")] {
+            assert!(rule.permits(resource, Some(method)), "{resource} {method}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_domain_permits_only_what_lies_under_its_prefixes() {
+        let rule = scoped(r#"["/v1/paid/", "/report"]"#, r#"["GET", "POST"]"#);
+        for ok in [
+            "/v1/paid/",
+            "/v1/paid/x",
+            "/v1/paid/x/y.json",
+            "/v1/paid/x?q=../../free",
+            "/v1/paid/x#frag",
+            "/report",
+            "/report/",
+            "/report/2026-12",
+            "/report?year=2026",
+        ] {
+            assert!(rule.permits(ok, Some("GET")), "{ok}");
+        }
+        for out in [
+            "/",
+            "",
+            "?q=1",
+            "#f",
+            "/v1/paid",
+            "/v1/paidx",
+            "/v1/free",
+            "/reports",
+            "/report.json",
+            "/REPORT",
+            "/v1/Paid/x",
+        ] {
+            assert!(!rule.permits(out, Some("GET")), "{out:?}");
+        }
+        // A whole-host scope written out: everything in the grammar.
+        let all = scoped(r#"["/"]"#, r#"["GET"]"#);
+        assert!(all.permits("", Some("GET")) && all.permits("?q", Some("GET")));
+        assert!(all.permits("/any/thing", Some("GET")));
+    }
+
+    #[test]
+    fn a_scoped_domain_refuses_a_path_an_http_client_would_rewrite() {
+        let rule = scoped(r#"["/v1/paid/"]"#, r#"["GET"]"#);
+        for bad in [
+            "/v1/paid/../free",
+            "/v1/paid/./x",
+            "/v1/paid/.\t./free",
+            "/v1/paid/.\r./free",
+            "/v1/paid/.\n./free",
+            "/v1/paid/\t../free",
+            "/v1/paid/x ",
+            "/v1/paid/ x",
+            "/v1/paid/..;/free",
+            "/v1/paid/x;y",
+            "/v1/paid/%2e%2e/free",
+            "/v1/paid/%2E%2E/free",
+            "/v1/paid/%25",
+            "/v1/paid/%2f..",
+            "/v1/paid\\..\\free",
+            "/v1/paid/\\../free",
+            "/v1/paid//free",
+            "/v1/paid/x\0",
+            "/v1/paid/\u{7f}",
+            "/v1/paid/caf\u{e9}",
+            "/v1/paid/x|y",
+            "/v1/paid/x\"y",
+        ] {
+            assert!(!rule.permits(bad, Some("GET")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_scoped_domain_permits_only_its_methods() {
+        let rule = scoped(r#"["/v1/"]"#, r#"["GET"]"#);
+        assert!(rule.permits("/v1/x", Some("GET")));
+        assert!(
+            rule.permits("/v1/x", Some("get")),
+            "the fetchers send it upper-cased"
+        );
+        for m in ["POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS", ""] {
+            assert!(!rule.permits("/v1/x", Some(m)), "{m:?}");
+        }
+        // The operator's manual payment fetches nothing and carries no method.
+        assert!(rule.permits("/v1/x", None));
+        assert!(!rule.permits("/v2/x", None), "the path still applies to it");
+        // Methods alone: every path, those methods only.
+        let only = Policy::from_toml(&format!("{GOOD}methods = [\"POST\"]\n"), "testnet").unwrap();
+        let only = &only.domains["api.example.com"];
+        assert!(only.permits("/a%20b", Some("POST")) && !only.permits("/", Some("GET")));
+    }
+
+    #[test]
+    fn invalid_paths_or_methods_refuse_the_policy() {
+        for (key, value) in [
+            ("paths", "[]"),
+            ("paths", r#"["v1/"]"#),
+            ("paths", r#"["/v1/../x"]"#),
+            ("paths", r#"["/v1/%2e"]"#),
+            ("paths", r#"["/v1//"]"#),
+            ("paths", r#"["/v1?x"]"#),
+            ("paths", r#"["/v1 "]"#),
+            ("paths", r#"["/a", ""]"#),
+            ("paths", r#""/v1/""#),
+            ("methods", "[]"),
+            ("methods", r#"["get"]"#),
+            ("methods", r#"["PATCH"]"#),
+            ("methods", r#"["OPTIONS"]"#),
+            ("methods", r#"["GET", "TRACE"]"#),
+            ("methods", r#""GET""#),
+        ] {
+            let text = format!("{GOOD}{key} = {value}\n");
+            let err = Policy::from_toml(&text, "testnet").unwrap_err();
+            assert!(err.to_string().contains(key), "{key} = {value}: {err}");
+        }
+        for (key, value) in [
+            ("paths", r#"["/"]"#),
+            ("paths", r#"["/v1/", "/a:b@c+d,e=f~g_h.i-j"]"#),
+            ("methods", r#"["GET", "HEAD", "POST", "PUT", "DELETE"]"#),
+        ] {
+            let text = format!("{GOOD}{key} = {value}\n");
+            assert!(
+                Policy::from_toml(&text, "testnet").is_ok(),
+                "{key} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_policy_shows_paths_and_methods_commented_out() {
+        let text = Policy::default_toml("testnet");
+        assert!(text.contains("# paths = [") && text.contains("# methods = ["));
+        // The commented-out domain example, uncommented, is a valid rule.
+        let (head, example) = text.split_once("# [domains.").unwrap();
+        let example: String = format!("# [domains.{example}")
+            .lines()
+            .map(|l| l.strip_prefix("# ").unwrap_or(l).to_string() + "\n")
+            .collect();
+        let uncommented = format!("{head}{}", example.replace("utest1...", "utest1abc"));
+        let p = Policy::from_toml(&uncommented, "testnet").unwrap();
+        let rule = &p.domains["api.example.com"];
+        assert!(rule.permits("/v1/reports/x", Some("GET")) && !rule.permits("/v1/x", Some("GET")));
+    }
+
+    mod scope_grammar {
+        use super::super::path_in_scope_grammar;
+        use proptest::prelude::*;
+
+        proptest! {
+            // Every path the scope grammar accepts is the path the clearnet client sends: the
+            // `url` crate (reqwest's parser) reads it back unchanged, with nothing decoded,
+            // stripped or resolved (#200). The Tor client's parser is checked in zenvoyd.
+            #[test]
+            fn an_accepted_path_is_sent_as_written(
+                path in "/[A-Za-z0-9._~/:@+,=%;\\\\ \t\r\n?#-]{0,24}",
+            ) {
+                if path_in_scope_grammar(&path) {
+                    let url = url::Url::parse(&format!("https://h.example{path}")).unwrap();
+                    prop_assert_eq!(url.path(), path.as_str());
+                }
+            }
+
+            #[test]
+            fn dot_segments_are_never_accepted(
+                head in "/[a-z/]{0,6}",
+                dots in "\\.{1,2}",
+                tail in "(/[a-z]{0,4})?",
+            ) {
+                let path = format!("{}{}{dots}{tail}", head, if head.ends_with('/') { "" } else { "/" });
+                prop_assert!(!path_in_scope_grammar(&path), "{}", path);
+            }
+        }
     }
 }
