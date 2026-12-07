@@ -166,10 +166,7 @@ impl Payer for OneShotPayer<'_> {
         let transport = crate::base_transport(self.tor, &self.dir)
             .await
             .map_err(|e| PayError::NotSent(e.to_string()))?;
-        let lwd = Lightwalletd {
-            server: self.server.clone(),
-            transport,
-        };
+        let lwd = Lightwalletd::new(self.server.clone(), transport);
         let mut wallet = self.wallet.lock().await;
         pay_once(
             &mut wallet,
@@ -190,12 +187,95 @@ impl Payer for OneShotPayer<'_> {
 pub struct Lightwalletd {
     pub server: String,
     pub transport: Transport,
+    pub deadlines: NetDeadlines,
 }
 
 impl Lightwalletd {
-    pub async fn connect(&self) -> Result<Client> {
-        Ok(self.transport.connect(&self.server).await?)
+    /// The endpoint with the default deadlines.
+    pub fn new(server: String, transport: Transport) -> Self {
+        Self {
+            server,
+            transport,
+            deadlines: NetDeadlines::default(),
+        }
     }
+
+    pub async fn connect(&self) -> Result<Client> {
+        Ok(self
+            .transport
+            .connect_within(&self.server, self.deadlines.lightwalletd)
+            .await?)
+    }
+}
+
+/// How long each stretch of work against lightwalletd may take, so a silent or slow server
+/// cannot hold the wallet task (and every payment queued behind it) forever.
+#[derive(Clone, Copy, Debug)]
+pub struct NetDeadlines {
+    /// Connecting and each call (the wallet's own deadlines).
+    pub lightwalletd: zenvoy_wallet::Deadlines,
+    /// A payment's connect and sync, before any transaction exists: past it the payment is
+    /// "not sent".
+    pub sync: Duration,
+    /// Handing a built transaction to the node: past it the payment is "maybe sent".
+    pub broadcast: Duration,
+    /// A background round's connect and sync; the next round starts over.
+    pub round: Duration,
+}
+
+impl Default for NetDeadlines {
+    fn default() -> Self {
+        Self {
+            lightwalletd: zenvoy_wallet::Deadlines::default(),
+            sync: Duration::from_secs(120),
+            broadcast: Duration::from_secs(60),
+            round: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Connects to lightwalletd and syncs the wallet; the caller bounds it with a deadline.
+pub(crate) async fn connect_and_sync(
+    wallet: &mut Wallet,
+    lightwalletd: &Lightwalletd,
+) -> Result<(Client, Duration)> {
+    let mut client = lightwalletd.connect().await?;
+    let took = wallet.sync(&mut client).await?;
+    Ok((client, took))
+}
+
+/// A split's broadcast within `limit`; past it, an error (the split may have been relayed, so
+/// the caller keeps its fee ceiling reserved, as for any broadcast failure).
+pub(crate) async fn broadcast_within(
+    client: &mut Client,
+    tx: &zenvoy_wallet::BuiltTx,
+    limit: Duration,
+) -> Result<Duration> {
+    tokio::time::timeout(limit, broadcast(client, tx))
+        .await
+        .map_err(|_| anyhow::anyhow!(late("broadcast", limit)))?
+        .map_err(Into::into)
+}
+
+/// Runs `work` within `limit`; past it, an error that names the stretch. For the operator's
+/// one-shot paths in `main`; the wallet task uses the named helpers above.
+pub(crate) async fn within_deadline<T, E: Into<anyhow::Error>>(
+    limit: Duration,
+    what: &'static str,
+    work: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| anyhow::anyhow!(late(what, limit)))?
+        .map_err(Into::into)
+}
+
+/// The error text of a stretch that passed its deadline.
+fn late(what: &str, limit: Duration) -> String {
+    format!(
+        "lightwalletd: {what} did not finish within {} s",
+        limit.as_secs()
+    )
 }
 
 pub struct ServiceConfig {
@@ -257,8 +337,11 @@ pub async fn pay_once(
     max_fee_zats: u64,
 ) -> Result<String, PayError> {
     let not_sent = |e: &dyn std::fmt::Display| PayError::NotSent(e.to_string());
-    let mut client = lightwalletd.connect().await.map_err(|e| not_sent(&e))?;
-    wallet.sync(&mut client).await.map_err(|e| not_sent(&e))?;
+    let limit = lightwalletd.deadlines.sync;
+    let (mut client, _) = tokio::time::timeout(limit, connect_and_sync(wallet, lightwalletd))
+        .await
+        .map_err(|_| PayError::NotSent(late("connect and sync", limit)))?
+        .map_err(|e| not_sent(&e))?;
     // Proving is CPU-bound (~1.7 s); keep it off the async worker's cooperative budget.
     // Every error up to here, `FeeAboveCeiling` included, happens before a transaction
     // exists: "not sent".
@@ -274,7 +357,12 @@ pub async fn pay_once(
             ))
         }
     };
-    let ms = transmit(&tx.txid, async || broadcast(&mut client, tx).await).await?;
+    let ms = transmit_within(
+        &tx.txid,
+        lightwalletd.deadlines.broadcast,
+        broadcast(&mut client, tx),
+    )
+    .await?;
     log_payment_sent(&tx.txid, tx.prove_sign, ms);
     Ok(tx.txid.clone())
 }
@@ -282,16 +370,25 @@ pub async fn pay_once(
 /// The step that hands a built transaction to the network. Every failure here is
 /// [`PayError::MaybeSent`], with the transaction's id: the node may have relayed the
 /// transaction before the error (a timeout, a dropped connection, an error code that says
-/// otherwise), so the reservation must stay open and the id must reach the caller. `send` is
-/// the broadcast, injectable so the classification is tested without a network.
-async fn transmit<E: std::fmt::Display>(
+/// otherwise, no answer within `limit`), so the reservation must stay open and the id must
+/// reach the caller. `send` is the broadcast, injectable so the classification is tested
+/// without a network.
+async fn transmit_within<E: std::fmt::Display>(
     txid: &str,
-    send: impl AsyncFnOnce() -> Result<Duration, E>,
+    limit: Duration,
+    send: impl std::future::Future<Output = Result<Duration, E>>,
 ) -> Result<Duration, PayError> {
-    send().await.map_err(|e| PayError::MaybeSent {
+    let maybe_sent = |detail: String| PayError::MaybeSent {
         txid: Some(txid.to_string()),
-        detail: e.to_string(),
-    })
+        detail,
+    };
+    match tokio::time::timeout(limit, send).await {
+        Ok(sent) => sent.map_err(|e| maybe_sent(e.to_string())),
+        Err(_) => Err(maybe_sent(format!(
+            "no answer within {} s",
+            limit.as_secs()
+        ))),
+    }
 }
 
 /// One of the wallet's recorded outgoing payments as the guard's cross-check sees it: the
@@ -634,8 +731,10 @@ pub async fn round(
     seed: &UnlockedSeed,
     split: NoteSplit,
 ) -> Result<()> {
-    let mut client = lightwalletd.connect().await?;
-    let took = wallet.sync(&mut client).await?;
+    let limit = lightwalletd.deadlines.round;
+    let (client, took) = tokio::time::timeout(limit, connect_and_sync(wallet, lightwalletd))
+        .await
+        .map_err(|_| anyhow::anyhow!(late("connect and sync", limit)))??;
     let s = wallet.status(split.min_note_value)?;
     log_synced(&s, took);
     refresh_observed(wallet, guard)?;
@@ -662,6 +761,7 @@ pub async fn round(
         // Even self-transfers need a guard decision: bounded per 24h, and their fee ceiling is
         // counted against the budget. The wallet enforces the same ceiling.
         let wallet = &mut *wallet;
+        let broadcast_limit = lightwalletd.deadlines.broadcast;
         authorize_build_and_send_split(
             guard,
             "auto split",
@@ -672,8 +772,8 @@ pub async fn round(
                     tokio::task::block_in_place(|| wallet.build_split(seed, split, max_fee_zats))?;
                 Ok((client, txs))
             },
-            async |client, tx| {
-                broadcast(client, tx).await?;
+            async move |client, tx| {
+                broadcast_within(client, tx, broadcast_limit).await?;
                 log_split_sent(&tx.txid, tx.prove_sign);
                 Ok(())
             },
@@ -1006,10 +1106,7 @@ mod tests {
         )
         .unwrap();
         let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
-        let lwd = Lightwalletd {
-            server: "http://127.0.0.1:1".into(),
-            transport: Transport::Direct,
-        };
+        let lwd = Lightwalletd::new("http://127.0.0.1:1".into(), Transport::Direct);
         let err = pay_once(
             &mut wallet,
             &lwd,
@@ -1025,6 +1122,123 @@ mod tests {
         assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
     }
 
+    /// A lightwalletd that accepts connections and never answers.
+    async fn silent_lightwalletd() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        (format!("https://{addr}"), task)
+    }
+
+    fn short_deadlines() -> NetDeadlines {
+        NetDeadlines {
+            lightwalletd: zenvoy_wallet::Deadlines {
+                connect: Duration::from_secs(30),
+                request: Duration::from_secs(30),
+            },
+            sync: Duration::from_millis(400),
+            broadcast: Duration::from_millis(400),
+            round: Duration::from_millis(400),
+        }
+    }
+
+    // A silent lightwalletd does not hold a payment (and the wallet task with it) forever:
+    // the stretch before any transaction exists ends at its deadline, as "not sent".
+    #[tokio::test]
+    async fn a_payment_against_a_silent_lightwalletd_ends_not_sent_at_the_deadline() {
+        let (server, task) = silent_lightwalletd().await;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = zenvoy_keystore::create(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let lwd = Lightwalletd {
+            server,
+            transport: Transport::Direct,
+            deadlines: short_deadlines(),
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            pay_once(
+                &mut wallet,
+                &lwd,
+                &seed,
+                "utest1x",
+                1_000,
+                None,
+                NoteSplit::new(4, 1_000_000).unwrap(),
+                CEILING,
+            ),
+        )
+        .await
+        .expect("a payment against a silent lightwalletd did not end")
+        .unwrap_err();
+        assert!(matches!(err, PayError::NotSent(_)), "{err:?}");
+        task.abort();
+    }
+
+    // A round against a silent lightwalletd ends at its deadline, so the wallet task serves
+    // payments and status again.
+    #[tokio::test]
+    async fn a_round_against_a_silent_lightwalletd_ends_at_the_deadline() {
+        let (server, task) = silent_lightwalletd().await;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = zenvoy_keystore::create(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
+        let lwd = Lightwalletd {
+            server,
+            transport: Transport::Direct,
+            deadlines: short_deadlines(),
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            round(
+                &mut wallet,
+                &guard,
+                &lwd,
+                &seed,
+                NoteSplit::new(4, 1_000_000).unwrap(),
+            ),
+        )
+        .await
+        .expect("a round against a silent lightwalletd did not end");
+        assert!(res.is_err());
+        task.abort();
+    }
+
+    // A broadcast that never answers ends at its deadline as "maybe sent", with the txid: the
+    // node may have relayed it, so the reservation stays open.
+    #[tokio::test]
+    async fn a_broadcast_that_never_answers_ends_maybe_sent_at_the_deadline() {
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            transmit_within(
+                "aa11",
+                Duration::from_millis(200),
+                std::future::pending::<Result<Duration, String>>(),
+            ),
+        )
+        .await
+        .expect("a silent broadcast did not end")
+        .unwrap_err();
+        assert!(
+            matches!(&err, PayError::MaybeSent { txid: Some(t), .. } if t == "aa11"),
+            "{err:?}"
+        );
+    }
+
     // I-110: a failure of the broadcast never means "not sent", whatever the error says.
     #[tokio::test]
     async fn a_broadcast_failure_is_maybe_sent_with_the_txid() {
@@ -1033,9 +1247,11 @@ mod tests {
             "connection reset",
             "rejected: code 1",
         ] {
-            let err = transmit("aa11", async || Err::<Duration, _>(detail))
-                .await
-                .unwrap_err();
+            let err = transmit_within("aa11", Duration::from_secs(60), async {
+                Err::<Duration, _>(detail)
+            })
+            .await
+            .unwrap_err();
             assert_eq!(
                 err,
                 PayError::MaybeSent {
@@ -1046,7 +1262,10 @@ mod tests {
         }
         let took = Duration::from_millis(7);
         assert_eq!(
-            transmit("aa11", async || Ok::<_, String>(took)).await,
+            transmit_within("aa11", Duration::from_secs(60), async {
+                Ok::<_, String>(took)
+            })
+            .await,
             Ok(took)
         );
     }

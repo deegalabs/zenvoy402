@@ -46,7 +46,7 @@ use zenvoy_guard::{
     POLICY_FILE,
 };
 use zenvoy_keystore::{Passphrase, UnlockedSeed, KEYSTORE_FILE};
-use zenvoy_wallet::{broadcast, NetworkKind, NoteSplit, Transport, Wallet};
+use zenvoy_wallet::{NetworkKind, NoteSplit, Transport, Wallet};
 
 #[derive(Parser)]
 #[command(
@@ -550,15 +550,18 @@ async fn run(cli: Cli) -> Result<()> {
             sd_notify::ready();
             let transport = base_transport(cli.tor, &dir).await?;
             // lightwalletd and merchants never share circuits (ADR-0013).
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: transport.isolated(),
-            };
-            let mut client = lwd.connect().await?;
+            let lwd = service::Lightwalletd::new(server.clone(), transport.isolated());
+            let limit = lwd.deadlines.round;
+            let mut client = service::within_deadline(limit, "connect", lwd.connect()).await?;
             // Creates the account if needed and records the database before the agent API
-            // exists (ADR-0032).
+            // exists (ADR-0032). A silent lightwalletd ends the start at the deadline.
             service::create_account_and_record(&mut wallet, &guard, unix_now(), async |w| {
-                Ok(w.create_account(&mut client, &seed).await?)
+                service::within_deadline(
+                    limit,
+                    "account creation",
+                    w.create_account(&mut client, &seed),
+                )
+                .await
             })
             .await?;
             info!(server = %server, tor = cli.tor, interval, target_notes, min_note_zats, max_response_bytes, "daemon started");
@@ -717,10 +720,8 @@ async fn run(cli: Cli) -> Result<()> {
             let mut wallet = Wallet::open(&dir, cli.network)?;
             // Cross-check and chain view (ADR-0031) as the wallet holds them before this sync.
             service::load_wallet_view(&mut guard, &wallet, unix_now())?;
-            let lwd = service::Lightwalletd {
-                server: server.clone(),
-                transport: base_transport(cli.tor, &dir).await?,
-            };
+            let lwd =
+                service::Lightwalletd::new(server.clone(), base_transport(cli.tor, &dir).await?);
             // The split's fee ceiling counts against the budget; the wallet enforces it too.
             // Everything up to the built transactions: a failure there sends nothing, so the
             // ceiling is given back to the budget.
@@ -729,13 +730,17 @@ async fn run(cli: Cli) -> Result<()> {
                 &guard,
                 "operator split",
                 async |max_fee_zats| {
-                    let mut client = lwd.connect().await?;
-                    wallet.sync(&mut client).await?;
+                    let (client, _) = service::within_deadline(
+                        lwd.deadlines.round,
+                        "connect and sync",
+                        service::connect_and_sync(&mut wallet, &lwd),
+                    )
+                    .await?;
                     let txs = wallet.build_split(&seed, split, max_fee_zats)?;
                     Ok((client, txs))
                 },
                 async |client, tx| {
-                    let ms = broadcast(client, tx).await?;
+                    let ms = service::broadcast_within(client, tx, lwd.deadlines.broadcast).await?;
                     println!(
                         "split txid {} (prove+sign {} ms, broadcast {} ms)",
                         tx.txid,
