@@ -31,3 +31,5 @@ Isolation guarantees are documented per platform; any platform where a guarantee
 ## Consequences
 
 Docker must be installed on the dev machine for the demo (not installed as of 2026-11-10).
+
+**Amendment 2026-12-06:** CI no longer runs on pushes to `main`, on `v*` tags or weekly; it runs on pull requests (Linux only) and on manual dispatch (macOS and Windows added), by maintainer decision on cost. Trade-off: a macOS or Windows break shows only when someone runs the workflow by hand; nothing schedules that run. The release workflow is unchanged.
