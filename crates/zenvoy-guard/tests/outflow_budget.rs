@@ -8,7 +8,8 @@ use zenvoy_guard::{
 
 const PAY_TO: &str = "utest1merchant";
 const T0: u64 = 1_800_000_000;
-/// The smallest network fee of any payment (ZIP 317: 5,000 zats times at least 2 actions).
+/// A realistic fee ceiling: the ZIP 317 fee of a 2-action payment before the ZIP 2009 height
+/// (5,000 zats times 2 actions; 2,000 from that height, ADR-0038).
 const MIN_FEE: u64 = 10_000;
 
 fn guard(extra: &str) -> (tempfile::TempDir, Guard) {

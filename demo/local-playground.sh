@@ -74,7 +74,7 @@ $MARKER
 network = "testnet"
 max_per_call_zats = 100000        # no single payment above 0.001 TAZ
 daily_budget_zats = 300000        # 24 h total, price plus fee ceiling: four payments at the demo price (4 x 75000)
-max_fee_zats = 25000              # network fee ceiling per transaction: 5 actions x 5000, the 4-way change split
+max_fee_zats = 25000              # network fee ceiling per transaction: 5 actions x 5000 (ZIP 317), the 4-way change split; the wallet pays 1000 per action from the ZIP 2009 height
 max_payments_per_minute = 10
 max_internal_per_day = 24
 

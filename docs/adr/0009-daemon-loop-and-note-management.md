@@ -7,6 +7,8 @@
 
 **Note 2026-11-21 (#146):** `--target-notes` (and `split --notes`) takes 1 to 1,000 (`NoteSplit::MAX_TARGET_NOTES`) and `--min-note-zats` (on `run`, `split` and `status`) 0 to 2,100,000,000,000,000 zats (21,000,000 ZEC), refused at parse time outside (exit code 2), before the passphrase. Before, both passed the parser and `zenvoyd doctor`, and the daemon refused them after the passphrase. The bounds are what the wallet's `NoteSplit` accepts; `run` and `split` still build it before the passphrase. Why the note count has a maximum of 1,000: see ADR-0028's #146 amendment.
 
+**Note 2026-12-06 (#197):** the fees in this ADR were priced at 5,000 zats per action; from the ZIP 2009 height the wallet pays 1,000 per action ([ADR-0038](0038-zip2009-fee-at-the-target-height.md)). Splitting into more notes still costs more actions, at the lower price.
+
 **Note 2026-11-13:** the ~4 s figure included a one-time proving-key build of ≈ 2.1 s; the per-payment proof is ≈ 1.7 s ([results/1794400688-prove-i7-8750H-wsl2.json](../../results/1794400688-prove-i7-8750H-wsl2.json), [results/README.md](../../results/README.md)).
 
 ## Context

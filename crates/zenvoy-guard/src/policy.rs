@@ -181,8 +181,10 @@ pub fn utc_string(secs: u64) -> String {
 }
 
 /// The fee ceiling applied when `policy.toml` has no `max_fee_zats`: 5,000 zats (the ZIP 317
-/// marginal fee) times 5 logical actions, the shape of a payment or note split whose change is
-/// divided into 4 notes (4 change outputs + 1 payment output). ADR-0019 has the arithmetic.
+/// marginal fee before ZIP 2009) times 5 logical actions, the shape of a payment or note split
+/// whose change is divided into 4 notes (4 change outputs + 1 payment output). ADR-0019 has the
+/// arithmetic. From the ZIP 2009 height the wallet pays 1,000 per action, so that shape costs
+/// 5,000 and the default leaves headroom; it is kept unchanged (ADR-0038).
 pub const DEFAULT_MAX_FEE_ZATS: u64 = 25_000;
 
 fn default_max_fee() -> u64 {
@@ -352,7 +354,8 @@ impl Policy {
              max_internal_per_day = 24\n\
              # Network-fee ceiling per transaction. A payment counts price + this against the\n\
              # budgets, a note split counts this; the wallet refuses to build above it.\n\
-             # 25000 = 5 actions x 5000 (a 4-way change split). Must be in 1..=daily_budget_zats.\n\
+             # 25000 = 5 actions x 5000 (a 4-way change split at the ZIP 317 fee; from the\n\
+             # ZIP 2009 height the wallet pays 1000 per action). Must be in 1..=daily_budget_zats.\n\
              max_fee_zats = {DEFAULT_MAX_FEE_ZATS}\n\
              # Optional: from this UTC time on, nothing is paid and nothing is fetched until the\n\
              # operator edits this file and restarts the daemon (at most 5 years ahead).\n\
