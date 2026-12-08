@@ -178,8 +178,10 @@ itself.
   must still reproduce zenvoyd itself after the change, with `AWS_LC_SYS_USE_SYSTEM=0` set; both
   A/B builds run on the same runner, so that setting, not the A/B check, is what keeps a host
   AWS-LC out. That run is part of the done criteria.
-- Binary size and build time grow (to measure on zenvoyd after the change and record next to
-  this ADR).
+- Binary size and build time grow. Measured 2026-12-08 (`results/20261208T1616Z-aws-lc-release-build-size-and-reproducibility.md`):
+  the stripped release binary grows by 2,751,272 bytes (+3.5 %), a cold release build by about a third on the
+  test host, two builds of the same commit in different paths are bit-identical, and the binary links no shared
+  libcrypto.
 - `docs/INVARIANTS.md` gains a row for the provider check and the tripwire, and
   `docs/threat-model.md` an entry for recorded-traffic decryption by the network actor, with this
   ADR's limits.
