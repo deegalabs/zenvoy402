@@ -56,6 +56,13 @@ jobs:
             exit 1
           fi
           echo "builds are bit-identical"
+      - name: No shared libcrypto (aws-lc built from source, ADR-0040)
+        run: |
+          readelf -d a/target/release/zenvoyd | grep NEEDED
+          if readelf -d a/target/release/zenvoyd | grep -E 'NEEDED.*lib(crypto|ssl)'; then
+            echo "::error::zenvoyd links a shared libcrypto/libssl: aws-lc was not built from source"
+            exit 1
+          fi
       - name: Package
         run: |
           mkdir dist
