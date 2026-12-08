@@ -760,8 +760,10 @@ impl Wallet {
     ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
         // #219 / ADR-0001 amendment: fund every spend from Ironwood (version 3) notes only.
         // Orchard and Sapling notes are left alone; a wallet that holds funds only there refuses
-        // to pay instead of spending them, and the change of an Ironwood-funded spend returns to
-        // Ironwood (the change strategy below).
+        // to pay instead of spending them. The change of an Ironwood-funded spend returns to
+        // Ironwood because zcash_client_backend 0.25 puts change in a pool the transaction already
+        // uses (`select_change_pool`); the fallback pool of the change strategy below applies only
+        // to a transaction with no shielded flows (#209).
         self.propose_with(
             request,
             split,
@@ -1958,6 +1960,55 @@ mod tests {
             .notes()
         {
             assert_eq!(note.note().pool(), ShieldedPool::Ironwood);
+        }
+    }
+
+    /// #209: a payment's outputs, the payee's and the change, all go to the Ironwood pool, whose
+    /// notes the transaction builder writes as note version V3 (lead byte 0x03, ZIP 2005:
+    /// `add_ironwood_output` in zcash_primitives 0.31). The V3 encoding itself is that crate's.
+    /// The change pool follows the pools the transaction spends from (`select_change_pool` in
+    /// zcash_client_backend 0.25), so what keeps change out of Orchard is the Ironwood-only input
+    /// policy (#219): the first proposal shows that, with every pool allowed, the same wallet
+    /// sends change to Orchard, so the assertions below can fail. Replacing that policy in
+    /// `propose` does not turn this test red (the input selector takes the Ironwood note first
+    /// for the smaller payment); `payments_are_funded_from_ironwood_notes_only` covers the policy.
+    #[test]
+    fn payment_and_change_outputs_go_to_the_ironwood_pool() {
+        use zcash_protocol::PoolType;
+        let ironwood = PoolType::Shielded(ShieldedPool::Ironwood);
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        add_orchard_note(&w, 50, TIP - 90, 1_000_000, rho(2));
+        let split = NoteSplit::new(1, 0).unwrap();
+
+        let request = self_payment(&mut w, 1_500_000);
+        let any_pool = w
+            .propose_with(request, split, &SpendPolicy::default())
+            .unwrap();
+        let change_pools: Vec<_> = any_pool
+            .steps()
+            .first()
+            .balance()
+            .proposed_change()
+            .iter()
+            .map(|c| c.output_pool())
+            .collect();
+        assert!(
+            change_pools.contains(&PoolType::Shielded(ShieldedPool::Orchard)),
+            "{change_pools:?}"
+        );
+
+        let request = self_payment(&mut w, 300_000);
+        let proposal = w.propose(request, split).unwrap();
+        let step = proposal.steps().first();
+        assert!(!step.payment_pools().is_empty());
+        for pool in step.payment_pools().values() {
+            assert_eq!(*pool, ironwood);
+        }
+        let change = step.balance().proposed_change();
+        assert!(!change.is_empty(), "the fixture payment leaves change");
+        for c in change {
+            assert_eq!(c.output_pool(), ironwood);
         }
     }
 
