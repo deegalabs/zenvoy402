@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 use zcash_address::ZcashAddress;
 use zcash_client_backend::{
     data_api::{
+        error::Error as DataApiError,
         wallet::{
             create_proposed_transactions,
             input_selection::{GreedyInputSelector, LockFilter, SpendPolicy},
@@ -83,6 +84,10 @@ pub enum WalletError {
     InvalidMemo,
     #[error("could not build a transaction proposal: {0}")]
     Proposal(String),
+    /// #219: the Ironwood notes cannot cover the spend and part of the balance sits in Orchard or
+    /// Sapling notes, which this wallet never spends. No amounts: the message may be logged.
+    #[error("not enough spendable Ironwood funds: this wallet spends Ironwood notes only, and part of its balance is in Orchard or Sapling notes (see docs/MIGRATIONS.md, #219)")]
+    FundsOutsideIronwood,
     #[error("could not create the transaction: {0}")]
     Build(String),
     #[error("broadcast rejected by lightwalletd (code {code}): {message}")]
@@ -237,6 +242,13 @@ pub struct WalletStatus {
     /// Ironwood notes above the minimum that a payment built now could spend, under the same
     /// confirmations policy as `ironwood_spendable`. This is what the agent is told (#24).
     pub ironwood_spendable_notes: usize,
+}
+
+impl WalletStatus {
+    /// #219: part of the balance is in Orchard or Sapling notes, which this wallet never spends.
+    pub fn has_funds_outside_ironwood(&self) -> bool {
+        self.orchard_total > 0 || self.sapling_total > 0
+    }
 }
 
 /// A built, proven and signed transaction ready for broadcast.
@@ -746,6 +758,43 @@ impl Wallet {
         request: TransactionRequest,
         split: NoteSplit,
     ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
+        // #219 / ADR-0001 amendment: fund every spend from Ironwood (version 3) notes only.
+        // Orchard and Sapling notes are left alone; a wallet that holds funds only there refuses
+        // to pay instead of spending them, and the change of an Ironwood-funded spend returns to
+        // Ironwood (the change strategy below).
+        self.propose_with(
+            request,
+            split,
+            &SpendPolicy::shielded_pools([ShieldedPool::Ironwood]),
+        )
+    }
+
+    /// Whether any Orchard or Sapling value (confirmed or not) is held by the account.
+    fn has_funds_outside_ironwood(&self) -> Result<bool, WalletError> {
+        let summary = self
+            .db
+            .get_wallet_summary(ConfirmationsPolicy::default())
+            .map_err(db_err)?
+            .ok_or(WalletError::NotSynced)?;
+        let account = self.account()?;
+        let balance = summary
+            .account_balances()
+            .get(&account)
+            .ok_or(WalletError::NoAccount)?;
+        Ok(!balance.orchard_balance().total().is_zero()
+            || !balance.sapling_balance().total().is_zero())
+    }
+
+    /// [`Self::propose`] with the input selection restricted by `spend_policy`. When the
+    /// permitted notes cannot cover the request while value sits in a pool the policy leaves
+    /// out, the error says so ([`WalletError::FundsOutsideIronwood`]) instead of a bare
+    /// "insufficient funds".
+    fn propose_with(
+        &mut self,
+        request: TransactionRequest,
+        split: NoteSplit,
+        spend_policy: &SpendPolicy,
+    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
         let confirmations = ConfirmationsPolicy::default();
@@ -763,7 +812,7 @@ impl Wallet {
             DustOutputPolicy::default(),
             split.policy(),
         );
-        let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
+        let proposed = propose_transfer::<_, _, _, _, std::convert::Infallible>(
             &mut self.db,
             &params,
             account_id,
@@ -771,11 +820,22 @@ impl Wallet {
             &change_strategy,
             request,
             confirmations,
-            &SpendPolicy::default(),
+            spend_policy,
             None,
             None,
-        )
-        .map_err(|e| WalletError::Proposal(e.to_string()))?;
+        );
+        let proposal = match proposed {
+            Ok(proposal) => proposal,
+            Err(e) => {
+                let insufficient = matches!(e, DataApiError::InsufficientFunds { .. });
+                let excluded = !spend_policy.permits_shielded(ShieldedPool::Orchard)
+                    || !spend_policy.permits_shielded(ShieldedPool::Sapling);
+                if insufficient && excluded && self.has_funds_outside_ironwood()? {
+                    return Err(WalletError::FundsOutsideIronwood);
+                }
+                return Err(WalletError::Proposal(e.to_string()));
+            }
+        };
         Ok(proposal)
     }
 
@@ -1788,6 +1848,132 @@ mod tests {
             .unwrap();
         }
         w
+    }
+
+    /// Adds a confirmed, stabilized Orchard (pre-Ironwood, note version 2) note of `value` zats
+    /// at `height` to a [`wallet_fixture`] wallet, on its own transaction `id_tx`.
+    fn add_orchard_note(w: &Wallet, id_tx: i64, height: u32, value: u64, rho: [u8; 32]) {
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let (account_id, diversifier): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT account_id, diversifier FROM ironwood_received_notes LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO blocks (height, hash, time, sapling_tree,
+                 sapling_commitment_tree_size, orchard_commitment_tree_size,
+                 ironwood_commitment_tree_size, sapling_output_count, orchard_action_count,
+                 ironwood_action_count)
+             VALUES (?1, ?2, 0, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![height, [height as u8; 32].to_vec()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, block, mined_height, min_observed_height)
+             VALUES (?1, ?2, ?3, ?3, 1)",
+            rusqlite::params![id_tx, [id_tx as u8; 32].to_vec(), height],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchard_received_notes
+                (id, transaction_id, action_index, account_id, diversifier, value, rho, rseed,
+                 nf, is_change, commitment_tree_position, recipient_key_scope,
+                 witness_stabilized, note_version)
+             VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, 1, 2)",
+            rusqlite::params![
+                id_tx,
+                account_id,
+                diversifier,
+                value as i64,
+                rho.to_vec(),
+                [9u8; 32].to_vec(),
+                [id_tx as u8 ^ 0xff; 32].to_vec(),
+            ],
+        )
+        .unwrap();
+    }
+
+    /// A payment request of `zats` to the wallet's own next address.
+    fn self_payment(w: &mut Wallet, zats: u64) -> TransactionRequest {
+        let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
+        TransactionRequest::new(vec![Payment::without_memo(
+            to,
+            Zatoshis::const_from_u64(zats),
+        )])
+        .unwrap()
+    }
+
+    /// #219 / ADR-0001 amendment: payments and splits are funded from Ironwood notes only. A
+    /// wallet whose Ironwood note alone cannot cover a payment, but whose Orchard note would
+    /// make up the difference, refuses (fail closed) instead of spending the Orchard note. The
+    /// first proposal shows the fixture's Orchard note is selectable when every pool is allowed,
+    /// so the refusal is the policy's doing, not the fixture's.
+    #[test]
+    fn payments_are_funded_from_ironwood_notes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        add_orchard_note(&w, 50, TIP - 90, 1_000_000, rho(2));
+        let split = NoteSplit::new(1, 0).unwrap();
+
+        let request = self_payment(&mut w, 1_500_000);
+        let any_pool = w
+            .propose_with(request, split, &SpendPolicy::default())
+            .unwrap();
+        let pools: std::collections::BTreeSet<_> = any_pool
+            .steps()
+            .first()
+            .shielded_inputs()
+            .unwrap()
+            .notes()
+            .iter()
+            .map(|n| n.note().pool())
+            .collect();
+        assert!(pools.contains(&ShieldedPool::Orchard), "{pools:?}");
+
+        // The refusal names the cause, so the operator knows the funds are not lost (#219).
+        let request = self_payment(&mut w, 1_500_000);
+        let refused = w.propose(request, split);
+        assert!(
+            matches!(&refused, Err(WalletError::FundsOutsideIronwood)),
+            "{refused:?}"
+        );
+        assert!(w
+            .status(Zatoshis::ZERO)
+            .unwrap()
+            .has_funds_outside_ironwood());
+
+        // Within the Ironwood note alone the payment is proposed, from Ironwood only.
+        let request = self_payment(&mut w, 500_000);
+        let ironwood_only = w.propose(request, split).unwrap();
+        for note in ironwood_only
+            .steps()
+            .first()
+            .shielded_inputs()
+            .unwrap()
+            .notes()
+        {
+            assert_eq!(note.note().pool(), ShieldedPool::Ironwood);
+        }
+    }
+
+    /// #219: with nothing outside Ironwood, a shortfall stays the plain "insufficient funds"
+    /// proposal error; the Orchard/Sapling message is never shown to a wallet it does not fit.
+    #[test]
+    fn a_shortfall_with_nothing_outside_ironwood_is_plain_insufficient_funds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        assert!(!w
+            .status(Zatoshis::ZERO)
+            .unwrap()
+            .has_funds_outside_ironwood());
+        let request = self_payment(&mut w, 1_500_000);
+        let refused = w.propose(request, NoteSplit::new(1, 0).unwrap());
+        assert!(
+            matches!(&refused, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
+            "{refused:?}"
+        );
     }
 
     /// The network fee `propose` prices for a payment of 100,000 zats from one Ironwood note of

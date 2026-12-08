@@ -2,6 +2,18 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-08: payments and splits spend Ironwood notes only (#219)
+
+**What changed.** Every payment and note split is funded from Ironwood notes only (ADR-0001 amendment 2026-12-08). Orchard and Sapling notes stay in the wallet and are never spent.
+
+**Configurations that paid before and are now refused** (fail closed: nothing is paid):
+
+- A wallet whose Ironwood notes cannot cover a payment but whose Orchard or Sapling notes could. The error reads "not enough spendable Ironwood funds: this wallet spends Ironwood notes only, and part of its balance is in Orchard or Sapling notes"; the agent gets `payment_failed` as for any payment the wallet could not make. `zenvoyd status` shows the Orchard and Sapling totals and a warning line.
+
+**What to do.** Fund the wallet's Ironwood address (`zenvoyd address`; receives land in Ironwood). Zenvoy402 has no command to move Orchard or Sapling notes into Ironwood yet; a wallet restored from the same mnemonic that supports moving funds into Ironwood could do it (not tested by us), at the cost of publishing the moved amount on chain. A wallet created by Zenvoy402 and funded only through its own addresses holds no such notes.
+
+**Rollback.** An older binary spends from every shielded pool again.
+
 ## 2026-12-07: a changed policy needs the operator's acceptance (#201)
 
 **What changed.** `run`, `send` and `split` now start only under the policy the operator last accepted (ADR-0039, I-206). After editing `policy.toml`, review it and accept it, with the daemon stopped:

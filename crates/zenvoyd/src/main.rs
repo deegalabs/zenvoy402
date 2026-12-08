@@ -724,6 +724,13 @@ async fn run(cli: Cli) -> Result<()> {
                 "orchard total:    {}\nsapling total:    {}",
                 s.orchard_total, s.sapling_total
             );
+            // #219: operator only (the agent's status says nothing about other pools, ADR-0011).
+            if s.has_funds_outside_ironwood() {
+                println!(
+                    "warning:          funds outside Ironwood are never spent by this wallet \
+                     (payments and splits use Ironwood notes only); see docs/MIGRATIONS.md"
+                );
+            }
         }
         Cmd::Address => {
             let mut wallet = Wallet::open(&dir, cli.network)?;
