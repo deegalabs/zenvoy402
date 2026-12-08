@@ -63,7 +63,7 @@ reset; ENV_GA=false; expect "GITHUB_ACTIONS=false" fail "GITHUB_ACTIONS is not t
 reset; ENV_RE=-; expect "no RUNNER_ENVIRONMENT" fail "not a GitHub-hosted runner"
 reset; ENV_RE=self-hosted; expect "self-hosted runner" fail "not a GitHub-hosted runner"
 reset; STUB_UID=0; expect "root named runner" fail "running as root"
-reset; STUB_USER=daniel; expect "another account with every variable forged" fail "not running as the runner's account"
+reset; STUB_USER=stub-user; expect "another account with every variable forged" fail "not running as the runner's account"
 reset; STUB_SUDO=no; expect "no passwordless sudo" fail "no passwordless sudo"
 reset; ENV_ID=-; expect "no run id" fail "is empty"
 reset; ENV_ATT=-; expect "no run attempt" fail "is empty"
