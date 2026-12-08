@@ -13,8 +13,9 @@ default* `CryptoProvider` first: tonic 0.14.9 `src/transport/channel/service/tls
 0.12.28 `src/async_impl/client.rs:763`, Arti tor-rtcompat 0.43.0 `src/impls/rustls.rs:34-45` (the
 application is responsible for calling `CryptoProvider::install_default()`). zcash_client_backend's
 Tor client installs `ring` itself only when no default exists yet (`src/tor.rs:146`), so the order
-of installation matters. `zenvoyd doctor` returns before the install and makes no connection. zenvoyd installs `ring` as that
-default (`crates/zenvoyd/src/main.rs:373`). All read 2026-12-08.
+of installation matters. zenvoyd installs `ring` as that default
+(`crates/zenvoyd/src/main.rs:373`); `zenvoyd doctor` returns before the install and makes no
+connection. All read 2026-12-08.
 
 The `ring` provider in rustls 0.23.46 offers X25519, secp256r1 and secp384r1 only
 (`src/crypto/ring/mod.rs:180`). The `aws-lc-rs` provider offers the hybrid group X25519MLKEM768,
@@ -47,7 +48,7 @@ exposure. It does nothing for the Zcash pool itself.
 1. zenvoyd installs the `aws-lc-rs` provider as the process default, in place of `ring`, at the
    same place in `main.rs`, before any TLS client is built. The workspace `rustls` dependency
    enables `aws_lc_rs` and `prefer-post-quantum`; `tokio-rustls` in zenvoyd follows. Through the
-   process default this applies to all four connection kinds above. No per-client provider
+   process default this applies to all five connection kinds above. No per-client provider
    override is added (one place for the rule).
 2. Key-exchange preference is the provider's default order: X25519MLKEM768, X25519, secp256r1,
    secp384r1. **PQ is not required (no fail closed).** A server without ML-KEM gets X25519. The
@@ -72,7 +73,7 @@ exposure. It does nothing for the Zcash pool itself.
 ## Alternatives rejected
 
 - **Keep `ring`, no PQ.** Smallest tree, no C build. Leaves every recorded session readable to a
-  future quantum adversary, including the `payTo` that feeds the on-chain HNDL attack. The
+  future quantum adversary: which URLs this client fetched, when, and what it paid. The
   measurement shows the servers we use already offer the hybrid group, so the gain is real today.
 - **A pure-Rust provider.** `rustls-rustcrypto` is at 0.1.0-pre.0 (crates.io, 2026-12-08), a
   pre-release. `rustls-pure` 0.15.6 claims X25519MLKEM768 but has an unknown maintainer and no audit
@@ -108,9 +109,10 @@ exposure. It does nothing for the Zcash pool itself.
   in the tree (rcgen, rustls-webpki, zcash_client_backend's `tor` feature), so both libraries are
   compiled. On the spike's tree the lock gains aws-lc-rs, aws-lc-sys and their build helpers cc,
   cmake (the crate; the cmake program was not needed), dunce, fs_extra, jobserver and pkg-config;
-  the workspace diff is recorded after the change. `cargo deny check` with the repository's `deny.toml` on the spike's tree: advisories,
-  bans, licences, sources all ok (aws-lc-sys `ISC AND (Apache-2.0 OR ISC)`; aws-lc-rs ISC, Apache-2.0,
-  MIT and BSD-3-Clause terms, all on the allow list). To re-run on the workspace after the change.
+  the workspace diff is recorded after the change. `cargo deny check` with the repository's
+  `deny.toml` on the spike's tree: advisories, bans, licences, sources all ok (aws-lc-sys
+  `ISC AND (Apache-2.0 OR ISC)`; aws-lc-rs ISC, Apache-2.0, MIT and BSD-3-Clause terms, all on the
+  allow list). To re-run on the workspace after the change.
 - Fingerprint: our ClientHello changes (an extra 1,216-byte key share). The provider Arti recommends
   is `aws-lc-rs` (tor-rtcompat 0.43.0 doc comment, `src/impls/rustls.rs:34-45`), so the Tor link
   layer moves towards upstream Arti, not away from it (INFERRED).
