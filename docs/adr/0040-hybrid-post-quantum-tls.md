@@ -1,6 +1,6 @@
 # ADR-0040: Hybrid post-quantum key exchange to lightwalletd and merchants (aws-lc-rs provider)
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-08, Daniel)
 - **Date:** 2026-12-08
 
 ## Context
