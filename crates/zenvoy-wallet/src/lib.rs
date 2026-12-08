@@ -1164,6 +1164,9 @@ mod tests {
     // an error once the connect deadline passes.
     #[tokio::test]
     async fn connecting_to_a_silent_lightwalletd_ends_at_the_deadline() {
+        // tonic takes the process provider; with both ring and aws-lc compiled, rustls picks
+        // none on its own. zenvoyd installs aws-lc-rs (ADR-0040); the test does the same.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (server, task) = silent_server().await;
         let deadlines = Deadlines {
             connect: Duration::from_millis(300),

@@ -668,11 +668,36 @@ mod tests {
         Captured,
         Conns,
     ) {
+        let (dir, port, task, cap, conns, _) =
+            tls_server_with(bind, respond, Arc::new(crate::tls::product_provider())).await;
+        (dir, port, task, cap, conns)
+    }
+
+    /// Key-exchange groups the test server negotiated, one per handshake, oldest first.
+    type Groups = Arc<std::sync::Mutex<Vec<Option<rustls::NamedGroup>>>>;
+
+    /// `tls_server_full` on the given server provider, passed explicitly (never installed), also
+    /// recording the key-exchange group of each handshake as the server saw it (ADR-0040).
+    async fn tls_server_with(
+        bind: &str,
+        respond: Responder,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (
+        tempfile::TempDir,
+        u16,
+        tokio::task::JoinHandle<()>,
+        Captured,
+        Conns,
+        Groups,
+    ) {
+        // The client side (reqwest) takes the process default.
+        crate::tls::ensure_test_provider();
         let conns: Conns = Arc::default();
         let accepted = conns.clone();
         let captured: Captured = Arc::default();
         let cap = captured.clone();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let groups: Groups = Arc::default();
+        let seen = groups.clone();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -695,7 +720,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ca.pem"), ca_cert.pem()).unwrap();
 
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![leaf.der().clone()],
@@ -709,6 +736,10 @@ mod tests {
             while let Ok((tcp, _)) = listener.accept().await {
                 accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let group = tls.get_ref().1.negotiated_key_exchange_group();
+                    if let Ok(mut g) = seen.lock() {
+                        g.push(group.map(|k| k.name()));
+                    }
                     let req = read_request(&mut tls).await;
                     let response = respond(&req);
                     if let Ok(mut g) = cap.lock() {
@@ -719,7 +750,7 @@ mod tests {
                 }
             }
         });
-        (dir, port, task, captured, conns)
+        (dir, port, task, captured, conns, groups)
     }
 
     /// The address policy of the local test merchant: the policy key set for `localhost`,
@@ -765,6 +796,48 @@ mod tests {
             headers: vec![],
             body: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_merchant_client_negotiates_the_hybrid_group_when_offered() {
+        let ok: Responder = Arc::new(|_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        });
+        // A server on the product provider (aws-lc-rs, X25519MLKEM768 offered).
+        let (dir, port, task, _, _, groups) = tls_server_with(
+            "127.0.0.1:0",
+            ok.clone(),
+            Arc::new(crate::tls::product_provider()),
+        )
+        .await;
+        let resp = local_fetcher(&dir)
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            groups.lock().unwrap().as_slice(),
+            [Some(rustls::NamedGroup::X25519MLKEM768)]
+        );
+        task.abort();
+
+        // A ring-only server: no ML-KEM, so the client falls back to X25519 with no error.
+        let (dir, port, task, _, _, groups) = tls_server_with(
+            "127.0.0.1:0",
+            ok,
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .await;
+        let resp = local_fetcher(&dir)
+            .fetch(&get(format!("https://localhost:{port}/")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            groups.lock().unwrap().as_slice(),
+            [Some(rustls::NamedGroup::X25519)]
+        );
+        task.abort();
     }
 
     #[tokio::test]

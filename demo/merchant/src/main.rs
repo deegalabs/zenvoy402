@@ -102,7 +102,11 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // The one install site (ADR-0040): aws-lc-rs, hybrid X25519MLKEM768 first, so the local
+    // playground shows the post-quantum group. Demo code.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow!("a TLS provider was already installed"))?;
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
             "info,zcash_client_backend=warn",
@@ -632,6 +636,11 @@ mod tests {
 
     use super::*;
 
+    /// Tests take the same provider as `main`, through this one helper (ADR-0040).
+    fn install_test_provider() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
     const TXID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const PREMIUM: &str = "/premium/report";
 
@@ -706,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_nonce_issued_for_another_route_is_refused_before_any_network_access() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_test_provider();
         let m = merchant();
         let resp = challenge(&m, None, "GET", "/pricey/report", &m.address, 500_000);
         let nonce = nonce_of(&resp);
@@ -889,7 +898,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_proof_whose_nonce_still_holds_gets_its_own_challenge_back() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_test_provider();
         let m = Arc::new(merchant());
         let uri: Uri = PREMIUM.parse().unwrap();
         let first = premium(State(m.clone()), Method::GET, uri.clone(), HeaderMap::new()).await;
@@ -969,7 +978,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_after_the_nonce_check_leaves_the_nonce_unused() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_test_provider();
         let m = merchant();
         let nonce = nonce_of(&challenge(&m, None, "GET", PREMIUM, &m.address, m.price));
         let sig = proof(
@@ -987,7 +996,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_valid_nonce_the_answer_does_not_depend_on_the_txid() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_test_provider();
         let m = Arc::new(merchant());
         let accepted = "ab".repeat(32);
         m.state.lock().unwrap().used_txids.insert(accepted.clone());

@@ -60,7 +60,7 @@ zenvoy-wallet = { workspace = true, features = ["test-support"] }
 zenvoy-guard = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 rcgen = "0.14"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws_lc_rs"] }
 # The store's "loads what it writes" property test. Already in the tree as zenvoy-guard's
 # dev-dependency, same version and features.
 proptest = { version = "1", default-features = false, features = ["std"] }
