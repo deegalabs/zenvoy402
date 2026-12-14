@@ -42,6 +42,10 @@ tempfile.workspace = true
 # tree (workspace dependency); no new crate.
 rustls.workspace = true
 tracing-subscriber.workspace = true
+# The hybrid-group test (#223) runs an in-process TLS server. Same versions and features as
+# zenvoyd's dev-dependencies, already in the tree; no new crate.
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws_lc_rs"] }
 zip32 = "0.3"
 # Test-only: a transparent input lets a test build a proposal with a chosen fee. Same version
 # as the one already in the tree through zcash_client_backend (no new crate).
