@@ -1,7 +1,7 @@
 name: CI
 
 # Cost rules (issue #42; numbers in CONTRIBUTING.md#ci):
-# - Triggers: pull requests and manual dispatch only (Daniel, 2026-12-06: no runs on pushes to
+# - Triggers: pull requests and manual dispatch only (decided 2026-12-06: no runs on pushes to
 #   main, tags or a schedule). Pull requests run Linux only; macOS and Windows run on manual
 #   dispatch.
 # - The `changes` job (.github/ci/changes.sh, classify.sh) decides what to run: docs-only changes
