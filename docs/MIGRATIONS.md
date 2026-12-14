@@ -2,6 +2,31 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-08: hybrid post-quantum key exchange in every TLS connection (#210)
+
+**What changed.** Every TLS connection of zenvoyd (lightwalletd and merchants) now uses the aws-lc-rs provider instead of ring and offers the hybrid group X25519MLKEM768 first, X25519 second (ADR-0040). A server without ML-KEM still gets X25519. Building from source now needs a C compiler for aws-lc (the cmake program is not needed); `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`, so aws-lc is compiled from source and no system libcrypto is linked.
+
+**Configurations that worked before and may now be refused:**
+
+- A lightwalletd or merchant behind a middlebox that drops the larger ClientHello (an extra 1,216-byte key share). The connection fails instead of falling back. None of the servers measured did this (ADR-0040).
+- A build of zenvoyd without rustls' `prefer-post-quantum` feature, or with a second provider installed first: `run`, `send` and `split` refuse to start; offline commands only warn.
+
+**What to do.** There is no setting to turn the hybrid group off. Report the server; a remedy would need a new ADR.
+
+**Rollback.** An older binary uses ring and X25519 only.
+
+## 2026-12-08: payments and splits spend Ironwood notes only (#219)
+
+**What changed.** Every payment and note split is funded from Ironwood notes only (ADR-0001 amendment 2026-12-08). Orchard and Sapling notes stay in the wallet and are never spent.
+
+**Configurations that paid before and are now refused** (fail closed: nothing is paid):
+
+- A wallet whose Ironwood notes cannot cover a payment but whose Orchard or Sapling notes could. The error reads "not enough spendable Ironwood funds: this wallet spends Ironwood notes only, and part of its balance is in Orchard or Sapling notes"; the agent gets `payment_failed` as for any payment the wallet could not make. `zenvoyd status` shows the Orchard and Sapling totals and a warning line.
+
+**What to do.** Fund the wallet's Ironwood address (`zenvoyd address`; receives land in Ironwood). Zenvoy402 has no command to move Orchard or Sapling notes into Ironwood yet; a wallet restored from the same mnemonic that supports moving funds into Ironwood could do it (not tested by us), at the cost of publishing the moved amount on chain. A wallet created by Zenvoy402 and funded only through its own addresses holds no such notes.
+
+**Rollback.** An older binary spends from every shielded pool again.
+
 ## 2026-12-07: a changed policy needs the operator's acceptance (#201)
 
 **What changed.** `run`, `send` and `split` now start only under the policy the operator last accepted (ADR-0039, I-206). After editing `policy.toml`, review it and accept it, with the daemon stopped:

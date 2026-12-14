@@ -22,6 +22,8 @@ Each item below is backed by a test listed in [INVARIANTS.md](INVARIANTS.md):
 
 - Mainnet is never a default (I-040), and it needs an explicit opt-in flag (I-042).
 - Payments go only to Unified Addresses with an Orchard receiver, so they land in the Ironwood pool. Transparent and Sapling-only recipients are refused (I-041).
+- Payments and splits spend only Ironwood notes, and their change returns to Ironwood (I-208, I-209). A wallet holding Orchard or Sapling funds refuses a payment those notes would have funded; see [MIGRATIONS.md](MIGRATIONS.md).
+- Hybrid post-quantum TLS (X25519MLKEM768) to lightwalletd and merchants, where the server supports it (I-207, ADR-0040); measured in zenvoyd itself on testnet.zec.rocks only (the spike also saw the mainnet and regional zec.rocks servers and cipherpay.app, with a plain client, not zenvoyd), the merchant client in-process only, and the Tor paths not measured.
 - Spending keys and the seed never reach the wallet DB (I-007).
 - The policy is deny-all by default. The guard runs before network access, and every spend path goes through it.
 - The HMAC-chained ledger fails closed when it is missing or corrupt. Truncating it cannot reopen budgets, because the wallet's own outgoing payments of the last 24 h still count (I-034).

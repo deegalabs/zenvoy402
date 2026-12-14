@@ -38,6 +38,7 @@ mod redact;
 mod sd_notify;
 mod service;
 mod stdin_secret;
+mod tls;
 #[cfg(target_os = "linux")]
 mod unlock_socket;
 mod unlock_watch;
@@ -358,10 +359,14 @@ fn timeout_secs_up_to(max: u64) -> clap::builder::RangedU64ValueParser<u64> {
 const EXIT_LOST_ANSWER: i32 = 3;
 
 fn main() -> Result<()> {
+    let tls = tls::install_tls_provider();
     let cli = Cli::parse();
     // Before logging, the runtime and data_dir() (which creates and chmods): the doctor writes
     // nothing to the deployment and never uses the --network default (ADR-0028).
     if let Cmd::Doctor(args) = &cli.cmd {
+        if let Err(e) = &tls {
+            eprintln!("warning: {e}");
+        }
         std::process::exit(doctor::run_cli(args, cli.dir.clone(), cli.socket.clone()));
     }
     redact::set_reveal(cli.log_payment_detail);
@@ -369,12 +374,39 @@ fn main() -> Result<()> {
     if cli.log_payment_detail {
         warn!("payment detail in logs is ON (--log-payment-detail): hosts, amounts, payees and txids are written in clear");
     }
-    // Both ring and aws-lc can end up in the graph; select one explicitly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // ADR-0040: a command that opens a TLS connection refuses to run without the hybrid
+    // provider; offline commands (the kill switch among them) only warn.
+    if let Err(e) = tls {
+        if opens_network(&cli.cmd) {
+            bail!("{e}; refusing to open network connections");
+        }
+        warn!("{e}");
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run(cli))
+}
+
+/// Whether `cmd` builds a TLS client (lightwalletd or a merchant), and so must not run without
+/// the process provider of ADR-0040. Every command is listed, so a new one must be classified.
+fn opens_network(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Run { .. } | Cmd::Split { .. } | Cmd::Send { .. } => true,
+        Cmd::Init
+        | Cmd::Backup { .. }
+        | Cmd::Agent { .. }
+        | Cmd::Status { .. }
+        | Cmd::Address
+        | Cmd::Ledger { .. }
+        | Cmd::Pending { .. }
+        | Cmd::PolicyCheck
+        | Cmd::PolicyAccept { .. }
+        | Cmd::Pause { .. }
+        | Cmd::Resume
+        | Cmd::UnlockService { .. }
+        | Cmd::Doctor(_) => false,
+    }
 }
 
 /// Whether a log line from `target` at `level` may be written. The zenvoy crates pass their
@@ -724,6 +756,13 @@ async fn run(cli: Cli) -> Result<()> {
                 "orchard total:    {}\nsapling total:    {}",
                 s.orchard_total, s.sapling_total
             );
+            // #219: operator only (the agent's status says nothing about other pools, ADR-0011).
+            if s.has_funds_outside_ironwood() {
+                println!(
+                    "warning:          funds outside Ironwood are never spent by this wallet \
+                     (payments and splits use Ironwood notes only); see docs/MIGRATIONS.md"
+                );
+            }
         }
         Cmd::Address => {
             let mut wallet = Wallet::open(&dir, cli.network)?;
@@ -2166,6 +2205,46 @@ mod agent_cli_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// I-207 / ADR-0040: the commands that open a TLS connection (lightwalletd or a merchant)
+    /// are the ones `main` refuses to start without the hybrid provider; the offline ones,
+    /// the kill switch among them, only warn.
+    #[test]
+    fn only_network_commands_refuse_to_start_without_the_hybrid_provider() {
+        let opens = |args: &[&str]| {
+            let mut argv = vec!["zenvoyd"];
+            argv.extend_from_slice(args);
+            opens_network(&Cli::try_parse_from(argv).unwrap().cmd)
+        };
+        assert!(opens(&["run"]));
+        assert!(opens(&[
+            "split",
+            "--notes",
+            "4",
+            "--min-note-zats",
+            "1000000"
+        ]));
+        assert!(opens(&[
+            "send",
+            "--url",
+            "https://a.example/x",
+            "--to",
+            "utest1x",
+            "--zats",
+            "1"
+        ]));
+        for offline in [
+            &["init"][..],
+            &["status"],
+            &["address"],
+            &["policy-check"],
+            &["pause", "--reason", "r"],
+            &["resume"],
+            &["ledger", "verify"],
+        ] {
+            assert!(!opens(offline), "{offline:?}");
+        }
+    }
 
     /// I-180: the passphrase is checked against the keystore of the pinned data directory,
     /// whatever its path names afterwards.

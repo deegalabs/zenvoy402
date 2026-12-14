@@ -38,6 +38,9 @@ test-support = []
 
 [dev-dependencies]
 tempfile.workspace = true
+# The lightwalletd TLS tests install the process provider zenvoyd uses (ADR-0040). Already in the
+# tree (workspace dependency); no new crate.
+rustls.workspace = true
 tracing-subscriber.workspace = true
 zip32 = "0.3"
 # Test-only: a transparent input lets a test build a proposal with a chosen fee. Same version

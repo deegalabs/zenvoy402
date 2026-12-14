@@ -1570,6 +1570,8 @@ mod tests {
     struct FakePayer {
         calls: AtomicUsize,
         memos: Mutex<Vec<Option<String>>>,
+        /// The `to` of each call, as the payer received it.
+        payees: Mutex<Vec<String>>,
         fee_ceilings: Mutex<Vec<u64>>,
         fail: bool,
     }
@@ -1578,12 +1580,13 @@ mod tests {
     impl Payer for Arc<FakePayer> {
         async fn pay(
             &self,
-            _to: &str,
+            to: &str,
             _zats: u64,
             memo: Option<String>,
             max_fee_zats: u64,
         ) -> Result<String, PayError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.payees.lock().unwrap().push(to.to_owned());
             self.fee_ceilings.lock().unwrap().push(max_fee_zats);
             self.memos.lock().unwrap().push(memo);
             if self.fail {
@@ -1649,6 +1652,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            payees: Mutex::new(vec![]),
             fee_ceilings: Mutex::new(vec![]),
             fail,
         });
@@ -1685,6 +1689,31 @@ mod tests {
             body: Some(b"{\"q\":1}".to_vec()),
             ..get(url)
         }
+    }
+
+    /// #209: the wallet is asked to pay the very string the guard compared with the pin, byte
+    /// for byte: nothing between the 402 and the payer re-encodes, trims or re-cases `payTo`.
+    #[tokio::test]
+    async fn the_payer_gets_the_pinned_pay_to_byte_for_byte() {
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(PAY_TO, "50000", json!({})), 1, false, 60_000);
+        flow.pay_and_fetch(get(URL)).await.unwrap();
+        let payees = payer.payees.lock().unwrap();
+        assert_eq!(payees.len(), 1);
+        assert_eq!(payees[0].as_bytes(), PAY_TO.as_bytes());
+    }
+
+    /// #209: a `payTo` that names the pinned address in another letter case is not the pin: the
+    /// guard compares bytes, so the payment is refused and the payer is never called.
+    #[tokio::test]
+    async fn a_pay_to_that_differs_from_the_pin_only_in_case_is_refused() {
+        let recased = format!("utest1{}", PAY_TO["utest1".len()..].to_ascii_uppercase());
+        let (_d, _merchant, payer, flow) =
+            setup(challenge(&recased, "50000", json!({})), 1, false, 60_000);
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        assert_eq!(err.code, "payee_mismatch");
+        assert_eq!(payer.calls.load(Ordering::SeqCst), 0);
+        assert!(payer.payees.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2437,6 +2466,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            payees: Mutex::new(vec![]),
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
@@ -2497,6 +2527,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            payees: Mutex::new(vec![]),
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
@@ -2733,6 +2764,7 @@ mod tests {
         let payer = Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            payees: Mutex::new(vec![]),
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         });
@@ -4775,6 +4807,7 @@ mod tests {
         Arc::new(FakePayer {
             calls: AtomicUsize::new(0),
             memos: Mutex::new(vec![]),
+            payees: Mutex::new(vec![]),
             fee_ceilings: Mutex::new(vec![]),
             fail: false,
         })

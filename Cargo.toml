@@ -26,7 +26,9 @@ zip321 = "0.10"
 # Runtime / plumbing
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync"] }
 tonic = { version = "0.14", features = ["tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# aws_lc_rs + prefer-post-quantum: the process provider, hybrid X25519MLKEM768 first (ADR-0040).
+# ring stays: zcash_client_backend's Tor client and the ring-only test servers need it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "prefer-post-quantum"] }
 async-trait = "0.1"
 rusqlite = "0.37" # must match zcash_client_sqlite
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }

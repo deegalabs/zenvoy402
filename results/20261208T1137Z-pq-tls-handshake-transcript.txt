@@ -1,0 +1,71 @@
+# TLS key-exchange group: ring (today) vs aws-lc-rs (candidate), issue #210
+
+Date: 2026-12-08 11:37 UTC, direct connection (no proxy, no Tor).
+Host: AMD Ryzen 7 5700X3D 8-Core Processor, WSL2 (6.18.40.1-microsoft-standard-WSL2), rustc 1.99.1 (58cf8f9c3 2026-10-13).
+Tool: spikes/pq-tls-handshake (throwaway), branch zv/core-pq-hardening on a1ebdfb plus the spike.
+      rustls 0.23.46, tokio-rustls 0.26.6, webpki-roots 1.0.12 (the product's Cargo.lock versions);
+      ring 0.17.14; aws-lc-rs 1.19.0 / aws-lc-sys 0.47.0 with rustls feature prefer-post-quantum.
+      Each provider's default_provider(), safe default protocol versions, webpki roots; ALPN h2 for lightwalletd.
+
+Why this stands for the daemon: zenvoyd installs ring as the process default provider
+(crates/zenvoyd/src/main.rs:373), and every TLS client in it takes the process default first:
+tonic 0.14.9 (src/transport/channel/service/tls.rs:78), reqwest 0.12.28 (src/async_impl/client.rs:763),
+zcash_client_backend 0.25.0 tor/http.rs:378 (ClientConfig::builder) and Arti tor-rtcompat 0.43.0
+(src/impls/rustls.rs:34, the application installs it). rustls 0.23.46 src/crypto/ring/mod.rs:180:
+ring offers X25519, secp256r1, secp384r1 only.
+
+## Public servers (client handshake)
+
+$ pq-tls-handshake-spike remote testnet.zec.rocks 443 h2
+{"target":"testnet.zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":95}
+{"target":"testnet.zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":135}
+$ pq-tls-handshake-spike remote zec.rocks 443 h2
+{"target":"zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":97}
+{"target":"zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":114}
+$ pq-tls-handshake-spike remote na.zec.rocks 443 h2
+{"target":"na.zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":95}
+{"target":"na.zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":123}
+$ pq-tls-handshake-spike remote eu.zec.rocks 443 h2
+{"target":"eu.zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":83}
+{"target":"eu.zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":112}
+$ pq-tls-handshake-spike remote ap.zec.rocks 443 h2
+{"target":"ap.zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":111}
+{"target":"ap.zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":131}
+$ pq-tls-handshake-spike remote sa.zec.rocks 443 h2
+{"target":"sa.zec.rocks:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"h2","handshake_ms":86}
+{"target":"sa.zec.rocks:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"h2","handshake_ms":122}
+$ pq-tls-handshake-spike remote cipherpay.app 443
+{"target":"cipherpay.app:443","client_provider":"ring","server_provider":"remote","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_128_GCM_SHA256","group":"X25519","alpn":"none","handshake_ms":90}
+{"target":"cipherpay.app:443","client_provider":"aws-lc-rs","server_provider":"remote","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_128_GCM_SHA256","group":"X25519MLKEM768","alpn":"none","handshake_ms":169}
+
+## Local server set up like the demo merchant (rustls ServerConfig, chosen provider; demo/merchant installs ring)
+
+$ pq-tls-handshake-spike local
+{"target":"127.0.0.1 (rustls server)","client_provider":"ring","server_provider":"ring","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"none","handshake_ms":2}
+{"target":"127.0.0.1 (rustls server)","client_provider":"aws-lc-rs","server_provider":"ring","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"none","handshake_ms":78}
+{"target":"127.0.0.1 (rustls server)","client_provider":"ring","server_provider":"aws-lc-rs","client_offers":"X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519","alpn":"none","handshake_ms":1}
+{"target":"127.0.0.1 (rustls server)","client_provider":"aws-lc-rs","server_provider":"aws-lc-rs","client_offers":"X25519MLKEM768,X25519,secp256r1,secp384r1","version":"TLSv1_3","suite":"TLS13_AES_256_GCM_SHA384","group":"X25519MLKEM768","alpn":"none","handshake_ms":0}
+
+## Build cost and reproducibility (spike, not zenvoyd)
+
+- cargo build --release, clean target dir: ring only 15.5 s; ring + aws-lc-rs 23.4 s wall.
+  cargo --timings: aws-lc-sys 0.47.0 build script (C compile via cc) 14.1 s; ring build script 4.0 s.
+  No cmake on this host (aws-lc-sys 0.47 built with gcc only); nasm not needed on x86_64 Linux.
+- Reproducibility, same method as .github/workflows/release.yml (codegen-units=1, strip=symbols,
+  SOURCE_DATE_EPOCH=0, --remap-path-prefix for the checkout and ~/.cargo), two copies in different
+  paths with separate target dirs, --no-default-features --features aws:
+  f573a96bedd1c28a9486b5e6b01a89dd007a9b36760066e233d4f80e7b4c2490  a/target/release/pq-tls-handshake-spike
+  f573a96bedd1c28a9486b5e6b01a89dd007a9b36760066e233d4f80e7b4c2490  b/target/release/pq-tls-handshake-spike
+  No home-directory path in the binary (strings | grep: 0 matches).
+
+## What this shows
+- Today (ring) every handshake, to lightwalletd and to a merchant, uses classical X25519.
+- With aws-lc-rs the same client offers X25519MLKEM768 first and every public server tested chose it.
+- A server that does not offer ML-KEM (the demo merchant on ring) falls back to X25519 without error.
+
+## What this does not show
+- zenvoyd itself with aws-lc-rs: the provider switch is not coded yet (the ADR comes first).
+- Other lightwalletd operators, other merchants, or the path through Tor (exit-side TLS); n=1 run each.
+- Handshake time: handshake_ms includes the TCP connect and is not a benchmark (aws-lc-rs runs were 0-80 ms slower here, n=1).
+- Reproducibility of zenvoyd with aws-lc-rs on the release runner (ubuntu-22.04): to run after the switch.
+- Anything about the Zcash pool: TLS protects transport metadata, not the on-chain note encryption.
