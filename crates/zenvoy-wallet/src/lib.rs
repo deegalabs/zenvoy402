@@ -246,6 +246,8 @@ pub struct WalletStatus {
 
 impl WalletStatus {
     /// #219: part of the balance is in Orchard or Sapling notes, which this wallet never spends.
+    /// Transparent value is not counted: the wallet never sees any (#225, see
+    /// `Wallet::has_funds_outside_ironwood`).
     pub fn has_funds_outside_ironwood(&self) -> bool {
         self.orchard_total > 0 || self.sapling_total > 0
     }
@@ -772,6 +774,9 @@ impl Wallet {
     }
 
     /// Whether any Orchard or Sapling value (confirmed or not) is held by the account.
+    /// Transparent value is not looked at because this wallet never sees any: it is built
+    /// without zcash_client_sqlite's `transparent-inputs` feature and hands out Orchard-receiver
+    /// addresses only (#225; pinned by `transparent_value_is_not_counted_by_this_wallet`).
     fn has_funds_outside_ironwood(&self) -> Result<bool, WalletError> {
         let summary = self
             .db
@@ -2051,6 +2056,79 @@ mod tests {
         let refused = w.propose(request, NoteSplit::new(1, 0).unwrap());
         assert!(
             matches!(&refused, Err(WalletError::FundsOutsideIronwood)),
+            "{refused:?}"
+        );
+    }
+
+    /// #225: this wallet is built without zcash_client_sqlite's `transparent-inputs` feature and
+    /// hands out Orchard-receiver addresses only, so it never counts transparent value. A
+    /// transparent output recorded in the database for the account is invisible: the status
+    /// reports nothing outside Ironwood and a shortfall stays plain "insufficient funds".
+    /// The first assert (the summary's unshielded balance is zero) is the tripwire: it fails
+    /// when the wallet is built with `transparent-inputs` (red-checked). The other two record
+    /// today's behaviour and would not fail on their own, because `has_funds_outside_ironwood`
+    /// reads only Orchard and Sapling and the Ironwood-only spend policy ignores transparent
+    /// inputs. When the tripwire fires, the shortfall message
+    /// ([`WalletError::FundsOutsideIronwood`] and `has_funds_outside_ironwood`) must name it.
+    #[test]
+    fn transparent_value_is_not_counted_by_this_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let (account_id, address_id, address): (i64, i64, String) = conn
+            .query_row(
+                "SELECT account_id, id, address FROM addresses LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let height = TIP - 50;
+        conn.execute(
+            "INSERT OR IGNORE INTO blocks (height, hash, time, sapling_tree,
+                 sapling_commitment_tree_size, orchard_commitment_tree_size,
+                 ironwood_commitment_tree_size, sapling_output_count, orchard_action_count,
+                 ironwood_action_count)
+             VALUES (?1, ?2, 0, x'00', 0, 0, 0, 0, 0, 0)",
+            rusqlite::params![height, [height as u8; 32].to_vec()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transactions (id_tx, txid, block, mined_height, min_observed_height)
+             VALUES (60, ?1, ?2, ?2, 1)",
+            rusqlite::params![[60u8; 32].to_vec(), height],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transparent_received_outputs
+                (id, transaction_id, output_index, account_id, address, script, value_zat,
+                 max_observed_unspent_height, address_id)
+             VALUES (1, 60, 0, ?1, ?2, x'76a914070707070707070707070707070707070707070788ac',
+                     5000000, ?3, ?4)",
+            rusqlite::params![account_id, address, TIP, address_id],
+        )
+        .unwrap();
+        let held: i64 = conn
+            .query_row(
+                "SELECT SUM(value_zat) FROM transparent_received_outputs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 5_000_000, "the fixture holds transparent value");
+        drop(conn);
+
+        let summary =
+            w.db.get_wallet_summary(ConfirmationsPolicy::default())
+                .unwrap()
+                .unwrap();
+        let account = w.account().unwrap();
+        let balance = summary.account_balances().get(&account).unwrap();
+        assert!(balance.unshielded_balance().total().is_zero());
+        assert!(!w.has_funds_outside_ironwood().unwrap());
+        let request = self_payment(&mut w, 1_500_000);
+        let refused = w.propose(request, NoteSplit::new(1, 0).unwrap());
+        assert!(
+            matches!(&refused, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
             "{refused:?}"
         );
     }
