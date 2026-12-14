@@ -3,7 +3,7 @@
 - **Status:** Accepted (2026-12-08, Daniel)
 - **Date:** 2026-12-08
 
-**Amendment 2026-12-14 (#224):** `demo/gate2-cipherpay` (the explorer shim and the watcher) now installs `aws-lc-rs` as well, with one install site per binary, so a new gate 2 run offers X25519MLKEM768 first to lightwalletd. The recorded run of 2026-11-20 ([transcript](../../results/20261120T0115Z-gate2-cipherpay-transcript.txt)) used `ring`, so X25519 by the 2026-12-08 measurement in the Context (the transcript does not record the group). Item 6 below is otherwise unchanged. Demo code.
+**Amendment 2026-12-14 (#224):** `demo/gate2-cipherpay` (the explorer shim and the watcher) now installs `aws-lc-rs` as well, with one install site per binary, so a new gate 2 run should offer X25519MLKEM768 first to lightwalletd (not captured for gate 2). The recorded run of 2026-11-20 ([transcript](../../results/20261120T0115Z-gate2-cipherpay-transcript.txt)) used `ring`, so X25519 by the 2026-12-08 measurement in the Context (the transcript does not record the group). The sentence of item 6 saying that `demo/gate2-cipherpay` stays on `ring` no longer holds; the rest of item 6 is unchanged. Demo code.
 
 ## Context
 
