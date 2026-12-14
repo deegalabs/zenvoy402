@@ -342,7 +342,11 @@ async fn block_loop(server: String, poll: Duration, timeout: Duration) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // ADR-0040 amendment 2026-12-14 (#224): aws-lc-rs, hybrid X25519MLKEM768 first, like
+    // zenvoyd and the demo merchant; one install site per binary. Demo code.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a TLS provider was already installed"))?;
     let cli = Cli::parse();
     let timeout = Duration::from_secs(cli.timeout_secs);
     let poll = Duration::from_millis(cli.poll_ms.max(200));
