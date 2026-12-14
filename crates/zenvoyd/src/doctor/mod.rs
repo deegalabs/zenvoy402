@@ -269,8 +269,8 @@ pub static OPER_03: CheckDef = CheckDef {
 pub static OPER_04: CheckDef = CheckDef {
     id: "OPER-04",
     section: Section::Operator,
-    title: "The operator's other session resources: not built",
-    refs: &["ADR-0023"],
+    title: "Tested as the agent: it cannot list, enter or write the operator's runtime directory (/run/user/<uid>)",
+    refs: &["ADR-0023", "ADR-0028"],
 };
 pub static FILE_01: CheckDef = CheckDef {
     id: "FILE-01",
@@ -430,6 +430,8 @@ pub static NOT_COVERED: &[&str] = &[
     "ledger structure: not read by the doctor",
     "memory and logs sections: registered, not built (MEM-* are not built yet, LOG-01 waits for PR #85)",
     "unit properties outside UNIT-03's reference table: not compared",
+    "the operator's login outside its home and runtime directory: not checked; OPER-03 covers \
+     the home directory and OPER-04 /run/user/<uid> only",
     "binary provenance: TRUST-01 and TRUST-02 show who controls a path, not what was built",
     "what the doctor cannot see: kernel-level and network-level paths to root, anything it has \
      no check for, changes after the run, and an operator session that can edit the doctor; it \

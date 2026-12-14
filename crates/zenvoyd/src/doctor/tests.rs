@@ -240,9 +240,19 @@ fn probe_host(s: &mut FakeSys) {
         .probe("/home/daniel", Access::Read, EACCES)
         .probe("/home/daniel", Access::Exec, EACCES)
         .probe("/home/daniel", Access::Write, EACCES)
+        .probe("/home", Access::Write, EACCES)
+        // The operator's runtime directory, as logind creates it (OPER-04).
+        .dir("/run/user", 0, 0, 0o755)
+        .probe("/run/user", Access::Write, EACCES)
+        .dir("/run/user/1000", 1000, 1000, 0o700)
+        .probe("/run/user/1000", Access::Read, EACCES)
+        .probe("/run/user/1000", Access::Exec, EACCES)
+        .probe("/run/user/1000", Access::Write, EACCES)
         .dir("/home/agent", 1001, 1001, 0o750)
         .probe("/home/agent", Access::Exec, Ok(()))
         .dir("/run", 0, 0, 0o755)
+        // OPER-04's walk to /run/user probes each directory on the way for write.
+        .probe("/run", Access::Write, EACCES)
         .dir("/run/zenvoy", 998, 1500, 0o750)
         .socket(SOCKET, 998, 1500, 0o660)
         .probe("/run/zenvoy", Access::Exec, Ok(()))
@@ -311,7 +321,7 @@ pub fn by_id<'a>(r: &'a Report, id: &str) -> &'a Check {
 
 /// Checks registered before they are built: always NOT CHECKED, so exit 0 needs an explicit
 /// --allowed-not-checked for each.
-pub const NOT_BUILT: &[&str] = &["OPER-04", "MEM-01", "MEM-02", "MEM-03", "LOG-01"];
+pub const NOT_BUILT: &[&str] = &["MEM-01", "MEM-02", "MEM-03", "LOG-01"];
 
 #[test]
 fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
@@ -329,7 +339,7 @@ fn the_reference_deployment_reaches_exit_0_only_with_unbuilt_checks_allowed() {
             c.def.id, c.reason_code, c.reason
         );
     }
-    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_built");
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "denied");
     assert_eq!(r.checks.len(), CHECKS.len());
     assert_eq!(
         r.exit_code(),
@@ -478,6 +488,26 @@ fn the_not_covered_block_is_printed_and_never_counted() {
     let c = r.counts();
     assert_eq!(c.pass + c.fail + c.not_checked, CHECKS.len());
     assert!(text.contains("point-in-time snapshot; a later change invalidates it"));
+}
+
+/// OPER-04 is built: its title says what it tests, no check outside `NOT_BUILT` calls itself
+/// not built, and the "Not covered" block names what OPER-03 and OPER-04 leave out.
+#[test]
+fn oper04_title_and_its_not_covered_line_are_pinned() {
+    assert_eq!(
+        OPER_04.title,
+        "Tested as the agent: it cannot list, enter or write the operator's runtime directory (/run/user/<uid>)"
+    );
+    for c in CHECKS {
+        if !NOT_BUILT.contains(&c.id) {
+            assert!(!c.title.contains("not built"), "{}: {}", c.id, c.title);
+        }
+    }
+    let line = "the operator's login outside its home and runtime directory: not checked; OPER-03 \
+                covers the home directory and OPER-04 /run/user/<uid> only";
+    assert!(NOT_COVERED.contains(&line));
+    let (s, o) = reference();
+    assert!(run(&s, &o, "linux").render_human().contains(line));
 }
 
 fn status_lines(text: &str) -> usize {

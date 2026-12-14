@@ -1,6 +1,6 @@
 //! Checks observed as the agent account (ADR-0028): PROBE-01, PROBE-02, ACCT-08..11, OPER-03
-//! (the operator's home directory), FILE-05, SOCK-02, UNIT-05, OPER-04 (registered, not built),
-//! and the probe halves of FILE-02 and UNIT-01 (their root-side halves are in `files.rs` and
+//! (the operator's home directory), OPER-04 (the operator's runtime directory), FILE-05, SOCK-02,
+//! UNIT-05, and the probe halves of FILE-02 and UNIT-01 (their root-side halves are in `files.rs` and
 //! `unit.rs`).
 //!
 //! For each agent, the root side first decides which paths exist (`lstat`; absence is decided
@@ -24,6 +24,7 @@ use super::{
     combine,
     probe::{self, Access, Answer, Probe, Target},
     sys::{Kind, Sys, SysError},
+    trust::{walk_owned, Walk},
     CheckDef, Finding, Options, ACCT_08, ACCT_09, ACCT_10, ACCT_11, FILE_02, FILE_05, OPER_03,
     OPER_04, PROBE_01, PROBE_02, SOCK_02, UNIT_01, UNIT_05,
 };
@@ -63,10 +64,10 @@ const ROOT_EXECUTED: &[&str] = &[
 
 const DIR_MAX: usize = 4096;
 
-/// The probe checks in report order (OPER-04, not built, is added separately in `checks`).
+/// The probe checks (the report order is `CHECKS`).
 const PROBED: &[&CheckDef] = &[
-    &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &OPER_03, &FILE_05, &SOCK_02,
-    &UNIT_05,
+    &PROBE_01, &PROBE_02, &ACCT_08, &ACCT_09, &ACCT_10, &ACCT_11, &OPER_03, &OPER_04, &FILE_05,
+    &SOCK_02, &UNIT_05,
 ];
 
 /// Checks with a probe half only: their findings are returned to the caller, which folds them
@@ -423,65 +424,269 @@ fn plan_journals(pl: &mut Planner, part: &mut Part, base: &str, uid: u32) -> (us
     (skipped, other)
 }
 
-/// Where OPER-03 looks: the identified operator's home directory, or why it cannot.
-type OperatorHome = Result<PathBuf, (&'static str, String)>;
+/// Where OPER-03 and OPER-04 look: the identified operator's home directory or runtime
+/// directory (`/run/user/<uid>`), with the operator's uid, which must own it; or why they cannot.
+type OperatorPath = Result<(PathBuf, u32), (&'static str, String)>;
 
-fn operator_home(ctx: &Context) -> OperatorHome {
-    let uid = ctx.operator.uid.ok_or((
-        "unknown_operator",
-        "the operator could not be identified; pass --operator-user".to_string(),
-    ))?;
-    match ctx.db.user(&uid.to_string()) {
-        Lookup::Found(pw) => match pw.home {
-            Some(h) if h.starts_with('/') => Ok(PathBuf::from(h)),
-            _ => Err((
-                "no_home",
-                format!(
-                    "the operator account {} has no absolute home directory",
-                    pw.name
-                ),
-            )),
-        },
-        Lookup::Absent => Err((
+struct OperatorPaths {
+    home: OperatorPath,
+    runtime: OperatorPath,
+}
+
+fn operator_paths(ctx: &Context) -> OperatorPaths {
+    let Some(uid) = ctx.operator.uid else {
+        let e = (
             "unknown_operator",
-            format!("operator uid {uid} has no account"),
-        )),
-        Lookup::Unknown(e) => Err(("lookup_failed", e)),
+            "the operator could not be identified; pass --operator-user".to_string(),
+        );
+        return OperatorPaths {
+            home: Err(e.clone()),
+            runtime: Err(e),
+        };
+    };
+    match ctx.db.user(&uid.to_string()) {
+        // The account found must carry the uid that was identified.
+        Lookup::Found(pw) if pw.uid != uid => {
+            let e = (
+                "lookup_failed",
+                format!(
+                    "the lookup of operator uid {uid} answered the account {} with uid {}",
+                    pw.name, pw.uid
+                ),
+            );
+            OperatorPaths {
+                home: Err(e.clone()),
+                runtime: Err(e),
+            }
+        }
+        Lookup::Found(pw) => OperatorPaths {
+            home: match pw.home {
+                Some(h) if h.starts_with('/') => Ok((PathBuf::from(h), uid)),
+                _ => Err((
+                    "no_home",
+                    format!(
+                        "the operator account {} has no absolute home directory",
+                        pw.name
+                    ),
+                )),
+            },
+            runtime: Ok((PathBuf::from(format!("/run/user/{uid}")), uid)),
+        },
+        Lookup::Absent => {
+            let e = (
+                "unknown_operator",
+                format!("operator uid {uid} has no account"),
+            );
+            OperatorPaths {
+                home: Err(e.clone()),
+                runtime: Err(e),
+            }
+        }
+        Lookup::Unknown(e) => OperatorPaths {
+            home: Err(("lookup_failed", e.clone())),
+            runtime: Err(("lookup_failed", e)),
+        },
     }
 }
 
-/// OPER-03: the operator's home directory may not be listed, entered or written by the agent.
-/// Absence is not a PASS here: a missing home is NOT CHECKED.
-fn plan_oper03(pl: &mut Planner, home: &OperatorHome) -> Part {
-    let mut p = Part {
-        fail_hint: Some(
-            " (common where home directories are created 0755; make the operator's home 0750 or 0700)",
-        ),
-        ..Part::default()
-    };
-    let home = match home {
-        Ok(h) => h,
+fn kind_text(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Dir => "a directory",
+        Kind::File => "a regular file",
+        Kind::Symlink => "a symlink",
+        Kind::Socket => "a socket",
+        Kind::Other => "a device or FIFO",
+    }
+}
+
+/// The links a walk followed, said in the reason: empty when there were none.
+fn links_text(links: &[(PathBuf, PathBuf)]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    let each: Vec<String> = links
+        .iter()
+        .map(|(l, t)| format!("{} is a symlink to {}", l.display(), t.display()))
+        .collect();
+    format!(" (followed on the way: {})", each.join(", "))
+}
+
+/// What OPER-03 and OPER-04 report when their path does not exist: a code and the text after
+/// "<path> does not exist (root lstat)".
+struct AbsentAs {
+    code: &'static str,
+    then: &'static str,
+}
+
+/// OPER-03 and OPER-04: the operator's directory at `path`. Every directory from `/` to the one
+/// that holds it is walked as consumed with the walk FILE-02 uses (`trust::walk_owned`, links
+/// followed as the kernel does) and must be owned by root with no group or other write; unlike
+/// FILE-02, a step that is not is NOT CHECKED here, not FAIL. Each directory of the walk is
+/// probed for write as the agent. The path itself, where the walk leads, is judged by root
+/// `lstat` without following a link: a directory owned by the operator, then probed for list,
+/// enter and write. Anything else is NOT CHECKED and nothing under it is probed.
+fn plan_operator_dir(pl: &mut Planner, path: &OperatorPath, absent: AbsentAs) -> Part {
+    let mut p = Part::default();
+    let (path, operator) = match path {
+        Ok((d, uid)) => (d, *uid),
         Err((code, why)) => {
             p.pre.push(Finding::not_checked(code, why.clone()));
             return p;
         }
     };
-    match pl.sys.lstat(home) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        p.pre.push(Finding::not_checked(
+            "untrusted_parent",
+            format!(
+                "{} has no parent directory, so it was not probed",
+                path.display()
+            ),
+        ));
+        return p;
+    };
+    let out = walk_owned(pl.sys, parent, &[0]);
+    let via = links_text(&out.links);
+    match &out.walk {
+        Walk::Trusted => {}
+        Walk::Untrusted(why) => {
+            p.pre.push(Finding::not_checked(
+                "untrusted_parent",
+                format!(
+                    "{why}{via}; every directory from / to the one that holds {} must be owned by root with no group or other write (root lstat, links followed), so it was not probed",
+                    path.display()
+                ),
+            ));
+            return p;
+        }
+        Walk::Missing(why) => {
+            p.pre.push(Finding::not_checked(
+                absent.code,
+                format!(
+                    "{why}{via}, so {} does not exist (root lstat){}",
+                    path.display(),
+                    absent.then
+                ),
+            ));
+            return p;
+        }
+        Walk::NotChecked(why) => {
+            p.pre.push(Finding::not_checked(
+                "unobservable",
+                format!("{why}{via} (root, walking to {})", path.display()),
+            ));
+            return p;
+        }
+    }
+    // The walk ends on a directory only when it put it in `dirs`.
+    let holder = match pl.sys.lstat(&out.end) {
+        Ok(m) if out.dirs.contains(&out.end) && m.kind == Kind::Dir => m,
+        Ok(m) => {
+            p.pre.push(Finding::not_checked(
+                "untrusted_parent",
+                format!(
+                    "{} is not a directory, it is {} (root lstat){via}; the path that holds {} must be a directory, so it was not probed",
+                    out.end.display(),
+                    kind_text(m.kind),
+                    path.display()
+                ),
+            ));
+            return p;
+        }
+        Err(e) => {
+            p.pre.push(Finding::not_checked(
+                "unobservable",
+                format!("{}: root lstat: {}", out.end.display(), e.describe()),
+            ));
+            return p;
+        }
+    };
+    // Where the kernel resolves the path to; its last component is never followed.
+    let dir = out.end.join(name);
+    match pl.sys.lstat(&dir) {
         Err(SysError::NotFound) => p.pre.push(Finding::not_checked(
-            "home_absent",
-            format!("{} does not exist (root lstat)", home.display()),
+            absent.code,
+            format!("{} does not exist (root lstat){}", dir.display(), absent.then),
         )),
         Err(e) => p.pre.push(Finding::not_checked(
             "unobservable",
-            format!("{}: root lstat: {}", home.display(), e.describe()),
+            format!("{}: root lstat: {}", dir.display(), e.describe()),
         )),
-        Ok(_) => {
+        Ok(m) if m.kind != Kind::Dir => p.pre.push(Finding::not_checked(
+            "not_a_directory",
+            format!(
+                "{} is not a directory, it is {} (root lstat), so it was not probed",
+                dir.display(),
+                kind_text(m.kind)
+            ),
+        )),
+        // A PASS says the directory is the operator's, so it must be owned by the operator.
+        Ok(m) if m.uid != operator => p.pre.push(Finding::not_checked(
+            "unexpected_owner",
+            format!(
+                "{} is owned by uid {}, not by the operator (uid {operator}) (root lstat), so it was not probed",
+                dir.display(),
+                m.uid
+            ),
+        )),
+        Ok(m) => {
+            p.notes.push(format!(
+                "{}: a directory owned by uid {}, mode {:04o}",
+                dir.display(),
+                m.uid,
+                m.mode & 0o7777
+            ));
+            p.notes.push(format!(
+                "the {} directories from / to {} are owned by root with no group or other write{via}; {}: a directory owned by uid 0, mode {:04o}",
+                out.dirs.len(),
+                out.end.display(),
+                out.end.display(),
+                holder.mode & 0o7777
+            ));
+            for d in &out.dirs {
+                let plan = pl.push(d, Access::Write);
+                p.items.push(pl.mk(d, Access::Write, plan));
+            }
             for access in [Access::Read, Access::Exec, Access::Write] {
-                let plan = pl.push(home, access);
-                p.items.push(pl.mk(home, access, plan));
+                let plan = pl.push(&dir, access);
+                p.items.push(pl.mk(&dir, access, plan));
             }
         }
     }
+    p
+}
+
+/// OPER-03: the operator's home directory may not be listed, entered or written by the agent.
+/// Absence is not a PASS here: a missing home is NOT CHECKED.
+fn plan_oper03(pl: &mut Planner, home: &OperatorPath) -> Part {
+    let mut p = plan_operator_dir(
+        pl,
+        home,
+        AbsentAs {
+            code: "home_absent",
+            then: "",
+        },
+    );
+    p.fail_hint = Some(
+        " (common where home directories are created 0755; make the operator's home 0750 or 0700)",
+    );
+    p
+}
+
+/// OPER-04: the operator's runtime directory (`/run/user/<uid>`) may not be listed, entered or
+/// written by the agent. It is observed when it exists (normally a login session is open); an
+/// absent one is NOT CHECKED, as is anything that is not a directory owned by the operator.
+fn plan_oper04(pl: &mut Planner, runtime: &OperatorPath) -> Part {
+    let mut p = plan_operator_dir(
+        pl,
+        runtime,
+        AbsentAs {
+            code: "runtime_dir_absent",
+            then: ", so nothing was observed; usually the operator has no login session now",
+        },
+    );
+    p.fail_hint = Some(
+        " (logind creates it 0700 owned by the operator; something changed its mode or owner)",
+    );
     p
 }
 
@@ -491,7 +696,7 @@ fn plan_agent(
     extra: &Extra,
     pw: &Pw,
     gids: &BTreeSet<u32>,
-    home: &OperatorHome,
+    operator: &OperatorPaths,
 ) -> AgentPlan {
     let mut pl = Planner {
         sys,
@@ -586,7 +791,8 @@ fn plan_agent(
 
     parts.insert(FILE_05.id, plan_file05(&mut pl, opts));
     parts.insert(SOCK_02.id, plan_sock02(&mut pl, opts));
-    parts.insert(OPER_03.id, plan_oper03(&mut pl, home));
+    parts.insert(OPER_03.id, plan_oper03(&mut pl, &operator.home));
+    parts.insert(OPER_04.id, plan_oper04(&mut pl, &operator.runtime));
     parts.insert(
         FILE_02.id,
         plan_present(&mut pl, &extra.ancestors, Access::Write),
@@ -809,7 +1015,7 @@ fn probe_agent(
     opts: &Options,
     extra: &Extra,
     pw: &Pw,
-    home: &OperatorHome,
+    operator: &OperatorPaths,
     findings: &mut BTreeMap<&'static str, Vec<Finding>>,
 ) {
     if pw.uid == 0 || pw.gid == 0 {
@@ -829,7 +1035,7 @@ fn probe_agent(
             return;
         }
     };
-    let plan = plan_agent(ctx.sys, opts, extra, pw, &gids, home);
+    let plan = plan_agent(ctx.sys, opts, extra, pw, &gids, operator);
     let Some((control_path, control_i)) = plan.control.clone() else {
         all(
             findings,
@@ -991,12 +1197,12 @@ pub fn checks(
             &Finding::not_checked(probe::PRECONDITION_CODE, e),
         );
     } else {
-        let home = operator_home(ctx);
+        let operator = operator_paths(ctx);
         for pw in agents {
-            probe_agent(ctx, opts, extra, pw, &home, &mut findings);
+            probe_agent(ctx, opts, extra, pw, &operator, &mut findings);
         }
     }
-    let mut out: Vec<Check> = PROBED
+    let out: Vec<Check> = PROBED
         .iter()
         .map(|def| {
             combine(
@@ -1009,10 +1215,6 @@ pub fn checks(
             )
         })
         .collect();
-    out.push(Check::new(&OPER_04).not_checked(
-        "not_built",
-        "not built in this version (#34); exit 0 needs --allowed-not-checked OPER-04",
-    ));
     let mut halves = BTreeMap::new();
     for def in PROBE_HALF {
         let mut fs = findings.remove(def.id).unwrap_or_default();
