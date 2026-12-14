@@ -107,6 +107,9 @@ mod tests {
         );
     }
 
+    /// The only non-test files allowed to install or build a TLS provider, relative to `crates/`.
+    const PROVIDER_ALLOWLIST: &[&str] = &["zenvoyd/src/tls.rs"];
+
     /// Tripwire (ADR-0040): `main` installs the provider before anything else, and no other
     /// non-test code in the product crates installs one, builds a TLS config with its own
     /// provider, hands a client a preconfigured TLS config, or names the ring provider.
@@ -116,9 +119,10 @@ mod tests {
     /// text after its `#[cfg(test)]\nmod tests`). `demo/` is out of scope: it is demo code,
     /// each demo binary installs aws-lc-rs once as the first statement of its own `main`
     /// (ADR-0040 amendment for #226), and it is checked by review, not by this test.
-    /// The only non-test files allowed to install or build a TLS provider.
-    const PROVIDER_ALLOWLIST: &[&str] = &["zenvoyd/src/tls.rs"];
-
+    ///
+    /// Limits: a source scan cannot see a Cargo feature that switches a dependency to ring, a
+    /// custom tonic connector (`connect_with_connector`), a third-party provider crate, or a
+    /// name assembled to evade the patterns. Those are checked by review and by `cargo deny`.
     #[test]
     fn the_provider_has_one_install_site_run_first() {
         let main = include_str!("main.rs");
@@ -131,9 +135,16 @@ mod tests {
             "main must call install_tls_provider() first"
         );
 
+        // The scan covers `crates/`; a new workspace member outside it needs a decision here.
+        let root = include_str!("../../../Cargo.toml");
+        assert!(
+            root.contains("members = [\"crates/*\", \"demo/*\"]"),
+            "workspace members changed: extend this tripwire's scope or record why not"
+        );
+
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut offenders = Vec::new();
-        let mut stack = vec![crates];
+        let mut stack = vec![crates.clone()];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -143,23 +154,39 @@ mod tests {
                     }
                     continue;
                 }
+                let rel = path.strip_prefix(&crates).unwrap();
                 if path.extension().is_none_or(|e| e != "rs")
-                    || path.components().any(|c| c.as_os_str() == "tests")
-                    || PROVIDER_ALLOWLIST.iter().any(|a| path.ends_with(a))
+                    || rel.components().any(|c| c.as_os_str() == "tests")
+                    || PROVIDER_ALLOWLIST
+                        .iter()
+                        .any(|a| rel == std::path::Path::new(a))
                 {
                     continue;
                 }
                 let src = std::fs::read_to_string(&path).unwrap();
-                // Unit tests sit after the module's `#[cfg(test)]` block starts.
-                let product = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+                // A module's unit tests are skipped: from `#[cfg(test)]\nmod tests` to the
+                // module's closing brace at column 0. Code after it is scanned.
+                let product = match src.split_once("#[cfg(test)]\nmod tests") {
+                    Some((before, rest)) => {
+                        let after = rest.split_once("\n}\n").map_or("", |(_, a)| a);
+                        format!("{before}{after}")
+                    }
+                    None => src.clone(),
+                };
                 // A client built with its own provider would bypass the process default too.
                 if [
                     "install_default(",
                     "builder_with_provider(",
                     "with_provider_and_",
                     "use_preconfigured_tls(",
+                    "builder_with_details(",
+                    // A client held to TLS 1.2 has no hybrid group, whatever its provider.
+                    "with_protocol_versions(",
+                    "max_tls_version(",
+                    "TLS12",
                     "crypto::ring",
-                    "ring::default_provider(",
+                    "crypto::{",
+                    "ring::default_provider",
                     "CryptoProvider {",
                 ]
                 .iter()
