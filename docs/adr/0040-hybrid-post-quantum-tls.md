@@ -13,8 +13,8 @@ default* `CryptoProvider` first: tonic 0.14.9 `src/transport/channel/service/tls
 0.12.28 `src/async_impl/client.rs:763`, Arti tor-rtcompat 0.43.0 `src/impls/rustls.rs:34-45` (the
 application is responsible for calling `CryptoProvider::install_default()`). zcash_client_backend's
 Tor client installs `ring` itself only when no default exists yet (`src/tor.rs:143-146`), so the
-order of installation matters. zenvoyd installs `ring` as that default
-(`crates/zenvoyd/src/main.rs:373`), after the `doctor` branch has returned. All read 2026-12-08.
+order of installation matters. Before this change zenvoyd installed `ring` as that default
+(`crates/zenvoyd/src/main.rs:373` at a1ebdfb), after the `doctor` branch had returned. All read 2026-12-08.
 
 The `ring` provider in rustls 0.23.46 offers X25519, secp256r1 and secp384r1 only
 (`src/crypto/ring/mod.rs:180`). The `aws-lc-rs` provider offers the hybrid group X25519MLKEM768,
@@ -92,8 +92,8 @@ itself.
    the same single install site. It is demo code; the change is for the demonstration only.
    `demo/gate2-cipherpay` stays on `ring` (a recorded gate run), though it compiles aws-lc as part
    of the workspace.
-7. Arti's relay links also get the hybrid group where a relay offers it. This is a side effect of
-   the process default and is not claimed: Tor circuit handshakes (ntor v3) stay classical, and Arti
+7. Arti's relay links take the same process default, so they would offer the hybrid group to a
+   relay that supports it (not measured, not claimed): Tor circuit handshakes (ntor v3) stay classical, and Arti
    PQ is tracked in #211.
 
 ## Alternatives rejected
@@ -150,10 +150,9 @@ itself.
   pkg-config; it gains aws-lc-rs, aws-lc-sys, cmake (the crate; the cmake program was not needed),
   dunce and fs_extra; the exact diff is recorded with the change. rustls always enables aws-lc-rs'
   `prebuilt-nasm` feature: on Windows the build links 26 prebuilt `.obj` files shipped in
-  aws-lc-sys instead of assembling them from source. `cargo deny check` with the repository's
-  `deny.toml` passed on the spike's tree (advisories, bans, licences, sources); the local advisory
-  database of 2026-12-08 lists no open advisory for aws-lc-sys 0.47.0. To re-run on the workspace
-  after the change.
+  aws-lc-sys instead of assembling them from source. `cargo deny check` is part of CI (`deny`
+  job) and runs on the workspace with this change; a run on the spike's tree on 2026-12-08 reported
+  no advisory for aws-lc-sys 0.47.0 (output not kept).
 - Fingerprint: our ClientHello changes (an extra 1,216-byte key share and the wider list of
   signature schemes). The provider Arti recommends is `aws-lc-rs` (tor-rtcompat 0.43.0 doc
   comment, `src/impls/rustls.rs:34-45`), so the Tor link layer moves towards upstream Arti, not

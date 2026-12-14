@@ -22,7 +22,7 @@ the settings of `.github/workflows/release.yml`: `CARGO_PROFILE_RELEASE_CODEGEN_
 
 - `a` and `b` are bit-identical: full SHA-256
   `9fb9152579a3764acaa64e7a887b014d77332870ff76c15473de6e44ceb6207a`.
-- The switch adds 2,751,272 bytes (+3.5 %) to the stripped binary and about 61–84 s (+27–37 %) to a cold release
+- The switch adds 2,751,272 bytes (+3.5 %) to the stripped binary and about 61 to 84 s (+27 to 37 %) to a cold release
   build on this host.
 - `readelf -d` of build `a` lists only `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` and `ld-linux-x86-64.so.2` as
   NEEDED: no shared libcrypto or libssl, so aws-lc is linked statically from the source aws-lc-sys ships.
