@@ -246,6 +246,8 @@ pub struct WalletStatus {
 
 impl WalletStatus {
     /// #219: part of the balance is in Orchard or Sapling notes, which this wallet never spends.
+    /// Transparent value is not counted: the wallet never sees any (#225, see
+    /// `Wallet::has_funds_outside_ironwood`).
     pub fn has_funds_outside_ironwood(&self) -> bool {
         self.orchard_total > 0 || self.sapling_total > 0
     }
@@ -2061,9 +2063,13 @@ mod tests {
     /// #225: this wallet is built without zcash_client_sqlite's `transparent-inputs` feature and
     /// hands out Orchard-receiver addresses only, so it never counts transparent value. A
     /// transparent output recorded in the database for the account is invisible: the status
-    /// reports nothing outside Ironwood and a shortfall stays plain "insufficient funds". This
-    /// test fails if a build ever starts counting transparent value; the shortfall message
-    /// ([`WalletError::FundsOutsideIronwood`] and `has_funds_outside_ironwood`) must then name it.
+    /// reports nothing outside Ironwood and a shortfall stays plain "insufficient funds".
+    /// The first assert (the summary's unshielded balance is zero) is the tripwire: it fails
+    /// when the wallet is built with `transparent-inputs` (red-checked). The other two record
+    /// today's behaviour and would not fail on their own, because `has_funds_outside_ironwood`
+    /// reads only Orchard and Sapling and the Ironwood-only spend policy ignores transparent
+    /// inputs. When the tripwire fires, the shortfall message
+    /// ([`WalletError::FundsOutsideIronwood`] and `has_funds_outside_ironwood`) must name it.
     #[test]
     fn transparent_value_is_not_counted_by_this_wallet() {
         let dir = tempfile::tempdir().unwrap();
