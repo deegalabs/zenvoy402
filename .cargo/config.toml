@@ -6,3 +6,6 @@
 # installed on the build host and links that instead, which would make the binary depend on the
 # host (ADR-0040, decision 5). `force` overrides a value set in the environment.
 AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }
+# aws-lc-sys reads the target-specific name before the plain one (builder/main.rs in 0.47.0), so
+# force it too for the release target; a value set in the environment would otherwise win.
+AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu = { value = "0", force = true }
