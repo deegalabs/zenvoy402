@@ -1253,8 +1253,9 @@ mod tests {
         let task = tokio::spawn(async move {
             if let Ok((tcp, _)) = listener.accept().await {
                 if let Ok(tls) = acceptor.accept(tcp).await {
-                    let group = tls.get_ref().1.negotiated_key_exchange_group();
-                    let _ = tx.send(group.map(|g| g.name()));
+                    let conn = tls.get_ref().1;
+                    let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+                    let _ = tx.send((group, conn.handshake_kind()));
                     // Hold the connection open until the test ends.
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 }
@@ -1275,7 +1276,14 @@ mod tests {
             .await
             .expect("the server saw no handshake")
             .expect("server task ended");
-        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        // A full handshake: the client offered the hybrid key share first, with no retry.
+        assert_eq!(
+            group,
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
         drop(client);
         task.abort();
     }
