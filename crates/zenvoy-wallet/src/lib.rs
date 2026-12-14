@@ -2030,6 +2030,31 @@ mod tests {
         );
     }
 
+    /// #219: a wallet whose funds are all in Orchard, with no Ironwood note at all, refuses with
+    /// the Orchard/Sapling message, not a bare proposal error, and never spends the Orchard note.
+    #[test]
+    fn a_wallet_with_only_orchard_notes_refuses_with_the_outside_ironwood_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // The helper copies the account and diversifier from the Ironwood note, then that note
+        // is removed, so the wallet holds Orchard value only.
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        add_orchard_note(&w, 50, TIP - 90, 2_000_000, rho(2));
+        rusqlite::Connection::open(&w.path)
+            .unwrap()
+            .execute("DELETE FROM ironwood_received_notes", [])
+            .unwrap();
+        assert!(w
+            .status(Zatoshis::ZERO)
+            .unwrap()
+            .has_funds_outside_ironwood());
+        let request = self_payment(&mut w, 500_000);
+        let refused = w.propose(request, NoteSplit::new(1, 0).unwrap());
+        assert!(
+            matches!(&refused, Err(WalletError::FundsOutsideIronwood)),
+            "{refused:?}"
+        );
+    }
+
     /// The network fee `propose` prices for a payment of 100,000 zats from one Ironwood note of
     /// 2,000,000 zats, on `network` with the chain tip at `tip` (so the transaction targets
     /// `tip + 1`), with the change split into `change_notes` notes of at least 100,000 zats.
