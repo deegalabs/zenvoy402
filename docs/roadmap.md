@@ -1,6 +1,6 @@
 # Roadmap
 
-Each phase ends with **evidence**, not a feeling of done. Testnet only until Phase 5.
+Each phase ends with **evidence**, not a feeling of done. Mainnet is opt-in and not ready (see [MAINNET-READINESS.md](MAINNET-READINESS.md)); every claim here rests on testnet evidence. Status updated 2026-12-14.
 
 ## Phase 0 — Ironwood spend spike (de-risk first) — ✅ DONE 2026-11-10
 
@@ -16,7 +16,7 @@ Exit: testnet txid(s) recorded, numbers recorded, ADR-0004 moved from Proposed t
 
 ## Phase 1 — Daemon and wallet core — ✅ DONE 2026-11-10
 
-Result: workspace (`zenvoy-keystore`, `zenvoy-wallet`, `zenvoyd`), 17 tests incl. 5 adversarial secret-leak tests, ADR-0008/0009. Testnet evidence: payment from a separate wallet received (`7d53e16a…2795`); daemon auto-split into 4 notes (`f67ef445…6ba1`) and stayed synced for ~9 min; 4 back-to-back payments in 31 s (`6afff179…`, `5fae205d…`, `4578694a…`, `e0547366…`), 5th rejected with insufficient balance. CI workflow written; runs once a GitHub remote exists.
+Result: workspace (`zenvoy-keystore`, `zenvoy-wallet`, `zenvoyd`), 17 tests incl. 5 adversarial secret-leak tests, ADR-0008/0009. Testnet evidence: payment from a separate wallet received (`7d53e16a…2795`); daemon auto-split into 4 notes (`f67ef445…6ba1`) and stayed synced for ~9 min; 4 back-to-back payments in 31 s (`6afff179…`, `5fae205d…`, `4578694a…`, `e0547366…`), 5th rejected with insufficient balance. CI workflow written (it now runs on pull requests, Linux only, and by hand on macOS and Windows; [CONTRIBUTING.md](../CONTRIBUTING.md#ci), #42).
 
 - Cargo workspace, CI matrix (Linux, macOS, Windows), `cargo deny`, clippy `-D warnings`.
 - `zenvoyd`: background sync worker, encrypted key store with human unlock at start, zeroization.
@@ -26,7 +26,7 @@ Exit: `zenvoyd` stays synced on testnet; key never appears in env, args, logs (t
 
 ## Phase 2 — Guard (policy + ledger) — ✅ DONE 2026-11-10
 
-Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, daemon auto-split). 32 unit + 9 process-level fail-closed tests. Live testnet: payments `5ed13c9d…a866` and `84feef0b…5a40` approved and committed; payee swap, unlisted domain and budget overrun denied; `ledger verify` OK. CI green on Linux/macOS/Windows at the end of Phase 2.
+Result: `zenvoy-guard` (ADR-0010) wired into every spend path (`send`, `split`, daemon auto-split). 32 unit + 9 process-level fail-closed tests. Live testnet: payments `5ed13c9d…a866` and `84feef0b…5a40` approved and committed; payee swap, unlisted domain and budget overrun denied; `ledger verify` OK. CI was green on Linux/macOS/Windows at the end of Phase 2 (as of 2026-11-10).
 
 - Policy: per-call cap, per-resource price cap, daily budget, domain allowlist, per-domain `payTo` pinning.
 - Append-only, tamper-evident ledger; fail closed on missing/corrupt state.
@@ -42,7 +42,7 @@ Carried into Phase 3: decision log with a stable `type` + `human_readable` field
 
 ## Phase 3 — x402 client and local API — ✅ DONE 2026-11-11 (with one item moved to Phase 4)
 
-Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status`, `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
+Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status` (`check` was later removed in favour of `pay_and_fetch` with `dry_run`, #79, [API.md](API.md#versioning)), `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
 
 **Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint was found (as of 2026-11-13, ADR-0002), and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
 
@@ -88,6 +88,30 @@ Progress (2026-11-11):
   - audit guide ([AUDIT.md](AUDIT.md));
   - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan);
   - isolated Docker Compose deployment with a CI smoke test (#14, ADR-0016); Linux is the only platform with demonstrated isolation (#16 deferred).
-- **Open, no maintainer input needed:** IPC connection/rate limits (#21), settling reservations interrupted by shutdown (#22), a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1–#3, #17, #18).
+- **Open, no maintainer input needed:** a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1–#3, #17, #18).
 - **Waiting for the maintainer:** external audit, forum thread, ZCG application, mainnet go/no-go ([MAINNET-READINESS.md](MAINNET-READINESS.md)), first release tag, repository visibility (enables provenance attestation).
-- **Out of scope for now:** prepaid sessions (#23, research), installers, macOS/Windows isolation (#16).
+- **Out of scope for now:** prepaid sessions (#23, closed as research; #168 holds the design), installers, macOS/Windows isolation (#16).
+- **Closed later:** IPC connection and rate limits (#21, ADR-0017) and settling reservations interrupted by shutdown (#22) are closed issues; [AUDIT.md](AUDIT.md) states what they leave bounded.
+
+## After Phase 5 (status 2026-12-14)
+
+**Shipped** (each with its ADR; tests and invariants in [INVARIANTS.md](INVARIANTS.md)):
+- agent API error contract with `retryable` and `owner_action` (ADR-0029);
+- deployment self-test `zenvoyd doctor` (ADR-0028; follow-ups in #34 and #103);
+- pending payments kept across restarts, so a retried request presents its proof instead of paying again (ADR-0030);
+- the guard's clock held to the wallet's chain view (ADR-0031);
+- merchant connections only to publicly routable addresses (ADR-0034);
+- mainnet refused when the start-up facts show no boundary (ADR-0036);
+- `zenvoyd ledger export` with every wallet spend classified (ADR-0037, status Proposed);
+- the ZIP 2009 fee priced at the target height (ADR-0038);
+- policy changes pay nothing until the operator accepts them (ADR-0039);
+- hybrid post-quantum TLS key exchange to lightwalletd and merchants, and Ironwood-only funding (ADR-0040, ADR-0001 amendment 2026-12-08).
+
+**Open, by issue:**
+- isolation claim wording (#31), macOS and Windows isolation (#16), mainnet boundary evidence (#170);
+- CI restore and cost (#42), doctor follow-ups (#34, #103);
+- pause on a wallet spend the guard did not authorise (#186), move Orchard and Sapling funds into Ironwood (#221), restore and withdraw (#35);
+- Tor default (#19), privacy defaults (#37), upstream post-quantum work (#211);
+- dependency advisories (#1, #2, #3, #17, #18, #66) and verified Sapling parameters (#6);
+- the rest of the open issues on GitHub (labels: dependencies, security, tech-debt, privacy).
+

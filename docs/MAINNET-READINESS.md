@@ -1,6 +1,6 @@
 # Mainnet readiness
 
-**Status (2026-11-13): NOT READY.** zenvoyd is pre-alpha, unaudited software. Every claim in this repository is backed by testnet evidence only ([PROOF.md](PROOF.md)).
+**Status (2026-12-14): NOT READY.** zenvoyd is pre-alpha, unaudited software. Every claim in this repository is backed by testnet evidence only ([PROOF.md](PROOF.md)).
 
 `zenvoyd --network mainnet` refuses to run unless `--allow-mainnet` is also passed (I-042). `zenvoyd run` on mainnet also refuses to start unless its own start-up facts show a boundary hint: a container (a marker file, PID 1's cgroup or an overlay root) or a service account (system uid) with a login uid that is unset or another uid, both read in the host's own user namespace (rootless and remapped containers need the flag), and a socket the group can connect to (`--socket-mode 660`). It refuses an owner-only socket, a daemon under a login account, and any start with no such evidence (an absent or unreadable login uid is not evidence; only a value that reads as unset is), unless `--allow-unisolated-mainnet` is passed (ADR-0036, I-189). This is a hint, not proof of isolation: it cannot see which account the agent uses. The flags acknowledge the risk; they do not make the software ready. Use it only with an amount you are prepared to lose.
 
@@ -13,7 +13,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Audit | No external security review of the guard, wallet integration, or isolation model. | Roadmap Phase 5 |
 | Privacy | Tor is available with `--tor` (ADR-0013) and stays opt-in after the latency benchmark of 2026-11-11 ([results/1794425676-tor-latency-i7-8750H-wsl2.json](../results/1794425676-tor-latency-i7-8750H-wsl2.json), n=5, i7-8750H under WSL2). That benchmark did not include a paid x402 payment over Tor; a default-on decision still needs one. The wallet birthday is bucketed to ~2.9-day windows (ADR-0015); the scan cost on mainnet is unmeasured. | ADR-0013, ADR-0015, #19 |
 | Deployment | Linux has a hardened systemd unit with a human unlock (ADR-0014) and a Docker Compose deployment checked in CI (ADR-0016). There are no macOS/Windows isolation equivalents. | #16 |
-| Supply chain | Seven advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66, #188 |
+| Supply chain | Seven advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66, `deny.toml` |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
 
 ## What is already in place
