@@ -1160,18 +1160,44 @@ fn an_entry_with_no_time_left_is_dropped_at_load_even_when_the_clock_is_behind()
         Instant::now(),
     )
     .unwrap();
+    // The smallest lifetime that leaves time: kept, and its proof still served.
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(
+        NewEntry {
+            lifetime_secs: 1,
+            ..made(id_of(2), TXID, Content::Proof(b"proof-two"))
+        },
+        Instant::now(),
+    )
+    .unwrap();
     drop(s);
-    // The store's clock is the ledger's T0 + 11, before the expiry: the entry is not
-    // expired, but the clamp to its own lifetime leaves it no time. It must not linger,
-    // counted against the cap and never served.
+    // The store's clock is the ledger's T0 + 11, before both expiries: neither entry is
+    // expired, but the clamp to its own lifetime leaves the first no time. It must not
+    // linger, counted against the cap and never served.
     let at = Instant::now();
-    let (s, report) = fx.load_at(T0 - 1_000).unwrap();
-    assert_eq!((s.len(), report.expired_dropped), (0, 1));
+    let (s, report) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        T0 - 1_000,
+        at,
+    )
+    .unwrap();
+    assert_eq!((s.len(), report.expired_dropped), (1, 1));
     assert!(s.get(&id_of(1), at).is_none());
-    // The file was rewritten without it.
+    assert_eq!(
+        s.get(&id_of(2), at).unwrap().remaining,
+        Duration::from_secs(1)
+    );
+    match s.open_proof(&id_of(2), at).unwrap() {
+        Opened::Proof(p) => assert_eq!(p.as_slice(), b"proof-two"),
+        _ => panic!("the kept entry's proof did not open"),
+    }
+    // The file was rewritten without the first.
     drop(s);
     let (s, report) = fx.load_at(T0 - 1_000).unwrap();
-    assert_eq!((s.len(), report.expired_dropped), (0, 0));
+    assert_eq!((s.len(), report.expired_dropped), (1, 0));
 }
 
 #[test]
@@ -2415,7 +2441,7 @@ proptest! {
             prop_assert_eq!(e.tor, *tor);
             // Never more than the entry's own lifetime, whatever the clock did.
             prop_assert_eq!(e.remaining, Duration::from_secs(left_of(*lifetime)));
-            match (s.open_proof(id, Instant::now()).unwrap(), *kind) {
+            match (s.open_proof(id, at).unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
                 (Opened::Unusable, k) if k > KIND_PROOF => {}
