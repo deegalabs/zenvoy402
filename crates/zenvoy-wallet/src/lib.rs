@@ -371,9 +371,19 @@ pub async fn connect(server: &str) -> Result<Client, WalletError> {
 /// Direct connection. Each call is bounded by `deadlines.request` up to its response headers,
 /// and HTTP/2 keepalive pings end a connection whose peer stopped answering mid-stream.
 async fn connect_direct(server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
+    connect_direct_with(server, deadlines, direct_tls_config()).await
+}
+
+/// [`connect_direct`] with its TLS settings passed in, so a test can add a CA and a domain and
+/// still go through the wallet's own channel builder (#223).
+async fn connect_direct_with(
+    server: &str,
+    deadlines: Deadlines,
+    tls: ClientTlsConfig,
+) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
         .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
-        .tls_config(direct_tls_config())?
+        .tls_config(tls)?
         .connect_timeout(deadlines.connect)
         .timeout(deadlines.request)
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -1194,11 +1204,13 @@ mod tests {
         task.abort();
     }
 
-    // #223: the lightwalletd channel, built by the wallet's own TLS builder, offers the hybrid
-    // group on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server prefers
-    // X25519MLKEM768 and also accepts X25519, so a client without the hybrid group gets X25519
-    // with no retry. The handshake is all that is needed; no gRPC is served.
-    // Red-checked 2026-12-14: with `ring` as the process provider this fails, negotiating X25519.
+    // #223: the lightwalletd channel, built by the wallet's own connector, offers the hybrid
+    // group first on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server
+    // accepts both X25519MLKEM768 and X25519 and rustls takes the client's order, so a client
+    // without the hybrid group, or with it second, gets X25519 with no retry. The handshake is
+    // all that is needed; no gRPC is served.
+    // Red-checked 2026-12-14: it fails (X25519) with `ring` as the process provider, and it
+    // fails when `connect_direct_with` ignores the TLS settings it is given.
     #[tokio::test]
     async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
         use std::sync::Arc;
@@ -1252,20 +1264,19 @@ mod tests {
         let tls = direct_tls_config()
             .ca_certificate(tonic::transport::Certificate::from_pem(ca_cert.pem()))
             .domain_name("localhost");
-        let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
-            .unwrap()
-            .tls_config(tls)
-            .unwrap()
-            .connect_timeout(Duration::from_secs(5))
-            .connect()
-            .await
-            .expect("the TLS handshake to the test server");
+        let client = connect_direct_with(
+            &format!("https://127.0.0.1:{port}"),
+            Deadlines::default(),
+            tls,
+        )
+        .await
+        .expect("the TLS handshake to the test server");
         let group = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .expect("the server saw no handshake")
             .expect("server task ended");
         assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
-        drop(channel);
+        drop(client);
         task.abort();
     }
 
