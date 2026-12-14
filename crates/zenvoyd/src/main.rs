@@ -2206,6 +2206,46 @@ mod agent_cli_tests {
 mod tests {
     use super::*;
 
+    /// I-207 / ADR-0040: the commands that open a TLS connection (lightwalletd or a merchant)
+    /// are the ones `main` refuses to start without the hybrid provider; the offline ones,
+    /// the kill switch among them, only warn.
+    #[test]
+    fn only_network_commands_refuse_to_start_without_the_hybrid_provider() {
+        let opens = |args: &[&str]| {
+            let mut argv = vec!["zenvoyd"];
+            argv.extend_from_slice(args);
+            opens_network(&Cli::try_parse_from(argv).unwrap().cmd)
+        };
+        assert!(opens(&["run"]));
+        assert!(opens(&[
+            "split",
+            "--notes",
+            "4",
+            "--min-note-zats",
+            "1000000"
+        ]));
+        assert!(opens(&[
+            "send",
+            "--url",
+            "https://a.example/x",
+            "--to",
+            "utest1x",
+            "--zats",
+            "1"
+        ]));
+        for offline in [
+            &["init"][..],
+            &["status"],
+            &["address"],
+            &["policy-check"],
+            &["pause", "--reason", "r"],
+            &["resume"],
+            &["ledger", "verify"],
+        ] {
+            assert!(!opens(offline), "{offline:?}");
+        }
+    }
+
     /// I-180: the passphrase is checked against the keystore of the pinned data directory,
     /// whatever its path names afterwards.
     #[cfg(target_os = "linux")]

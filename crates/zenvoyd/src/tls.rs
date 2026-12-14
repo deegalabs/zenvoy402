@@ -108,7 +108,8 @@ mod tests {
     }
 
     /// Tripwire (ADR-0040): `main` installs the provider before anything else, and no other
-    /// non-test code in the product crates installs one.
+    /// non-test code in the product crates installs one, builds a TLS config with its own
+    /// provider, hands a client a preconfigured TLS config, or names the ring provider.
     #[test]
     fn the_provider_has_one_install_site_run_first() {
         let main = include_str!("main.rs");
@@ -142,11 +143,23 @@ mod tests {
                 let src = std::fs::read_to_string(&path).unwrap();
                 // Unit tests sit after the module's `#[cfg(test)]` block starts.
                 let product = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-                if product.contains("install_default(") {
+                // A client built with its own provider would bypass the process default too.
+                if [
+                    "install_default(",
+                    "builder_with_provider(",
+                    "use_preconfigured_tls(",
+                    "crypto::ring::",
+                ]
+                .iter()
+                .any(|p| product.contains(p))
+                {
                     offenders.push(path);
                 }
             }
         }
-        assert!(offenders.is_empty(), "provider installed in {offenders:?}");
+        assert!(
+            offenders.is_empty(),
+            "provider installed or bypassed in {offenders:?}"
+        );
     }
 }
