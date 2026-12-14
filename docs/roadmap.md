@@ -88,7 +88,7 @@ Progress (2026-11-11):
   - audit guide ([AUDIT.md](AUDIT.md));
   - reproducible Linux release artifacts with SHA256SUMS (provenance attestation needs a public repo or a paid plan);
   - isolated Docker Compose deployment with a CI smoke test (#14, ADR-0016); Linux is the only platform with demonstrated isolation (#16 deferred).
-- **Open, no maintainer input needed:** a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1–#3, #17, #18).
+- **Open, no maintainer input needed:** a paid payment over Tor against a public merchant (#19), verified Sapling-params download (#6), dependency advisories (#1, #2, #3, #17, #18, #66).
 - **Waiting for the maintainer:** external audit, forum thread, ZCG application, mainnet go/no-go ([MAINNET-READINESS.md](MAINNET-READINESS.md)), first release tag, repository visibility (enables provenance attestation).
 - **Out of scope for now:** prepaid sessions (#23, closed as research; #168 holds the design), installers, macOS/Windows isolation (#16).
 - **Closed later:** IPC connection and rate limits (#21, ADR-0017) and settling reservations interrupted by shutdown (#22) are closed issues; [AUDIT.md](AUDIT.md) states what they leave bounded.
@@ -96,8 +96,8 @@ Progress (2026-11-11):
 ## After Phase 5 (status 2026-12-14)
 
 **Shipped** (each with its ADR; tests and invariants in [INVARIANTS.md](INVARIANTS.md)):
-- agent API error contract with `retryable` and `owner_action` (ADR-0029);
-- deployment self-test `zenvoyd doctor` (ADR-0028; follow-ups in #34 and #103);
+- agent API error contract with `retryable` and `owner_action` (ADR-0029, status Proposed);
+- deployment self-test `zenvoyd doctor`, platform, accounts, operator, files, trust and unit sections (ADR-0028; the memory and logs sections are not built; open in #34 and #103);
 - pending payments kept across restarts, so a retried request presents its proof instead of paying again (ADR-0030);
 - the guard's clock held to the wallet's chain view (ADR-0031);
 - merchant connections only to publicly routable addresses (ADR-0034);
@@ -105,7 +105,7 @@ Progress (2026-11-11):
 - `zenvoyd ledger export` with every wallet spend classified (ADR-0037, status Proposed);
 - the ZIP 2009 fee priced at the target height (ADR-0038);
 - policy changes pay nothing until the operator accepts them (ADR-0039);
-- hybrid post-quantum TLS key exchange to lightwalletd and merchants, and Ironwood-only funding (ADR-0040, ADR-0001 amendment 2026-12-08).
+- hybrid post-quantum TLS key exchange to lightwalletd and merchants (the Tor paths read from the dependencies, not measured), and Ironwood-only funding (ADR-0040, ADR-0001 amendment 2026-12-08).
 
 **Open, by issue:**
 - isolation claim wording (#31), macOS and Windows isolation (#16), mainnet boundary evidence (#170);

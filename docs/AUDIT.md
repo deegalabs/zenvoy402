@@ -1,6 +1,6 @@
 # Audit guide
 
-For external security reviewers. It covers what to review, where the risk concentrates, what we already claim with evidence, and what we know is weak. Status as of 2026-12-14, `main` at a383dba.
+For external security reviewers. It covers what to review, where the risk concentrates, what we already claim with evidence, and what we know is weak. Status as of 2026-12-14. Test counts taken at commit a383dba.
 
 ## 1. What the system promises
 
