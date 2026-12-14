@@ -373,7 +373,7 @@ pub async fn connect(server: &str) -> Result<Client, WalletError> {
 async fn connect_direct(server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
         .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
-        .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+        .tls_config(direct_tls_config())?
         .connect_timeout(deadlines.connect)
         .timeout(deadlines.request)
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -382,6 +382,12 @@ async fn connect_direct(server: &str, deadlines: Deadlines) -> Result<Client, Wa
         .connect()
         .await?;
     Ok(CompactTxStreamerClient::new(channel))
+}
+
+/// The TLS settings of the direct lightwalletd channel. A test adds only a CA and a domain to
+/// this builder, so it exercises the provider choice the wallet makes (#223).
+fn direct_tls_config() -> ClientTlsConfig {
+    ClientTlsConfig::new().with_webpki_roots()
 }
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1185,6 +1191,81 @@ mod tests {
             "{:?}",
             res.err()
         );
+        task.abort();
+    }
+
+    // #223: the lightwalletd channel, built by the wallet's own TLS builder, offers the hybrid
+    // group on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server prefers
+    // X25519MLKEM768 and also accepts X25519, so a client without the hybrid group gets X25519
+    // with no retry. The handshake is all that is needed; no gRPC is served.
+    // Red-checked 2026-12-14: with `ring` as the process provider this fails, negotiating X25519.
+    #[tokio::test]
+    async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
+        use std::sync::Arc;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "zenvoy wallet test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca_issuer)
+            .unwrap();
+
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ];
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        // tonic requires HTTP/2 through ALPN.
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    let group = tls.get_ref().1.negotiated_key_exchange_group();
+                    let _ = tx.send(group.map(|g| g.name()));
+                    // Hold the connection open until the test ends.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        });
+
+        let tls = direct_tls_config()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca_cert.pem()))
+            .domain_name("localhost");
+        let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap()
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .expect("the TLS handshake to the test server");
+        let group = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the server saw no handshake")
+            .expect("server task ended");
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        drop(channel);
         task.abort();
     }
 
