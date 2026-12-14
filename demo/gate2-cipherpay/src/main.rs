@@ -221,7 +221,11 @@ fn app(shim: Arc<Shim>) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // ADR-0040 amendment 2026-12-14 (#224): aws-lc-rs, hybrid X25519MLKEM768 first, like
+    // zenvoyd and the demo merchant; one install site per binary. Demo code.
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a TLS provider was already installed"))?;
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
             "info,zcash_client_backend=warn",
