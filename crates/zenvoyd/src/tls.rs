@@ -110,6 +110,15 @@ mod tests {
     /// Tripwire (ADR-0040): `main` installs the provider before anything else, and no other
     /// non-test code in the product crates installs one, builds a TLS config with its own
     /// provider, hands a client a preconfigured TLS config, or names the ring provider.
+    ///
+    /// Scope: every `.rs` file under `crates/`. Allowed, and only these: the files in
+    /// [`PROVIDER_ALLOWLIST`], files under a `tests` directory, and a module's unit tests (the
+    /// text after its `#[cfg(test)]\nmod tests`). `demo/` is out of scope: it is demo code,
+    /// each demo binary installs aws-lc-rs once as the first statement of its own `main`
+    /// (ADR-0040 amendment for #226), and it is checked by review, not by this test.
+    /// The only non-test files allowed to install or build a TLS provider.
+    const PROVIDER_ALLOWLIST: &[&str] = &["zenvoyd/src/tls.rs"];
+
     #[test]
     fn the_provider_has_one_install_site_run_first() {
         let main = include_str!("main.rs");
@@ -136,7 +145,7 @@ mod tests {
                 }
                 if path.extension().is_none_or(|e| e != "rs")
                     || path.components().any(|c| c.as_os_str() == "tests")
-                    || path.ends_with("zenvoyd/src/tls.rs")
+                    || PROVIDER_ALLOWLIST.iter().any(|a| path.ends_with(a))
                 {
                     continue;
                 }
@@ -147,8 +156,11 @@ mod tests {
                 if [
                     "install_default(",
                     "builder_with_provider(",
+                    "with_provider_and_",
                     "use_preconfigured_tls(",
-                    "crypto::ring::",
+                    "crypto::ring",
+                    "ring::default_provider(",
+                    "CryptoProvider {",
                 ]
                 .iter()
                 .any(|p| product.contains(p))

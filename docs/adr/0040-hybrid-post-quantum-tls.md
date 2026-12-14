@@ -79,6 +79,12 @@ itself.
      lightwalletd tests (with both provider features compiled, rustls no longer picks one on its
      own). Servers that must be `ring`-only get the provider passed explicitly, never installed.
      The existing `install_default` in `crates/zenvoyd/src/http.rs:675` goes.
+     Amendment 2026-12-14 (#226): the tripwire also flags a client built with its own
+     provider (`builder_with_provider(`, `with_provider_and_`, `use_preconfigured_tls(`, a
+     `CryptoProvider {` literal) and any mention of the ring provider, outside an explicit
+     allowlist (`zenvoyd/src/tls.rs`), `tests` directories and unit-test modules. `demo/` stays
+     out of its scope: each demo binary installs aws-lc-rs once, first in its own `main`, and
+     that is checked by review.
    - The lightwalletd path: tonic exposes no negotiated group, and zenvoyd cannot report which
      group a session used. The evidence is a capture of the ServerHello during a real `zenvoyd run`
      sync against testnet, recorded in `results/` as part of this change's done criteria.
