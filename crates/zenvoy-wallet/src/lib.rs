@@ -371,7 +371,7 @@ impl Transport {
 fn https_server(server: &str) -> Result<tonic::transport::Uri, WalletError> {
     let uri = server
         .parse::<tonic::transport::Uri>()
-        .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?;
+        .map_err(|_| WalletError::Sync("invalid server URL: check --server".into()))?;
     if !uri
         .scheme_str()
         .is_some_and(|s| s.eq_ignore_ascii_case("https"))
@@ -401,7 +401,7 @@ async fn connect_direct_with(
     tls: ClientTlsConfig,
 ) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
-        .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
+        .map_err(|_| WalletError::Sync("invalid server URL: check --server".into()))?
         .tls_config(tls)?
         .connect_timeout(deadlines.connect)
         .timeout(deadlines.request)
@@ -1317,6 +1317,35 @@ mod tests {
                 Some(rustls::HandshakeKind::Full)
             )
         );
+    }
+
+    /// #238: the scheme rule itself, for the URLs that must pass as well as those refused. An
+    /// invalid URL is not echoed in the error (it could carry credentials).
+    #[test]
+    fn only_an_https_lightwalletd_url_passes_the_scheme_rule() {
+        for ok in [
+            "https://lwd.example:9067",
+            "HTTPS://lwd.example",
+            "https://abc.onion:443",
+        ] {
+            assert!(https_server(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "http://lwd.example",
+            "http://abc.onion",
+            "grpc://lwd.example",
+            "ws://lwd.example",
+            "lwd.example:9067",
+        ] {
+            assert!(
+                matches!(https_server(refused), Err(WalletError::InsecureServer)),
+                "{refused}"
+            );
+        }
+        let err = https_server("https://user:secret@[bad")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret"), "{err}");
     }
 
     /// #238: a lightwalletd URL whose scheme is not `https` is refused before any connection,
