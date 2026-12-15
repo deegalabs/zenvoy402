@@ -176,7 +176,7 @@ fn oper02(ctx: &Context) -> Check {
             "no agent account known; pass --agent-user or --agents-group",
         ));
     }
-    findings.push(match (&ctx.agents_group, ctx.db.user(&op.to_string())) {
+    findings.push(match (&ctx.agents_group, ctx.db.user_by_uid(op)) {
         (None, _) => Finding::not_checked(
             "no_agents_group",
             "no --agents-group given, so the operator's membership was not checked",

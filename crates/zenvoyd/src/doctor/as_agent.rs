@@ -444,21 +444,7 @@ fn operator_paths(ctx: &Context) -> OperatorPaths {
             runtime: Err(e),
         };
     };
-    match ctx.db.user(&uid.to_string()) {
-        // The account found must carry the uid that was identified.
-        Lookup::Found(pw) if pw.uid != uid => {
-            let e = (
-                "lookup_failed",
-                format!(
-                    "the lookup of operator uid {uid} answered the account {} with uid {}",
-                    pw.name, pw.uid
-                ),
-            );
-            OperatorPaths {
-                home: Err(e.clone()),
-                runtime: Err(e),
-            }
-        }
+    match ctx.db.user_by_uid(uid) {
         Lookup::Found(pw) => OperatorPaths {
             home: match pw.home {
                 Some(h) if h.starts_with('/') => Ok((PathBuf::from(h), uid)),

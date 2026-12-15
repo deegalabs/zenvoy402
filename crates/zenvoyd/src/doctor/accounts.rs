@@ -366,6 +366,19 @@ impl<'a> AccountDb<'a> {
         )
     }
 
+    /// The account of `uid`, looked up by its digits, and refused unless the answer carries
+    /// that uid (#240, ADR-0028): a lookup by digits may also match an account so named, and
+    /// a check that reports on an identified uid must not report on another account.
+    pub fn user_by_uid(&self, uid: u32) -> Lookup<Pw> {
+        match self.user(&uid.to_string()) {
+            Lookup::Found(pw) if pw.uid != uid => Lookup::Unknown(format!(
+                "the lookup of uid {uid} answered the account {} with uid {}",
+                pw.name, pw.uid
+            )),
+            other => other,
+        }
+    }
+
     /// A group by name or numeric gid. Members are the union of both sources' lists.
     pub fn group(&self, key: &str) -> Lookup<Gr> {
         let nss = self.getent("group", Some(key)).and_then(|o| match o {
@@ -563,7 +576,7 @@ impl<'a> Context<'a> {
         } else if let Some(dir) = &opts.dir {
             match sys.lstat(dir) {
                 Ok(m) if m.kind == Kind::Dir => Some(Service {
-                    lookup: db.user(&m.uid.to_string()),
+                    lookup: db.user_by_uid(m.uid),
                     source: format!("owner of {}", dir.display()),
                     from_dir_owner: true,
                 }),
