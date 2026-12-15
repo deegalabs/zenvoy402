@@ -6,9 +6,9 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 **What changed.** `zenvoyd run` now checks the wallet's outgoing view after each successful sync round and pauses itself when a spend no guard decision accounts for, dated after the ledger's latest `resume`, is seen on two consecutive rounds (ADR-0010 amendment 2026-12-15, I-211). The ledger gets a `pause` row with the reason `wallet spend not authorised by the guard`, the log one `warn` line, and the agent `paused`.
 
-**Configurations that paid before and may now stop paying:** a data directory whose wallet already lists such a spend, dated after the latest `resume` (or with no `resume` row at all): for example a payment made with another tool over the same wallet database. The first two rounds after the upgrade pause the daemon.
+**Configurations that paid before and may now stop paying:** a data directory whose wallet lists such a spend in its last 24 h, dated after the latest `resume` (or with no `resume` row at all): for example a payment made with another tool over the same wallet database. The second round after the upgrade pauses the daemon. A spend older than 24 h when the daemon first sees it does not pause it; `zenvoyd ledger export` still shows it.
 
-**What to do.** Stop the daemon, run `zenvoyd ledger export --out <new-file>` and look at the rows classed `unauthorised`. If you recognise them, run `zenvoyd resume`: it acknowledges every spend dated before it, so they never pause the daemon again. If you do not, treat the wallet as compromised and keep the daemon paused.
+**What to do.** Stop the daemon, run `zenvoyd ledger export --out <new-file>` and look at the rows classed `unauthorised`. If you recognise them, run `zenvoyd resume`: it acknowledges every spend dated at or before it, so they never pause the daemon again. If you do not, treat the wallet as compromised and keep the daemon paused.
 
 **Rollback.** An older binary does not run the check; the `pause` row it wrote stays in force until `zenvoyd resume`.
 
