@@ -2187,6 +2187,28 @@ mod tests {
         for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
             let what = format!("Orchard + {extra:?}");
             let to = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            // The fixture really carries the second receiver; the policy-file test of zenvoyd
+            // relies on this too.
+            let Some(zcash_keys::address::Address::Unified(ua)) =
+                zcash_keys::address::Address::decode(&NetworkKind::Testnet.params(), &to)
+            else {
+                panic!("{what}: not a Unified Address");
+            };
+            assert!(ua.orchard().is_some(), "{what}");
+            match extra {
+                ExtraReceiver::Transparent => {
+                    assert!(
+                        ua.transparent().is_some() && ua.sapling().is_none(),
+                        "{what}"
+                    )
+                }
+                ExtraReceiver::Sapling => {
+                    assert!(
+                        ua.sapling().is_some() && ua.transparent().is_none(),
+                        "{what}"
+                    )
+                }
+            }
             assert!(
                 ensure_ironwood_recipient(NetworkKind::Testnet, &to).is_ok(),
                 "{what}"
