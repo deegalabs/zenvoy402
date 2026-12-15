@@ -917,35 +917,65 @@ fn empty_success_answers_are_not_answers() {
     );
 }
 
-/// #240: an account named with the operator's uid in digits, listed first and carrying another
-/// uid, is what a lookup by uid answers on such a host. Every check that reports on the
-/// operator's account gives NOT CHECKED with the mismatch named, never PASS.
+/// #240: a host whose account database lists first an account named with a uid in digits
+/// but carrying another uid. Two ways the doctor reads it: the account files directly (the
+/// fallback when getent and id are absent and nsswitch.conf names only `files`), where a key
+/// matches by name or uid; and the emulated getent, which matches the same way.
+fn impostor_host(line: &str, files_only: bool) -> FakeSys {
+    let (mut s, _) = reference();
+    let passwd = format!("{line}\n{PASSWD}");
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    if files_only {
+        s.remove("/usr/bin/getent").remove("/usr/bin/id");
+        s.file(
+            "/etc/nsswitch.conf",
+            0,
+            0,
+            0o644,
+            "passwd: files\ngroup: files\n",
+        );
+        s.nss = None;
+    } else {
+        s.nss = Some((passwd, GROUP.to_string()));
+    }
+    s
+}
+
+/// #240: every check that reports on an account the doctor identified by uid gives NOT CHECKED
+/// with the mismatch named, never PASS or FAIL, when the lookup answers another uid.
 #[test]
 fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator() {
-    let (mut s, o) = reference();
-    let passwd = format!("1000:x:1234:1234::/home/x:/bin/bash\n{PASSWD}");
-    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
-    s.nss = Some((passwd, GROUP.to_string()));
-    let r = run(&s, &o, "linux");
-    let wrong: Vec<String> = ["OPER-02", "OPER-03", "OPER-04"]
-        .into_iter()
-        .map(|id| by_id(&r, id))
-        .filter(|c| c.status != Status::NotChecked || !c.reason.contains("uid 1234"))
-        .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
-        .collect();
-    assert!(wrong.is_empty(), "{wrong:#?}");
-    // The service account taken from the data dir's owner (uid 998) is looked up the same way;
-    // without the rule FILE-01 compares the directory with the wrong account and fails.
-    let (mut s, mut o) = reference();
-    o.service_user = None;
-    o.unit = None;
-    let passwd = format!("998:x:4321:4321::/:/usr/sbin/nologin\n{PASSWD}");
-    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
-    s.nss = Some((passwd, GROUP.to_string()));
-    let r = run(&s, &o, "linux");
-    let c = by_id(&r, "FILE-01");
-    assert_eq!(c.status, Status::NotChecked, "FILE-01: {}", c.reason);
-    assert!(c.reason.contains("uid 4321"), "FILE-01: {}", c.reason);
+    for files_only in [true, false] {
+        let s = impostor_host("1000:x:1234:1234::/home/x:/bin/bash", files_only);
+        let (_, o) = reference();
+        let r = run(&s, &o, "linux");
+        let wrong: Vec<String> = ["OPER-02", "OPER-03", "OPER-04"]
+            .into_iter()
+            .map(|id| by_id(&r, id))
+            .filter(|c| c.status != Status::NotChecked || !c.reason.contains("uid 1234"))
+            .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
+            .collect();
+        assert!(wrong.is_empty(), "files_only={files_only}: {wrong:#?}");
+        // The service account taken from the data dir's owner (uid 998) is looked up the same
+        // way; without the rule FILE-01 compares the directory with the wrong account and fails.
+        let s = impostor_host("998:x:4321:4321::/:/usr/sbin/nologin", files_only);
+        let (_, mut o) = reference();
+        o.service_user = None;
+        o.unit = None;
+        let r = run(&s, &o, "linux");
+        let c = by_id(&r, "FILE-01");
+        assert_eq!(
+            c.status,
+            Status::NotChecked,
+            "files_only={files_only}: {}",
+            c.reason
+        );
+        assert!(
+            c.reason.contains("uid 4321"),
+            "files_only={files_only}: {}",
+            c.reason
+        );
+    }
 }
 
 #[test]
