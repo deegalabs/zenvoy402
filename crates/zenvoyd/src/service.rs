@@ -751,10 +751,22 @@ async fn sync_and_check(
     let (client, took) = tokio::time::timeout(limit, connect_and_sync(wallet, lightwalletd))
         .await
         .map_err(|_| anyhow::anyhow!(late("connect and sync", limit)))??;
+    let s = after_sync(wallet, guard, split, took)?;
+    Ok((client, s))
+}
+
+/// What a round does once its sync succeeded: read the status, refresh the guard's wallet view
+/// and run the unmatched-spend check (#186). Kept apart from the network so tests drive it.
+fn after_sync(
+    wallet: &Wallet,
+    guard: &Arc<Mutex<Guard>>,
+    split: NoteSplit,
+    took: Duration,
+) -> Result<WalletStatus> {
     let s = wallet.status(split.min_note_value)?;
     log_synced(&s, took);
     refresh_and_check(wallet, guard)?;
-    Ok((client, s))
+    Ok(s)
 }
 
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
@@ -2134,9 +2146,10 @@ mod tests {
         let wallet = wallet_with_a_stray_spend(dir.path(), now);
         let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
         prepare_guard(&wallet, &guard, now).unwrap();
-        refresh_and_check(&wallet, &guard).unwrap();
+        let split = NoteSplit::new(4, 1_000_000).unwrap();
+        after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
         assert!(!guard.lock().unwrap().is_paused(), "startup plus one round");
-        refresh_and_check(&wallet, &guard).unwrap();
+        after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
         assert!(guard.lock().unwrap().is_paused(), "two rounds");
         let payer = CountingPayer(Default::default());
         let err =
@@ -2147,10 +2160,9 @@ mod tests {
             err,
             crate::flow::SpendError::Denied(zenvoy_guard::Denial::Paused)
         );
-        assert_eq!(zenvoy_guard::Denial::Paused.code(), "paused");
         assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         // Further rounds while paused write nothing.
-        refresh_and_check(&wallet, &guard).unwrap();
+        after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
         let logs = thread_logs();
         assert_eq!(logs.matches(UNMATCHED_PAUSE_LOG).count(), 1, "{logs}");
         drop(guard);
@@ -2185,7 +2197,13 @@ mod tests {
         let wallet = wallet_with_a_stray_spend(dir.path(), now);
         let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
         for _ in 0..2 {
-            refresh_and_check(&wallet, &guard).unwrap();
+            after_sync(
+                &wallet,
+                &guard,
+                NoteSplit::new(4, 1_000_000).unwrap(),
+                Duration::ZERO,
+            )
+            .unwrap();
         }
         assert!(guard.lock().unwrap().is_paused());
         let logs = thread_logs();
@@ -2233,14 +2251,19 @@ mod tests {
         {
             let _ = guard_at(dir.path(), true);
         }
-        for _ in 0..3 {
-            {
-                let mut g = guard_at(dir.path(), false);
+        // Each path runs three times on one guard: a check hidden in any of them would see the
+        // stray spend on consecutive calls and pause. (`load_wallet_view` starts from a cleared
+        // view each time, so for it the test shows only that it writes no pause.)
+        {
+            let mut g = guard_at(dir.path(), false);
+            for _ in 0..3 {
                 load_wallet_view(&mut g, &wallet, now).unwrap();
                 assert!(!g.is_paused());
             }
-            {
-                let guard = send_guard(guard_at(dir.path(), false), &wallet, now).unwrap();
+        }
+        {
+            let guard = send_guard(guard_at(dir.path(), false), &wallet, now).unwrap();
+            for _ in 0..3 {
                 crate::flow::reserve_pay_settle(
                     &guard,
                     &payer,
@@ -2251,9 +2274,13 @@ mod tests {
                 .await
                 .unwrap();
             }
+        }
+        {
             let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
-            prepare_guard(&wallet, &guard, now).unwrap();
-            assert!(!guard.lock().unwrap().is_paused());
+            for _ in 0..3 {
+                prepare_guard(&wallet, &guard, now).unwrap();
+                assert!(!guard.lock().unwrap().is_paused());
+            }
         }
         assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(pause_rows(dir.path()), 0);
@@ -2277,7 +2304,13 @@ mod tests {
             transport: Transport::Direct,
             deadlines: short_deadlines(),
         };
-        refresh_and_check(&wallet, &guard).unwrap();
+        after_sync(
+            &wallet,
+            &guard,
+            NoteSplit::new(4, 1_000_000).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
         let failed = round(
             &mut wallet,
             &guard,
@@ -2287,9 +2320,21 @@ mod tests {
         )
         .await;
         assert!(failed.is_err());
-        refresh_and_check(&wallet, &guard).unwrap();
+        after_sync(
+            &wallet,
+            &guard,
+            NoteSplit::new(4, 1_000_000).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
         assert!(!guard.lock().unwrap().is_paused(), "the count restarted");
-        refresh_and_check(&wallet, &guard).unwrap();
+        after_sync(
+            &wallet,
+            &guard,
+            NoteSplit::new(4, 1_000_000).unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
         assert!(guard.lock().unwrap().is_paused());
         task.abort();
     }

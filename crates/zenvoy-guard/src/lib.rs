@@ -804,8 +804,10 @@ impl Guard {
             self.unmatched_seen = Some(found);
             return Ok(None);
         }
-        self.unmatched_seen = None;
+        // Pause first: if the row cannot be written, the error goes to the caller with the
+        // count kept (the daemon's round then starts it again, so it still fails closed).
         self.pause(UNMATCHED_PAUSE_REASON, now)?;
+        self.unmatched_seen = None;
         Ok(Some(UnmatchedPause { findings }))
     }
 
@@ -1224,7 +1226,7 @@ impl Guard {
             for s in obs.spends.iter().filter(|s| s.ts > day_start) {
                 wallet_total = wallet_total.saturating_add(s.outflow());
                 for (host, rule) in &self.policy.domains {
-                    if rule.pay_to == s.pay_to {
+                    if same_payee(&s.pay_to, &rule.pay_to) {
                         add_to(&mut wallet_per_host, host, s.outflow());
                     }
                 }
@@ -4145,6 +4147,10 @@ max_price_zats = 100000
         assert_eq!(p.findings(), 1);
         assert!(g.is_paused());
         assert_eq!(pause_reasons(&g), vec![UNMATCHED_PAUSE_REASON.to_string()]);
+        assert_eq!(
+            UNMATCHED_PAUSE_REASON, "wallet spend not authorised by the guard",
+            "the reason is the operator's only clue in the ledger: pinned"
+        );
         // Paused: further rounds record nothing.
         for t in [T0 + 90, T0 + 105] {
             assert_eq!(round(&mut g, stray.clone(), t), None);
@@ -4297,6 +4303,96 @@ max_price_zats = 100000
             assert_eq!(round(&mut g, stray.clone(), t), None);
         }
         assert_eq!(pause_reasons(&g), vec!["operator".to_string()]);
+        // The clock behind the chain view, and no chain view at all: no check either.
+        let (_d, mut g) = guard_db();
+        g.set_chain_view(Some(T0 + 60 + 3 * 3_600));
+        for t in [T0 + 60, T0 + 75] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        g.set_chain_view(None);
+        for t in [T0 + 90, T0 + 105] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert!(!g.is_paused());
+    }
+
+    // Only the same spend on two consecutive rounds pauses: the last round's findings replace
+    // the ones before (no union), and a spend is its txid, payee and amount together.
+    #[test]
+    fn only_the_same_spend_on_consecutive_rounds_pauses() {
+        let (_d, mut g) = guard_db();
+        let a = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        let b = spent_tx(T0 + 41, "utest1thief", 71_000, "f2");
+        let a_other_amount = ObservedSpend {
+            amount_zats: 70_001,
+            ..a.clone()
+        };
+        let a_other_payee = ObservedSpend {
+            pay_to: "utest1other".into(),
+            ..a.clone()
+        };
+        let mut t = T0 + 60;
+        for view in [&a, &b, &a, &a_other_amount, &a, &a_other_payee] {
+            assert_eq!(round(&mut g, vec![view.clone()], t), None);
+            t += 15;
+        }
+        assert!(!g.is_paused());
+        assert_eq!(
+            round(&mut g, vec![a_other_payee.clone()], t).map(|p| p.findings()),
+            Some(1)
+        );
+    }
+
+    // A spend keeps its identity when it gets mined: listed unmined (dated at creation), then
+    // mined (dated at its block), with the same txid, it is the same finding.
+    #[test]
+    fn a_spend_that_gets_mined_between_two_rounds_is_the_same_finding() {
+        let (_d, mut g) = guard_db();
+        let unmined = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        let mined = ObservedSpend {
+            ts: T0 + 55,
+            ..unmined.clone()
+        };
+        assert_eq!(round(&mut g, vec![unmined], T0 + 60), None);
+        assert_eq!(
+            round(&mut g, vec![mined], T0 + 75).map(|p| p.findings()),
+            Some(1)
+        );
+    }
+
+    // A spend dated at the resume's own second is acknowledged; one second later it is not.
+    #[test]
+    fn a_resume_acknowledges_a_spend_dated_at_its_own_second() {
+        let (d, mut g) = guard_db();
+        g.pause("operator", T0 + 100).unwrap();
+        g.resume(T0 + 200).unwrap();
+        let mut g = restarted(&d, g);
+        let at = spent_tx(T0 + 200, "utest1thief", 70_000, "f1");
+        for t in [T0 + 300, T0 + 315, T0 + 330] {
+            assert_eq!(round(&mut g, vec![at.clone()], t), None);
+        }
+        let after = spent_tx(T0 + 201, "utest1thief", 70_000, "f2");
+        assert_eq!(
+            round(&mut g, vec![at.clone(), after.clone()], T0 + 345),
+            None
+        );
+        assert!(round(&mut g, vec![at, after], T0 + 360).is_some());
+    }
+
+    // The wallet cross-check attributes a spend to its domain under the same payee rule.
+    #[test]
+    fn a_wallet_spend_in_another_letter_case_counts_against_its_domain() {
+        let (_d, mut g) = guard_db();
+        g.set_observed_spends(vec![spent(T0 + 40, &PAY_TO.to_uppercase(), 70_000)]);
+        let u = g.usage(T0 + 60);
+        let host = u
+            .per_host
+            .iter()
+            .find(|(h, _)| h == "api.example.com")
+            .map(|(_, v)| *v);
+        assert!(host.is_some_and(|v| v >= 70_000), "{:?}", u.per_host);
     }
 
     #[test]
