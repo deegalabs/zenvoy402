@@ -723,6 +723,40 @@ pub async fn authorize_build_and_send_split<C, T>(
     Ok(())
 }
 
+/// The log line of a pause for a wallet spend the guard did not authorise (#186). Fixed: no
+/// host, amount, payee, txid or count.
+pub const UNMATCHED_PAUSE_LOG: &str = "the wallet shows a spend the guard did not authorise; payments are paused until `zenvoyd resume` (stop the daemon and run `zenvoyd ledger export` to see it)";
+
+/// The step of a daemon round after a successful sync: refresh the guard's view of the wallet
+/// ([`refresh_observed`]), then let the guard pause on a spend it did not authorise
+/// ([`Guard::check_unmatched`], #186). Only [`round`] calls it: startup and operator commands
+/// load the view without the check, so they never pause.
+pub fn refresh_and_check(wallet: &Wallet, guard: &Arc<Mutex<Guard>>) -> Result<()> {
+    refresh_observed(wallet, guard)?;
+    let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+    if g.check_unmatched(crate::unix_now())?.is_some() {
+        warn!("{UNMATCHED_PAUSE_LOG}");
+    }
+    Ok(())
+}
+
+/// The sync step of [`round`]: connect, sync, read the status, refresh and check.
+async fn sync_and_check(
+    wallet: &mut Wallet,
+    guard: &Arc<Mutex<Guard>>,
+    lightwalletd: &Lightwalletd,
+    split: NoteSplit,
+) -> Result<(Client, WalletStatus)> {
+    let limit = lightwalletd.deadlines.round;
+    let (client, took) = tokio::time::timeout(limit, connect_and_sync(wallet, lightwalletd))
+        .await
+        .map_err(|_| anyhow::anyhow!(late("connect and sync", limit)))??;
+    let s = wallet.status(split.min_note_value)?;
+    log_synced(&s, took);
+    refresh_and_check(wallet, guard)?;
+    Ok((client, s))
+}
+
 /// One daemon round: sync, then top up spendable notes if below target (ADR-0009).
 pub async fn round(
     wallet: &mut Wallet,
@@ -731,13 +765,15 @@ pub async fn round(
     seed: &UnlockedSeed,
     split: NoteSplit,
 ) -> Result<()> {
-    let limit = lightwalletd.deadlines.round;
-    let (client, took) = tokio::time::timeout(limit, connect_and_sync(wallet, lightwalletd))
-        .await
-        .map_err(|_| anyhow::anyhow!(late("connect and sync", limit)))??;
-    let s = wallet.status(split.min_note_value)?;
-    log_synced(&s, took);
-    refresh_observed(wallet, guard)?;
+    let synced = sync_and_check(wallet, guard, lightwalletd, split).await;
+    if synced.is_err() {
+        // A failed round breaks the run of consecutive sightings (#186).
+        guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_unmatched();
+    }
+    let (client, s) = synced?;
 
     {
         let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
@@ -2048,5 +2084,213 @@ mod tests {
         for needle in ["bb7f3c91", "7654321", "8765432", "9871", "9988776"] {
             assert!(!logs.contains(needle), "log carries {needle:?}:\n{logs}");
         }
+    }
+
+    // ---- #186: a wallet spend the guard did not authorise pauses the daemon ----
+
+    const STRAY_TO: &str = "utest1strayreceiver";
+    const STRAY_ZATS: u64 = 73_519;
+    const STRAY_TXID: [u8; 32] = [0xcd; 32];
+
+    /// A wallet database in `dir`, synced up to `now`, holding a payment no reservation of the
+    /// ledger accounts for.
+    fn wallet_with_a_stray_spend(dir: &std::path::Path, now: u64) -> Wallet {
+        let seed = test_seed(dir);
+        let mut wallet = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        wallet
+            .fixture_account_with_payment(
+                &seed,
+                &zenvoy_wallet::FixturePayment {
+                    to: STRAY_TO.into(),
+                    zats: STRAY_ZATS,
+                    fee_zats: Some(10_000),
+                    txid: STRAY_TXID,
+                    created_unix: now - 600,
+                },
+            )
+            .unwrap();
+        wallet.fixture_scanned_block(4_600_100, now).unwrap();
+        wallet
+    }
+
+    fn pause_rows(dir: &std::path::Path) -> usize {
+        guard_at(dir, false)
+            .ledger_events()
+            .iter()
+            .filter(|e| matches!(e, zenvoy_guard::Event::Pause { .. }))
+            .count()
+    }
+
+    // Startup loads the view without the check; one round does not pause; the second does,
+    // with one fixed log line, and the agent's next payment is refused as `paused` before the
+    // wallet is called. The pause is in the ledger, so a restart keeps it.
+    #[tokio::test]
+    async fn two_rounds_with_a_stray_spend_pause_the_daemon_and_the_pause_survives_a_restart() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let wallet = wallet_with_a_stray_spend(dir.path(), now);
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
+        prepare_guard(&wallet, &guard, now).unwrap();
+        refresh_and_check(&wallet, &guard).unwrap();
+        assert!(!guard.lock().unwrap().is_paused(), "startup plus one round");
+        refresh_and_check(&wallet, &guard).unwrap();
+        assert!(guard.lock().unwrap().is_paused(), "two rounds");
+        let payer = CountingPayer(Default::default());
+        let err =
+            crate::flow::reserve_pay_settle(&guard, &payer, &intent(1_000), None, crate::unix_now)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            err,
+            crate::flow::SpendError::Denied(zenvoy_guard::Denial::Paused)
+        );
+        assert_eq!(zenvoy_guard::Denial::Paused.code(), "paused");
+        assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Further rounds while paused write nothing.
+        refresh_and_check(&wallet, &guard).unwrap();
+        let logs = thread_logs();
+        assert_eq!(logs.matches(UNMATCHED_PAUSE_LOG).count(), 1, "{logs}");
+        drop(guard);
+        assert_eq!(pause_rows(dir.path()), 1);
+        // Restart: paused before any round.
+        let restarted = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        prepare_guard(&wallet, &restarted, now).unwrap();
+        assert!(restarted.lock().unwrap().is_paused());
+        let err = crate::flow::reserve_pay_settle(
+            &restarted,
+            &payer,
+            &intent(1_000),
+            None,
+            crate::unix_now,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::flow::SpendError::Denied(zenvoy_guard::Denial::Paused)
+        );
+    }
+
+    // #162-style canary: the pause's log line carries no host, amount, payee or txid.
+    #[test]
+    fn the_unmatched_pause_log_line_carries_no_payment_metadata() {
+        use crate::redact::test_logs::{start_logs, thread_logs};
+        start_logs();
+        crate::redact::reveal_on_this_thread(false);
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let wallet = wallet_with_a_stray_spend(dir.path(), now);
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
+        for _ in 0..2 {
+            refresh_and_check(&wallet, &guard).unwrap();
+        }
+        assert!(guard.lock().unwrap().is_paused());
+        let logs = thread_logs();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|l| l.contains("did not authorise"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        let txid_hex = hex::encode(STRAY_TXID);
+        let mut reversed = STRAY_TXID;
+        reversed.reverse();
+        for needle in [
+            STRAY_TO.to_string(),
+            STRAY_ZATS.to_string(),
+            "73,519".to_string(),
+            "api.example.com".to_string(),
+            txid_hex[..12].to_string(),
+            hex::encode(reversed)[..12].to_string(),
+            PAY_TO.to_string(),
+        ] {
+            assert!(!lines[0].contains(&needle), "{needle}: {}", lines[0]);
+        }
+        // The reason in the ledger is the fixed one too.
+        let g = guard.lock().unwrap();
+        let reasons: Vec<&str> = g
+            .ledger_events()
+            .iter()
+            .filter_map(|e| match e {
+                zenvoy_guard::Event::Pause { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, vec![zenvoy_guard::UNMATCHED_PAUSE_REASON]);
+    }
+
+    // Operator commands load the view without the check: `ledger verify` (load_wallet_view),
+    // `send` (send_guard, then a payment) and startup (prepare_guard) never pause, however
+    // often they run.
+    #[tokio::test]
+    async fn operator_commands_never_pause_on_a_stray_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let wallet = wallet_with_a_stray_spend(dir.path(), now);
+        let payer = CountingPayer(Default::default());
+        {
+            let _ = guard_at(dir.path(), true);
+        }
+        for _ in 0..3 {
+            {
+                let mut g = guard_at(dir.path(), false);
+                load_wallet_view(&mut g, &wallet, now).unwrap();
+                assert!(!g.is_paused());
+            }
+            {
+                let guard = send_guard(guard_at(dir.path(), false), &wallet, now).unwrap();
+                crate::flow::reserve_pay_settle(
+                    &guard,
+                    &payer,
+                    &intent(1_000),
+                    None,
+                    crate::unix_now,
+                )
+                .await
+                .unwrap();
+            }
+            let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+            prepare_guard(&wallet, &guard, now).unwrap();
+            assert!(!guard.lock().unwrap().is_paused());
+        }
+        assert_eq!(payer.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(pause_rows(dir.path()), 0);
+    }
+
+    // A failed round between two sightings starts the count again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_round_between_two_sightings_does_not_pause() {
+        let (server, task) = silent_lightwalletd().await;
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let mut wallet = wallet_with_a_stray_spend(dir.path(), now);
+        let seed = zenvoy_keystore::unlock(
+            &dir.path().join("keystore.age"),
+            &zenvoy_keystore::Passphrase::new("test passphrase 123".into()),
+        )
+        .unwrap();
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), true)));
+        let lwd = Lightwalletd {
+            server,
+            transport: Transport::Direct,
+            deadlines: short_deadlines(),
+        };
+        refresh_and_check(&wallet, &guard).unwrap();
+        let failed = round(
+            &mut wallet,
+            &guard,
+            &lwd,
+            &seed,
+            NoteSplit::new(4, 1_000_000).unwrap(),
+        )
+        .await;
+        assert!(failed.is_err());
+        refresh_and_check(&wallet, &guard).unwrap();
+        assert!(!guard.lock().unwrap().is_paused(), "the count restarted");
+        refresh_and_check(&wallet, &guard).unwrap();
+        assert!(guard.lock().unwrap().is_paused());
+        task.abort();
     }
 }
