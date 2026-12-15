@@ -11,6 +11,7 @@ pub mod audit;
 pub mod ledger;
 pub mod policy;
 
+use std::collections::HashSet;
 use std::fmt;
 
 pub use ledger::{
@@ -37,6 +38,9 @@ const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";
 /// the wallet has scanned) before payments and internal operations are refused (ADR-0031).
 /// The same slack reconciliation allows between a block's time and the local clock.
 pub const CLOCK_TOLERANCE_SECS: u64 = 2 * 3_600;
+/// The reason the `Pause` row carries when the daemon pauses itself because the wallet shows a
+/// spend the guard did not authorise ([`Guard::check_unmatched`], #186).
+pub const UNMATCHED_PAUSE_REASON: &str = "wallet spend not authorised by the guard";
 
 /// How the clock compares with the wallet's chain view (ADR-0031); see [`Guard::clock_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +406,41 @@ pub struct ReconcileReport {
     pub unverifiable: Vec<u64>,
 }
 
+/// What [`Guard::check_unmatched`] did when it paused. Carries no payment metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmatchedPause {
+    findings: usize,
+}
+
+impl UnmatchedPause {
+    /// How many distinct spends were unauthorised on two consecutive rounds.
+    pub fn findings(&self) -> usize {
+        self.findings
+    }
+}
+
+/// A wallet spend's identity across rounds ([`Guard::check_unmatched`]): the txid with the
+/// payee and the amount, or, without a txid, the time with them. The time is left out when the
+/// txid is known: a spend is dated at its creation until mined, then at its block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SpendKey {
+    txid: Option<String>,
+    ts: Option<u64>,
+    pay_to: String,
+    amount_zats: u64,
+}
+
+impl SpendKey {
+    fn of(s: &ObservedSpend) -> Self {
+        Self {
+            txid: s.txid.clone(),
+            ts: s.txid.is_none().then_some(s.ts),
+            pay_to: s.pay_to.clone(),
+            amount_zats: s.amount_zats,
+        }
+    }
+}
+
 /// The resource as the ledger stores it: the path only (the query string and fragment are
 /// cut: they carry search terms, record ids and API keys, and the guard decides per domain,
 /// never per query), at most [`MAX_RESOURCE_BYTES`], cut on a character boundary. The agent
@@ -437,6 +476,9 @@ pub struct Guard {
     clock_reported: ClockState,
     /// Whether [`Guard::expiry_report`] last reported the policy expired (#189).
     expiry_reported: bool,
+    /// The spends [`Guard::check_unmatched`] found unauthorised on the last successful round,
+    /// `None` when there was none (a new process, a failed round, a pause).
+    unmatched_seen: Option<HashSet<SpendKey>>,
     /// Unit tests of the other rules: the chain view follows the clock each call passes, as a
     /// wallet that syncs would. Any explicit chain view turns it off. Never in a build.
     #[cfg(test)]
@@ -470,6 +512,7 @@ impl Guard {
             chain_seen: 0,
             clock_reported: ClockState::Agrees,
             expiry_reported: false,
+            unmatched_seen: None,
             #[cfg(test)]
             chain_follows_clock: false,
         }
@@ -624,6 +667,7 @@ impl Guard {
     pub fn clear_observed_spends(&mut self) {
         self.observed = None;
         self.chain_view = None;
+        self.unmatched_seen = None;
     }
 
     /// Builder form of [`Guard::set_observed_spends`].
@@ -712,6 +756,63 @@ impl Guard {
             reason: reason.to_string(),
         })?;
         Ok(())
+    }
+
+    /// The daemon's reaction to a wallet spend the guard did not authorise (#186, ADR-0010
+    /// amendment 2026-12-15). Call it once per successful round, right after the wallet view
+    /// was refreshed; nothing else may call it (operator commands never pause).
+    ///
+    /// The view is classified read-only with [`audit::classify`], the export's classifier, so
+    /// the rule exists once. A spend is a finding when it is `Unauthorised` and dated after the
+    /// latest `Resume` row (a resume acknowledges everything dated before it; the row survives
+    /// restarts). The daemon pauses, with [`UNMATCHED_PAUSE_REASON`], when a finding was also a
+    /// finding on the previous successful round. Nothing is checked and the count starts again
+    /// while paused, without a wallet view, or while [`Guard::clock_state`] is not `Agrees`.
+    /// A spend is identified by its txid, payee and amount, or, without a txid, by its time,
+    /// payee and amount, so a spend that gets mined (and dated at its block) stays the same.
+    pub fn check_unmatched(&mut self, now: u64) -> Result<Option<UnmatchedPause>, Denial> {
+        if self.is_paused() || self.clock_state(now) != Some(ClockState::Agrees) {
+            self.unmatched_seen = None;
+            return Ok(None);
+        }
+        let Some(observed) = &self.observed else {
+            self.unmatched_seen = None;
+            return Ok(None);
+        };
+        let events = self.ledger.events();
+        let acknowledged = events.iter().rev().find_map(|e| match e {
+            Event::Resume { ts } => Some(*ts),
+            _ => None,
+        });
+        let window = WalletWindow {
+            since: 0,
+            spends: observed.spends.clone(),
+            database: None,
+        };
+        let found: HashSet<SpendKey> = audit::classify(events, &window)
+            .spends
+            .into_iter()
+            .filter(|c| c.class == audit::SpendClass::Unauthorised)
+            .filter(|c| acknowledged.is_none_or(|resumed| c.spend.ts > resumed))
+            .map(|c| SpendKey::of(&c.spend))
+            .collect();
+        let findings = self
+            .unmatched_seen
+            .as_ref()
+            .map_or(0, |seen| found.intersection(seen).count());
+        if findings == 0 {
+            self.unmatched_seen = Some(found);
+            return Ok(None);
+        }
+        self.unmatched_seen = None;
+        self.pause(UNMATCHED_PAUSE_REASON, now)?;
+        Ok(Some(UnmatchedPause { findings }))
+    }
+
+    /// Forgets the unauthorised spends of the last round: the round that follows a failed one
+    /// counts as the first ([`Guard::check_unmatched`]).
+    pub fn forget_unmatched(&mut self) {
+        self.unmatched_seen = None;
     }
 
     /// Releases the kill switch. Idempotent.
@@ -1222,9 +1323,9 @@ impl Guard {
     /// - otherwise → left open (`unverifiable`): the window does not reach far enough back, or
     ///   the wallet database is not shown to be the one the payment would have been built in.
     ///
-    /// A spend "could be" the payment when its amount is equal, its payee is equal or unknown,
-    /// it is dated no more than two hours before the reservation, it is not already recorded
-    /// by a `Commit` (by txid), and no other reservation claimed it. Exact-payee matches are
+    /// A spend "could be" the payment when its amount is equal, its payee is the same (letter
+    /// case aside) or unknown, it is dated no more than two hours before the reservation, it
+    /// is not already recorded by a `Commit` (by txid), and no other reservation claimed it. Exact-payee matches are
     /// assigned before unknown-payee ones. Ambiguity therefore commits, never releases (fail
     /// closed). Runs while paused: it records the past and authorizes nothing.
     pub fn reconcile_stale(
@@ -1366,14 +1467,23 @@ pub(crate) struct PaymentCandidate<'a> {
     pub(crate) amount_zats: u64,
 }
 
+/// Whether the payee the wallet recorded is the reservation's pinned payee. The wallet writes
+/// the address it paid as `zcash_address` re-encodes the pin (zcash_client_sqlite 0.23.0,
+/// `recipient_params`): the same string up to letter case, since Bech32m is case-insensitive
+/// and the encoder writes lowercase. Any other difference is another payee (#186, ADR-0010
+/// amendment 2026-12-15). Shared by [`could_be_payment`] and the audit classifier.
+pub(crate) fn same_payee(recorded: &str, pinned: &str) -> bool {
+    recorded.eq_ignore_ascii_case(pinned)
+}
+
 /// The one match predicate between a wallet spend and a reservation, shared by
 /// [`Guard::reconcile_stale`] and the audit classifier ([`audit::classify`]): the amount is
-/// equal, the payee is equal (`exact`) or unknown (not `exact`), and the spend is dated no
-/// more than [`RECONCILE_SLACK_SECS`] before the reservation.
+/// equal, the payee is the same ([`same_payee`], when `exact`) or unknown (not `exact`), and
+/// the spend is dated no more than [`RECONCILE_SLACK_SECS`] before the reservation.
 fn could_be_payment(spend: &ObservedSpend, candidate: &PaymentCandidate<'_>, exact: bool) -> bool {
     spend.amount_zats == candidate.amount_zats
         && if exact {
-            spend.pay_to == candidate.pay_to
+            same_payee(&spend.pay_to, candidate.pay_to)
         } else {
             spend.pay_to.is_empty()
         }
@@ -4005,5 +4115,326 @@ max_price_zats = 100000
             matches!(&rows(&events, 1_234)[0], Row::Payment { fee_ceiling, .. }
             if fee_ceiling.zats == 1_234 && fee_ceiling.from_current_policy)
         );
+    }
+
+    // ----- #186: a wallet spend the guard did not authorise pauses the daemon -----
+
+    /// One post-sync round: the refreshed wallet view, then the check.
+    fn round(g: &mut Guard, spends: Vec<ObservedSpend>, now: u64) -> Option<UnmatchedPause> {
+        g.set_observed_spends(spends);
+        g.check_unmatched(now).unwrap()
+    }
+
+    fn pause_reasons(g: &Guard) -> Vec<String> {
+        g.ledger_events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Pause { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unauthorised_spend_pauses_on_the_second_consecutive_round_only() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        assert_eq!(round(&mut g, stray.clone(), T0 + 60), None);
+        assert!(!g.is_paused(), "one round is not enough");
+        let p = round(&mut g, stray.clone(), T0 + 75).expect("second round pauses");
+        assert_eq!(p.findings(), 1);
+        assert!(g.is_paused());
+        assert_eq!(pause_reasons(&g), vec![UNMATCHED_PAUSE_REASON.to_string()]);
+        // Paused: further rounds record nothing.
+        for t in [T0 + 90, T0 + 105] {
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert_eq!(pause_reasons(&g).len(), 1, "one pause row");
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 120)
+                .unwrap_err()
+                .code(),
+            "paused"
+        );
+    }
+
+    #[test]
+    fn a_failed_round_resets_the_count() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        // A failed refresh (no view) between two sightings.
+        assert_eq!(round(&mut g, stray.clone(), T0 + 60), None);
+        g.clear_observed_spends();
+        assert_eq!(
+            g.check_unmatched(T0 + 75).unwrap(),
+            None,
+            "no view, no check"
+        );
+        g.set_chain_view(Some(T0 + 75));
+        g = g.following_clock();
+        assert_eq!(
+            round(&mut g, stray.clone(), T0 + 90),
+            None,
+            "count restarted"
+        );
+        // A failed sync (the view kept, but the round did not complete) also resets it.
+        g.forget_unmatched();
+        assert_eq!(
+            round(&mut g, stray.clone(), T0 + 105),
+            None,
+            "count restarted"
+        );
+        assert!(!g.is_paused());
+        assert!(round(&mut g, stray, T0 + 120).is_some());
+    }
+
+    #[test]
+    fn accounted_spends_never_pause() {
+        let (d, mut g) = guard_db();
+        // Committed by txid (an ADR-0030 pending payment has the same commit).
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(paid, "c1", T0 + 5).unwrap();
+        // In flight in this process: broadcast, not yet committed.
+        let _in_flight = g
+            .evaluate(&intent("api.example.com", PAY_TO, 20_000), T0 + 10)
+            .unwrap();
+        let spends = vec![
+            spent_tx(T0 + 8, PAY_TO, 50_000, "c1"),
+            spent_tx(T0 + 12, PAY_TO, 20_000, "c2"),
+            // Dated before the ledger's genesis.
+            spent_tx(T0 - 3_600, "utest1elsewhere", 9_000, "old"),
+        ];
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 30 + t * 15), None);
+        }
+        // An open reservation left by a dead process, its spend dated within the slack before
+        // it (a block time trailing the clock), then committed by amount by reconciliation.
+        let _stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 600)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let mut spends = spends;
+        spends.push(spent(T0 + 600 - SLACK + 1, PAY_TO, 30_000));
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 700 + t * 15), None);
+        }
+        g.reconcile_stale(&window(LATER, spends.clone()), LATER, LATER)
+            .unwrap();
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), LATER + t * 15), None);
+        }
+        assert!(!g.is_paused());
+    }
+
+    // The wallet records the payee as `zcash_address` re-encodes the pin: the same string up to
+    // letter case (Bech32m is case-insensitive). The choice: payees compare ignoring letter
+    // case, for open reservations and commits alike; any other difference is another payee.
+    // The test policy pins lowercase, so the case is flipped on the wallet's side.
+    #[test]
+    fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {
+        let recorded = PAY_TO.to_uppercase();
+        assert_ne!(recorded, PAY_TO);
+        let (d, mut g) = guard_db();
+        let open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 20_000), T0 + 10)
+            .unwrap();
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 11)
+            .unwrap();
+        let paid_id = paid.id();
+        g.commit(paid, "c1", T0 + 15).unwrap();
+        let spends = vec![
+            spent_tx(T0 + 12, &recorded, 20_000, "e1"),
+            spent_tx(T0 + 14, &recorded, 30_000, "c1"),
+        ];
+        assert_eq!(
+            classes(&g, &window(LATER, spends.clone())),
+            vec![
+                SpendClass::MatchedByAmount {
+                    reservation: open.id()
+                },
+                SpendClass::Matched {
+                    reservation: paid_id
+                },
+            ]
+        );
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 30 + t * 15), None);
+        }
+        // Another receiver set, or another address, is another payee: not matched.
+        for other in ["utest1merchantorchardonly", "utest1thief"] {
+            let w = window(LATER, vec![spent_tx(T0 + 12, other, 20_000, "e2")]);
+            assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised], "{other}");
+        }
+        // Reconciliation follows the same rule: left open by a dead process, it commits.
+        let mut g = restarted(&d, g);
+        let rep = g
+            .reconcile_stale(&window(LATER, spends), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.committed.len(), 1);
+        assert!(rep.released.is_empty());
+    }
+
+    #[test]
+    fn nothing_pauses_or_counts_while_the_clock_disagrees_or_while_paused() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        // The chain view three hours behind the clock: the clock is ahead.
+        g.set_chain_view(Some(T0 + 60 - 3 * 3_600));
+        for t in [T0 + 60, T0 + 75, T0 + 90] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert!(!g.is_paused());
+        // Back in agreement: the rounds while it disagreed did not count.
+        g = g.following_clock();
+        assert_eq!(round(&mut g, stray.clone(), T0 + 105), None);
+        // Paused by the operator: no check, and the operator's reason stays the only one.
+        g.pause("operator", T0 + 110).unwrap();
+        for t in [T0 + 120, T0 + 135, T0 + 150] {
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert_eq!(pause_reasons(&g), vec!["operator".to_string()]);
+    }
+
+    #[test]
+    fn a_resume_acknowledges_the_spends_dated_before_it_across_a_restart() {
+        let (d, mut g) = guard_db();
+        let old = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        // Broadcast before the resume (unmined: dated at creation), mined after it.
+        let unmined = spent_tx(T0 + 150, "utest1thief", 80_000, "f2");
+        round(&mut g, vec![old.clone()], T0 + 60);
+        assert!(round(&mut g, vec![old.clone()], T0 + 75).is_some());
+        // `zenvoyd resume` needs a stopped daemon: resume, then a new process.
+        let g2 = restarted(&d, g);
+        let mut g = g2;
+        g.resume(T0 + 200).unwrap();
+        let mut g = restarted(&d, g);
+        for t in 0..3 {
+            assert_eq!(
+                round(
+                    &mut g,
+                    vec![old.clone(), unmined.clone()],
+                    T0 + 300 + t * 15
+                ),
+                None,
+                "the old spend and the unmined one are dated before the resume"
+            );
+        }
+        assert!(!g.is_paused());
+        let mined = ObservedSpend {
+            ts: T0 + 400,
+            ..unmined.clone()
+        };
+        assert_eq!(
+            round(&mut g, vec![old.clone(), mined.clone()], T0 + 420),
+            None
+        );
+        let p = round(&mut g, vec![old.clone(), mined.clone()], T0 + 435)
+            .expect("a spend mined after the resume pauses");
+        assert_eq!(p.findings(), 1, "the old spend is not a finding");
+        // A new spend after a second resume pauses too.
+        let mut g = restarted(&d, g);
+        g.resume(T0 + 500).unwrap();
+        let mut g = restarted(&d, g);
+        let new = spent_tx(T0 + 600, "utest1thief", 90_000, "f3");
+        let all = vec![old, mined, new];
+        assert_eq!(round(&mut g, all.clone(), T0 + 620), None);
+        assert_eq!(
+            round(&mut g, all.clone(), T0 + 635).map(|p| p.findings()),
+            Some(1)
+        );
+        assert_eq!(
+            pause_reasons(&g),
+            vec![UNMATCHED_PAUSE_REASON.to_string(); 3]
+        );
+    }
+
+    #[test]
+    fn a_txid_less_spend_is_one_finding_by_time_payee_and_amount() {
+        let (_d, mut g) = guard_db();
+        let s = spent(T0 + 40, "utest1thief", 70_000);
+        let twice = vec![s.clone(), s.clone()];
+        assert_eq!(round(&mut g, twice.clone(), T0 + 60), None);
+        assert_eq!(round(&mut g, twice, T0 + 75).map(|p| p.findings()), Some(1));
+        // Another time is another spend: seen once, it does not pause on its own.
+        let (_d, mut g) = guard_db();
+        assert_eq!(round(&mut g, vec![s.clone()], T0 + 60), None);
+        let moved = ObservedSpend { ts: T0 + 41, ..s };
+        assert_eq!(round(&mut g, vec![moved], T0 + 75), None);
+    }
+
+    // No second predicate: on every fixture the pause fires on the second round exactly when
+    // the export's classifier reports an unauthorised spend.
+    #[test]
+    fn the_pause_rule_is_the_export_classifier() {
+        type Build = fn(&mut Guard);
+        let fixtures: Vec<(&str, Build, Vec<ObservedSpend>)> = vec![
+            ("empty", |_| {}, vec![]),
+            (
+                "no reservation",
+                |_| {},
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "committed by txid",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.commit(r, "x1", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "committed txid, another payee",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.commit(r, "x1", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, "utest1other", 50_000, "x1")],
+            ),
+            (
+                "released, then seen",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.release(r, "not sent", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "open, another encoding",
+                |g| {
+                    let _ = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                },
+                vec![spent_tx(T0 + 40, "utest1enc", 50_000, "x1")],
+            ),
+            (
+                "before the genesis",
+                |_| {},
+                vec![spent_tx(T0 - 3_600, PAY_TO, 50_000, "x1")],
+            ),
+        ];
+        for (case, build, spends) in fixtures {
+            let (_d, mut g) = guard_db();
+            build(&mut g);
+            let expected =
+                classify(g.ledger_events(), &window(LATER, spends.clone())).unauthorised();
+            assert_eq!(round(&mut g, spends.clone(), T0 + 60), None, "{case}");
+            let p = round(&mut g, spends, T0 + 75);
+            assert_eq!(
+                p.map(|p| p.findings()),
+                (expected > 0).then_some(expected),
+                "{case}"
+            );
+        }
     }
 }
