@@ -1155,7 +1155,7 @@ mod tests {
         )
         .unwrap();
         let mut wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
-        let lwd = Lightwalletd::new("http://127.0.0.1:1".into(), Transport::Direct);
+        let lwd = Lightwalletd::new("https://127.0.0.1:1".into(), Transport::Direct);
         let err = pay_once(
             &mut wallet,
             &lwd,
