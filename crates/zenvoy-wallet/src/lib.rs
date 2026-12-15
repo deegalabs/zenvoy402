@@ -1209,15 +1209,13 @@ mod tests {
         task.abort();
     }
 
-    // #223: the lightwalletd channel, built by the wallet's own connector, offers the hybrid
-    // group first on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server
-    // accepts both X25519MLKEM768 and X25519 and rustls takes the client's order, so a client
-    // without the hybrid group, or with it second, gets X25519 with no retry. The handshake is
-    // all that is needed; no gRPC is served.
-    // Red-checked 2026-12-14: it fails (X25519) with `ring` as the process provider, and it
-    // fails when `connect_direct_with` ignores the TLS settings it is given.
-    #[tokio::test]
-    async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
+    /// Runs one TLS handshake from the wallet's own connector (`connect_direct_with` on
+    /// `direct_tls_config`, adding only a test CA and a domain) to a server built on `provider`,
+    /// passed explicitly and never installed (ADR-0040 item 4). Returns the group and the kind
+    /// of handshake the server saw. The handshake is all that is needed; no gRPC is served.
+    async fn lightwalletd_handshake_with(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> (Option<rustls::NamedGroup>, Option<rustls::HandshakeKind>) {
         use std::sync::Arc;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -1235,11 +1233,6 @@ mod tests {
             .signed_by(&leaf_key, &ca_issuer)
             .unwrap();
 
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![
-            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-            rustls::crypto::aws_lc_rs::kx_group::X25519,
-        ];
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1277,20 +1270,51 @@ mod tests {
         )
         .await
         .expect("the TLS handshake to the test server");
-        let group = tokio::time::timeout(Duration::from_secs(5), rx)
+        let seen = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .expect("the server saw no handshake")
             .expect("server task ended");
+        drop(client);
+        task.abort();
+        seen
+    }
+
+    // #223: the lightwalletd channel, built by the wallet's own connector, offers the hybrid
+    // group first on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server
+    // accepts both X25519MLKEM768 and X25519 and rustls takes the client's order, so a client
+    // without the hybrid group, or with it second, gets X25519 with no retry.
+    // Red-checked 2026-12-14: it fails (X25519) with `ring` as the process provider, and it
+    // fails when `connect_direct_with` ignores the TLS settings it is given.
+    #[tokio::test]
+    async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ];
         // A full handshake: the client offered the hybrid key share first, with no retry.
         assert_eq!(
-            group,
+            lightwalletd_handshake_with(provider).await,
             (
                 Some(rustls::NamedGroup::X25519MLKEM768),
                 Some(rustls::HandshakeKind::Full)
             )
         );
-        drop(client);
-        task.abort();
+    }
+
+    // #237: the other leg of I-207. A lightwalletd without ML-KEM (a ring-only server, the
+    // provider passed and never installed, ADR-0040 item 4) still gets a connection, on X25519,
+    // through the same connector.
+    // Red-checked 2026-12-15: it fails when the server offers only secp256r1, and when
+    // `connect_direct_with` ignores the TLS settings it is given.
+    #[tokio::test]
+    async fn the_lightwalletd_channel_falls_back_to_x25519_without_ml_kem() {
+        // Only the group is asserted: whether rustls reaches X25519 with or without a
+        // HelloRetryRequest is the library's choice, and either way the connection is X25519.
+        // A client that lost ML-KEM still passes here; the hybrid test above catches that.
+        let (group, _) =
+            lightwalletd_handshake_with(rustls::crypto::ring::default_provider()).await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
     }
 
     // The defaults are bounded, so a daemon that never sets them still gives up.
