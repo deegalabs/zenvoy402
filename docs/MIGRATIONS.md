@@ -2,6 +2,16 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-15: the daemon pauses itself on a wallet spend the guard did not authorise (#186)
+
+**What changed.** `zenvoyd run` now checks the wallet's outgoing view after each successful sync round and pauses itself when a spend no guard decision accounts for, dated after the ledger's latest `resume`, is seen on two consecutive rounds (ADR-0010 amendment 2026-12-15, I-211). The ledger gets a `pause` row with the reason `wallet spend not authorised by the guard`, the log one `warn` line, and the agent `paused`.
+
+**Configurations that paid before and may now stop paying:** a data directory whose wallet already lists such a spend, dated after the latest `resume` (or with no `resume` row at all): for example a payment made with another tool over the same wallet database. The first two rounds after the upgrade pause the daemon.
+
+**What to do.** Stop the daemon, run `zenvoyd ledger export --out <new-file>` and look at the rows classed `unauthorised`. If you recognise them, run `zenvoyd resume`: it acknowledges every spend dated before it, so they never pause the daemon again. If you do not, treat the wallet as compromised and keep the daemon paused.
+
+**Rollback.** An older binary does not run the check; the `pause` row it wrote stays in force until `zenvoyd resume`.
+
 ## 2026-12-14: `zenvoyd doctor` builds OPER-04 (#34)
 
 **What changed.** OPER-04 is built: it observes the operator's runtime directory `/run/user/<uid>` as each agent (ADR-0028, amendment 2026-12-14). Before, it was always NOT CHECKED (`not_built`) and exit 0 needed it in `--allowed-not-checked`.

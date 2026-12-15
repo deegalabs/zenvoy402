@@ -11,6 +11,8 @@
 
 **Amendment 2026-11-23 (ADR-0030):** the pending-payment store's own format, load checks and recovery (`zenvoyd pending discard`) are recorded in [ADR-0030](0030-pending-payments-across-restarts.md); moving a store aside never replaces an existing backup, whichever process created it.
 
+**Amendment 2026-12-15 (#186):** no ledger format change. A `pause` row may now carry the reason `wallet spend not authorised by the guard`, written by the running daemon itself ([ADR-0010](0010-guard-policy-and-ledger.md) amendment 2026-12-15); `ledger reset` carries it like any engaged pause (I-116), and a `resume` row now also acknowledges the wallet spends dated before it, so they never pause the daemon again.
+
 ## Context
 
 ADR-0010 made the spend ledger an append-only HMAC chain and said only the operator, with the passphrase, may replace it. Three gaps remained (issues #43 and #58):
