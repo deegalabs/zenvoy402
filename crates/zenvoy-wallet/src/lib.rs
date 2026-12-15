@@ -1309,6 +1309,9 @@ mod tests {
     // `connect_direct_with` ignores the TLS settings it is given.
     #[tokio::test]
     async fn the_lightwalletd_channel_falls_back_to_x25519_without_ml_kem() {
+        // Only the group is asserted: whether rustls reaches X25519 with or without a
+        // HelloRetryRequest is the library's choice, and either way the connection is X25519.
+        // A client that lost ML-KEM still passes here; the hybrid test above catches that.
         let (group, _) =
             lightwalletd_handshake_with(rustls::crypto::ring::default_provider()).await;
         assert_eq!(group, Some(rustls::NamedGroup::X25519));
