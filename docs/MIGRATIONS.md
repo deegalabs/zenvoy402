@@ -2,6 +2,16 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-14: `zenvoyd doctor` builds OPER-04 (#34)
+
+**What changed.** OPER-04 is built: it observes the operator's runtime directory `/run/user/<uid>` as each agent (ADR-0028, amendment 2026-12-14). Before, it was always NOT CHECKED (`not_built`) and exit 0 needed it in `--allowed-not-checked`.
+
+**What to do.** Remove `OPER-04` from any `--allowed-not-checked` list you already use. The id is still accepted, and left there it now hides a real NOT CHECKED (no runtime directory at the time of the run, a directory not owned by the operator, an operator that cannot be identified). A FAIL is never hidden. Allow it only for a run where no operator login is expected, such as a scheduled run.
+
+**Configurations that reached exit 0 before and may now give exit 3:** a run with `OPER-04` no longer allowed where the operator's runtime directory does not exist, is not a directory owned by the operator, or sits below a directory, any from `/` down, that is not owned by root, has group or other write, or is not a directory. OPER-03 gives NOT CHECKED in the same cases for the operator's home, and when the home is not a directory (a link included) or is not owned by the operator. A link on the way, such as `/home` linked to a directory on another disk, is followed: its target and the directories above the target are judged by the same rule, and the reason names the link. A host where such a link, or a directory it leads to, is not root-controlled gets NOT CHECKED (`untrusted_parent`). Either check gives FAIL (exit 1) when an agent is allowed to write a directory on the way to its path.
+
+**Rollback.** An older binary reports OPER-04 as `not_built`.
+
 ## 2026-12-08: hybrid post-quantum key exchange in every TLS connection (#210)
 
 **What changed.** Every TLS connection of zenvoyd (lightwalletd and merchants) now uses the aws-lc-rs provider instead of ring and offers the hybrid group X25519MLKEM768 first, X25519 second (ADR-0040). A server without ML-KEM still gets X25519. Building from source now needs a C compiler for aws-lc (the cmake program is not needed); `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`, so aws-lc is compiled from source and no system libcrypto is linked.

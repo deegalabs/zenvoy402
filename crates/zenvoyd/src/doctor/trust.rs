@@ -131,6 +131,8 @@ pub struct WalkOut {
     /// Where the walk ended, with links followed as the kernel would (meaningful only when
     /// `walk` is `Trusted`).
     pub end: PathBuf,
+    /// Every symlink the walk followed, with the target it read, in order.
+    pub links: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The same walk with a set of allowed owners.
@@ -143,6 +145,7 @@ fn walk_by(sys: &dyn Sys, path: &Path, owners: Owners) -> WalkOut {
         walk: Walk::Trusted,
         dirs: Vec::new(),
         end: PathBuf::from("/"),
+        links: Vec::new(),
     };
     let stop = |mut out: WalkOut, w: Walk| {
         out.walk = w;
@@ -187,6 +190,7 @@ fn walk_by(sys: &dyn Sys, path: &Path, owners: Owners) -> WalkOut {
                         return stop(out, w);
                     }
                 };
+                out.links.push((candidate, target.clone()));
                 if target.is_absolute() {
                     out.end = PathBuf::from("/");
                 }

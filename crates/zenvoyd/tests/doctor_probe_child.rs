@@ -119,8 +119,7 @@ fn the_doctor_as_a_normal_user_leaves_every_probe_check_not_checked() {
         if probe_ids.contains(&id) {
             assert_eq!(c["status"], "not_checked", "{id}: {c}");
             assert!(
-                ["needs_root", "precondition_plat02", "not_built"]
-                    .contains(&c["reason_code"].as_str().unwrap()),
+                ["needs_root", "precondition_plat02"].contains(&c["reason_code"].as_str().unwrap()),
                 "{id}: {c}"
             );
         }

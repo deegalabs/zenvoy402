@@ -12,12 +12,13 @@ use crate::doctor::{
 };
 
 const PROBED_IDS: &[&str] = &[
-    "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "OPER-03", "FILE-05",
-    "SOCK-02", "UNIT-05", "FILE-02", "UNIT-01",
+    "PROBE-01", "PROBE-02", "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "OPER-03", "OPER-04",
+    "FILE-05", "SOCK-02", "UNIT-05", "FILE-02", "UNIT-01",
 ];
 /// The checks whose answers come from probes other than the controls.
 const JUDGED: &[&str] = &[
-    "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "FILE-05", "SOCK-02", "UNIT-05",
+    "ACCT-08", "ACCT-09", "ACCT-10", "ACCT-11", "OPER-03", "OPER-04", "FILE-05", "SOCK-02",
+    "UNIT-05",
 ];
 
 fn go(s: &FakeSys, o: &Options) -> Report {
@@ -51,8 +52,6 @@ fn the_reference_deployment_passes_every_probe_check_with_the_agents_full_creden
             groups: vec![1001, 1500]
         }]
     );
-    assert_eq!(by_id(&r, "OPER-04").status, Status::NotChecked);
-    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_built");
 }
 
 // ---- preconditions: no probe runs at all ----
@@ -622,10 +621,10 @@ fn acct09_records_journal_entries_it_does_not_read() {
         .contains("1 other entry in journal directories"));
 }
 
-// ---- OPER-03: the operator's home directory; OPER-04 not built ----
+// ---- OPER-03: the operator's home directory ----
 
 #[test]
-fn oper03_pass_fail_and_not_checked_and_oper04_not_built() {
+fn oper03_pass_fail_and_not_checked() {
     let (s, o) = reference();
     let r = go(&s, &o);
     assert_eq!(
@@ -634,7 +633,6 @@ fn oper03_pass_fail_and_not_checked_and_oper04_not_built() {
         "{}",
         by_id(&r, "OPER-03").reason
     );
-    assert_eq!(st(&r, "OPER-04"), Status::NotChecked);
 
     // A 0755 home: the agent can enter and list it.
     let (mut s, o) = reference();
@@ -667,4 +665,577 @@ fn oper03_pass_fail_and_not_checked_and_oper04_not_built() {
     let (mut s, o) = reference();
     s.probe("/home/daniel", Access::Exec, Err(1));
     assert_eq!(st(&go(&s, &o), "OPER-03"), Status::NotChecked);
+}
+
+// ---- OPER-04: the operator's runtime directory ----
+
+const OPER_RUN: &str = "/run/user/1000";
+
+#[test]
+fn oper04_pass_when_list_enter_and_write_are_all_denied() {
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::Pass, "{} {}", c.reason_code, c.reason);
+    assert_eq!(c.reason_code, "denied");
+    // The three accesses on the directory and a write on each of /, /run and /run/user.
+    assert!(
+        c.reason.contains("denied on 6 present path(s)"),
+        "{}",
+        c.reason
+    );
+    let asked = s.probes_asked.borrow();
+    for a in [Access::Read, Access::Exec, Access::Write] {
+        assert!(asked.contains(&Probe::new(OPER_RUN, a)), "{a:?}");
+    }
+}
+
+#[test]
+fn oper04_fails_when_the_agent_can_list_enter_or_write_it() {
+    for access in [Access::Read, Access::Exec, Access::Write] {
+        let (mut s, o) = reference();
+        s.probe(OPER_RUN, access, Ok(()));
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-04");
+        assert_eq!(c.status, Status::Fail, "{access:?}: {}", c.reason);
+        assert_eq!(c.reason_code, "allowed");
+        assert!(c.reason.contains(OPER_RUN), "{}", c.reason);
+        assert!(c.reason.contains("logind creates it 0700"), "{}", c.reason);
+    }
+}
+
+#[test]
+fn oper04_is_not_checked_without_a_runtime_dir_an_operator_or_an_answer() {
+    // No login session of the operator now: nothing was observed, never a PASS on absence.
+    let (mut s, o) = reference();
+    s.remove(OPER_RUN);
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "runtime_dir_absent");
+    assert!(c.reason.contains("no login session"), "{}", c.reason);
+
+    // The operator is unknown.
+    let (mut s, o) = reference();
+    s.remove("/proc/self/loginuid");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-04"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "unknown_operator");
+
+    // The root side cannot see it.
+    let (mut s, o) = reference();
+    s.error(OPER_RUN, SysError::Denied);
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-04"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "unobservable");
+
+    // Not a directory (a link to somewhere else): not probed, never PASS.
+    let (mut s, o) = reference();
+    s.remove(OPER_RUN).link(OPER_RUN, 1000, "/tmp/elsewhere");
+    let r = go(&s, &o);
+    assert_eq!(st(&r, "OPER-04"), Status::NotChecked);
+    assert_eq!(by_id(&r, "OPER-04").reason_code, "not_a_directory");
+    assert!(!s
+        .probes_asked
+        .borrow()
+        .iter()
+        .any(|p| p.path.as_path() == std::path::Path::new(OPER_RUN)));
+
+    // A probe that gives no answer, or one that is not a denial.
+    for raw in [Err(1), Err(2), Err(5)] {
+        let (mut s, o) = reference();
+        s.probe(OPER_RUN, Access::Exec, raw);
+        let r = go(&s, &o);
+        assert_eq!(st(&r, "OPER-04"), Status::NotChecked, "{raw:?}");
+        assert_eq!(by_id(&r, "OPER-04").reason_code, "probe_inconclusive");
+    }
+}
+
+/// The account found for the operator's uid must have that uid.
+/// OPER-03 and OPER-04 are then NOT CHECKED, and the other account's paths are not probed.
+#[test]
+fn oper03_and_oper04_refuse_a_lookup_that_answers_another_uid() {
+    let (mut s, o) = reference();
+    s.remove("/usr/bin/getent").remove("/usr/bin/id");
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+    let passwd = crate::doctor::tests::PASSWD.replace(
+        "daniel:x:1000:1000",
+        "1000:x:2000:2000::/home/other:/bin/bash\ndaniel:x:1000:1000",
+    );
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    s.dir("/run/user/1000", 1000, 1000, 0o777)
+        .probe("/run/user/1000", Access::Read, Ok(()))
+        .probe("/run/user/1000", Access::Exec, Ok(()))
+        .probe("/run/user/1000", Access::Write, Ok(()))
+        .dir("/run/user/2000", 2000, 2000, 0o700)
+        .probe("/run/user/2000", Access::Read, EACCES)
+        .probe("/run/user/2000", Access::Exec, EACCES)
+        .probe("/run/user/2000", Access::Write, EACCES)
+        .dir("/home/other", 2000, 2000, 0o700)
+        .probe("/home/other", Access::Read, EACCES)
+        .probe("/home/other", Access::Exec, EACCES)
+        .probe("/home/other", Access::Write, EACCES);
+    let r = go(&s, &o);
+    assert_eq!(by_id(&r, "OPER-01").status, Status::Pass);
+    for id in ["OPER-03", "OPER-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+        assert_eq!(c.reason_code, "lookup_failed", "{id}: {}", c.reason);
+        assert!(c.reason.contains("uid 2000"), "{id}: {}", c.reason);
+    }
+    let asked = s.probes_asked.borrow();
+    assert!(!asked
+        .iter()
+        .any(|p| p.path.starts_with("/run/user/2000") || p.path.starts_with("/home/other")));
+}
+
+/// A PASS says the directory is the operator's: one owned by anyone else is NOT CHECKED and not
+/// probed, and the PASS names the path, its owner and its mode.
+#[test]
+fn oper04_needs_a_runtime_dir_owned_by_the_operator_and_shows_it() {
+    for owner in [0, 998, 4321] {
+        let (mut s, o) = reference();
+        s.dir(OPER_RUN, owner, owner, 0o700);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-04");
+        assert_eq!(c.status, Status::NotChecked, "{owner}: {}", c.reason);
+        assert_eq!(c.reason_code, "unexpected_owner", "{owner}: {}", c.reason);
+        assert!(c.reason.contains(&format!("uid {owner}")), "{}", c.reason);
+        assert!(!s
+            .probes_asked
+            .borrow()
+            .iter()
+            .any(|p| p.path.as_path() == std::path::Path::new(OPER_RUN)));
+    }
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::Pass, "{}", c.reason);
+    assert!(
+        c.reason
+            .contains("/run/user/1000: a directory owned by uid 1000, mode 0700"),
+        "{}",
+        c.reason
+    );
+}
+
+/// OPER-03 and OPER-04 also observe the directory that holds the home or the runtime directory,
+/// the last step of their walk from `/`: root-owned with no group or other write (root
+/// `lstat`), and not writable as the agent. Otherwise NOT CHECKED, or FAIL when the agent was
+/// allowed to write it.
+#[test]
+fn oper03_and_oper04_observe_the_directory_that_holds_their_path() {
+    for (id, parent, path) in [
+        ("OPER-03", "/home", "/home/daniel"),
+        ("OPER-04", "/run/user", OPER_RUN),
+    ] {
+        // The reference: root-owned 0755, write denied as the agent, and said in the PASS.
+        let (s, o) = reference();
+        let r = go(&s, &o);
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+        assert!(
+            c.reason
+                .contains(&format!("{parent}: a directory owned by uid 0, mode 0755")),
+            "{id}: {}",
+            c.reason
+        );
+        assert!(s
+            .probes_asked
+            .borrow()
+            .contains(&Probe::new(parent, Access::Write)));
+
+        // Not root-owned, or with group or other write: nothing is probed under it.
+        for (uid, mode) in [
+            (4321, 0o755),
+            (1000, 0o755),
+            (0, 0o775),
+            (0, 0o757),
+            (0, 0o1777),
+        ] {
+            let (mut s, o) = reference();
+            s.dir(parent, uid, 0, mode);
+            let r = go(&s, &o);
+            let c = by_id(&r, id);
+            assert_eq!(
+                c.status,
+                Status::NotChecked,
+                "{id} {uid} {mode:o}: {}",
+                c.reason
+            );
+            assert_eq!(c.reason_code, "untrusted_parent", "{id}: {}", c.reason);
+            assert!(
+                !s.probes_asked
+                    .borrow()
+                    .iter()
+                    .any(|p| p.path.as_path() == std::path::Path::new(path)),
+                "{id} {uid} {mode:o}"
+            );
+        }
+
+        // The root side cannot see it.
+        let (mut s, o) = reference();
+        s.error(parent, SysError::Denied);
+        let r = go(&s, &o);
+        assert_eq!(st(&r, id), Status::NotChecked, "{id}");
+        assert_eq!(by_id(&r, id).reason_code, "unobservable", "{id}");
+
+        // Root-owned 0755, but the agent may write it (an ACL, say): FAIL.
+        let (mut s, o) = reference();
+        s.probe(parent, Access::Write, Ok(()));
+        let r = go(&s, &o);
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Fail, "{id}: {}", c.reason);
+        assert!(
+            c.reason.contains(&format!("write {parent}")),
+            "{id}: {}",
+            c.reason
+        );
+
+        // Its write probe gives no denial: never PASS.
+        let (mut s, o) = reference();
+        s.probe(parent, Access::Write, Err(5));
+        let r = go(&s, &o);
+        assert_eq!(st(&r, id), Status::NotChecked, "{id}");
+    }
+}
+
+fn asked(s: &FakeSys, path: &str) -> usize {
+    s.probes_asked
+        .borrow()
+        .iter()
+        .filter(|p| p.path.as_path() == std::path::Path::new(path))
+        .count()
+}
+
+/// The own-path rule (ADR-0028, decision 27) applies to OPER-04: when the agent is the operator,
+/// the runtime directory is the agent's own, so its denials observe no boundary.
+#[test]
+fn oper04_a_denial_on_the_agents_own_runtime_dir_is_not_counted() {
+    let (mut s, o) = reference();
+    s.file("/proc/self/loginuid", 0, 0, 0o644, "1001")
+        .dir("/run/user/1001", 1001, 1001, 0o700);
+    for a in [Access::Read, Access::Exec, Access::Write] {
+        s.probe("/run/user/1001", a, EACCES);
+    }
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "probe_inconclusive", "{}", c.reason);
+    assert!(c.reason.contains("belongs to agent"), "{}", c.reason);
+}
+
+/// An operator uid with no account, or whose lookup fails, is NOT CHECKED with OPER-03's codes,
+/// and nothing is probed for OPER-04, even where every probe would be allowed.
+#[test]
+fn oper04_without_an_account_or_an_answer_for_the_operator_probes_nothing() {
+    let (mut s, o) = reference();
+    s.file("/proc/self/loginuid", 0, 0, 0o644, "4242")
+        .dir("/run/user/4242", 4242, 4242, 0o777);
+    for a in [Access::Read, Access::Exec, Access::Write] {
+        s.probe("/run/user/4242", a, Ok(()));
+    }
+    let r = go(&s, &o);
+    for id in ["OPER-03", "OPER-04"] {
+        assert_eq!(st(&r, id), Status::NotChecked, "{id}");
+        assert_eq!(by_id(&r, id).reason_code, "unknown_operator", "{id}");
+    }
+    assert_eq!(asked(&s, "/run/user/4242"), 0);
+
+    let (mut s, o) = reference();
+    s.run_err("/usr/bin/getent passwd -- 1000", SysError::Timeout);
+    let r = go(&s, &o);
+    for id in ["OPER-03", "OPER-04"] {
+        assert_eq!(st(&r, id), Status::NotChecked, "{id}");
+        assert_eq!(by_id(&r, id).reason_code, "lookup_failed", "{id}");
+    }
+    assert_eq!(asked(&s, OPER_RUN), 0);
+}
+
+/// OPER-04 does not depend on the operator's home: with no absolute home OPER-03 is NOT CHECKED
+/// (`no_home`) and OPER-04 still looks at the runtime directory.
+#[test]
+fn oper04_does_not_depend_on_the_operators_home() {
+    let passwd = crate::doctor::tests::PASSWD.replace(
+        "daniel:x:1000:1000::/home/daniel:",
+        "daniel:x:1000:1000::home/daniel:",
+    );
+    let (mut s, o) = reference();
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
+    let r = go(&s, &o);
+    assert_eq!(by_id(&r, "OPER-03").reason_code, "no_home");
+    assert_eq!(
+        st(&r, "OPER-04"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "OPER-04").reason
+    );
+    assert_eq!(asked(&s, OPER_RUN), 3);
+}
+
+/// The path is built from the operator's uid, not its gid.
+#[test]
+fn oper04_uses_the_operators_uid_not_its_gid() {
+    let passwd = crate::doctor::tests::PASSWD.replace("daniel:x:1000:1000:", "daniel:x:1000:1234:");
+    let (mut s, o) = reference();
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
+    s.dir("/run/user/1234", 1000, 1234, 0o700);
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "OPER-04"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "OPER-04").reason
+    );
+    assert_eq!(asked(&s, OPER_RUN), 3);
+    assert_eq!(asked(&s, "/run/user/1234"), 0);
+}
+
+/// Sets the operator's home in both account sources the doctor reads.
+fn operator_home(s: &mut FakeSys, home: &str) {
+    let passwd = crate::doctor::tests::PASSWD.replace(
+        "daniel:x:1000:1000::/home/daniel:",
+        &format!("daniel:x:1000:1000::{home}:"),
+    );
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
+}
+
+fn deny_all(s: &mut FakeSys, path: &str) {
+    for a in [Access::Read, Access::Exec, Access::Write] {
+        s.probe(path, a, EACCES);
+    }
+}
+
+/// OPER-03 and OPER-04 walk every directory from `/` to the one that holds their path, with the
+/// walk FILE-02 uses (links followed as the kernel does): a directory owned by another account
+/// anywhere above the path is NOT CHECKED, even with every probe denied.
+#[test]
+fn oper03_and_oper04_walk_every_directory_from_root_to_their_path() {
+    // The home three levels below a directory owned by another account.
+    let (mut s, o) = reference();
+    operator_home(&mut s, "/srv/a/b/daniel");
+    s.dir("/srv", 4321, 4321, 0o755)
+        .dir("/srv/a", 0, 0, 0o755)
+        .dir("/srv/a/b", 0, 0, 0o755)
+        .dir("/srv/a/b/daniel", 1000, 1000, 0o700);
+    deny_all(&mut s, "/srv/a/b/daniel");
+    for d in ["/srv", "/srv/a", "/srv/a/b"] {
+        s.probe(d, Access::Write, EACCES);
+    }
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "untrusted_parent", "{}", c.reason);
+    assert!(c.reason.contains("/srv"), "{}", c.reason);
+    assert_eq!(asked(&s, "/srv/a/b/daniel"), 0);
+
+    // The same for the runtime directory: /run owned by another account.
+    let (mut s, o) = reference();
+    s.dir("/run", 4321, 4321, 0o755);
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "untrusted_parent", "{}", c.reason);
+    assert_eq!(asked(&s, OPER_RUN), 0);
+
+    // Every directory of the walk is also probed for write as the agent.
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    for (id, dirs) in [
+        ("OPER-03", &["/", "/home"][..]),
+        ("OPER-04", &["/", "/run", "/run/user"][..]),
+    ] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+        for d in dirs {
+            assert!(
+                s.probes_asked
+                    .borrow()
+                    .contains(&Probe::new(d, Access::Write)),
+                "{id}: {d}"
+            );
+        }
+    }
+    let (mut s, o) = reference();
+    s.probe("/run", Access::Write, Ok(()));
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-04");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(c.reason.contains("write /run"), "{}", c.reason);
+}
+
+/// The home entry itself must be a directory: a link there is not followed and is never PASS.
+#[test]
+fn oper03_a_home_entry_that_is_a_link_is_not_pass() {
+    let (mut s, o) = reference();
+    s.remove("/home/daniel")
+        .link("/home/daniel", 0, "/data/daniel")
+        .dir("/data", 0, 0, 0o755)
+        .dir("/data/daniel", 1000, 1000, 0o700);
+    deny_all(&mut s, "/home/daniel");
+    deny_all(&mut s, "/data/daniel");
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "not_a_directory", "{}", c.reason);
+    assert_eq!(asked(&s, "/home/daniel"), 0);
+    assert_eq!(asked(&s, "/data/daniel"), 0);
+}
+
+/// A normal host passes: the holding directories root-owned without group or other write, in
+/// the modes distributions use.
+#[test]
+fn oper03_and_oper04_pass_on_normal_hosts() {
+    for mode in [0o755, 0o711, 0o700, 0o1755] {
+        for d in ["/home", "/run/user"] {
+            let (mut s, o) = reference();
+            s.dir(d, 0, 0, mode);
+            let r = go(&s, &o);
+            for id in ["OPER-03", "OPER-04"] {
+                let c = by_id(&r, id);
+                assert_eq!(c.status, Status::Pass, "{d} {mode:o} {id}: {}", c.reason);
+            }
+        }
+    }
+}
+
+/// OPER-03 has OPER-04's owner and directory rules: a PASS says the home is the operator's
+/// directory, and names its path, owner and mode.
+#[test]
+fn oper03_needs_a_home_directory_owned_by_the_operator_and_shows_it() {
+    for owner in [0, 998, 4321] {
+        let (mut s, o) = reference();
+        s.dir("/home/daniel", owner, owner, 0o700);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        assert_eq!(c.status, Status::NotChecked, "{owner}: {}", c.reason);
+        assert_eq!(c.reason_code, "unexpected_owner", "{owner}: {}", c.reason);
+        assert!(c.reason.contains(&format!("uid {owner}")), "{}", c.reason);
+        assert_eq!(asked(&s, "/home/daniel"), 0, "{owner}");
+    }
+    for kind in ["file", "socket"] {
+        let (mut s, o) = reference();
+        s.remove("/home/daniel");
+        if kind == "file" {
+            s.file("/home/daniel", 1000, 1000, 0o600, "");
+        } else {
+            s.socket("/home/daniel", 1000, 1000, 0o600);
+        }
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        assert_eq!(c.status, Status::NotChecked, "{kind}: {}", c.reason);
+        assert_eq!(c.reason_code, "not_a_directory", "{kind}: {}", c.reason);
+        assert_eq!(asked(&s, "/home/daniel"), 0, "{kind}");
+    }
+    let (s, o) = reference();
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::Pass, "{}", c.reason);
+    assert!(
+        c.reason
+            .contains("/home/daniel: a directory owned by uid 1000, mode 0750"),
+        "{}",
+        c.reason
+    );
+}
+
+/// A link on the way to the path is followed as the kernel does and named in the reason, both
+/// when the walk passes and when it stops.
+#[test]
+fn a_link_in_the_parent_chain_is_followed_and_named() {
+    let host = |target_owner: u32| {
+        let (mut s, o) = reference();
+        s.remove("/home")
+            .remove("/home/daniel")
+            .link("/home", 0, "/data/home")
+            .dir("/data", 0, 0, 0o755)
+            .dir("/data/home", target_owner, 0, 0o755)
+            .dir("/data/home/daniel", 1000, 1000, 0o750);
+        deny_all(&mut s, "/data/home/daniel");
+        for d in ["/data", "/data/home"] {
+            s.probe(d, Access::Write, EACCES);
+        }
+        (s, o)
+    };
+    let (s, o) = host(0);
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::Pass, "{}", c.reason);
+    assert!(c.reason.contains("symlink"), "{}", c.reason);
+    assert!(c.reason.contains("/data/home/daniel"), "{}", c.reason);
+
+    let (s, o) = host(4321);
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "untrusted_parent", "{}", c.reason);
+    assert!(c.reason.contains("symlink"), "{}", c.reason);
+    assert_eq!(asked(&s, "/data/home/daniel"), 0);
+}
+
+/// A holding directory that is not a directory is named as such, never described by its owner
+/// and mode alone.
+#[test]
+fn oper03_a_holding_path_that_is_not_a_directory_says_so() {
+    for kind in ["file", "device"] {
+        let (mut s, o) = reference();
+        s.remove("/home/daniel").remove("/home");
+        if kind == "file" {
+            s.file("/home", 0, 0, 0o644, "");
+        } else {
+            s.special("/home", 0, 0, 0o644);
+        }
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        assert_eq!(c.status, Status::NotChecked, "{kind}: {}", c.reason);
+        assert!(c.reason.contains("not a directory"), "{kind}: {}", c.reason);
+    }
+}
+
+/// The own-path rule (ADR-0028, decision 27) on OPER-03's items: when the agent is the operator,
+/// the home is the agent's own, so its denials observe no boundary.
+#[test]
+fn oper03_a_denial_on_the_agents_own_home_is_not_counted() {
+    let (mut s, o) = reference();
+    // The control moves to the agent's runtime directory, so the home can be denied.
+    s.file("/proc/self/loginuid", 0, 0, 0o644, "1001")
+        .dir("/home/agent", 1001, 1001, 0o650)
+        .dir("/run/user/1001", 1001, 1001, 0o700)
+        .probe("/run/user/1001", Access::Exec, Ok(()));
+    deny_all(&mut s, "/home/agent");
+    let r = go(&s, &o);
+    assert_eq!(
+        st(&r, "PROBE-01"),
+        Status::Pass,
+        "{}",
+        by_id(&r, "PROBE-01").reason
+    );
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "probe_inconclusive", "{}", c.reason);
+    assert!(c.reason.contains("belongs to agent"), "{}", c.reason);
+}
+
+/// A holding directory inside a directory the agent owns is never PASS.
+#[test]
+fn oper03_a_holding_directory_inside_the_agents_directory_is_not_pass() {
+    let (mut s, o) = reference();
+    operator_home(&mut s, "/home/agent/ops/daniel");
+    s.dir("/home/agent/ops", 0, 0, 0o755)
+        .dir("/home/agent/ops/daniel", 1000, 1000, 0o700)
+        .probe("/home/agent/ops", Access::Write, EACCES)
+        .probe("/home/agent", Access::Write, EACCES);
+    deny_all(&mut s, "/home/agent/ops/daniel");
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
 }

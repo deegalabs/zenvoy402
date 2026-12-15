@@ -23,7 +23,7 @@
 #    where the sudo-rs text, if that image uses sudo-rs, is read).
 # 5. Mutation: a sudoers rule for the agent. On ubuntu-24.04 the set of checks that changed must
 #    be exactly ACCT-05 (PASS -> FAIL).
-# 6. With fs.suid_dumpable=1 exactly the nine probe checks listed there are NOT CHECKED with the
+# 6. With fs.suid_dumpable=1 exactly the ten probe checks listed there are NOT CHECKED with the
 #    precondition's reason code.
 # A doctor run that exits other than 0, 1 or 3 (no report) fails the script.
 # The sudoers rule and fs.suid_dumpable are restored by an EXIT trap on every exit bash controls
@@ -148,10 +148,10 @@ fi
 sudo sysctl -q -w fs.suid_dumpable=1
 run_doctor refused-precondition
 sudo sysctl -q -w "fs.suid_dumpable=$orig_dumpable"
-refused=$(jq -r '[.checks[] | select(.id | test("^(PROBE-0[12]|ACCT-0[89]|ACCT-1[01]|OPER-03|FILE-05|SOCK-02)$"))
+refused=$(jq -r '[.checks[] | select(.id | test("^(PROBE-0[12]|ACCT-0[89]|ACCT-1[01]|OPER-0[34]|FILE-05|SOCK-02)$"))
                     | select(.status == "not_checked" and .reason_code == "precondition_suid_dumpable")]
                  | length' "$out/refused-precondition.json" || echo 0)
-[ "$refused" = 9 ] \
-  || err "with fs.suid_dumpable=1, ${refused:-0} of the 9 probe checks are NOT CHECKED with the precondition's code"
+[ "$refused" = 10 ] \
+  || err "with fs.suid_dumpable=1, ${refused:-0} of the 10 probe checks are NOT CHECKED with the precondition's code"
 
 exit "$fail"
