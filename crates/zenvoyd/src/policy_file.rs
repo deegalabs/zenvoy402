@@ -172,10 +172,14 @@ mod tests {
     // whose wallets publish the common multi-receiver UA.
     #[test]
     fn a_pin_with_orchard_and_another_receiver_loads() {
-        use zenvoy_wallet::{fixture_payee_ua, ExtraReceiver};
+        use zenvoy_wallet::{fixture_payee_ua, fixture_ua_carries, ExtraReceiver};
         let dir = tempfile::tempdir().unwrap();
         for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            assert!(
+                fixture_ua_carries(NetworkKind::Testnet, &pin, extra),
+                "{extra:?}"
+            );
             write(dir.path(), &pin);
             let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
             assert_eq!(policy.domains["other.example"].pay_to, pin, "{extra:?}");

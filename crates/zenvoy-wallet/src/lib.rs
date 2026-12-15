@@ -212,6 +212,25 @@ pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<St
     Ok(ua.encode(&params))
 }
 
+/// Test fixture: whether `address` is a Unified Address with an Orchard receiver and the
+/// `extra` receiver, and no other one, so a test that uses [`fixture_payee_ua`] can check it
+/// got what it asked for.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_ua_carries(network: NetworkKind, address: &str, extra: ExtraReceiver) -> bool {
+    let Some(zcash_keys::address::Address::Unified(ua)) =
+        zcash_keys::address::Address::decode(&network.params(), address)
+    else {
+        return false;
+    };
+    let (sapling, transparent) = match extra {
+        ExtraReceiver::Transparent => (false, true),
+        ExtraReceiver::Sapling => (true, false),
+    };
+    ua.orchard().is_some()
+        && ua.sapling().is_some() == sapling
+        && ua.transparent().is_some() == transparent
+}
+
 impl FromStr for NetworkKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -2176,7 +2195,10 @@ mod tests {
     /// commitment tree, so the test stops at the proposal, the step that picks each output's
     /// pool; proving and signing follow it.
     /// Red-checked 2026-12-15: it fails when the request is built for the transparent receiver
-    /// alone (the payment pool is then transparent).
+    /// alone (the proposal is refused) or for the Sapling receiver alone (the payment pool is
+    /// then Sapling), when the recipient rule refuses such UAs, and when the fixture returns an
+    /// Orchard-only UA. The fixture wallet holds only an Ironwood note, so the change assertion
+    /// does not react to the change strategy's fallback pool; a mixed-pool wallet would.
     #[test]
     fn a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only() {
         use zcash_protocol::PoolType;
@@ -2187,28 +2209,10 @@ mod tests {
         for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
             let what = format!("Orchard + {extra:?}");
             let to = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
-            // The fixture really carries the second receiver; the policy-file test of zenvoyd
-            // relies on this too.
-            let Some(zcash_keys::address::Address::Unified(ua)) =
-                zcash_keys::address::Address::decode(&NetworkKind::Testnet.params(), &to)
-            else {
-                panic!("{what}: not a Unified Address");
-            };
-            assert!(ua.orchard().is_some(), "{what}");
-            match extra {
-                ExtraReceiver::Transparent => {
-                    assert!(
-                        ua.transparent().is_some() && ua.sapling().is_none(),
-                        "{what}"
-                    )
-                }
-                ExtraReceiver::Sapling => {
-                    assert!(
-                        ua.sapling().is_some() && ua.transparent().is_none(),
-                        "{what}"
-                    )
-                }
-            }
+            assert!(
+                fixture_ua_carries(NetworkKind::Testnet, &to, extra),
+                "{what}: the fixture lacks its second receiver"
+            );
             assert!(
                 ensure_ironwood_recipient(NetworkKind::Testnet, &to).is_ok(),
                 "{what}"
