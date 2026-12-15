@@ -172,6 +172,46 @@ pub fn ensure_ironwood_recipient(network: NetworkKind, to: &str) -> Result<(), W
     }
 }
 
+/// Which receivers a [`fixture_payee_ua`] carries besides its Orchard one.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy)]
+pub enum ExtraReceiver {
+    Transparent,
+    Sapling,
+}
+
+/// Test fixture (feature `test-support`): a Unified Address on `network` with an Orchard
+/// receiver and one `extra` receiver, from a fixed key that no wallet of the tests holds (#246).
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<String, WalletError> {
+    let params = network.params();
+    let usk = UnifiedSpendingKey::from_seed(&params, &[0x46u8; 32], zip32::AccountId::ZERO)
+        .map_err(|e| WalletError::Build(format!("fixture key: {e:?}")))?;
+    let (orchard_only, _) = usk
+        .to_unified_full_viewing_key()
+        .default_address(UnifiedAddressRequest::ORCHARD)
+        .map_err(|e| WalletError::Build(format!("fixture address: {e:?}")))?;
+    let orchard = orchard_only.orchard().copied();
+    let ua = match extra {
+        ExtraReceiver::Transparent => zcash_keys::address::UnifiedAddress::from_receivers(
+            orchard,
+            None,
+            Some(zcash_transparent::address::TransparentAddress::PublicKeyHash([7u8; 20])),
+            None,
+            None,
+        ),
+        ExtraReceiver::Sapling => zcash_keys::address::UnifiedAddress::from_receivers(
+            orchard,
+            Some(usk.sapling().default_address().1),
+            None,
+            None,
+            None,
+        ),
+    }
+    .ok_or(WalletError::InvalidAddress)?;
+    Ok(ua.encode(&params))
+}
+
 impl FromStr for NetworkKind {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -714,6 +754,19 @@ impl Wallet {
         split: NoteSplit,
         max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
+        let request = self.payment_request(to, amount_zats, memo)?;
+        self.build(seed, request, split, max_fee_zats)
+    }
+
+    /// The transaction request of a payment, after the recipient rule. A Unified Address with
+    /// an Orchard receiver passes whatever other receivers it carries; the payment then goes to
+    /// the Orchard receiver and lands in Ironwood (#246).
+    fn payment_request(
+        &self,
+        to: &str,
+        amount_zats: u64,
+        memo: Option<&str>,
+    ) -> Result<TransactionRequest, WalletError> {
         // ADR-0001 / I-041: never pay to transparent or Sapling-only recipients, whatever the
         // caller. Checked before anything touches the wallet.
         self.ensure_ironwood_recipient(to)?;
@@ -728,9 +781,7 @@ impl Wallet {
             .transpose()?;
         let payment = Payment::new(address, Some(amount), memo, None, None, vec![])
             .map_err(|_| WalletError::InvalidAddress)?;
-        let request = TransactionRequest::new(vec![payment])
-            .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split, max_fee_zats)
+        TransactionRequest::new(vec![payment]).map_err(|e| WalletError::Proposal(format!("{e:?}")))
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
@@ -2114,6 +2165,46 @@ mod tests {
         assert!(!change.is_empty(), "the fixture payment leaves change");
         for c in change {
             assert_eq!(c.output_pool(), ironwood);
+        }
+    }
+
+    /// #246: a payee Unified Address that carries an Orchard receiver together with a
+    /// transparent or a Sapling receiver passes the recipient rule (ADR-0001), and the payment
+    /// built for it goes to the Orchard receiver: its one payment output and its change are in
+    /// the Ironwood pool, and the transaction has no transparent or Sapling output. The request
+    /// goes through `payment_request`, the path `build_payment` takes. The wallet fixture has no
+    /// commitment tree, so the test stops at the proposal, the step that picks each output's
+    /// pool; proving and signing follow it.
+    /// Red-checked 2026-12-15: it fails when the request is built for the transparent receiver
+    /// alone (the payment pool is then transparent).
+    #[test]
+    fn a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only() {
+        use zcash_protocol::PoolType;
+        let ironwood = PoolType::Shielded(ShieldedPool::Ironwood);
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        let split = NoteSplit::new(1, 0).unwrap();
+        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+            let what = format!("Orchard + {extra:?}");
+            let to = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            assert!(
+                ensure_ironwood_recipient(NetworkKind::Testnet, &to).is_ok(),
+                "{what}"
+            );
+            let request = w.payment_request(&to, 300_000, Some("memo")).unwrap();
+            let proposal = w.propose(request, split).unwrap();
+            assert_eq!(proposal.steps().len(), 1, "{what}");
+            let step = proposal.steps().first();
+            let pools: Vec<_> = step.payment_pools().values().copied().collect();
+            assert_eq!(pools, [ironwood], "{what}");
+            let change = step.balance().proposed_change();
+            assert!(
+                !change.is_empty(),
+                "{what}: the fixture payment leaves change"
+            );
+            for c in change {
+                assert_eq!(c.output_pool(), ironwood, "{what}");
+            }
         }
     }
 
