@@ -100,6 +100,10 @@ pub enum WalletError {
     InvalidSplit(&'static str),
     #[error("recipient must be a Unified Address with an Orchard receiver (payments land in Ironwood); transparent and Sapling-only addresses are refused")]
     UnshieldedRecipient,
+    /// #238: tonic speaks TLS only to an `https` URL, so any other scheme would reach
+    /// lightwalletd in plaintext. No URL in the message: it may be logged.
+    #[error("the lightwalletd server URL must start with https:// (a plaintext connection is refused); check --server")]
+    InsecureServer,
     #[error("tor: {0}")]
     Tor(String),
     #[error("lightwalletd did not answer within {0} s")]
@@ -350,18 +354,31 @@ impl Transport {
     }
 
     async fn open(&self, server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
+        let uri = https_server(server)?;
         match self {
             Transport::Direct => connect_direct(server, deadlines).await,
-            Transport::Tor(tor) => {
-                let uri = server
-                    .parse::<tonic::transport::Uri>()
-                    .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?;
-                tor.connect_to_lightwalletd(uri, true)
-                    .await
-                    .map_err(|e| WalletError::Tor(format!("lightwalletd over Tor: {e}")))
-            }
+            Transport::Tor(tor) => tor
+                .connect_to_lightwalletd(uri, true)
+                .await
+                .map_err(|e| WalletError::Tor(format!("lightwalletd over Tor: {e}"))),
         }
     }
+}
+
+/// The lightwalletd URL, refused unless its scheme is `https` (#238): tonic and the Tor
+/// connector use TLS only for that scheme, so any other one would reach the server in
+/// plaintext. Checked once, before either transport opens a connection.
+fn https_server(server: &str) -> Result<tonic::transport::Uri, WalletError> {
+    let uri = server
+        .parse::<tonic::transport::Uri>()
+        .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err(WalletError::InsecureServer);
+    }
+    Ok(uri)
 }
 
 /// Direct (clearnet) connection to lightwalletd, within the default deadlines. Prefer
@@ -1300,6 +1317,42 @@ mod tests {
                 Some(rustls::HandshakeKind::Full)
             )
         );
+    }
+
+    /// #238: a lightwalletd URL whose scheme is not `https` is refused before any connection,
+    /// so no byte reaches the listener (tonic would otherwise speak plaintext to it). The check
+    /// sits in `Transport::open` before either transport; only the direct one is driven here,
+    /// as a Tor client cannot bootstrap offline.
+    /// Red-checked 2026-12-15 with the scheme check disabled: with no provider installed (as in
+    /// this test process) it panics in tonic's TLS setup; with a provider installed for the
+    /// check, `http://` connects in plaintext and the test fails on "connected".
+    #[tokio::test]
+    async fn a_lightwalletd_url_that_is_not_https_is_refused_before_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadlines = Deadlines {
+            connect: Duration::from_secs(2),
+            request: Duration::from_secs(2),
+        };
+        for server in [
+            format!("http://127.0.0.1:{port}"),
+            format!("HTTP://127.0.0.1:{port}"),
+            format!("grpc://127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ] {
+            let err = Transport::Direct
+                .connect_within(&server, deadlines)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{server}: connected"));
+            assert!(
+                matches!(err, WalletError::InsecureServer),
+                "{server}: {err:?}"
+            );
+            assert!(err.to_string().contains("https://"), "{err}");
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(accepted.is_err(), "a connection reached the listener");
     }
 
     // #237: the other leg of I-207. A lightwalletd without ML-KEM (a ring-only server, the
