@@ -1146,6 +1146,61 @@ fn a_clock_that_went_backwards_is_clamped_to_the_entry_own_lifetime() {
 }
 
 #[test]
+fn an_entry_with_no_time_left_is_dropped_at_load_even_when_the_clock_is_behind() {
+    let fx = Fx::new();
+    let s = fx.store();
+    // Created and expiring at T0 + 20: a zero lifetime, which this daemon never writes
+    // (x402 refuses a zero timeout) but which the file format allows.
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(
+        NewEntry {
+            lifetime_secs: 0,
+            ..made(id_of(1), TXID, Content::NoProof)
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    // The smallest lifetime that leaves time: kept, and its proof still served.
+    let slot = s.reserve_slot(Instant::now()).unwrap();
+    slot.fill(
+        NewEntry {
+            lifetime_secs: 1,
+            ..made(id_of(2), TXID, Content::Proof(b"proof-two"))
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    drop(s);
+    // The store's clock is the ledger's T0 + 11, before both expiries: neither entry is
+    // expired, but the clamp to its own lifetime leaves the first no time. It must not
+    // linger, counted against the cap and never served.
+    let at = Instant::now();
+    let (s, report) = PendingStore::load(
+        &fx.dir,
+        keys(),
+        NetworkKind::Testnet,
+        &fx.ledger,
+        T0 - 1_000,
+        at,
+    )
+    .unwrap();
+    assert_eq!((s.len(), report.expired_dropped), (1, 1));
+    assert!(s.get(&id_of(1), at).is_none());
+    assert_eq!(
+        s.get(&id_of(2), at).unwrap().remaining,
+        Duration::from_secs(1)
+    );
+    match s.open_proof(&id_of(2), at).unwrap() {
+        Opened::Proof(p) => assert_eq!(p.as_slice(), b"proof-two"),
+        _ => panic!("the kept entry's proof did not open"),
+    }
+    // The file was rewritten without the first.
+    drop(s);
+    let (s, report) = fx.load_at(T0 - 1_000).unwrap();
+    assert_eq!((s.len(), report.expired_dropped), (1, 0));
+}
+
+#[test]
 fn a_lower_max_wait_between_runs_does_not_shorten_an_entry() {
     let fx = Fx::new();
     let s = fx.store();
@@ -2373,7 +2428,9 @@ proptest! {
         let (s, _) = PendingStore::load(&fx.dir, keys(), NetworkKind::Testnet, &fx.ledger, wall, at).unwrap();
         // The ledger's last time (T0 + 11) is the floor of the store's clock.
         let load_now = wall.max(T0 + 11);
-        let live: Vec<_> = expected.iter().filter(|(_, v)| now + v.3 > load_now).collect();
+        // Time left: to the expiry, at most the entry's own lifetime; none left means dropped.
+        let left_of = |lifetime: u64| (now + lifetime).saturating_sub(load_now).min(lifetime);
+        let live: Vec<_> = expected.iter().filter(|(_, v)| left_of(v.3) > 0).collect();
         prop_assert_eq!(s.len(), live.len());
         for (id, (reservation, txid, amount, lifetime, tor, kind, content)) in live {
             let e = s.get(id, at).unwrap();
@@ -2383,9 +2440,8 @@ proptest! {
             prop_assert_eq!(e.expires_at, now + lifetime);
             prop_assert_eq!(e.tor, *tor);
             // Never more than the entry's own lifetime, whatever the clock did.
-            let left = Duration::from_secs((now + lifetime - load_now).min(*lifetime));
-            prop_assert_eq!(e.remaining, left);
-            match (s.open_proof(id, Instant::now()).unwrap(), *kind) {
+            prop_assert_eq!(e.remaining, Duration::from_secs(left_of(*lifetime)));
+            match (s.open_proof(id, at).unwrap(), *kind) {
                 (Opened::Proof(p), KIND_PROOF) => prop_assert_eq!(p.as_slice(), content.as_slice()),
                 (Opened::NoProof, KIND_NO_PROOF) => {}
                 (Opened::Unusable, k) if k > KIND_PROOF => {}

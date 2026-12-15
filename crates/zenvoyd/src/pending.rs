@@ -32,7 +32,9 @@
 //! method, body, payee and challenge are never stored in clear.
 //!
 //! An entry leaves the store on delivery of its own transaction ([`PendingStore::remove_if`]),
-//! on expiry ([`PendingStore::sweep_report`] and the load), or by the operator's command.
+//! on expiry ([`PendingStore::sweep_report`] and the load), or by the operator's command. At
+//! load, an entry's time left is the time to its expiry, at most its own lifetime; an entry
+//! with none left is expired, even when the clock is behind its expiry.
 //!
 //! A failed write leaves the store degraded until a write succeeds: the in-memory map stays
 //! the truth, the old file stays whole, and new payments are refused before reserving
@@ -631,7 +633,8 @@ impl PendingStore {
     /// The time an entry has left is clamped to its own recorded lifetime (`expires_at -
     /// created_at`, authenticated and at most [`MAX_LIFETIME_SECS`]): a clock that went
     /// backwards gains an entry at most that much, and a shorter `--max-wait` in this run never
-    /// shortens an entry written under a longer one.
+    /// shortens an entry written under a longer one. An entry left with no time, by the clock or
+    /// by that clamp, is dropped as expired.
     pub fn load(
         dir: &Path,
         keys: PendingKeys,
@@ -679,14 +682,19 @@ impl PendingStore {
         let body = verify_envelope(&store.keys, &raw)?;
         let parsed = store.parse_checked(body, ledger)?;
         for (id, e) in parsed {
-            if e.expires_at <= now {
+            // No time left, either by the clock or by the clamp to the entry's own lifetime
+            // (a zero lifetime with the clock behind): dropped as expired, never kept.
+            let left = e
+                .expires_at
+                .saturating_sub(now)
+                .min(e.expires_at - e.created_at);
+            if left == 0 {
                 report.expired_dropped += 1;
                 continue;
             }
             if e.created_at > now.saturating_add(CLOCK_AHEAD_SECS) {
                 report.clock_ahead += 1;
             }
-            let left = (e.expires_at - now).min(e.expires_at - e.created_at);
             inner.entries.insert(
                 id,
                 Entry {
