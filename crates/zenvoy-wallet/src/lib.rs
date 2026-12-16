@@ -2355,8 +2355,8 @@ mod tests {
     /// transactions` takes it from `payment.recipient_address()`). So the premise is that this
     /// re-encoding gives back the pin up to letter case, also for the multi-receiver pins #246
     /// accepts. The test re-encodes the address of the request `payment_request` builds, for
-    /// Orchard + transparent and Orchard + Sapling pins. A pin written in upper case is refused
-    /// before any request is built, so the wallet never records a payment to one. The fixture
+    /// Orchard + transparent and Orchard + Sapling pins. A pin written in upper or mixed case is
+    /// refused before any request is built, so the wallet never records a payment to one. The fixture
     /// has no commitment tree, so a real built transaction is not stored here.
     /// Red-checked 2026-12-16: it fails when `payment_request` rebuilds the address from its
     /// Orchard receiver alone (another encoding of the same payee).
@@ -2377,13 +2377,26 @@ mod tests {
                 std::slice::from_ref(&pin),
                 "{extra:?}: the wallet would record another address than the pin"
             );
-            assert!(
-                matches!(
-                    w.payment_request(&pin.to_ascii_uppercase(), 300_000, None),
-                    Err(WalletError::InvalidAddress)
-                ),
-                "{extra:?}: an upper-case pin is refused"
-            );
+            let mixed: String = pin
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for other_case in [pin.to_ascii_uppercase(), mixed] {
+                assert!(
+                    matches!(
+                        w.payment_request(&other_case, 300_000, None),
+                        Err(WalletError::InvalidAddress)
+                    ),
+                    "{extra:?}: a pin in upper or mixed case is refused"
+                );
+            }
         }
     }
 
