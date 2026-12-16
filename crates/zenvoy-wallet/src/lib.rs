@@ -100,6 +100,10 @@ pub enum WalletError {
     InvalidSplit(&'static str),
     #[error("recipient must be a Unified Address with an Orchard receiver (payments land in Ironwood); transparent and Sapling-only addresses are refused")]
     UnshieldedRecipient,
+    /// #238: tonic speaks TLS only to an `https` URL, so any other scheme would reach
+    /// lightwalletd in plaintext. No URL in the message: it may be logged.
+    #[error("the lightwalletd server URL must start with https:// (a plaintext connection is refused); check --server")]
+    InsecureServer,
     #[error("tor: {0}")]
     Tor(String),
     #[error("lightwalletd did not answer within {0} s")]
@@ -170,6 +174,65 @@ pub fn ensure_ironwood_recipient(network: NetworkKind, to: &str) -> Result<(), W
         Some(_) => Err(WalletError::UnshieldedRecipient),
         None => Err(WalletError::InvalidAddress),
     }
+}
+
+/// Which receivers a [`fixture_payee_ua`] carries besides its Orchard one.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy)]
+pub enum ExtraReceiver {
+    Transparent,
+    Sapling,
+}
+
+/// Test fixture (feature `test-support`): a Unified Address on `network` with an Orchard
+/// receiver and one `extra` receiver, from a fixed key that no wallet of the tests holds (#246).
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<String, WalletError> {
+    let params = network.params();
+    let usk = UnifiedSpendingKey::from_seed(&params, &[0x46u8; 32], zip32::AccountId::ZERO)
+        .map_err(|e| WalletError::Build(format!("fixture key: {e:?}")))?;
+    let (orchard_only, _) = usk
+        .to_unified_full_viewing_key()
+        .default_address(UnifiedAddressRequest::ORCHARD)
+        .map_err(|e| WalletError::Build(format!("fixture address: {e:?}")))?;
+    let orchard = orchard_only.orchard().copied();
+    let ua = match extra {
+        ExtraReceiver::Transparent => zcash_keys::address::UnifiedAddress::from_receivers(
+            orchard,
+            None,
+            Some(zcash_transparent::address::TransparentAddress::PublicKeyHash([7u8; 20])),
+            None,
+            None,
+        ),
+        ExtraReceiver::Sapling => zcash_keys::address::UnifiedAddress::from_receivers(
+            orchard,
+            Some(usk.sapling().default_address().1),
+            None,
+            None,
+            None,
+        ),
+    }
+    .ok_or(WalletError::InvalidAddress)?;
+    Ok(ua.encode(&params))
+}
+
+/// Test fixture: whether `address` is a Unified Address with an Orchard receiver and the
+/// `extra` receiver, and no other one, so a test that uses [`fixture_payee_ua`] can check it
+/// got what it asked for.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_ua_carries(network: NetworkKind, address: &str, extra: ExtraReceiver) -> bool {
+    let Some(zcash_keys::address::Address::Unified(ua)) =
+        zcash_keys::address::Address::decode(&network.params(), address)
+    else {
+        return false;
+    };
+    let (sapling, transparent) = match extra {
+        ExtraReceiver::Transparent => (false, true),
+        ExtraReceiver::Sapling => (true, false),
+    };
+    ua.orchard().is_some()
+        && ua.sapling().is_some() == sapling
+        && ua.transparent().is_some() == transparent
 }
 
 impl FromStr for NetworkKind {
@@ -350,18 +413,31 @@ impl Transport {
     }
 
     async fn open(&self, server: &str, deadlines: Deadlines) -> Result<Client, WalletError> {
+        let uri = https_server(server)?;
         match self {
             Transport::Direct => connect_direct(server, deadlines).await,
-            Transport::Tor(tor) => {
-                let uri = server
-                    .parse::<tonic::transport::Uri>()
-                    .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?;
-                tor.connect_to_lightwalletd(uri, true)
-                    .await
-                    .map_err(|e| WalletError::Tor(format!("lightwalletd over Tor: {e}")))
-            }
+            Transport::Tor(tor) => tor
+                .connect_to_lightwalletd(uri, true)
+                .await
+                .map_err(|e| WalletError::Tor(format!("lightwalletd over Tor: {e}"))),
         }
     }
+}
+
+/// The lightwalletd URL, refused unless its scheme is `https` (#238): tonic and the Tor
+/// connector use TLS only for that scheme, so any other one would reach the server in
+/// plaintext. Checked once, before either transport opens a connection.
+fn https_server(server: &str) -> Result<tonic::transport::Uri, WalletError> {
+    let uri = server
+        .parse::<tonic::transport::Uri>()
+        .map_err(|_| WalletError::Sync("invalid server URL: check --server".into()))?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err(WalletError::InsecureServer);
+    }
+    Ok(uri)
 }
 
 /// Direct (clearnet) connection to lightwalletd, within the default deadlines. Prefer
@@ -384,7 +460,7 @@ async fn connect_direct_with(
     tls: ClientTlsConfig,
 ) -> Result<Client, WalletError> {
     let channel = Channel::from_shared(server.to_string())
-        .map_err(|_| WalletError::Sync(format!("invalid server URL {server:?}")))?
+        .map_err(|_| WalletError::Sync("invalid server URL: check --server".into()))?
         .tls_config(tls)?
         .connect_timeout(deadlines.connect)
         .timeout(deadlines.request)
@@ -714,6 +790,19 @@ impl Wallet {
         split: NoteSplit,
         max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
+        let request = self.payment_request(to, amount_zats, memo)?;
+        self.build(seed, request, split, max_fee_zats)
+    }
+
+    /// The transaction request of a payment, after the recipient rule. A Unified Address with
+    /// an Orchard receiver passes whatever other receivers it carries; the payment then goes to
+    /// the Orchard receiver and lands in Ironwood (#246).
+    fn payment_request(
+        &self,
+        to: &str,
+        amount_zats: u64,
+        memo: Option<&str>,
+    ) -> Result<TransactionRequest, WalletError> {
         // ADR-0001 / I-041: never pay to transparent or Sapling-only recipients, whatever the
         // caller. Checked before anything touches the wallet.
         self.ensure_ironwood_recipient(to)?;
@@ -728,9 +817,7 @@ impl Wallet {
             .transpose()?;
         let payment = Payment::new(address, Some(amount), memo, None, None, vec![])
             .map_err(|_| WalletError::InvalidAddress)?;
-        let request = TransactionRequest::new(vec![payment])
-            .map_err(|e| WalletError::Proposal(format!("{e:?}")))?;
-        self.build(seed, request, split, max_fee_zats)
+        TransactionRequest::new(vec![payment]).map_err(|e| WalletError::Proposal(format!("{e:?}")))
     }
 
     fn ensure_ironwood_recipient(&self, to: &str) -> Result<(), WalletError> {
@@ -1209,15 +1296,13 @@ mod tests {
         task.abort();
     }
 
-    // #223: the lightwalletd channel, built by the wallet's own connector, offers the hybrid
-    // group first on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server
-    // accepts both X25519MLKEM768 and X25519 and rustls takes the client's order, so a client
-    // without the hybrid group, or with it second, gets X25519 with no retry. The handshake is
-    // all that is needed; no gRPC is served.
-    // Red-checked 2026-12-14: it fails (X25519) with `ring` as the process provider, and it
-    // fails when `connect_direct_with` ignores the TLS settings it is given.
-    #[tokio::test]
-    async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
+    /// Runs one TLS handshake from the wallet's own connector (`connect_direct_with` on
+    /// `direct_tls_config`, adding only a test CA and a domain) to a server built on `provider`,
+    /// passed explicitly and never installed (ADR-0040 item 4). Returns the group and the kind
+    /// of handshake the server saw. The handshake is all that is needed; no gRPC is served.
+    async fn lightwalletd_handshake_with(
+        provider: rustls::crypto::CryptoProvider,
+    ) -> (Option<rustls::NamedGroup>, Option<rustls::HandshakeKind>) {
         use std::sync::Arc;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -1235,11 +1320,6 @@ mod tests {
             .signed_by(&leaf_key, &ca_issuer)
             .unwrap();
 
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups = vec![
-            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-            rustls::crypto::aws_lc_rs::kx_group::X25519,
-        ];
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1277,20 +1357,116 @@ mod tests {
         )
         .await
         .expect("the TLS handshake to the test server");
-        let group = tokio::time::timeout(Duration::from_secs(5), rx)
+        let seen = tokio::time::timeout(Duration::from_secs(5), rx)
             .await
             .expect("the server saw no handshake")
             .expect("server task ended");
+        drop(client);
+        task.abort();
+        seen
+    }
+
+    // #223: the lightwalletd channel, built by the wallet's own connector, offers the hybrid
+    // group first on the process provider zenvoyd installs (aws-lc-rs, ADR-0040). The server
+    // accepts both X25519MLKEM768 and X25519 and rustls takes the client's order, so a client
+    // without the hybrid group, or with it second, gets X25519 with no retry.
+    // Red-checked 2026-12-14: it fails (X25519) with `ring` as the process provider, and it
+    // fails when `connect_direct_with` ignores the TLS settings it is given.
+    #[tokio::test]
+    async fn the_lightwalletd_channel_negotiates_the_hybrid_group() {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ];
         // A full handshake: the client offered the hybrid key share first, with no retry.
         assert_eq!(
-            group,
+            lightwalletd_handshake_with(provider).await,
             (
                 Some(rustls::NamedGroup::X25519MLKEM768),
                 Some(rustls::HandshakeKind::Full)
             )
         );
-        drop(client);
-        task.abort();
+    }
+
+    /// #238: the scheme rule itself, for the URLs that must pass as well as those refused. An
+    /// invalid URL is not echoed in the error (it could carry credentials).
+    #[test]
+    fn only_an_https_lightwalletd_url_passes_the_scheme_rule() {
+        for ok in [
+            "https://lwd.example:9067",
+            "HTTPS://lwd.example",
+            "https://abc.onion:443",
+        ] {
+            assert!(https_server(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "http://lwd.example",
+            "http://abc.onion",
+            "grpc://lwd.example",
+            "ws://lwd.example",
+            "lwd.example:9067",
+        ] {
+            assert!(
+                matches!(https_server(refused), Err(WalletError::InsecureServer)),
+                "{refused}"
+            );
+        }
+        let err = https_server("https://user:secret@[bad")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    /// #238: a lightwalletd URL whose scheme is not `https` is refused before any connection,
+    /// so no byte reaches the listener (tonic would otherwise speak plaintext to it). The check
+    /// sits in `Transport::open` before either transport; only the direct one is driven here,
+    /// as a Tor client cannot bootstrap offline.
+    /// Red-checked 2026-12-15 with the scheme check disabled: with no provider installed (as in
+    /// this test process) it panics in tonic's TLS setup; with a provider installed for the
+    /// check, `http://` connects in plaintext and the test fails on "connected".
+    #[tokio::test]
+    async fn a_lightwalletd_url_that_is_not_https_is_refused_before_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deadlines = Deadlines {
+            connect: Duration::from_secs(2),
+            request: Duration::from_secs(2),
+        };
+        for server in [
+            format!("http://127.0.0.1:{port}"),
+            format!("HTTP://127.0.0.1:{port}"),
+            format!("grpc://127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ] {
+            let err = Transport::Direct
+                .connect_within(&server, deadlines)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{server}: connected"));
+            assert!(
+                matches!(err, WalletError::InsecureServer),
+                "{server}: {err:?}"
+            );
+            assert!(err.to_string().contains("https://"), "{err}");
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(accepted.is_err(), "a connection reached the listener");
+    }
+
+    // #237: the other leg of I-207. A lightwalletd without ML-KEM (a ring-only server, the
+    // provider passed and never installed, ADR-0040 item 4) still gets a connection, on X25519,
+    // through the same connector.
+    // Red-checked 2026-12-15: it fails when the server offers only secp256r1, and when
+    // `connect_direct_with` ignores the TLS settings it is given.
+    #[tokio::test]
+    async fn the_lightwalletd_channel_falls_back_to_x25519_without_ml_kem() {
+        // Only the group is asserted: whether rustls reaches X25519 with or without a
+        // HelloRetryRequest is the library's choice, and either way the connection is X25519.
+        // A client that lost ML-KEM still passes here; the hybrid test above catches that.
+        let (group, _) =
+            lightwalletd_handshake_with(rustls::crypto::ring::default_provider()).await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
     }
 
     // The defaults are bounded, so a daemon that never sets them still gives up.
@@ -2114,6 +2290,53 @@ mod tests {
         assert!(!change.is_empty(), "the fixture payment leaves change");
         for c in change {
             assert_eq!(c.output_pool(), ironwood);
+        }
+    }
+
+    /// #246: a payee Unified Address that carries an Orchard receiver together with a
+    /// transparent or a Sapling receiver passes the recipient rule (ADR-0001), and the payment
+    /// built for it goes to the Orchard receiver: its one payment output and its change are in
+    /// the Ironwood pool, and the transaction has no transparent or Sapling output. The request
+    /// goes through `payment_request`, the path `build_payment` takes. The wallet fixture has no
+    /// commitment tree, so the test stops at the proposal, the step that picks each output's
+    /// pool; proving and signing follow it.
+    /// Red-checked 2026-12-15: it fails when the request is built for the transparent receiver
+    /// alone (the proposal is refused) or for the Sapling receiver alone (the payment pool is
+    /// then Sapling), when the recipient rule refuses such UAs, and when the fixture returns an
+    /// Orchard-only UA. The fixture wallet holds only an Ironwood note, so the change assertion
+    /// does not react to the change strategy's fallback pool; a mixed-pool wallet would.
+    #[test]
+    fn a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only() {
+        use zcash_protocol::PoolType;
+        let ironwood = PoolType::Shielded(ShieldedPool::Ironwood);
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        let split = NoteSplit::new(1, 0).unwrap();
+        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+            let what = format!("Orchard + {extra:?}");
+            let to = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            assert!(
+                fixture_ua_carries(NetworkKind::Testnet, &to, extra),
+                "{what}: the fixture lacks its second receiver"
+            );
+            assert!(
+                ensure_ironwood_recipient(NetworkKind::Testnet, &to).is_ok(),
+                "{what}"
+            );
+            let request = w.payment_request(&to, 300_000, Some("memo")).unwrap();
+            let proposal = w.propose(request, split).unwrap();
+            assert_eq!(proposal.steps().len(), 1, "{what}");
+            let step = proposal.steps().first();
+            let pools: Vec<_> = step.payment_pools().values().copied().collect();
+            assert_eq!(pools, [ironwood], "{what}");
+            let change = step.balance().proposed_change();
+            assert!(
+                !change.is_empty(),
+                "{what}: the fixture payment leaves change"
+            );
+            for c in change {
+                assert_eq!(c.output_pool(), ironwood, "{what}");
+            }
         }
     }
 

@@ -165,6 +165,27 @@ mod tests {
         }
     }
 
+    // #246: a pin with an Orchard receiver and also a transparent or a Sapling receiver loads, on
+    // purpose. The payee rule asks for an Orchard receiver and the wallet pays that receiver
+    // (`a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only` in zenvoy-wallet),
+    // so the other receivers are never paid; refusing such an address would only refuse merchants
+    // whose wallets publish the common multi-receiver UA.
+    #[test]
+    fn a_pin_with_orchard_and_another_receiver_loads() {
+        use zenvoy_wallet::{fixture_payee_ua, fixture_ua_carries, ExtraReceiver};
+        let dir = tempfile::tempdir().unwrap();
+        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+            let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            assert!(
+                fixture_ua_carries(NetworkKind::Testnet, &pin, extra),
+                "{extra:?}"
+            );
+            write(dir.path(), &pin);
+            let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
+            assert_eq!(policy.domains["other.example"].pay_to, pin, "{extra:?}");
+        }
+    }
+
     #[test]
     fn a_testnet_pin_does_not_load_on_mainnet() {
         let dir = tempfile::tempdir().unwrap();

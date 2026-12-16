@@ -12,6 +12,16 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 **Rollback.** An older binary does not run the check; the `pause` row it wrote stays in force until `zenvoyd resume`.
 
+## 2026-12-15: a lightwalletd URL must use https (#238)
+
+**What changed.** `--server` is refused unless its URL starts with `https://`, direct or over Tor (`--tor`), before any connection is opened (I-207, ADR-0040). Before, an `http://` URL, or one with no scheme, reached lightwalletd without TLS even though the TLS settings were set.
+
+**Configurations that connected before and are now refused:** a `--server` with `http://`, another scheme or none on a direct connection; with `--tor`, a `--server` with `http://`, including a `.onion` one (ADR-0013 allows `.onion` servers; one at an `https://` URL still connects). The error reads "the lightwalletd server URL must start with https:// (a plaintext connection is refused); check --server", and every command that contacts lightwalletd gets it instead of a connection.
+
+**What to do.** Point `--server` at the lightwalletd's `https://` URL. A local lightwalletd without TLS needs a TLS front end; there is no setting to allow plaintext.
+
+**Rollback.** An older binary connects to an `http://` URL in plaintext.
+
 ## 2026-12-14: `zenvoyd doctor` builds OPER-04 (#34)
 
 **What changed.** OPER-04 is built: it observes the operator's runtime directory `/run/user/<uid>` as each agent (ADR-0028, amendment 2026-12-14). Before, it was always NOT CHECKED (`not_built`) and exit 0 needed it in `--allowed-not-checked`.

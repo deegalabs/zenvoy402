@@ -30,11 +30,16 @@ tracing.workspace = true
 # Deadlines on the lightwalletd connection (`tokio::time::timeout`). Already in the tree through
 # tonic and zcash_client_backend; no new crate.
 tokio.workspace = true
+zip32 = { version = "0.3", optional = true }
+zcash_transparent = { version = "=0.11.0", optional = true }
 
 [features]
 # Offline fixtures for other crates' tests (`Wallet::fixture_account_with_payment`). Never
 # enabled in a build of the daemon: only zenvoyd's dev-dependencies turn it on.
-test-support = []
+# `fixture_payee_ua` (#246) builds its address from a fixed key and a transparent receiver: both
+# crates below are already in the tree through zcash_keys and zcash_client_backend, at the same
+# versions as the dev-dependencies (no new crate), and only this feature turns them on.
+test-support = ["dep:zip32", "dep:zcash_transparent"]
 
 [dev-dependencies]
 tempfile.workspace = true
