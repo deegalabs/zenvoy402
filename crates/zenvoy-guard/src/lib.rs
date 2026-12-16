@@ -4283,6 +4283,205 @@ max_price_zats = 100000
         assert!(rep.released.is_empty());
     }
 
+    /// A payable testnet UA (Orchard + transparent), as the wallet writes it.
+    const UA: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+    /// Other valid encodings of [`UA`]: the same network and receivers, another string.
+    const UA_OTHER_ENCODINGS: [&str; 3] = [
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvce7yq67v",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvc6sh4vsn",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvcmdppedp",
+    ];
+
+    /// A guard like [`guard_db`] whose policy pins `pin` for api.example.com, and the same
+    /// guard after a restart.
+    fn guard_pinned(pin: &str) -> (tempfile::TempDir, Guard) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        let mut g = Guard::new(pinned_policy(pin), ledger)
+            .with_observed_spends(vec![])
+            .following_clock();
+        assert!(g.record_wallet_database(Some(DB), T0 - 1).unwrap());
+        (dir, g)
+    }
+
+    fn pinned_policy(pin: &str) -> Policy {
+        Policy::from_toml(&policy_toml().replace(PAY_TO, pin), "testnet").unwrap()
+    }
+
+    fn restarted_pinned(d: &tempfile::TempDir, g: Guard, pin: &str) -> Guard {
+        drop(g);
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::open(&d.path().join(LEDGER_FILE), key).unwrap();
+        Guard::new(pinned_policy(pin), ledger)
+            .with_observed_spends(vec![])
+            .following_clock()
+    }
+
+    // #186: an address has more than one valid encoding, and the wallet records the one it
+    // writes, so the payee rule compares what one decoder reads (network and receivers), never
+    // the text. A ledger written with a pin in another encoding (before the daemon's loader
+    // refused one) still matches the wallet's record of its payments: classified, not paused,
+    // counted against its domain and committed by reconciliation. Red-checked 2026-12-16: every
+    // assertion here fails with the text comparison.
+    #[test]
+    fn a_payee_recorded_in_another_encoding_of_the_pin_is_the_pinned_payee() {
+        for pin in UA_OTHER_ENCODINGS {
+            assert_ne!(pin, UA);
+            let (d, mut g) = guard_pinned(pin);
+            let open = g
+                .evaluate(&intent("api.example.com", pin, 20_000), T0 + 10)
+                .unwrap();
+            let paid = g
+                .evaluate(&intent("api.example.com", pin, 30_000), T0 + 11)
+                .unwrap();
+            let paid_id = paid.id();
+            g.commit(paid, "c1", T0 + 15).unwrap();
+            let spends = vec![
+                spent_tx(T0 + 12, UA, 20_000, "e1"),
+                spent_tx(T0 + 14, UA, 30_000, "c1"),
+            ];
+            assert_eq!(
+                classes(&g, &window(LATER, spends.clone())),
+                vec![
+                    SpendClass::MatchedByAmount {
+                        reservation: open.id()
+                    },
+                    SpendClass::Matched {
+                        reservation: paid_id
+                    },
+                ],
+                "{pin}"
+            );
+            for t in 0..3 {
+                assert_eq!(
+                    round(&mut g, spends.clone(), T0 + 30 + t * 15),
+                    None,
+                    "{pin}"
+                );
+            }
+            g.set_observed_spends(vec![spent(T0 + 40, UA, 70_000)]);
+            let u = g.usage(T0 + 60);
+            let host = u
+                .per_host
+                .iter()
+                .find(|(h, _)| h == "api.example.com")
+                .map(|(_, v)| *v);
+            assert!(host.is_some_and(|v| v >= 70_000), "{pin}: {:?}", u.per_host);
+            let mut g = restarted_pinned(&d, g, pin);
+            let rep = g
+                .reconcile_stale(&window(LATER, spends), LATER, LATER)
+                .unwrap();
+            assert_eq!(rep.committed.len(), 1, "{pin}");
+            assert!(rep.released.is_empty(), "{pin}");
+        }
+    }
+
+    /// The payee rule over generated addresses: every valid encoding of a UA is its payee; a
+    /// changed receiver byte, a dropped receiver or the other network never is.
+    mod payee_properties {
+        use super::super::same_payee;
+        use proptest::prelude::*;
+        use zcash_address::unified::{self, Encoding, Receiver, Revision};
+        use zcash_protocol::consensus::NetworkType;
+
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+        fn polymod(values: &[u8]) -> u32 {
+            const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+            let mut chk: u32 = 1;
+            for v in values {
+                let b = chk >> 25;
+                chk = ((chk & 0x1ff_ffff) << 5) ^ u32::from(*v);
+                for (i, g) in GEN.iter().enumerate() {
+                    if (b >> i) & 1 == 1 {
+                        chk ^= g;
+                    }
+                }
+            }
+            chk
+        }
+
+        /// Every other string with the same hrp whose payload bits decode to the same bytes:
+        /// built here from the Bech32m definition, not by the decoder under test.
+        fn other_encodings(s: &str) -> Vec<String> {
+            let (hrp, rest) = s.rsplit_once('1').unwrap();
+            let groups: Vec<u8> = rest
+                .bytes()
+                .map(|c| CHARSET.iter().position(|x| *x == c).unwrap() as u8)
+                .collect();
+            let data = &groups[..groups.len() - 6];
+            let spare = (data.len() * 5) % 8;
+            (1u8..(1 << spare))
+                .map(|flip| {
+                    let mut d = data.to_vec();
+                    *d.last_mut().unwrap() ^= flip;
+                    let mut v: Vec<u8> = hrp.bytes().map(|c| c >> 5).collect();
+                    v.push(0);
+                    v.extend(hrp.bytes().map(|c| c & 31));
+                    v.extend(&d);
+                    v.extend([0u8; 6]);
+                    let pm = polymod(&v) ^ 0x2bc8_30a3;
+                    d.extend((0..6).map(|i| ((pm >> (5 * (5 - i))) & 31) as u8));
+                    let body: String = d.iter().map(|g| CHARSET[*g as usize] as char).collect();
+                    format!("{hrp}1{body}")
+                })
+                .collect()
+        }
+
+        fn ua(items: Vec<Receiver>, net: NetworkType) -> String {
+            let items = items.into_iter().map(unified::Uitem::Data).collect();
+            unified::Address::try_from_items(Revision::R0, items)
+                .unwrap()
+                .encode(&net)
+        }
+
+        proptest! {
+            #[test]
+            fn any_encoding_of_a_ua_is_its_payee_and_another_receiver_never_is(
+                orchard in proptest::array::uniform32(any::<u8>()),
+                tail in proptest::array::uniform11(any::<u8>()),
+                p2pkh in proptest::option::of(proptest::array::uniform20(any::<u8>())),
+                at in 0usize..43,
+                bit in 0u8..8,
+            ) {
+                let mut o = [0u8; 43];
+                o[..32].copy_from_slice(&orchard);
+                o[32..].copy_from_slice(&tail);
+                let with = |o: [u8; 43]| {
+                    let mut items = vec![Receiver::Orchard(o)];
+                    items.extend(p2pkh.map(Receiver::P2pkh));
+                    items
+                };
+                let canonical = ua(with(o), NetworkType::Test);
+                prop_assert!(same_payee(&canonical, &canonical));
+                let others = other_encodings(&canonical);
+                for other in &others {
+                    prop_assert_ne!(other, &canonical);
+                    prop_assert!(same_payee(other, &canonical), "{}", other);
+                    prop_assert!(same_payee(&canonical, other), "{}", other);
+                }
+                let mut changed = o;
+                changed[at] ^= 1 << bit;
+                prop_assert!(!same_payee(&ua(with(changed), NetworkType::Test), &canonical));
+                prop_assert!(!same_payee(&ua(with(o), NetworkType::Main), &canonical));
+                if p2pkh.is_some() {
+                    let dropped = ua(vec![Receiver::Orchard(o)], NetworkType::Test);
+                    prop_assert!(!same_payee(&dropped, &canonical));
+                }
+            }
+        }
+
+        /// The generator above does produce other encodings: of the fixture UA, three.
+        #[test]
+        fn the_generator_finds_the_other_encodings_of_the_fixture() {
+            assert_eq!(
+                other_encodings(super::UA),
+                super::UA_OTHER_ENCODINGS.to_vec()
+            );
+        }
+    }
+
     #[test]
     fn nothing_pauses_or_counts_while_the_clock_disagrees_or_while_paused() {
         let (_d, mut g) = guard_db();
