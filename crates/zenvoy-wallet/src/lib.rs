@@ -165,8 +165,8 @@ impl NetworkKind {
 
 /// The string the wallet records as the payee of a payment to `to`: zcash_client_sqlite 0.23.0
 /// stores `encode()` of the address the payment request parsed (`recipient_params`). `None`
-/// when `to` does not parse. A pin that differs from it would make the wallet's record of a
-/// payment to that pin look like another payee's, so the daemon refuses such a pin (#186).
+/// when `to` does not parse. The daemon refuses a pin that differs from it (#186): the guard
+/// compares a 402's `payTo` with the pin as text, and merchants write this encoding.
 pub fn recorded_encoding(to: &str) -> Option<String> {
     ZcashAddress::try_from_encoded(to).ok().map(|a| a.encode())
 }

@@ -1072,6 +1072,9 @@ impl Guard {
         if !rule.permits(intent.resource, intent.method) {
             return Err(Denial::ResourceNotAllowed { host });
         }
+        // The 402's `payTo` must be the pin as text, stricter than [`same_payee`]: the payer
+        // pays this string and the pending store keys a retry on it, so a merchant sending
+        // another encoding of the pin would make a second payment for one request (#209, #186).
         if intent.pay_to != rule.pay_to {
             return Err(Denial::PayToMismatch { host });
         }
@@ -1469,13 +1472,85 @@ pub(crate) struct PaymentCandidate<'a> {
     pub(crate) amount_zats: u64,
 }
 
-/// Whether the payee the wallet recorded is the reservation's pinned payee. The wallet writes
-/// the address it paid as `zcash_address` re-encodes the pin (zcash_client_sqlite 0.23.0,
-/// `recipient_params`), and the daemon's policy loader refuses a pin that is not that string,
-/// so a pin and its record are equal. The letter-case fold is defence in depth. Any other
-/// difference is another payee (#186, ADR-0010 amendment 2026-12-15). Shared by [`could_be_payment`] and the audit classifier.
+/// Whether the payee the wallet recorded is the reservation's pinned payee (#186, ADR-0010
+/// amendment 2026-12-15). An address has more than one valid encoding, and the wallet records
+/// the one it writes, so the text is never compared: both strings go through one decoder
+/// ([`payee_key`]) and match when it reads the same network and the same receivers from both.
+/// A string that decodes matches no string that does not. Two strings that do not decode are
+/// compared as text, ignoring letter case: the daemon refuses a pin that does not decode and the
+/// wallet records only addresses it decoded, so that branch serves only placeholder payees in
+/// tests. Shared by [`could_be_payment`], the per-domain usage and the audit classifier.
 pub(crate) fn same_payee(recorded: &str, pinned: &str) -> bool {
-    recorded.eq_ignore_ascii_case(pinned)
+    match (payee_key(recorded), payee_key(pinned)) {
+        (Some(r), Some(p)) => r == p,
+        (None, None) => recorded.eq_ignore_ascii_case(pinned),
+        _ => false,
+    }
+}
+
+/// What a payee address decodes to: its network and its receivers. A unified address keeps its
+/// receivers (not its metadata items) in the decoder's order, so two encodings of one address
+/// give equal keys; another receiver set, kind of address or network gives another key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PayeeKey(zcash_protocol::consensus::NetworkType, Receivers);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Receivers {
+    Unified(Vec<zcash_address::unified::Receiver>),
+    Sapling([u8; 43]),
+    P2pkh([u8; 20]),
+    P2sh([u8; 20]),
+    Tex([u8; 20]),
+}
+
+impl zcash_address::TryFromAddress for Receivers {
+    type Error = std::convert::Infallible;
+
+    fn try_from_sapling(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 43],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::Sapling(data))
+    }
+
+    fn try_from_unified(
+        _: zcash_protocol::consensus::NetworkType,
+        ua: zcash_address::unified::Address,
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        use zcash_address::unified::Container;
+        Ok(Self::Unified(ua.items()))
+    }
+
+    fn try_from_transparent_p2pkh(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::P2pkh(data))
+    }
+
+    fn try_from_transparent_p2sh(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::P2sh(data))
+    }
+
+    fn try_from_tex(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::Tex(data))
+    }
+}
+
+/// The one decoder of payee strings ([`same_payee`]): `None` for a string `zcash_address` does
+/// not read as an address (Sprout included).
+pub(crate) fn payee_key(s: &str) -> Option<PayeeKey> {
+    let (net, r) = zcash_address::ZcashAddress::try_from_encoded(s)
+        .ok()?
+        .convert::<(zcash_protocol::consensus::NetworkType, Receivers)>()
+        .ok()?;
+    Some(PayeeKey(net, r))
 }
 
 /// The one match predicate between a wallet spend and a reservation, shared by
@@ -4234,10 +4309,9 @@ max_price_zats = 100000
         assert!(!g.is_paused());
     }
 
-    // The wallet records the payee as `zcash_address` re-encodes the pin, and the daemon's
-    // loader refuses a pin that is not that string. The choice: payees still compare ignoring
-    // letter case, as defence in depth, for open reservations and commits alike; any other difference is another payee.
-    // The test policy pins lowercase, so the case is flipped on the wallet's side.
+    // Payees that do not decode (the placeholders of these tests) compare as text ignoring
+    // letter case, for open reservations and commits alike; any other difference is another
+    // payee. Real addresses compare by what they decode to (the test after this one).
     #[test]
     fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {
         let recorded = PAY_TO.to_uppercase();

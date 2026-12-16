@@ -206,10 +206,10 @@ mod tests {
         }
     }
 
-    // #186: the wallet records the address it paid in the encoding `zcash_address` writes, and
-    // the pause check (I-211) and the per-domain usage compare that record with the pin. These
-    // strings decode to the receivers of `UA` but are not the encoding the wallet writes, so a
-    // pin written this way would make every payment to it look like another payee's. The policy
+    // #186: these strings decode to the receivers of `UA` but are not the encoding the wallet
+    // and merchants write. The guard compares a 402's `payTo` with the pin as text, so a pin
+    // written this way would refuse every payment to its domain, and older ledgers hold the
+    // pin as written. The policy
     // is refused, and the message gives the encoding to use.
     const UA_OTHER_ENCODINGS: [&str; 3] = [
         "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvce7yq67v",
