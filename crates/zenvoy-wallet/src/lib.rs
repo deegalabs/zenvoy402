@@ -2340,6 +2340,45 @@ mod tests {
         }
     }
 
+    /// #186: the pause check (I-211) matches the payee the wallet recorded against the pin
+    /// ignoring letter case and nothing else. zcash_client_sqlite 0.23.0 records an external
+    /// output's address as `recipient_address.encode()`, where `recipient_address` is the
+    /// `ZcashAddress` of the request's payment (`recipient_params`, and `create_proposed_
+    /// transactions` takes it from `payment.recipient_address()`). So the premise is that this
+    /// re-encoding gives back the pin up to letter case, also for the multi-receiver pins #246
+    /// accepts. The test re-encodes the address of the request `payment_request` builds, for
+    /// Orchard + transparent and Orchard + Sapling pins. A pin written in upper case is refused
+    /// before any request is built, so the wallet never records a payment to one. The fixture
+    /// has no commitment tree, so a real built transaction is not stored here.
+    /// Red-checked 2026-12-16: it fails when `payment_request` rebuilds the address from its
+    /// Orchard receiver alone (another encoding of the same payee).
+    #[test]
+    fn the_wallet_records_a_multi_receiver_pin_as_the_pin_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
+        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+            let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            let request = w.payment_request(&pin, 300_000, None).unwrap();
+            let recorded: Vec<String> = request
+                .payments()
+                .values()
+                .map(|p| p.recipient_address().encode())
+                .collect();
+            assert_eq!(
+                recorded,
+                std::slice::from_ref(&pin),
+                "{extra:?}: the wallet would record another address than the pin"
+            );
+            assert!(
+                matches!(
+                    w.payment_request(&pin.to_ascii_uppercase(), 300_000, None),
+                    Err(WalletError::InvalidAddress)
+                ),
+                "{extra:?}: an upper-case pin is refused"
+            );
+        }
+    }
+
     /// #219: with nothing outside Ironwood, a shortfall stays the plain "insufficient funds"
     /// proposal error; the Orchard/Sapling message is never shown to a wallet it does not fit.
     #[test]
