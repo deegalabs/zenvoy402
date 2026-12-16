@@ -37,10 +37,10 @@ fn check_pins(policy: &Policy, network: NetworkKind) -> Result<(), PolicyError> 
                 network_name(network)
             )));
         }
-        // #186: the wallet records a payment's payee in its own encoding of the address, and
-        // the pause check (I-211) and the per-domain wallet usage compare that record with
-        // the pin. Another encoding of the same address would pause the daemon on every
-        // payment to it, so it is refused, with the encoding to use.
+        // #186: merchants and the wallet write an address in the encoding `zcash_address`
+        // gives it, and the guard compares a 402's `payTo` with the pin as text. A pin in
+        // another encoding of the same address would refuse every payment to its domain, so
+        // it is refused here, with the encoding to use.
         match recorded_encoding(&rule.pay_to) {
             Some(recorded) if recorded == rule.pay_to => {}
             Some(recorded) => {

@@ -4451,6 +4451,19 @@ max_price_zats = 100000
         }
     }
 
+    /// A string that decodes never matches one that does not, whatever their text: an address
+    /// and a non-address are two payees (#186, ZV-186-T1). Red-checked 2026-12-16: it fails
+    /// when the mixed arm of `same_payee` answers true.
+    #[test]
+    fn an_address_never_matches_a_string_that_does_not_decode() {
+        assert!(payee_key(UA).is_some());
+        for other in ["utest1merchant", "", "not an address", &UA[..UA.len() - 1]] {
+            assert!(payee_key(other).is_none(), "{other}");
+            assert!(!same_payee(UA, other), "{other}");
+            assert!(!same_payee(other, UA), "{other}");
+        }
+    }
+
     /// The payee rule over generated addresses: every valid encoding of a UA is its payee; a
     /// changed receiver byte, a dropped receiver or the other network never is.
     mod payee_properties {

@@ -92,7 +92,7 @@ pub fn genesis_time(events: &[Event]) -> u64 {
 /// events and spends (a running daemon calls it under the guard's lock, #186).
 ///
 /// Order: a spend whose txid a `Commit` records is `Matched` when it pays that reservation's
-/// payee its price (letter case aside, as the wallet re-encodes the pin; an empty payee, which
+/// payee its price (the same payee by `same_payee`: what the address decodes to; an empty payee, which
 /// the wallet shows for some outputs, is accepted);
 /// each commit accounts for one spend only. A spend whose txid a commit records but which
 /// does not fit it (another payee, another amount, a second output) is never matched by
