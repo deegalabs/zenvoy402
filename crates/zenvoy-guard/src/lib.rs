@@ -1471,9 +1471,9 @@ pub(crate) struct PaymentCandidate<'a> {
 
 /// Whether the payee the wallet recorded is the reservation's pinned payee. The wallet writes
 /// the address it paid as `zcash_address` re-encodes the pin (zcash_client_sqlite 0.23.0,
-/// `recipient_params`): the same string up to letter case, since Bech32m is case-insensitive
-/// and the encoder writes lowercase. Any other difference is another payee (#186, ADR-0010
-/// amendment 2026-12-15). Shared by [`could_be_payment`] and the audit classifier.
+/// `recipient_params`), and the daemon's policy loader refuses a pin that is not that string,
+/// so a pin and its record are equal. The letter-case fold is defence in depth. Any other
+/// difference is another payee (#186, ADR-0010 amendment 2026-12-15). Shared by [`could_be_payment`] and the audit classifier.
 pub(crate) fn same_payee(recorded: &str, pinned: &str) -> bool {
     recorded.eq_ignore_ascii_case(pinned)
 }
@@ -4234,9 +4234,9 @@ max_price_zats = 100000
         assert!(!g.is_paused());
     }
 
-    // The wallet records the payee as `zcash_address` re-encodes the pin: the same string up to
-    // letter case (Bech32m is case-insensitive). The choice: payees compare ignoring letter
-    // case, for open reservations and commits alike; any other difference is another payee.
+    // The wallet records the payee as `zcash_address` re-encodes the pin, and the daemon's
+    // loader refuses a pin that is not that string. The choice: payees still compare ignoring
+    // letter case, as defence in depth, for open reservations and commits alike; any other difference is another payee.
     // The test policy pins lowercase, so the case is flipped on the wallet's side.
     #[test]
     fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {

@@ -163,6 +163,14 @@ impl NetworkKind {
     }
 }
 
+/// The string the wallet records as the payee of a payment to `to`: zcash_client_sqlite 0.23.0
+/// stores `encode()` of the address the payment request parsed (`recipient_params`). `None`
+/// when `to` does not parse. A pin that differs from it would make the wallet's record of a
+/// payment to that pin look like another payee's, so the daemon refuses such a pin (#186).
+pub fn recorded_encoding(to: &str) -> Option<String> {
+    ZcashAddress::try_from_encoded(to).ok().map(|a| a.encode())
+}
+
 /// The payee rule: a Unified Address for `network` with an Orchard receiver, so the payment
 /// lands in the Ironwood pool. Transparent and Sapling-only addresses are refused
 /// (`UnshieldedRecipient`), as is anything that does not decode for this network

@@ -8,6 +8,8 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 **Configurations that paid before and may now stop paying:** a data directory whose wallet lists such a spend in its last 24 h, dated after the latest `resume` (or with no `resume` row at all): for example a payment made with another tool over the same wallet database. The second round after the upgrade pauses the daemon. A spend older than 24 h when the daemon first sees it does not pause it; `zenvoyd ledger export` still shows it.
 
+**Configurations that loaded before and are now refused:** a `pay_to` that decodes to a payable address but is not the string the wallet records for it. Every command that reads the policy refuses it with "pay_to is not written in the encoding the wallet records for this address; use <address>"; put that address in `policy.toml`, then `zenvoyd policy-check` and `zenvoyd policy-accept`.
+
 **What to do.** Stop the daemon, run `zenvoyd ledger export --out <new-file>` and look at the rows classed `unauthorised`. If you recognise them, run `zenvoyd resume`: it acknowledges every spend dated at or before it, so they never pause the daemon again. If you do not, treat the wallet as compromised and keep the daemon paused.
 
 **Rollback.** An older binary does not run the check; the `pause` row it wrote stays in force until `zenvoyd resume`.
