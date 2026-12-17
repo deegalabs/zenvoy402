@@ -2,6 +2,28 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-15: the daemon pauses itself on a wallet spend the guard did not authorise (#186)
+
+**What changed.** `zenvoyd run` now checks the wallet's outgoing view after each successful sync round and pauses itself when a spend no guard decision accounts for, dated after the ledger's latest `resume`, is seen on two consecutive rounds (ADR-0010 amendment 2026-12-15, I-211). The ledger gets a `pause` row with the reason `wallet spend not authorised by the guard`, the log one `warn` line, and the agent `paused`.
+
+**Configurations that paid before and may now stop paying:** a data directory whose wallet lists such a spend in its last 24 h, dated after the latest `resume` (or with no `resume` row at all): for example a payment made with another tool over the same wallet database. The second round after the upgrade pauses the daemon. A spend older than 24 h when the daemon first sees it does not pause it; `zenvoyd ledger export` still shows it.
+
+**Configurations that loaded before and are now refused:** a `pay_to` that decodes to a payable address but is not the string the wallet records for it. Every command that reads the policy refuses it with "pay_to is not written in the encoding the wallet records for this address; use <address>"; put that address in `policy.toml`, then `zenvoyd policy-check` and `zenvoyd policy-accept`.
+
+**What to do.** Stop the daemon, run `zenvoyd ledger export --out <new-file>` and look at the rows classed `unauthorised`. If you recognise them, run `zenvoyd resume`: it acknowledges every spend dated at or before it, so they never pause the daemon again. If you do not, treat the wallet as compromised and keep the daemon paused.
+
+**Rollback.** An older binary does not run the check; the `pause` row it wrote stays in force until `zenvoyd resume`.
+
+## 2026-12-15: a lightwalletd URL must use https (#238)
+
+**What changed.** `--server` is refused unless its URL starts with `https://`, direct or over Tor (`--tor`), before any connection is opened (I-207, ADR-0040). Before, an `http://` URL, or one with no scheme, reached lightwalletd without TLS even though the TLS settings were set.
+
+**Configurations that connected before and are now refused:** a `--server` with `http://`, another scheme or none on a direct connection; with `--tor`, a `--server` with `http://`, including a `.onion` one (ADR-0013 allows `.onion` servers; one at an `https://` URL still connects). The error reads "the lightwalletd server URL must start with https:// (a plaintext connection is refused); check --server", and every command that contacts lightwalletd gets it instead of a connection.
+
+**What to do.** Point `--server` at the lightwalletd's `https://` URL. A local lightwalletd without TLS needs a TLS front end; there is no setting to allow plaintext.
+
+**Rollback.** An older binary connects to an `http://` URL in plaintext.
+
 ## 2026-12-14: `zenvoyd doctor` builds OPER-04 (#34)
 
 **What changed.** OPER-04 is built: it observes the operator's runtime directory `/run/user/<uid>` as each agent (ADR-0028, amendment 2026-12-14). Before, it was always NOT CHECKED (`not_built`) and exit 0 needed it in `--allowed-not-checked`.

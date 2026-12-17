@@ -18,6 +18,10 @@ zeroize.workspace = true
 thiserror.workspace = true
 # The parser the HTTP client (reqwest) uses; the guard checks that it reads the same host (ADR-0025).
 url = "2"
+# The one decoder of payee addresses (#186): two strings are the same payee when it reads the
+# same network and receivers from both. Already in the tree, same versions, through zenvoy-wallet.
+zcash_address.workspace = true
+zcash_protocol.workspace = true
 
 [features]
 # Test fixtures for dependants' tests (ReservationId::for_tests). Never enabled by a build.

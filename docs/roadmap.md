@@ -103,6 +103,7 @@ Progress (2026-11-11):
 - merchant connections only to publicly routable addresses (ADR-0034);
 - mainnet refused when the start-up facts show no boundary (ADR-0036);
 - `zenvoyd ledger export` with every wallet spend classified (ADR-0037, status Proposed);
+- the running daemon pauses itself on a wallet spend the guard did not authorise (#186, ADR-0010 amendment 2026-12-15);
 - the ZIP 2009 fee priced at the target height (ADR-0038);
 - policy changes pay nothing until the operator accepts them (ADR-0039);
 - hybrid post-quantum TLS key exchange to lightwalletd and merchants (the Tor paths read from the dependencies, not measured), and Ironwood-only funding (ADR-0040, ADR-0001 amendment 2026-12-08).
@@ -110,7 +111,7 @@ Progress (2026-11-11):
 **Open, by issue:**
 - isolation claim wording (#31), macOS and Windows isolation (#16), mainnet boundary evidence (#170);
 - CI restore and cost (#42), doctor follow-ups (#34, #103);
-- pause on a wallet spend the guard did not authorise (#186), move Orchard and Sapling funds into Ironwood (#221), restore and withdraw (#35);
+- move Orchard and Sapling funds into Ironwood (#221), restore and withdraw (#35);
 - Tor default (#19), privacy defaults (#37), upstream post-quantum work (#211);
 - dependency advisories (#1, #2, #3, #17, #18, #66) and verified Sapling parameters (#6);
 - the rest of the open issues on GitHub (labels: dependencies, security, tech-debt, privacy).
