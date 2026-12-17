@@ -995,11 +995,17 @@ fn a_unit_user_in_digits_is_looked_up_as_that_uid() {
             &unit_show(&[("User", Some("998"))]),
         );
     };
-    for files_only in [true, false] {
+    // The key comes from the unit's `User=`, or from `--service-user` with the unit saying the same.
+    for (files_only, flag) in [
+        (true, None),
+        (false, None),
+        (true, Some("998")),
+        (false, Some("998")),
+    ] {
         let mut s = impostor_host("998:x:4321:4321::/:/usr/sbin/nologin", files_only);
         numeric_user(&mut s);
         let (_, mut o) = reference();
-        o.service_user = None;
+        o.service_user = flag.map(String::from);
         let r = run(&s, &o, "linux");
         let wrong: Vec<String> = ids
             .into_iter()
@@ -1007,7 +1013,10 @@ fn a_unit_user_in_digits_is_looked_up_as_that_uid() {
             .filter(|c| c.status != Status::NotChecked && c.reason.contains("4321"))
             .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
             .collect();
-        assert!(wrong.is_empty(), "files_only={files_only}: {wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "files_only={files_only} flag={flag:?}: {wrong:#?}"
+        );
         for id in ["ACCT-02", "FILE-01", "UNIT-04"] {
             let c = by_id(&r, id);
             assert_eq!(

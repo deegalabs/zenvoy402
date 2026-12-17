@@ -1366,3 +1366,21 @@ fn drop_in_names_with_two_dashes_in_a_row() {
         ]
     );
 }
+
+/// #240: a `User=` in a uid's canonical digits names the service account by that uid only,
+/// never an account so named with another uid; any other value names it by name.
+#[test]
+fn a_user_value_in_digits_names_the_service_account_by_uid_only() {
+    let pw = |name: &str, uid: u32| crate::doctor::accounts::Pw {
+        name: name.into(),
+        uid,
+        gid: uid,
+        home: None,
+    };
+    assert!(user_names("998", &pw("zenvoy", 998)));
+    assert!(!user_names("998", &pw("998", 4321)));
+    assert!(user_names("zenvoy", &pw("zenvoy", 998)));
+    assert!(!user_names("zenvoy", &pw("other", 998)));
+    assert!(user_names("0998", &pw("0998", 4321)));
+    assert!(!user_names("0998", &pw("zenvoy", 998)));
+}
