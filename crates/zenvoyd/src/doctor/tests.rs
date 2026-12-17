@@ -917,6 +917,127 @@ fn empty_success_answers_are_not_answers() {
     );
 }
 
+/// #240: a host whose account database lists first an account named with a uid in digits
+/// but carrying another uid. Two ways the doctor reads it: the account files directly (the
+/// fallback when getent and id are absent and nsswitch.conf names only `files`), where a key
+/// matches by name or uid; and the emulated getent, which matches the same way.
+fn impostor_host(line: &str, files_only: bool) -> FakeSys {
+    let (mut s, _) = reference();
+    let passwd = format!("{line}\n{PASSWD}");
+    s.file("/etc/passwd", 0, 0, 0o644, &passwd);
+    if files_only {
+        s.remove("/usr/bin/getent").remove("/usr/bin/id");
+        s.file(
+            "/etc/nsswitch.conf",
+            0,
+            0,
+            0o644,
+            "passwd: files\ngroup: files\n",
+        );
+        s.nss = None;
+    } else {
+        s.nss = Some((passwd, GROUP.to_string()));
+    }
+    s
+}
+
+/// #240: every check that reports on an account the doctor identified by uid gives NOT CHECKED
+/// with the mismatch named, never PASS or FAIL, when the lookup answers another uid.
+#[test]
+fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator() {
+    for files_only in [true, false] {
+        let s = impostor_host("1000:x:1234:1234::/home/x:/bin/bash", files_only);
+        let (_, o) = reference();
+        let r = run(&s, &o, "linux");
+        let wrong: Vec<String> = ["OPER-02", "OPER-03", "OPER-04"]
+            .into_iter()
+            .map(|id| by_id(&r, id))
+            .filter(|c| c.status != Status::NotChecked || !c.reason.contains("uid 1234"))
+            .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
+            .collect();
+        assert!(wrong.is_empty(), "files_only={files_only}: {wrong:#?}");
+        // The service account taken from the data dir's owner (uid 998) is looked up the same
+        // way; without the rule FILE-01 compares the directory with the wrong account and fails.
+        let s = impostor_host("998:x:4321:4321::/:/usr/sbin/nologin", files_only);
+        let (_, mut o) = reference();
+        o.service_user = None;
+        o.unit = None;
+        let r = run(&s, &o, "linux");
+        let c = by_id(&r, "FILE-01");
+        assert_eq!(
+            c.status,
+            Status::NotChecked,
+            "files_only={files_only}: {}",
+            c.reason
+        );
+        assert!(
+            c.reason.contains("uid 4321"),
+            "files_only={files_only}: {}",
+            c.reason
+        );
+    }
+}
+
+/// #240: a unit whose `User=` is a uid in digits names the service account by that uid, so its
+/// lookup must answer that uid. With an account named with the digits but carrying another uid
+/// listed first, no check reports PASS or FAIL on that other account; on a host without it the
+/// same unit still resolves the service account and the checks pass.
+#[test]
+fn a_unit_user_in_digits_is_looked_up_as_that_uid() {
+    let ids = [
+        "ACCT-01", "ACCT-02", "ACCT-04", "FILE-01", "FILE-03", "FILE-04", "SOCK-01", "UNIT-03",
+        "UNIT-04",
+    ];
+    let numeric_user = |s: &mut FakeSys| {
+        s.run_ok(
+            &show_key(&unit::show_args(UNIT)),
+            0,
+            &unit_show(&[("User", Some("998"))]),
+        );
+    };
+    // The key comes from the unit's `User=`, or from `--service-user` with the unit saying the same.
+    for (files_only, flag) in [
+        (true, None),
+        (false, None),
+        (true, Some("998")),
+        (false, Some("998")),
+    ] {
+        let mut s = impostor_host("998:x:4321:4321::/:/usr/sbin/nologin", files_only);
+        numeric_user(&mut s);
+        let (_, mut o) = reference();
+        o.service_user = flag.map(String::from);
+        let r = run(&s, &o, "linux");
+        let wrong: Vec<String> = ids
+            .into_iter()
+            .map(|id| by_id(&r, id))
+            .filter(|c| c.status != Status::NotChecked && c.reason.contains("4321"))
+            .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "files_only={files_only} flag={flag:?}: {wrong:#?}"
+        );
+        for id in ["ACCT-02", "FILE-01", "UNIT-04"] {
+            let c = by_id(&r, id);
+            assert_eq!(
+                c.status,
+                Status::NotChecked,
+                "files_only={files_only} {id}: {}",
+                c.reason
+            );
+        }
+    }
+    // The control: the same unit on a host without that account.
+    let (mut s, mut o) = reference();
+    numeric_user(&mut s);
+    o.service_user = None;
+    let r = run(&s, &o, "linux");
+    for id in ["ACCT-02", "FILE-01", "UNIT-03", "UNIT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+}
+
 #[test]
 fn duplicate_or_disagreeing_nsswitch_lines_are_not_checked() {
     let (mut s, o) = reference();
@@ -1102,4 +1223,26 @@ fn a_whole_run_writes_nothing_to_the_tree_it_checks() {
     }
     assert_eq!(snapshot(tmp.path()), before);
     assert!(!tmp.path().join("missing").exists());
+}
+
+/// #240: only a uid's canonical digits are a uid key; anything else is a name.
+#[test]
+fn only_canonical_digits_are_a_uid_key() {
+    use super::accounts::uid_key;
+    assert_eq!(uid_key("998"), Some(998));
+    assert_eq!(uid_key("0"), Some(0));
+    assert_eq!(uid_key("4294967295"), Some(u32::MAX));
+    for name in [
+        "",
+        "zenvoy",
+        "0998",
+        "+998",
+        " 998",
+        "998 ",
+        "-1",
+        "4294967296",
+        "99a",
+    ] {
+        assert_eq!(uid_key(name), None, "{name:?}");
+    }
 }

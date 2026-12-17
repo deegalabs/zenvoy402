@@ -60,6 +60,16 @@ pub struct Gr {
     pub members: Vec<String>,
 }
 
+/// The uid an account key in digits names (`User=998`, `--service-user 998`), or `None` for a
+/// name. Only a uid's canonical digits count: `+998`, `0998` and ` 998` stay names, as does a
+/// number past `u32`.
+pub fn uid_key(key: &str) -> Option<u32> {
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|uid| uid.to_string() == key)
+}
+
 pub fn parse_passwd(text: &str) -> Vec<Pw> {
     text.lines()
         .filter_map(|l| {
@@ -366,6 +376,30 @@ impl<'a> AccountDb<'a> {
         )
     }
 
+    /// The account of `uid`, looked up by its digits, and refused unless the answer carries
+    /// that uid (#240, ADR-0028): a lookup by digits may also match an account so named, and
+    /// a check that reports on an identified uid must not report on another account.
+    pub fn user_by_uid(&self, uid: u32) -> Lookup<Pw> {
+        match self.user(&uid.to_string()) {
+            Lookup::Found(pw) if pw.uid != uid => Lookup::Unknown(format!(
+                "the lookup of uid {uid} answered the account {} with uid {}",
+                pw.name, pw.uid
+            )),
+            other => other,
+        }
+    }
+
+    /// The account a unit's `User=` or `--service-user` names: a key made only of digits is a
+    /// uid, as systemd reads `User=` ("a single user or group name, or a numeric ID",
+    /// systemd.exec(5)), and goes through [`Self::user_by_uid`]; any other key is a name (#240,
+    /// ADR-0028 decision 68).
+    pub fn service_user(&self, key: &str) -> Lookup<Pw> {
+        match uid_key(key) {
+            Some(uid) => self.user_by_uid(uid),
+            None => self.user(key),
+        }
+    }
+
     /// A group by name or numeric gid. Members are the union of both sources' lists.
     pub fn group(&self, key: &str) -> Lookup<Gr> {
         let nss = self.getent("group", Some(key)).and_then(|o| match o {
@@ -553,7 +587,7 @@ impl<'a> Context<'a> {
             .collect();
         let service = if let Some(s) = &opts.service_user {
             Some(Service {
-                lookup: db.user(s),
+                lookup: db.service_user(s),
                 source: opts
                     .service_source
                     .clone()
@@ -563,7 +597,7 @@ impl<'a> Context<'a> {
         } else if let Some(dir) = &opts.dir {
             match sys.lstat(dir) {
                 Ok(m) if m.kind == Kind::Dir => Some(Service {
-                    lookup: db.user(&m.uid.to_string()),
+                    lookup: db.user_by_uid(m.uid),
                     source: format!("owner of {}", dir.display()),
                     from_dir_owner: true,
                 }),

@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::{
-    accounts::{parse_proc_status, trusted_tool, Context, Lookup, Tool},
+    accounts::{parse_proc_status, trusted_tool, uid_key, Context, Lookup, Pw, Tool},
     combine,
     sys::{Kind, Sys, SysError},
     trust::{walk_consumed, walk_owned, Walk},
@@ -1415,12 +1415,13 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
                 )),
             }
             if let Some(svc) = ctx.service_pw() {
-                if svc.uid == 0 && (svc.name == u || svc.uid.to_string() == u) {
+                let same = user_names(u, svc);
+                if svc.uid == 0 && same {
                     findings.push(Finding::fail(
                         "root_user",
                         format!("User={u} is uid 0 (reference: the service account)"),
                     ));
-                } else if svc.name != u && svc.uid.to_string() != u {
+                } else if !same {
                     findings.push(Finding::fail(
                         "user_differs",
                         format!("User={u}, but the service account is {}", svc.name),
@@ -1543,6 +1544,16 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
     combine(&UNIT_03, &findings, ("not_run", "nothing compared"))
 }
 
+/// Whether a unit's `User=` value names `svc`: a value in a uid's canonical digits is a uid
+/// (systemd.exec(5)), so it names the account only by that uid, never by an account so named;
+/// any other value names it by name (#240, ADR-0028 decision 68).
+fn user_names(user: &str, svc: &Pw) -> bool {
+    match uid_key(user) {
+        Some(uid) => svc.uid == uid,
+        None => svc.name == user,
+    }
+}
+
 /// UNIT-04: the running daemon matches the unit: ids, command line and executable.
 pub fn unit04(ctx: &Context, view: &UnitView) -> Check {
     let check = Check::new(&UNIT_04);
@@ -1560,7 +1571,7 @@ pub fn unit04(ctx: &Context, view: &UnitView) -> Check {
             "the unit sets no User= or no Group= to compare with",
         );
     };
-    let uid = match ctx.db.user(&user) {
+    let uid = match ctx.db.service_user(&user) {
         Lookup::Found(p) => p.uid,
         Lookup::Absent => {
             return check.not_checked("unknown_user", format!("User={user} has no account"))
