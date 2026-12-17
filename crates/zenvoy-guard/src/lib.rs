@@ -11,6 +11,7 @@ pub mod audit;
 pub mod ledger;
 pub mod policy;
 
+use std::collections::HashSet;
 use std::fmt;
 
 pub use ledger::{
@@ -37,6 +38,9 @@ const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";
 /// the wallet has scanned) before payments and internal operations are refused (ADR-0031).
 /// The same slack reconciliation allows between a block's time and the local clock.
 pub const CLOCK_TOLERANCE_SECS: u64 = 2 * 3_600;
+/// The reason the `Pause` row carries when the daemon pauses itself because the wallet shows a
+/// spend the guard did not authorise ([`Guard::check_unmatched`], #186).
+pub const UNMATCHED_PAUSE_REASON: &str = "wallet spend not authorised by the guard";
 
 /// How the clock compares with the wallet's chain view (ADR-0031); see [`Guard::clock_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +406,41 @@ pub struct ReconcileReport {
     pub unverifiable: Vec<u64>,
 }
 
+/// What [`Guard::check_unmatched`] did when it paused. Carries no payment metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmatchedPause {
+    findings: usize,
+}
+
+impl UnmatchedPause {
+    /// How many distinct spends were unauthorised on two consecutive rounds.
+    pub fn findings(&self) -> usize {
+        self.findings
+    }
+}
+
+/// A wallet spend's identity across rounds ([`Guard::check_unmatched`]): the txid with the
+/// payee and the amount, or, without a txid, the time with them. The time is left out when the
+/// txid is known: a spend is dated at its creation until mined, then at its block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SpendKey {
+    txid: Option<String>,
+    ts: Option<u64>,
+    pay_to: String,
+    amount_zats: u64,
+}
+
+impl SpendKey {
+    fn of(s: &ObservedSpend) -> Self {
+        Self {
+            txid: s.txid.clone(),
+            ts: s.txid.is_none().then_some(s.ts),
+            pay_to: s.pay_to.clone(),
+            amount_zats: s.amount_zats,
+        }
+    }
+}
+
 /// The resource as the ledger stores it: the path only (the query string and fragment are
 /// cut: they carry search terms, record ids and API keys, and the guard decides per domain,
 /// never per query), at most [`MAX_RESOURCE_BYTES`], cut on a character boundary. The agent
@@ -437,6 +476,9 @@ pub struct Guard {
     clock_reported: ClockState,
     /// Whether [`Guard::expiry_report`] last reported the policy expired (#189).
     expiry_reported: bool,
+    /// The spends [`Guard::check_unmatched`] found unauthorised on the last successful round,
+    /// `None` when there was none (a new process, a failed round, a pause).
+    unmatched_seen: Option<HashSet<SpendKey>>,
     /// Unit tests of the other rules: the chain view follows the clock each call passes, as a
     /// wallet that syncs would. Any explicit chain view turns it off. Never in a build.
     #[cfg(test)]
@@ -470,6 +512,7 @@ impl Guard {
             chain_seen: 0,
             clock_reported: ClockState::Agrees,
             expiry_reported: false,
+            unmatched_seen: None,
             #[cfg(test)]
             chain_follows_clock: false,
         }
@@ -624,6 +667,7 @@ impl Guard {
     pub fn clear_observed_spends(&mut self) {
         self.observed = None;
         self.chain_view = None;
+        self.unmatched_seen = None;
     }
 
     /// Builder form of [`Guard::set_observed_spends`].
@@ -712,6 +756,65 @@ impl Guard {
             reason: reason.to_string(),
         })?;
         Ok(())
+    }
+
+    /// The daemon's reaction to a wallet spend the guard did not authorise (#186, ADR-0010
+    /// amendment 2026-12-15). Call it once per successful round, right after the wallet view
+    /// was refreshed; nothing else may call it (operator commands never pause).
+    ///
+    /// The view is classified read-only with [`audit::classify`], the export's classifier, so
+    /// the rule exists once. A spend is a finding when it is `Unauthorised` and dated after the
+    /// latest `Resume` row (a resume acknowledges everything dated before it; the row survives
+    /// restarts). The daemon pauses, with [`UNMATCHED_PAUSE_REASON`], when a finding was also a
+    /// finding on the previous successful round. Nothing is checked and the count starts again
+    /// while paused, without a wallet view, or while [`Guard::clock_state`] is not `Agrees`.
+    /// A spend is identified by its txid, payee and amount, or, without a txid, by its time,
+    /// payee and amount, so a spend that gets mined (and dated at its block) stays the same.
+    pub fn check_unmatched(&mut self, now: u64) -> Result<Option<UnmatchedPause>, Denial> {
+        if self.is_paused() || self.clock_state(now) != Some(ClockState::Agrees) {
+            self.unmatched_seen = None;
+            return Ok(None);
+        }
+        let Some(observed) = &self.observed else {
+            self.unmatched_seen = None;
+            return Ok(None);
+        };
+        let events = self.ledger.events();
+        let acknowledged = events.iter().rev().find_map(|e| match e {
+            Event::Resume { ts } => Some(*ts),
+            _ => None,
+        });
+        let window = WalletWindow {
+            since: 0,
+            spends: observed.spends.clone(),
+            database: None,
+        };
+        let found: HashSet<SpendKey> = audit::classify(events, &window)
+            .spends
+            .into_iter()
+            .filter(|c| c.class == audit::SpendClass::Unauthorised)
+            .filter(|c| acknowledged.is_none_or(|resumed| c.spend.ts > resumed))
+            .map(|c| SpendKey::of(&c.spend))
+            .collect();
+        let findings = self
+            .unmatched_seen
+            .as_ref()
+            .map_or(0, |seen| found.intersection(seen).count());
+        if findings == 0 {
+            self.unmatched_seen = Some(found);
+            return Ok(None);
+        }
+        // Pause first: if the row cannot be written, the error goes to the caller with the
+        // count kept (the daemon's round then starts it again, so it still fails closed).
+        self.pause(UNMATCHED_PAUSE_REASON, now)?;
+        self.unmatched_seen = None;
+        Ok(Some(UnmatchedPause { findings }))
+    }
+
+    /// Forgets the unauthorised spends of the last round: the round that follows a failed one
+    /// counts as the first ([`Guard::check_unmatched`]).
+    pub fn forget_unmatched(&mut self) {
+        self.unmatched_seen = None;
     }
 
     /// Releases the kill switch. Idempotent.
@@ -969,6 +1072,9 @@ impl Guard {
         if !rule.permits(intent.resource, intent.method) {
             return Err(Denial::ResourceNotAllowed { host });
         }
+        // The 402's `payTo` must be the pin as text, stricter than [`same_payee`]: the payer
+        // pays this string and the pending store keys a retry on it, so a merchant sending
+        // another encoding of the pin would make a second payment for one request (#209, #186).
         if intent.pay_to != rule.pay_to {
             return Err(Denial::PayToMismatch { host });
         }
@@ -1123,7 +1229,7 @@ impl Guard {
             for s in obs.spends.iter().filter(|s| s.ts > day_start) {
                 wallet_total = wallet_total.saturating_add(s.outflow());
                 for (host, rule) in &self.policy.domains {
-                    if rule.pay_to == s.pay_to {
+                    if same_payee(&s.pay_to, &rule.pay_to) {
                         add_to(&mut wallet_per_host, host, s.outflow());
                     }
                 }
@@ -1222,9 +1328,9 @@ impl Guard {
     /// - otherwise → left open (`unverifiable`): the window does not reach far enough back, or
     ///   the wallet database is not shown to be the one the payment would have been built in.
     ///
-    /// A spend "could be" the payment when its amount is equal, its payee is equal or unknown,
-    /// it is dated no more than two hours before the reservation, it is not already recorded
-    /// by a `Commit` (by txid), and no other reservation claimed it. Exact-payee matches are
+    /// A spend "could be" the payment when its amount is equal, its payee is the same (letter
+    /// case aside) or unknown, it is dated no more than two hours before the reservation, it
+    /// is not already recorded by a `Commit` (by txid), and no other reservation claimed it. Exact-payee matches are
     /// assigned before unknown-payee ones. Ambiguity therefore commits, never releases (fail
     /// closed). Runs while paused: it records the past and authorizes nothing.
     pub fn reconcile_stale(
@@ -1366,14 +1472,95 @@ pub(crate) struct PaymentCandidate<'a> {
     pub(crate) amount_zats: u64,
 }
 
+/// Whether the payee the wallet recorded is the reservation's pinned payee (#186, ADR-0010
+/// amendment 2026-12-15). An address has more than one valid encoding, and the wallet records
+/// the one it writes, so the text is never compared: both strings go through one decoder
+/// ([`payee_key`]) and match when it reads the same network and the same receivers from both.
+/// A string that decodes matches no string that does not. Two strings that do not decode are
+/// compared as text, ignoring letter case: the daemon refuses a pin that does not decode and the
+/// wallet records only addresses it decoded, so that branch serves only placeholder payees in
+/// tests. Shared by [`could_be_payment`], the per-domain usage and the audit classifier.
+pub(crate) fn same_payee(recorded: &str, pinned: &str) -> bool {
+    match (payee_key(recorded), payee_key(pinned)) {
+        (Some(r), Some(p)) => r == p,
+        (None, None) => recorded.eq_ignore_ascii_case(pinned),
+        _ => false,
+    }
+}
+
+/// What a payee address decodes to: its network and its receivers. A unified address keeps its
+/// receivers (not its metadata items) in the decoder's order, so two encodings of one address
+/// give equal keys; another receiver set, kind of address or network gives another key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PayeeKey(zcash_protocol::consensus::NetworkType, Receivers);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Receivers {
+    Unified(Vec<zcash_address::unified::Receiver>),
+    Sapling([u8; 43]),
+    P2pkh([u8; 20]),
+    P2sh([u8; 20]),
+    Tex([u8; 20]),
+}
+
+impl zcash_address::TryFromAddress for Receivers {
+    type Error = std::convert::Infallible;
+
+    fn try_from_sapling(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 43],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::Sapling(data))
+    }
+
+    fn try_from_unified(
+        _: zcash_protocol::consensus::NetworkType,
+        ua: zcash_address::unified::Address,
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        use zcash_address::unified::Container;
+        Ok(Self::Unified(ua.items()))
+    }
+
+    fn try_from_transparent_p2pkh(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::P2pkh(data))
+    }
+
+    fn try_from_transparent_p2sh(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::P2sh(data))
+    }
+
+    fn try_from_tex(
+        _: zcash_protocol::consensus::NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::Tex(data))
+    }
+}
+
+/// The one decoder of payee strings ([`same_payee`]): `None` for a string `zcash_address` does
+/// not read as an address (Sprout included).
+pub(crate) fn payee_key(s: &str) -> Option<PayeeKey> {
+    let (net, r) = zcash_address::ZcashAddress::try_from_encoded(s)
+        .ok()?
+        .convert::<(zcash_protocol::consensus::NetworkType, Receivers)>()
+        .ok()?;
+    Some(PayeeKey(net, r))
+}
+
 /// The one match predicate between a wallet spend and a reservation, shared by
 /// [`Guard::reconcile_stale`] and the audit classifier ([`audit::classify`]): the amount is
-/// equal, the payee is equal (`exact`) or unknown (not `exact`), and the spend is dated no
-/// more than [`RECONCILE_SLACK_SECS`] before the reservation.
+/// equal, the payee is the same ([`same_payee`], when `exact`) or unknown (not `exact`), and
+/// the spend is dated no more than [`RECONCILE_SLACK_SECS`] before the reservation.
 fn could_be_payment(spend: &ObservedSpend, candidate: &PaymentCandidate<'_>, exact: bool) -> bool {
     spend.amount_zats == candidate.amount_zats
         && if exact {
-            spend.pay_to == candidate.pay_to
+            same_payee(&spend.pay_to, candidate.pay_to)
         } else {
             spend.pay_to.is_empty()
         }
@@ -4005,5 +4192,631 @@ max_price_zats = 100000
             matches!(&rows(&events, 1_234)[0], Row::Payment { fee_ceiling, .. }
             if fee_ceiling.zats == 1_234 && fee_ceiling.from_current_policy)
         );
+    }
+
+    // ----- #186: a wallet spend the guard did not authorise pauses the daemon -----
+
+    /// One post-sync round: the refreshed wallet view, then the check.
+    fn round(g: &mut Guard, spends: Vec<ObservedSpend>, now: u64) -> Option<UnmatchedPause> {
+        g.set_observed_spends(spends);
+        g.check_unmatched(now).unwrap()
+    }
+
+    fn pause_reasons(g: &Guard) -> Vec<String> {
+        g.ledger_events()
+            .iter()
+            .filter_map(|e| match e {
+                Event::Pause { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unauthorised_spend_pauses_on_the_second_consecutive_round_only() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        assert_eq!(round(&mut g, stray.clone(), T0 + 60), None);
+        assert!(!g.is_paused(), "one round is not enough");
+        let p = round(&mut g, stray.clone(), T0 + 75).expect("second round pauses");
+        assert_eq!(p.findings(), 1);
+        assert!(g.is_paused());
+        assert_eq!(pause_reasons(&g), vec![UNMATCHED_PAUSE_REASON.to_string()]);
+        assert_eq!(
+            UNMATCHED_PAUSE_REASON, "wallet spend not authorised by the guard",
+            "the reason is the operator's only clue in the ledger: pinned"
+        );
+        // Paused: further rounds record nothing.
+        for t in [T0 + 90, T0 + 105] {
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert_eq!(pause_reasons(&g).len(), 1, "one pause row");
+        assert_eq!(
+            g.evaluate(&intent("api.example.com", PAY_TO, 1_000), T0 + 120)
+                .unwrap_err()
+                .code(),
+            "paused"
+        );
+    }
+
+    #[test]
+    fn a_failed_round_resets_the_count() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        // A failed refresh (no view) between two sightings.
+        assert_eq!(round(&mut g, stray.clone(), T0 + 60), None);
+        g.clear_observed_spends();
+        assert_eq!(
+            g.check_unmatched(T0 + 75).unwrap(),
+            None,
+            "no view, no check"
+        );
+        g.set_chain_view(Some(T0 + 75));
+        g = g.following_clock();
+        assert_eq!(
+            round(&mut g, stray.clone(), T0 + 90),
+            None,
+            "count restarted"
+        );
+        // A failed sync (the view kept, but the round did not complete) also resets it.
+        g.forget_unmatched();
+        assert_eq!(
+            round(&mut g, stray.clone(), T0 + 105),
+            None,
+            "count restarted"
+        );
+        assert!(!g.is_paused());
+        assert!(round(&mut g, stray, T0 + 120).is_some());
+    }
+
+    #[test]
+    fn accounted_spends_never_pause() {
+        let (d, mut g) = guard_db();
+        // Committed by txid (an ADR-0030 pending payment has the same commit).
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+            .unwrap();
+        g.commit(paid, "c1", T0 + 5).unwrap();
+        // In flight in this process: broadcast, not yet committed.
+        let _in_flight = g
+            .evaluate(&intent("api.example.com", PAY_TO, 20_000), T0 + 10)
+            .unwrap();
+        let spends = vec![
+            spent_tx(T0 + 8, PAY_TO, 50_000, "c1"),
+            spent_tx(T0 + 12, PAY_TO, 20_000, "c2"),
+            // Dated before the ledger's genesis.
+            spent_tx(T0 - 3_600, "utest1elsewhere", 9_000, "old"),
+        ];
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 30 + t * 15), None);
+        }
+        // An open reservation left by a dead process, its spend dated within the slack before
+        // it (a block time trailing the clock), then committed by amount by reconciliation.
+        let _stale = g
+            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 600)
+            .unwrap();
+        let mut g = restarted(&d, g);
+        let mut spends = spends;
+        spends.push(spent(T0 + 600 - SLACK + 1, PAY_TO, 30_000));
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 700 + t * 15), None);
+        }
+        g.reconcile_stale(&window(LATER, spends.clone()), LATER, LATER)
+            .unwrap();
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), LATER + t * 15), None);
+        }
+        assert!(!g.is_paused());
+    }
+
+    // Payees that do not decode (the placeholders of these tests) compare as text ignoring
+    // letter case, for open reservations and commits alike; any other difference is another
+    // payee. Real addresses compare by what they decode to (the test after this one).
+    #[test]
+    fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {
+        let recorded = PAY_TO.to_uppercase();
+        assert_ne!(recorded, PAY_TO);
+        let (d, mut g) = guard_db();
+        let open = g
+            .evaluate(&intent("api.example.com", PAY_TO, 20_000), T0 + 10)
+            .unwrap();
+        let paid = g
+            .evaluate(&intent("api.example.com", PAY_TO, 30_000), T0 + 11)
+            .unwrap();
+        let paid_id = paid.id();
+        g.commit(paid, "c1", T0 + 15).unwrap();
+        let spends = vec![
+            spent_tx(T0 + 12, &recorded, 20_000, "e1"),
+            spent_tx(T0 + 14, &recorded, 30_000, "c1"),
+        ];
+        assert_eq!(
+            classes(&g, &window(LATER, spends.clone())),
+            vec![
+                SpendClass::MatchedByAmount {
+                    reservation: open.id()
+                },
+                SpendClass::Matched {
+                    reservation: paid_id
+                },
+            ]
+        );
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 30 + t * 15), None);
+        }
+        // Another receiver set, or another address, is another payee: not matched.
+        for other in ["utest1merchantorchardonly", "utest1thief"] {
+            let w = window(LATER, vec![spent_tx(T0 + 12, other, 20_000, "e2")]);
+            assert_eq!(classes(&g, &w), vec![SpendClass::Unauthorised], "{other}");
+        }
+        // Reconciliation follows the same rule: left open by a dead process, it commits.
+        let mut g = restarted(&d, g);
+        let rep = g
+            .reconcile_stale(&window(LATER, spends), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.committed.len(), 1);
+        assert!(rep.released.is_empty());
+    }
+
+    /// A payable testnet UA (Orchard + transparent), as the wallet writes it.
+    const UA: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
+    /// Other valid encodings of [`UA`]: the same network and receivers, another string.
+    const UA_OTHER_ENCODINGS: [&str; 3] = [
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvce7yq67v",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvc6sh4vsn",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvcmdppedp",
+    ];
+
+    /// A guard like [`guard_db`] whose policy pins `pin` for api.example.com, and the same
+    /// guard after a restart.
+    fn guard_pinned(pin: &str) -> (tempfile::TempDir, Guard) {
+        let dir = tempfile::tempdir().unwrap();
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::create(&dir.path().join(LEDGER_FILE), key, T0).unwrap();
+        let mut g = Guard::new(pinned_policy(pin), ledger)
+            .with_observed_spends(vec![])
+            .following_clock();
+        assert!(g.record_wallet_database(Some(DB), T0 - 1).unwrap());
+        (dir, g)
+    }
+
+    fn pinned_policy(pin: &str) -> Policy {
+        Policy::from_toml(&policy_toml().replace(PAY_TO, pin), "testnet").unwrap()
+    }
+
+    fn restarted_pinned(d: &tempfile::TempDir, g: Guard, pin: &str) -> Guard {
+        drop(g);
+        let key = LedgerKey::derive(&[3u8; 64]).unwrap();
+        let ledger = Ledger::open(&d.path().join(LEDGER_FILE), key).unwrap();
+        Guard::new(pinned_policy(pin), ledger)
+            .with_observed_spends(vec![])
+            .following_clock()
+    }
+
+    // #186: an address has more than one valid encoding, and the wallet records the one it
+    // writes, so the payee rule compares what one decoder reads (network and receivers), never
+    // the text. A ledger written with a pin in another encoding (before the daemon's loader
+    // refused one) still matches the wallet's record of its payments: classified, not paused,
+    // counted against its domain and committed by reconciliation. Red-checked 2026-12-16: every
+    // assertion here fails with the text comparison.
+    #[test]
+    fn a_payee_recorded_in_another_encoding_of_the_pin_is_the_pinned_payee() {
+        for pin in UA_OTHER_ENCODINGS {
+            assert_ne!(pin, UA);
+            let (d, mut g) = guard_pinned(pin);
+            let open = g
+                .evaluate(&intent("api.example.com", pin, 20_000), T0 + 10)
+                .unwrap();
+            let paid = g
+                .evaluate(&intent("api.example.com", pin, 30_000), T0 + 11)
+                .unwrap();
+            let paid_id = paid.id();
+            g.commit(paid, "c1", T0 + 15).unwrap();
+            let spends = vec![
+                spent_tx(T0 + 12, UA, 20_000, "e1"),
+                spent_tx(T0 + 14, UA, 30_000, "c1"),
+            ];
+            assert_eq!(
+                classes(&g, &window(LATER, spends.clone())),
+                vec![
+                    SpendClass::MatchedByAmount {
+                        reservation: open.id()
+                    },
+                    SpendClass::Matched {
+                        reservation: paid_id
+                    },
+                ],
+                "{pin}"
+            );
+            for t in 0..3 {
+                assert_eq!(
+                    round(&mut g, spends.clone(), T0 + 30 + t * 15),
+                    None,
+                    "{pin}"
+                );
+            }
+            g.set_observed_spends(vec![spent(T0 + 40, UA, 70_000)]);
+            let u = g.usage(T0 + 60);
+            let host = u
+                .per_host
+                .iter()
+                .find(|(h, _)| h == "api.example.com")
+                .map(|(_, v)| *v);
+            assert!(host.is_some_and(|v| v >= 70_000), "{pin}: {:?}", u.per_host);
+            let mut g = restarted_pinned(&d, g, pin);
+            let rep = g
+                .reconcile_stale(&window(LATER, spends), LATER, LATER)
+                .unwrap();
+            assert_eq!(rep.committed.len(), 1, "{pin}");
+            assert!(rep.released.is_empty(), "{pin}");
+        }
+    }
+
+    /// A string that decodes never matches one that does not, whatever their text: an address
+    /// and a non-address are two payees (#186, ZV-186-T1). Red-checked 2026-12-16: it fails
+    /// when the mixed arm of `same_payee` answers true.
+    #[test]
+    fn an_address_never_matches_a_string_that_does_not_decode() {
+        assert!(payee_key(UA).is_some());
+        for other in ["utest1merchant", "", "not an address", &UA[..UA.len() - 1]] {
+            assert!(payee_key(other).is_none(), "{other}");
+            assert!(!same_payee(UA, other), "{other}");
+            assert!(!same_payee(other, UA), "{other}");
+        }
+    }
+
+    /// The payee rule over generated addresses: every valid encoding of a UA is its payee; a
+    /// changed receiver byte, a dropped receiver or the other network never is.
+    mod payee_properties {
+        use super::super::same_payee;
+        use proptest::prelude::*;
+        use zcash_address::unified::{self, Encoding, Receiver, Revision};
+        use zcash_protocol::consensus::NetworkType;
+
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+        fn polymod(values: &[u8]) -> u32 {
+            const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+            let mut chk: u32 = 1;
+            for v in values {
+                let b = chk >> 25;
+                chk = ((chk & 0x1ff_ffff) << 5) ^ u32::from(*v);
+                for (i, g) in GEN.iter().enumerate() {
+                    if (b >> i) & 1 == 1 {
+                        chk ^= g;
+                    }
+                }
+            }
+            chk
+        }
+
+        /// Every other string with the same hrp whose payload bits decode to the same bytes:
+        /// built here from the Bech32m definition, not by the decoder under test.
+        fn other_encodings(s: &str) -> Vec<String> {
+            let (hrp, rest) = s.rsplit_once('1').unwrap();
+            let groups: Vec<u8> = rest
+                .bytes()
+                .map(|c| CHARSET.iter().position(|x| *x == c).unwrap() as u8)
+                .collect();
+            let data = &groups[..groups.len() - 6];
+            let spare = (data.len() * 5) % 8;
+            (1u8..(1 << spare))
+                .map(|flip| {
+                    let mut d = data.to_vec();
+                    *d.last_mut().unwrap() ^= flip;
+                    let mut v: Vec<u8> = hrp.bytes().map(|c| c >> 5).collect();
+                    v.push(0);
+                    v.extend(hrp.bytes().map(|c| c & 31));
+                    v.extend(&d);
+                    v.extend([0u8; 6]);
+                    let pm = polymod(&v) ^ 0x2bc8_30a3;
+                    d.extend((0..6).map(|i| ((pm >> (5 * (5 - i))) & 31) as u8));
+                    let body: String = d.iter().map(|g| CHARSET[*g as usize] as char).collect();
+                    format!("{hrp}1{body}")
+                })
+                .collect()
+        }
+
+        fn ua(items: Vec<Receiver>, net: NetworkType) -> String {
+            let items = items.into_iter().map(unified::Uitem::Data).collect();
+            unified::Address::try_from_items(Revision::R0, items)
+                .unwrap()
+                .encode(&net)
+        }
+
+        proptest! {
+            #[test]
+            fn any_encoding_of_a_ua_is_its_payee_and_another_receiver_never_is(
+                orchard in proptest::array::uniform32(any::<u8>()),
+                tail in proptest::array::uniform11(any::<u8>()),
+                p2pkh in proptest::option::of(proptest::array::uniform20(any::<u8>())),
+                at in 0usize..43,
+                bit in 0u8..8,
+            ) {
+                let mut o = [0u8; 43];
+                o[..32].copy_from_slice(&orchard);
+                o[32..].copy_from_slice(&tail);
+                let with = |o: [u8; 43]| {
+                    let mut items = vec![Receiver::Orchard(o)];
+                    items.extend(p2pkh.map(Receiver::P2pkh));
+                    items
+                };
+                let canonical = ua(with(o), NetworkType::Test);
+                prop_assert!(same_payee(&canonical, &canonical));
+                let others = other_encodings(&canonical);
+                for other in &others {
+                    prop_assert_ne!(other, &canonical);
+                    prop_assert!(same_payee(other, &canonical), "{}", other);
+                    prop_assert!(same_payee(&canonical, other), "{}", other);
+                }
+                let mut changed = o;
+                changed[at] ^= 1 << bit;
+                prop_assert!(!same_payee(&ua(with(changed), NetworkType::Test), &canonical));
+                prop_assert!(!same_payee(&ua(with(o), NetworkType::Main), &canonical));
+                if p2pkh.is_some() {
+                    let dropped = ua(vec![Receiver::Orchard(o)], NetworkType::Test);
+                    prop_assert!(!same_payee(&dropped, &canonical));
+                }
+            }
+        }
+
+        /// The generator above does produce other encodings: of the fixture UA, three.
+        #[test]
+        fn the_generator_finds_the_other_encodings_of_the_fixture() {
+            assert_eq!(
+                other_encodings(super::UA),
+                super::UA_OTHER_ENCODINGS.to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_pauses_or_counts_while_the_clock_disagrees_or_while_paused() {
+        let (_d, mut g) = guard_db();
+        let stray = vec![spent_tx(T0 + 40, "utest1thief", 70_000, "f1")];
+        // The chain view three hours behind the clock: the clock is ahead.
+        g.set_chain_view(Some(T0 + 60 - 3 * 3_600));
+        for t in [T0 + 60, T0 + 75, T0 + 90] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert!(!g.is_paused());
+        // Back in agreement: the rounds while it disagreed did not count.
+        g = g.following_clock();
+        assert_eq!(round(&mut g, stray.clone(), T0 + 105), None);
+        // Paused by the operator: no check, and the operator's reason stays the only one.
+        g.pause("operator", T0 + 110).unwrap();
+        for t in [T0 + 120, T0 + 135, T0 + 150] {
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert_eq!(pause_reasons(&g), vec!["operator".to_string()]);
+        // The clock behind the chain view, and no chain view at all: no check either.
+        let (_d, mut g) = guard_db();
+        g.set_chain_view(Some(T0 + 60 + 3 * 3_600));
+        for t in [T0 + 60, T0 + 75] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        g.set_chain_view(None);
+        for t in [T0 + 90, T0 + 105] {
+            assert_ne!(g.clock_state(t), Some(ClockState::Agrees));
+            assert_eq!(round(&mut g, stray.clone(), t), None);
+        }
+        assert!(!g.is_paused());
+    }
+
+    // Only the same spend on two consecutive rounds pauses: the last round's findings replace
+    // the ones before (no union), and a spend is its txid, payee and amount together.
+    #[test]
+    fn only_the_same_spend_on_consecutive_rounds_pauses() {
+        let (_d, mut g) = guard_db();
+        let a = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        let b = spent_tx(T0 + 41, "utest1thief", 71_000, "f2");
+        let a_other_amount = ObservedSpend {
+            amount_zats: 70_001,
+            ..a.clone()
+        };
+        let a_other_payee = ObservedSpend {
+            pay_to: "utest1other".into(),
+            ..a.clone()
+        };
+        let mut t = T0 + 60;
+        for view in [&a, &b, &a, &a_other_amount, &a, &a_other_payee] {
+            assert_eq!(round(&mut g, vec![view.clone()], t), None);
+            t += 15;
+        }
+        assert!(!g.is_paused());
+        assert_eq!(
+            round(&mut g, vec![a_other_payee.clone()], t).map(|p| p.findings()),
+            Some(1)
+        );
+    }
+
+    // A spend keeps its identity when it gets mined: listed unmined (dated at creation), then
+    // mined (dated at its block), with the same txid, it is the same finding.
+    #[test]
+    fn a_spend_that_gets_mined_between_two_rounds_is_the_same_finding() {
+        let (_d, mut g) = guard_db();
+        let unmined = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        let mined = ObservedSpend {
+            ts: T0 + 55,
+            ..unmined.clone()
+        };
+        assert_eq!(round(&mut g, vec![unmined], T0 + 60), None);
+        assert_eq!(
+            round(&mut g, vec![mined], T0 + 75).map(|p| p.findings()),
+            Some(1)
+        );
+    }
+
+    // A spend dated at the resume's own second is acknowledged; one second later it is not.
+    #[test]
+    fn a_resume_acknowledges_a_spend_dated_at_its_own_second() {
+        let (d, mut g) = guard_db();
+        g.pause("operator", T0 + 100).unwrap();
+        g.resume(T0 + 200).unwrap();
+        let mut g = restarted(&d, g);
+        let at = spent_tx(T0 + 200, "utest1thief", 70_000, "f1");
+        for t in [T0 + 300, T0 + 315, T0 + 330] {
+            assert_eq!(round(&mut g, vec![at.clone()], t), None);
+        }
+        let after = spent_tx(T0 + 201, "utest1thief", 70_000, "f2");
+        assert_eq!(
+            round(&mut g, vec![at.clone(), after.clone()], T0 + 345),
+            None
+        );
+        assert!(round(&mut g, vec![at, after], T0 + 360).is_some());
+    }
+
+    // The wallet cross-check attributes a spend to its domain under the same payee rule.
+    #[test]
+    fn a_wallet_spend_in_another_letter_case_counts_against_its_domain() {
+        let (_d, mut g) = guard_db();
+        g.set_observed_spends(vec![spent(T0 + 40, &PAY_TO.to_uppercase(), 70_000)]);
+        let u = g.usage(T0 + 60);
+        let host = u
+            .per_host
+            .iter()
+            .find(|(h, _)| h == "api.example.com")
+            .map(|(_, v)| *v);
+        assert!(host.is_some_and(|v| v >= 70_000), "{:?}", u.per_host);
+    }
+
+    #[test]
+    fn a_resume_acknowledges_the_spends_dated_before_it_across_a_restart() {
+        let (d, mut g) = guard_db();
+        let old = spent_tx(T0 + 40, "utest1thief", 70_000, "f1");
+        // Broadcast before the resume (unmined: dated at creation), mined after it.
+        let unmined = spent_tx(T0 + 150, "utest1thief", 80_000, "f2");
+        round(&mut g, vec![old.clone()], T0 + 60);
+        assert!(round(&mut g, vec![old.clone()], T0 + 75).is_some());
+        // `zenvoyd resume` needs a stopped daemon: resume, then a new process.
+        let g2 = restarted(&d, g);
+        let mut g = g2;
+        g.resume(T0 + 200).unwrap();
+        let mut g = restarted(&d, g);
+        for t in 0..3 {
+            assert_eq!(
+                round(
+                    &mut g,
+                    vec![old.clone(), unmined.clone()],
+                    T0 + 300 + t * 15
+                ),
+                None,
+                "the old spend and the unmined one are dated before the resume"
+            );
+        }
+        assert!(!g.is_paused());
+        let mined = ObservedSpend {
+            ts: T0 + 400,
+            ..unmined.clone()
+        };
+        assert_eq!(
+            round(&mut g, vec![old.clone(), mined.clone()], T0 + 420),
+            None
+        );
+        let p = round(&mut g, vec![old.clone(), mined.clone()], T0 + 435)
+            .expect("a spend mined after the resume pauses");
+        assert_eq!(p.findings(), 1, "the old spend is not a finding");
+        // A new spend after a second resume pauses too.
+        let mut g = restarted(&d, g);
+        g.resume(T0 + 500).unwrap();
+        let mut g = restarted(&d, g);
+        let new = spent_tx(T0 + 600, "utest1thief", 90_000, "f3");
+        let all = vec![old, mined, new];
+        assert_eq!(round(&mut g, all.clone(), T0 + 620), None);
+        assert_eq!(
+            round(&mut g, all.clone(), T0 + 635).map(|p| p.findings()),
+            Some(1)
+        );
+        assert_eq!(
+            pause_reasons(&g),
+            vec![UNMATCHED_PAUSE_REASON.to_string(); 3]
+        );
+    }
+
+    #[test]
+    fn a_txid_less_spend_is_one_finding_by_time_payee_and_amount() {
+        let (_d, mut g) = guard_db();
+        let s = spent(T0 + 40, "utest1thief", 70_000);
+        let twice = vec![s.clone(), s.clone()];
+        assert_eq!(round(&mut g, twice.clone(), T0 + 60), None);
+        assert_eq!(round(&mut g, twice, T0 + 75).map(|p| p.findings()), Some(1));
+        // Another time is another spend: seen once, it does not pause on its own.
+        let (_d, mut g) = guard_db();
+        assert_eq!(round(&mut g, vec![s.clone()], T0 + 60), None);
+        let moved = ObservedSpend { ts: T0 + 41, ..s };
+        assert_eq!(round(&mut g, vec![moved], T0 + 75), None);
+    }
+
+    // No second predicate: on every fixture the pause fires on the second round exactly when
+    // the export's classifier reports an unauthorised spend.
+    #[test]
+    fn the_pause_rule_is_the_export_classifier() {
+        type Build = fn(&mut Guard);
+        let fixtures: Vec<(&str, Build, Vec<ObservedSpend>)> = vec![
+            ("empty", |_| {}, vec![]),
+            (
+                "no reservation",
+                |_| {},
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "committed by txid",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.commit(r, "x1", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "committed txid, another payee",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.commit(r, "x1", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, "utest1other", 50_000, "x1")],
+            ),
+            (
+                "released, then seen",
+                |g| {
+                    let r = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                    g.release(r, "not sent", T0 + 2).unwrap();
+                },
+                vec![spent_tx(T0 + 40, PAY_TO, 50_000, "x1")],
+            ),
+            (
+                "open, another encoding",
+                |g| {
+                    let _ = g
+                        .evaluate(&intent("api.example.com", PAY_TO, 50_000), T0)
+                        .unwrap();
+                },
+                vec![spent_tx(T0 + 40, "utest1enc", 50_000, "x1")],
+            ),
+            (
+                "before the genesis",
+                |_| {},
+                vec![spent_tx(T0 - 3_600, PAY_TO, 50_000, "x1")],
+            ),
+        ];
+        for (case, build, spends) in fixtures {
+            let (_d, mut g) = guard_db();
+            build(&mut g);
+            let expected =
+                classify(g.ledger_events(), &window(LATER, spends.clone())).unauthorised();
+            assert_eq!(round(&mut g, spends.clone(), T0 + 60), None, "{case}");
+            let p = round(&mut g, spends, T0 + 75);
+            assert_eq!(
+                p.map(|p| p.findings()),
+                (expected > 0).then_some(expected),
+                "{case}"
+            );
+        }
     }
 }

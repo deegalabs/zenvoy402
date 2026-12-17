@@ -5,12 +5,13 @@
 //! It adds two things to the guard's loader: the uid the file must belong to (the effective
 //! uid of this process, so the service account must own its own policy), and the payee rule
 //! of the wallet applied to every pin. A pin that is not a Unified Address with an Orchard
-//! receiver for this network refuses the whole policy, not only its domain.
+//! receiver for this network, or not in the encoding the wallet records for it, refuses the
+//! whole policy, not only its domain.
 
 use std::path::Path;
 
 use zenvoy_guard::{DomainRule, Policy, PolicyError, POLICY_FILE};
-use zenvoy_wallet::{ensure_ironwood_recipient, NetworkKind, WalletError};
+use zenvoy_wallet::{ensure_ironwood_recipient, recorded_encoding, NetworkKind, WalletError};
 
 /// Loads, checks and validates `<dir>/policy.toml`; returns it with the SHA-256 of its bytes.
 pub fn load(dir: &Path, network: NetworkKind) -> Result<(Policy, String), PolicyError> {
@@ -35,6 +36,25 @@ fn check_pins(policy: &Policy, network: NetworkKind) -> Result<(), PolicyError> 
                  for {}, and {why}; the whole policy is refused",
                 network_name(network)
             )));
+        }
+        // #186: merchants and the wallet write an address in the encoding `zcash_address`
+        // gives it, and the guard compares a 402's `payTo` with the pin as text. A pin in
+        // another encoding of the same address would refuse every payment to its domain, so
+        // it is refused here, with the encoding to use.
+        match recorded_encoding(&rule.pay_to) {
+            Some(recorded) if recorded == rule.pay_to => {}
+            Some(recorded) => {
+                return Err(PolicyError::Invalid(format!(
+                    "domain {host:?}: pay_to is not written in the encoding the wallet records \
+                     for this address; use {recorded}; the whole policy is refused"
+                )));
+            }
+            None => {
+                return Err(PolicyError::Invalid(format!(
+                    "domain {host:?}: pay_to is not an address the wallet can record; \
+                     the whole policy is refused"
+                )));
+            }
         }
     }
     Ok(())
@@ -183,6 +203,38 @@ mod tests {
             write(dir.path(), &pin);
             let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
             assert_eq!(policy.domains["other.example"].pay_to, pin, "{extra:?}");
+        }
+    }
+
+    // #186: these strings decode to the receivers of `UA` but are not the encoding the wallet
+    // and merchants write. The guard compares a 402's `payTo` with the pin as text, so a pin
+    // written this way would refuse every payment to its domain, and older ledgers hold the
+    // pin as written. The policy
+    // is refused, and the message gives the encoding to use.
+    const UA_OTHER_ENCODINGS: [&str; 3] = [
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvce7yq67v",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvc6sh4vsn",
+        "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvcmdppedp",
+    ];
+
+    #[test]
+    fn a_pin_not_in_the_encoding_the_wallet_records_refuses_the_whole_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        for other in UA_OTHER_ENCODINGS {
+            assert!(
+                ensure_ironwood_recipient(NetworkKind::Testnet, other).is_ok(),
+                "{other} must decode as a payable address, or the test proves nothing"
+            );
+            assert!(!other.eq_ignore_ascii_case(UA));
+            write(dir.path(), other);
+            match load(dir.path(), NetworkKind::Testnet) {
+                Err(PolicyError::Invalid(m)) => {
+                    assert!(m.contains("\"other.example\""), "{m}");
+                    assert!(m.contains("whole policy"), "{m}");
+                    assert!(m.contains(UA), "the message gives the encoding to use: {m}");
+                }
+                other_result => panic!("{other}: expected a refusal, got {other_result:?}"),
+            }
         }
     }
 

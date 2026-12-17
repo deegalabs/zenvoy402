@@ -11,8 +11,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    assign_spends, claimed_by_commits, commit_in_window, Event, ObservedSpend, PaymentCandidate,
-    WalletWindow, UNKNOWN_TXID, UNLISTED_HOST_LABEL,
+    assign_spends, claimed_by_commits, commit_in_window, same_payee, Event, ObservedSpend,
+    PaymentCandidate, WalletWindow, UNKNOWN_TXID, UNLISTED_HOST_LABEL,
 };
 
 /// What accounts for one wallet spend.
@@ -92,7 +92,8 @@ pub fn genesis_time(events: &[Event]) -> u64 {
 /// events and spends (a running daemon calls it under the guard's lock, #186).
 ///
 /// Order: a spend whose txid a `Commit` records is `Matched` when it pays that reservation's
-/// payee its price (an empty payee, which the wallet shows for some outputs, is accepted);
+/// payee its price (the same payee by `same_payee`: what the address decodes to; an empty payee, which
+/// the wallet shows for some outputs, is accepted);
 /// each commit accounts for one spend only. A spend whose txid a commit records but which
 /// does not fit it (another payee, another amount, a second output) is never matched by
 /// amount either: it is unauthorised. The remaining spends are then assigned, with the
@@ -156,7 +157,8 @@ pub fn classify(events: &[Event], wallet: &WalletWindow) -> Classification {
         .map(|s| {
             let id = *by_txid.get(s.txid.as_deref()?)?;
             let fits = reserves.get(&id).is_some_and(|r| {
-                s.amount_zats == r.amount_zats && (s.pay_to.is_empty() || s.pay_to == r.pay_to)
+                s.amount_zats == r.amount_zats
+                    && (s.pay_to.is_empty() || same_payee(&s.pay_to, r.pay_to))
             });
             // A spend under a committed txid that does not fit is unauthorised whatever its
             // date: the ledger names its txid, so it is never `before_ledger`.

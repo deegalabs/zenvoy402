@@ -3763,6 +3763,32 @@ mod tests {
         assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
     }
 
+    // #186: paused for a wallet spend the guard did not authorise, the agent's answer is the
+    // plain `paused`: neither the reason nor anything about the spend reaches it.
+    #[tokio::test]
+    async fn an_unmatched_spend_pause_answers_the_agent_plain_paused() {
+        let (_d, merchant, _payer, flow) =
+            setup(challenge(PAY_TO, "1000", json!({})), 1, false, 60_000);
+        flow.guard
+            .lock()
+            .unwrap()
+            .pause(zenvoy_guard::UNMATCHED_PAUSE_REASON, 1_800_000_000)
+            .unwrap();
+        let err = flow.pay_and_fetch(get(URL)).await.unwrap_err();
+        let wire = crate::ipc::error_response(json!(1), &err).to_string();
+        assert_eq!(err.code, "paused");
+        assert!(err.txid.is_none());
+        for leak in [
+            zenvoy_guard::UNMATCHED_PAUSE_REASON,
+            "wallet",
+            "spend",
+            "authoris",
+        ] {
+            assert!(!wire.contains(leak), "{leak} in {wire}");
+        }
+        assert_eq!(merchant.fetches.load(Ordering::SeqCst), 0);
+    }
+
     /// [`policy`] with `expires_at` at the flow's clock (`1_800_000_000`), so it has expired
     /// for every request the test flows make (#183).
     fn expired_policy() -> Policy {
