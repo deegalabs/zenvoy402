@@ -978,6 +978,57 @@ fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator()
     }
 }
 
+/// #240: a unit whose `User=` is a uid in digits names the service account by that uid, so its
+/// lookup must answer that uid. With an account named with the digits but carrying another uid
+/// listed first, no check reports PASS or FAIL on that other account; on a host without it the
+/// same unit still resolves the service account and the checks pass.
+#[test]
+fn a_unit_user_in_digits_is_looked_up_as_that_uid() {
+    let ids = [
+        "ACCT-01", "ACCT-02", "ACCT-04", "FILE-01", "FILE-03", "FILE-04", "SOCK-01", "UNIT-03",
+        "UNIT-04",
+    ];
+    let numeric_user = |s: &mut FakeSys| {
+        s.run_ok(
+            &show_key(&unit::show_args(UNIT)),
+            0,
+            &unit_show(&[("User", Some("998"))]),
+        );
+    };
+    for files_only in [true, false] {
+        let mut s = impostor_host("998:x:4321:4321::/:/usr/sbin/nologin", files_only);
+        numeric_user(&mut s);
+        let (_, mut o) = reference();
+        o.service_user = None;
+        let r = run(&s, &o, "linux");
+        let wrong: Vec<String> = ids
+            .into_iter()
+            .map(|id| by_id(&r, id))
+            .filter(|c| c.status != Status::NotChecked && c.reason.contains("4321"))
+            .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
+            .collect();
+        assert!(wrong.is_empty(), "files_only={files_only}: {wrong:#?}");
+        for id in ["ACCT-02", "FILE-01", "UNIT-04"] {
+            let c = by_id(&r, id);
+            assert_eq!(
+                c.status,
+                Status::NotChecked,
+                "files_only={files_only} {id}: {}",
+                c.reason
+            );
+        }
+    }
+    // The control: the same unit on a host without that account.
+    let (mut s, mut o) = reference();
+    numeric_user(&mut s);
+    o.service_user = None;
+    let r = run(&s, &o, "linux");
+    for id in ["ACCT-02", "FILE-01", "UNIT-03", "UNIT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+}
+
 #[test]
 fn duplicate_or_disagreeing_nsswitch_lines_are_not_checked() {
     let (mut s, o) = reference();
@@ -1163,4 +1214,26 @@ fn a_whole_run_writes_nothing_to_the_tree_it_checks() {
     }
     assert_eq!(snapshot(tmp.path()), before);
     assert!(!tmp.path().join("missing").exists());
+}
+
+/// #240: only a uid's canonical digits are a uid key; anything else is a name.
+#[test]
+fn only_canonical_digits_are_a_uid_key() {
+    use super::accounts::uid_key;
+    assert_eq!(uid_key("998"), Some(998));
+    assert_eq!(uid_key("0"), Some(0));
+    assert_eq!(uid_key("4294967295"), Some(u32::MAX));
+    for name in [
+        "",
+        "zenvoy",
+        "0998",
+        "+998",
+        " 998",
+        "998 ",
+        "-1",
+        "4294967296",
+        "99a",
+    ] {
+        assert_eq!(uid_key(name), None, "{name:?}");
+    }
 }

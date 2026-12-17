@@ -17,7 +17,7 @@ use std::{
 };
 
 use super::{
-    accounts::{parse_proc_status, trusted_tool, Context, Lookup, Tool},
+    accounts::{parse_proc_status, trusted_tool, uid_key, Context, Lookup, Tool},
     combine,
     sys::{Kind, Sys, SysError},
     trust::{walk_consumed, walk_owned, Walk},
@@ -1415,12 +1415,18 @@ pub fn unit03(ctx: &Context, view: &UnitView) -> Check {
                 )),
             }
             if let Some(svc) = ctx.service_pw() {
-                if svc.uid == 0 && (svc.name == u || svc.uid.to_string() == u) {
+                // A `User=` in digits is a uid (systemd.exec(5)), so it names the service
+                // account only by that uid, never by an account so named (#240).
+                let same = match uid_key(u) {
+                    Some(uid) => svc.uid == uid,
+                    None => svc.name == u,
+                };
+                if svc.uid == 0 && same {
                     findings.push(Finding::fail(
                         "root_user",
                         format!("User={u} is uid 0 (reference: the service account)"),
                     ));
-                } else if svc.name != u && svc.uid.to_string() != u {
+                } else if !same {
                     findings.push(Finding::fail(
                         "user_differs",
                         format!("User={u}, but the service account is {}", svc.name),
@@ -1560,7 +1566,7 @@ pub fn unit04(ctx: &Context, view: &UnitView) -> Check {
             "the unit sets no User= or no Group= to compare with",
         );
     };
-    let uid = match ctx.db.user(&user) {
+    let uid = match ctx.db.service_user(&user) {
         Lookup::Found(p) => p.uid,
         Lookup::Absent => {
             return check.not_checked("unknown_user", format!("User={user} has no account"))
