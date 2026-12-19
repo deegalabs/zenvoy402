@@ -1,6 +1,6 @@
 //! DEMO ONLY. "Is this transaction mined, and how deep?" from lightwalletd, in one place.
 //!
-//! lightwalletd's `RawTransaction.height` has three meanings (zcash_client_backend 0.25,
+//! lightwalletd's `RawTransaction.height` has three meanings (zcash_client_backend 0.26,
 //! `proto/service.rs`): 0 = in the mempool, `u64::MAX` = mined in a block that is not on the
 //! main chain, anything else = mined at that height. Only the last counts as mined.
 

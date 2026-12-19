@@ -130,7 +130,7 @@ Demo (DEMO ONLY code, never product):
 
 Request lifecycle: agent calls `pay_and_fetch(url)` → zenvoyd fetches → on 402 parses `PAYMENT-REQUIRED` → guard checks, in order, the kill switch, HTTPS, allowlist (host, then the domain's optional path and method scope), payee pin, price caps, the wallet cross-check gate, the policy expiry, rate limit and budgets (ADR-0010) → wallet builds Ironwood tx with memo nonce → broadcast → retry with `PAYMENT-SIGNATURE {txid}` → response returned to agent. The agent never sees keys, policy internals, or raw tx data.
 
-## Verified ecosystem facts (as of 2026-11-10 — re-verify if stale)
+## Verified ecosystem facts (as of 2026-11-10, crate versions 2026-12-19 — re-verify if stale)
 
 - **NU6.3 "Ironwood"** activated 2026-07-28 at block 3,428,143 (ZIP 258). Orchard is exit-only; new shielded outputs go to the Ironwood pool (same Orchard protocol/Halo 2, separate tree/nullifiers; note plaintext lead byte 0x03, ZIP 2005).
 - **NU7** activated on mainnet 2026-11-06 at block 3,543,405 (testnet: 4,465,026 per `zcash_protocol` 0.11; NU8 is in `zcash_protocol` 0.12). Target block time is now **25 s** (was 75 s); v4 transactions (and thus Sprout) disabled; 60% of fees go to a reserve. Ironwood remains the shielded pool for new notes.

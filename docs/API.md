@@ -127,8 +127,8 @@ Before any request, the daemon checks, in this order, that payments are not paus
 
 | Step | Limit |
 |---|---|
-| First merchant fetch: Tor connect and TLS 30 s, response headers 60 s, body 60 s (`zcash_client_backend` 0.25 `tor::Timeouts` and `tor/http.rs`, `retry_limit` 0; `crates/zenvoyd/src/http.rs`) | 150 s |
-| Wallet step (`service::pay_once`): lightwalletd connect 30 s; sync 360 s, six gRPC calls of up to 60 s each (`zcash_client_backend` 0.25 `sync::run`: `GetSubtreeRoots` for Sapling, Orchard and Ironwood, `GetLatestBlock`, then `GetBlockRange` and `GetTreeState` for the range); proving about 2 s; broadcast 60 s | 452 s |
+| First merchant fetch: Tor connect and TLS 30 s, response headers 60 s, body 60 s (`zcash_client_backend` 0.26 `tor::Timeouts` and `tor/http.rs`, `retry_limit` 0; `crates/zenvoyd/src/http.rs`) | 150 s |
+| Wallet step (`service::pay_once`): lightwalletd connect 30 s; sync 360 s, six gRPC calls of up to 60 s each (`zcash_client_backend` 0.26 `sync::run`: `GetSubtreeRoots` for Sapling, Orchard and Ironwood, `GetLatestBlock`, then `GetBlockRange` and `GetTreeState` for the range); proving about 2 s; broadcast 60 s | 452 s |
 | Paid retries: the challenge's `maxTimeoutSeconds` capped by `--max-wait` (120 s; the flag takes 0 to 3600 s), one 5 s retry interval, one more fetch (150 s) (`flow.rs`) | 275 s |
 | **Total** | **877 s** |
 
