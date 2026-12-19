@@ -1473,8 +1473,9 @@ pub(crate) struct PaymentCandidate<'a> {
 }
 
 /// Whether the payee the wallet recorded is the reservation's pinned payee (#186, ADR-0010
-/// amendment 2026-12-15). An address has more than one valid encoding, and the wallet records
-/// the one it writes, so the text is never compared: both strings go through one decoder
+/// amendments 2026-12-15 and 2026-12-19). The wallet records the encoding it writes, and a pin may be
+/// written in another case (zcash_address 0.15 reads an all-uppercase string as lowercase), so
+/// the text is never compared: both strings go through one decoder
 /// ([`payee_key`]) and match when it reads the same network and the same receivers from both.
 /// A string that decodes matches no string that does not. Two strings that do not decode are
 /// compared as text, ignoring letter case: the daemon refuses a pin that does not decode and the
@@ -4359,7 +4360,10 @@ max_price_zats = 100000
 
     /// A payable testnet UA (Orchard + transparent), as the wallet writes it.
     const UA: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
-    /// Other valid encodings of [`UA`]: the same network and receivers, another string.
+    /// The other Bech32m strings whose payload bits carry the bytes of [`UA`]: valid checksums,
+    /// nonzero trailing padding bits. zcash_address 0.14 decoded them to the receivers of `UA`;
+    /// from 0.15.0 the decoder refuses them (ZIP 173, ZIP 316 and ZIP 320 require zero padding),
+    /// so none of them is an address any more.
     const UA_OTHER_ENCODINGS: [&str; 3] = [
         "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvce7yq67v",
         "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvc6sh4vsn",
@@ -4392,62 +4396,87 @@ max_price_zats = 100000
             .following_clock()
     }
 
-    // #186: an address has more than one valid encoding, and the wallet records the one it
-    // writes, so the payee rule compares what one decoder reads (network and receivers), never
-    // the text. A ledger written with a pin in another encoding (before the daemon's loader
-    // refused one) still matches the wallet's record of its payments: classified, not paused,
-    // counted against its domain and committed by reconciliation. Red-checked 2026-12-16: every
-    // assertion here fails with the text comparison.
+    // #186: the wallet records the encoding `zcash_address` writes, so the payee rule compares
+    // what one decoder reads (network and receivers), never the text. From zcash_address 0.15.0
+    // the decoder reads an all-uppercase string as its lowercase form, so a pin written in upper
+    // case is still the payee of the wallet's lowercase record: classified, not paused, counted
+    // against its domain and committed by reconciliation. (The daemon's loader refuses such a
+    // pin; this covers the guard's own rule.)
     #[test]
-    fn a_payee_recorded_in_another_encoding_of_the_pin_is_the_pinned_payee() {
+    fn a_payee_recorded_for_the_upper_case_pin_is_the_pinned_payee() {
+        // `intent` takes a `&'static str`; leaking one test string is harmless.
+        let pin: &'static str = Box::leak(UA.to_ascii_uppercase().into_boxed_str());
+        assert!(
+            payee_key(pin).is_some(),
+            "upper case decodes from zcash_address 0.15.0"
+        );
+        let (d, mut g) = guard_pinned(pin);
+        let open = g
+            .evaluate(&intent("api.example.com", pin, 20_000), T0 + 10)
+            .unwrap();
+        let paid = g
+            .evaluate(&intent("api.example.com", pin, 30_000), T0 + 11)
+            .unwrap();
+        let paid_id = paid.id();
+        g.commit(paid, "c1", T0 + 15).unwrap();
+        let spends = vec![
+            spent_tx(T0 + 12, UA, 20_000, "e1"),
+            spent_tx(T0 + 14, UA, 30_000, "c1"),
+        ];
+        assert_eq!(
+            classes(&g, &window(LATER, spends.clone())),
+            vec![
+                SpendClass::MatchedByAmount {
+                    reservation: open.id()
+                },
+                SpendClass::Matched {
+                    reservation: paid_id
+                },
+            ]
+        );
+        for t in 0..3 {
+            assert_eq!(round(&mut g, spends.clone(), T0 + 30 + t * 15), None);
+        }
+        g.set_observed_spends(vec![spent(T0 + 40, UA, 70_000)]);
+        let u = g.usage(T0 + 60);
+        let host = u
+            .per_host
+            .iter()
+            .find(|(h, _)| h == "api.example.com")
+            .map(|(_, v)| *v);
+        assert!(host.is_some_and(|v| v >= 70_000), "{:?}", u.per_host);
+        let mut g = restarted_pinned(&d, g, pin);
+        let rep = g
+            .reconcile_stale(&window(LATER, spends), LATER, LATER)
+            .unwrap();
+        assert_eq!(rep.committed.len(), 1);
+        assert!(rep.released.is_empty());
+    }
+
+    // #243: from zcash_address 0.15.0 a string with nonzero Bech32m padding bits is not an
+    // address, so it is never the payee of the wallet's record of `UA`. A ledger written with
+    // such a pin (only possible before the daemon's loader refused one, #186) now classifies
+    // those payments `unauthorised`: the check fails closed (a pause the operator lifts with
+    // `resume` after reading the export), it never matches another payee.
+    #[test]
+    fn a_pin_with_nonzero_padding_bits_is_not_the_payee_of_the_canonical_record() {
         for pin in UA_OTHER_ENCODINGS {
-            assert_ne!(pin, UA);
-            let (d, mut g) = guard_pinned(pin);
-            let open = g
-                .evaluate(&intent("api.example.com", pin, 20_000), T0 + 10)
-                .unwrap();
+            assert!(payee_key(pin).is_none(), "{pin}");
+            assert!(!same_payee(UA, pin), "{pin}");
+            assert!(!same_payee(pin, UA), "{pin}");
+            let (_d, mut g) = guard_pinned(pin);
             let paid = g
                 .evaluate(&intent("api.example.com", pin, 30_000), T0 + 11)
                 .unwrap();
-            let paid_id = paid.id();
             g.commit(paid, "c1", T0 + 15).unwrap();
-            let spends = vec![
-                spent_tx(T0 + 12, UA, 20_000, "e1"),
-                spent_tx(T0 + 14, UA, 30_000, "c1"),
-            ];
             assert_eq!(
-                classes(&g, &window(LATER, spends.clone())),
-                vec![
-                    SpendClass::MatchedByAmount {
-                        reservation: open.id()
-                    },
-                    SpendClass::Matched {
-                        reservation: paid_id
-                    },
-                ],
+                classes(
+                    &g,
+                    &window(LATER, vec![spent_tx(T0 + 14, UA, 30_000, "c1")])
+                ),
+                vec![SpendClass::Unauthorised],
                 "{pin}"
             );
-            for t in 0..3 {
-                assert_eq!(
-                    round(&mut g, spends.clone(), T0 + 30 + t * 15),
-                    None,
-                    "{pin}"
-                );
-            }
-            g.set_observed_spends(vec![spent(T0 + 40, UA, 70_000)]);
-            let u = g.usage(T0 + 60);
-            let host = u
-                .per_host
-                .iter()
-                .find(|(h, _)| h == "api.example.com")
-                .map(|(_, v)| *v);
-            assert!(host.is_some_and(|v| v >= 70_000), "{pin}: {:?}", u.per_host);
-            let mut g = restarted_pinned(&d, g, pin);
-            let rep = g
-                .reconcile_stale(&window(LATER, spends), LATER, LATER)
-                .unwrap();
-            assert_eq!(rep.committed.len(), 1, "{pin}");
-            assert!(rep.released.is_empty(), "{pin}");
         }
     }
 
@@ -4464,8 +4493,9 @@ max_price_zats = 100000
         }
     }
 
-    /// The payee rule over generated addresses: every valid encoding of a UA is its payee; a
-    /// changed receiver byte, a dropped receiver or the other network never is.
+    /// The payee rule over generated addresses: a UA and its upper-case form are its payee; a
+    /// string with nonzero padding bits (not an address from zcash_address 0.15.0), a changed
+    /// receiver byte, a dropped receiver or the other network never is.
     mod payee_properties {
         use super::super::same_payee;
         use proptest::prelude::*;
@@ -4489,8 +4519,9 @@ max_price_zats = 100000
             chk
         }
 
-        /// Every other string with the same hrp whose payload bits decode to the same bytes:
-        /// built here from the Bech32m definition, not by the decoder under test.
+        /// Every other string with the same hrp whose payload bits carry the same bytes, with
+        /// nonzero padding bits: built here from the Bech32m definition, not by the decoder
+        /// under test.
         fn other_encodings(s: &str) -> Vec<String> {
             let (hrp, rest) = s.rsplit_once('1').unwrap();
             let groups: Vec<u8> = rest
@@ -4525,7 +4556,7 @@ max_price_zats = 100000
 
         proptest! {
             #[test]
-            fn any_encoding_of_a_ua_is_its_payee_and_another_receiver_never_is(
+            fn a_ua_is_its_payee_and_a_padded_string_or_another_receiver_never_is(
                 orchard in proptest::array::uniform32(any::<u8>()),
                 tail in proptest::array::uniform11(any::<u8>()),
                 p2pkh in proptest::option::of(proptest::array::uniform20(any::<u8>())),
@@ -4542,11 +4573,14 @@ max_price_zats = 100000
                 };
                 let canonical = ua(with(o), NetworkType::Test);
                 prop_assert!(same_payee(&canonical, &canonical));
+                let upper = canonical.to_ascii_uppercase();
+                prop_assert!(same_payee(&upper, &canonical));
+                prop_assert!(same_payee(&canonical, &upper));
                 let others = other_encodings(&canonical);
                 for other in &others {
                     prop_assert_ne!(other, &canonical);
-                    prop_assert!(same_payee(other, &canonical), "{}", other);
-                    prop_assert!(same_payee(&canonical, other), "{}", other);
+                    prop_assert!(!same_payee(other, &canonical), "{}", other);
+                    prop_assert!(!same_payee(&canonical, other), "{}", other);
                 }
                 let mut changed = o;
                 changed[at] ^= 1 << bit;
