@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 
+**Amendment 2026-12-19 (#243, #197):** the removal plan is carried out with the NU8 crate set (`zcash_primitives` 0.32.1, `zcash_client_backend` 0.26.0, `zcash_client_sqlite` 0.24.0, which contain 9435e486). `fee.rs` is deleted, `propose` uses `StandardFeeRule::Zip317` with `fees::zip317::MultiOutputChangeStrategy` (the same type as `fees::standard`'s), and the `non-standard-fees` feature is dropped. The height-equality check is deleted: upstream's rule prices at the proposal's own target height. The wallet still refuses to propose without a chain tip (`WalletError::NotSynced`, test `a_wallet_without_a_chain_tip_refuses_to_propose`). The fee-value tests pass unchanged. Both known limits below are resolved upstream: note selection uses the marginal fee at the target height (`wallet/common.rs`, `zip317::marginal_fee`; test `a_note_between_the_two_marginal_fees_is_selectable_above_the_fee_reduction_height`), and `canonical_crossing_fee` takes the target height (`fees.rs`). The sections below describe the state before the bump.
+
 ## Context
 
 ZIP 2009 (ZIP 317 Revision 2) lowers the ZIP 317 marginal fee from 5,000 to 1,000 zatoshis per

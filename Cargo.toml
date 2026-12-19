@@ -6,25 +6,25 @@ exclude = ["spikes"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/deegalabs/zenvoy402"
 publish = false
 
 [workspace.dependencies]
 # Zcash stack: exact pins (ADR-0004). Bump deliberately, together.
-zcash_client_backend = { version = "=0.25.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync", "tor"] }
+zcash_client_backend = { version = "=0.26.0", features = ["lightwalletd-tonic", "lightwalletd-tonic-tls-webpki-roots", "orchard", "sync", "tor"] }
 # No `transparent-inputs` here: the wallet then never sees transparent value, and the
 # outside-Ironwood status and shortfall error do not name it (#225). Enabling it fails
 # zenvoy-wallet's `transparent_value_is_not_counted_by_this_wallet` on purpose.
-zcash_client_sqlite = { version = "=0.23.0", features = ["orchard"] }
-zcash_keys = { version = "=0.17.0", features = ["orchard", "sapling"] }
-zcash_protocol = "=0.11.0"
-zcash_primitives = "=0.31.0"
-zcash_proofs = { version = "=0.31.0", features = ["bundled-prover"] }
-zcash_address = "0.14"
-orchard = "=0.16.0"
-zip321 = "0.10"
+zcash_client_sqlite = { version = "=0.24.0", features = ["orchard"] }
+zcash_keys = { version = "=0.18.1", features = ["orchard", "sapling"] }
+zcash_protocol = "=0.12.1"
+zcash_primitives = "=0.32.1"
+zcash_proofs = { version = "=0.32.0", features = ["bundled-prover"] }
+zcash_address = "0.15"
+orchard = "=0.17.0"
+zip321 = "0.11"
 
 # Runtime / plumbing
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync"] }
