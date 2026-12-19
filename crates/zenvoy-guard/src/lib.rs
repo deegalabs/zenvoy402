@@ -4317,11 +4317,17 @@ max_price_zats = 100000
         assert!(!g.is_paused());
     }
 
-    // Payees that do not decode (the placeholders of these tests) compare as text ignoring
-    // letter case, for open reservations and commits alike; any other difference is another
-    // payee. Real addresses compare by what they decode to (the test after this one).
+    // A payee recorded in another letter case is the pinned payee, for open reservations and
+    // commits alike; any other difference is another payee. `PAY_TO` decodes (NU8-243-S1), so
+    // this runs the decoded arm of `same_payee` (an all-uppercase Bech32m string reads as its
+    // lowercase form); the first assertions keep the text arm for payees that do not decode
+    // (placeholders only: the loader refuses such a pin) case-insensitive (NU8-243-R1).
     #[test]
     fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {
+        assert!(payee_key("utest1abc").is_none());
+        assert!(same_payee("utest1abc", "UTEST1ABC"));
+        assert!(same_payee("UTEST1ABC", "utest1abc"));
+        assert!(!same_payee("utest1abc", "utest1abd"));
         let recorded = PAY_TO.to_uppercase();
         assert_ne!(recorded, PAY_TO);
         let (d, mut g) = guard_db();
