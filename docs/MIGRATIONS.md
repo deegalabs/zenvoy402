@@ -2,6 +2,18 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-19: Zcash crates bumped for NU8 (#243)
+
+**What changed.** The Zcash crates move to the NU8 set (`zcash_client_backend` 0.26.0, `zcash_client_sqlite` 0.24.0, `zcash_protocol` 0.12.1, `zcash_address` 0.15.1, `orchard` 0.17.0; MSRV 1.91). Testnet NU8 is known to the wallet, so testnet payments build again. The fee is upstream's ZIP 317 with the ZIP 2009 schedule (ADR-0038 amendment 2026-12-19): the same values as before. Notes of 1,001 to 5,000 zats become spendable above the fee reduction height.
+
+**The wallet database is migrated.** The first command that opens `wallet.db` with the new binary applies `zcash_client_sqlite` 0.24's schema migrations. Back up the data directory before the upgrade; an older binary is not expected to open the migrated database (UNVERIFIED: not tried), so a rollback means restoring that backup and re-syncing.
+
+**Configurations that paid before and may now stop paying:** a ledger with an open reservation whose `pay_to` was written with nonzero Bech32m padding bits (possible only before the #186 loader check of 2026-12-15). `zcash_address` 0.15 no longer reads such a string as an address, so that reservation's spend is classed `unauthorised` and the daemon pauses itself (ADR-0010 amendment 2026-12-19). Read `zenvoyd ledger export`, then `zenvoyd resume` if you recognise the spend.
+
+**Configurations that loaded before and are now refused:** none. A pin with nonzero padding bits was already refused (not the recorded string); it is now refused as "not an address for this network". An all-uppercase pin decodes now but is still refused, with the lowercase string to use.
+
+**Rollback.** Restore the data directory backup taken before the upgrade.
+
 ## 2026-12-15: the daemon pauses itself on a wallet spend the guard did not authorise (#186)
 
 **What changed.** `zenvoyd run` now checks the wallet's outgoing view after each successful sync round and pauses itself when a spend no guard decision accounts for, dated after the ledger's latest `resume`, is seen on two consecutive rounds (ADR-0010 amendment 2026-12-15, I-211). The ledger gets a `pause` row with the reason `wallet spend not authorised by the guard`, the log one `warn` line, and the agent `paused`.
