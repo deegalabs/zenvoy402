@@ -840,7 +840,9 @@ mod tests {
 
     /// The fee ceiling of the test policies.
     const CEILING: u64 = 25_000;
-    const PAY_TO: &str = "utest1merchant";
+    // A payee that decodes (the one of flow.rs's tests): startup reconciliation releases only a
+    // reservation whose payee decodes (NU8-243-S1).
+    const PAY_TO: &str = "utest1qsfx2y8kf5jsw250jfxfkhvv3mtv68vk90c87urthkrdhm5tzg7ecxu0n4t58ntqp83aht3k34t0wdyg4x20hanz6cx6wde3zqstqvju";
     /// The chain view of the test guards: synced up to the moment the guard is made (ADR-0031).
     /// The clock-floor tests set their own, or read it from a wallet database.
     fn chain_now() -> u64 {

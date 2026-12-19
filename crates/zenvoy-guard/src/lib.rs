@@ -1394,7 +1394,7 @@ impl Guard {
         let matched = assign_spends(&wallet.spends, &mut claimed, &candidates);
 
         let mut report = ReconcileReport::default();
-        for ((id, ts, ..), slot) in stale.into_iter().zip(matched) {
+        for ((id, ts, pay_to, _), slot) in stale.into_iter().zip(matched) {
             let settle_ts = self.time(now);
             match slot.and_then(|i| wallet.spends.get(i)) {
                 Some(spend) => {
@@ -1409,7 +1409,12 @@ impl Guard {
                     })?;
                     report.committed.push((id, txid));
                 }
+                // NU8-243-S1: a payee that no longer decodes (a pin an earlier decoder read, such
+                // as one with nonzero padding bits before zcash_address 0.15) matches no wallet
+                // record, so the missing match shows nothing: the reservation stays open and
+                // counts until the operator acts.
                 None if wallet_complete
+                    && payee_key(&pay_to).is_some()
                     && ts.saturating_sub(RECONCILE_SLACK_SECS) >= wallet.since
                     && known_db.contains(&(id, true)) =>
                 {
@@ -1654,7 +1659,9 @@ pub struct Usage {
 mod tests {
     use super::*;
 
-    const PAY_TO: &str = "utest1merchant";
+    // A payee that decodes (the Orchard-only `UA` of the payee tests): reconciliation releases
+    // only a reservation whose payee decodes (NU8-243-S1), so a placeholder would release nothing.
+    const PAY_TO: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
     const T0: u64 = 1_800_000_000;
     /// The `max_fee_zats` of the test policy: every approval also counts this much. A realistic
     /// value (the ZIP 317 fee of a 2-action transaction before the ZIP 2009 height, ADR-0038), so
@@ -4495,6 +4502,34 @@ max_price_zats = 100000
                 vec![SpendClass::Unauthorised],
                 "{pin}"
             );
+        }
+    }
+
+    /// NU8-243-S1: a reservation made in an earlier process for a pin that no longer decodes
+    /// (nonzero padding bits, read before zcash_address 0.15) matches no wallet record, not even
+    /// the canonical record of the same payment, so reconciliation cannot show it was never
+    /// built. It is neither committed nor released: it stays open and counts toward the budget
+    /// until the operator acts (Daniel's decision 2026-12-19, fix (a)).
+    #[test]
+    fn a_stale_reservation_whose_payee_no_longer_decodes_is_never_released() {
+        for pin in UA_OTHER_ENCODINGS {
+            for spends in [vec![], vec![spent_tx(T0 + 14, UA, 30_000, "c1")]] {
+                let (d, mut g) = guard_pinned(pin);
+                let r = g
+                    .evaluate(&intent("api.example.com", pin, 30_000), T0 + 11)
+                    .unwrap();
+                let held = g.usage(T0 + 12).total;
+                assert!(held >= 30_000, "{pin}: {held}");
+                let mut g = restarted_pinned(&d, g, pin);
+                let rep = g
+                    .reconcile_stale(&window(LATER, spends.clone()), LATER, LATER)
+                    .unwrap();
+                assert!(rep.released.is_empty(), "{pin}: {rep:?}");
+                assert!(rep.committed.is_empty(), "{pin}: {rep:?}");
+                assert_eq!(rep.unverifiable, vec![r.id], "{pin}");
+                assert_eq!(open_ids(&g), vec![r.id], "{pin}");
+                assert_eq!(g.usage(LATER).total, held, "{pin}: {} spends", spends.len());
+            }
         }
     }
 
