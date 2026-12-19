@@ -4,7 +4,7 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 ## 2026-12-19: Zcash crates bumped for NU8 (#243)
 
-**What changed.** The Zcash crates move to the NU8 set (`zcash_client_backend` 0.26.0, `zcash_client_sqlite` 0.24.0, `zcash_protocol` 0.12.1, `zcash_address` 0.15.1, `orchard` 0.17.0; MSRV 1.91). Testnet NU8 is known to the wallet, so it can build testnet payments again (the mined evidence is in PROOF.md once recorded). The fee is upstream's ZIP 317 with the ZIP 2009 schedule (ADR-0038 amendment 2026-12-19): the same values as before. Notes of 1,001 to 5,000 zats become spendable above the fee reduction height.
+**What changed.** The Zcash crates move to the NU8 set (`zcash_client_backend` 0.26.0, `zcash_client_sqlite` 0.24.0, `zcash_protocol` 0.12.1, `zcash_address` 0.15.1, `orchard` 0.17.0; MSRV 1.91). Testnet NU8 is known to the wallet, so it can build testnet payments again (a guard-checked payment mined at 4,763,158 on 2026-12-19, [PROOF.md](PROOF.md)). The fee is upstream's ZIP 317 with the ZIP 2009 schedule (ADR-0038 amendment 2026-12-19): the same values as before. Notes of 1,001 to 5,000 zats become spendable above the fee reduction height.
 
 **The wallet database is migrated.** The first command that opens `wallet.db` with the new binary applies `zcash_client_sqlite` 0.24's schema migrations. Back up the data directory before the upgrade; an older binary is not expected to open the migrated database (UNVERIFIED: not tried), so a rollback means restoring that backup and re-syncing.
 
