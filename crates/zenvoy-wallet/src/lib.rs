@@ -6,7 +6,6 @@
 //! [`UnlockedSeed`] only for the duration of a build call and are never stored.
 
 mod cache;
-mod fee;
 
 use std::{
     num::NonZeroUsize,
@@ -32,8 +31,8 @@ use zcash_client_backend::{
         Account, AccountBirthday, InputSource, MaxSpendMode, NoteFilter, TargetValue, WalletRead,
         WalletWrite,
     },
-    fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy},
-    proposal::Proposal,
+    fees::{zip317::MultiOutputChangeStrategy, DustOutputPolicy, SplitPolicy, StandardFeeRule},
+    proposal::{MaxTransactionSize, Proposal},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     wallet::OvkPolicy,
 };
@@ -51,8 +50,6 @@ use zcash_protocol::{
 use zip321::{Payment, TransactionRequest};
 
 use zenvoy_keystore::UnlockedSeed;
-
-use fee::Zip2009FeeRule;
 
 pub use cache::MemBlockCache;
 
@@ -163,7 +160,7 @@ impl NetworkKind {
     }
 }
 
-/// The string the wallet records as the payee of a payment to `to`: zcash_client_sqlite 0.23.0
+/// The string the wallet records as the payee of a payment to `to`: zcash_client_sqlite 0.24.0
 /// stores `encode()` of the address the payment request parsed (`recipient_params`). `None`
 /// when `to` does not parse. The daemon refuses a pin that differs from it (#186): the guard
 /// compares a 402's `payTo` with the pin as text, and merchants write this encoding.
@@ -190,7 +187,16 @@ pub fn ensure_ironwood_recipient(network: NetworkKind, to: &str) -> Result<(), W
 pub enum ExtraReceiver {
     Transparent,
     Sapling,
+    /// A ZIP 273 post-quantum P2SH receiver (typecode 0x04), which zcash_address decodes from
+    /// 0.15.0 (#211).
+    PqP2sh,
+    /// An item of a typecode no release defines (0x10).
+    Unknown,
 }
+
+/// The typecode of [`ExtraReceiver::Unknown`]: below the metadata range, defined by no ZIP.
+#[cfg(any(test, feature = "test-support"))]
+const FIXTURE_UNKNOWN_TYPECODE: u32 = 0x10;
 
 /// Test fixture (feature `test-support`): a Unified Address on `network` with an Orchard
 /// receiver and one `extra` receiver, from a fixed key that no wallet of the tests holds (#246).
@@ -214,11 +220,42 @@ pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<St
         ),
         ExtraReceiver::Sapling => zcash_keys::address::UnifiedAddress::from_receivers(
             orchard,
-            Some(usk.sapling().default_address().1),
+            Some(
+                usk.sapling()
+                    .ok_or(WalletError::InvalidAddress)?
+                    .default_address()
+                    .1,
+            ),
             None,
             None,
             None,
         ),
+        ExtraReceiver::PqP2sh | ExtraReceiver::Unknown => {
+            use zcash_address::unified::{self, Encoding};
+            let orchard = orchard.ok_or(WalletError::InvalidAddress)?;
+            let other = match extra {
+                ExtraReceiver::PqP2sh => unified::Receiver::PqP2sh(
+                    unified::PqP2shReceiver::from_parts(unified::PqScheme::BONSAI, [9u8; 32]),
+                ),
+                _ => unified::Receiver::Unknown {
+                    typecode: FIXTURE_UNKNOWN_TYPECODE,
+                    data: vec![9u8; 20],
+                },
+            };
+            let items = vec![
+                unified::Uitem::Data(unified::Receiver::Orchard(orchard.to_raw_address_bytes())),
+                unified::Uitem::Data(other),
+            ];
+            // ZIP 273 defines the PQ P2SH item only in Revision 2 Unified Addresses.
+            let revision = match extra {
+                ExtraReceiver::PqP2sh => unified::Revision::R2,
+                _ => unified::Revision::R0,
+            };
+            let ua = unified::Address::try_from_items(revision, items)
+                .map_err(|e| WalletError::Build(format!("fixture address: {e:?}")))?;
+            use zcash_protocol::consensus::Parameters;
+            return Ok(ua.encode(&params.network_type()));
+        }
     }
     .ok_or(WalletError::InvalidAddress)?;
     Ok(ua.encode(&params))
@@ -234,13 +271,19 @@ pub fn fixture_ua_carries(network: NetworkKind, address: &str, extra: ExtraRecei
     else {
         return false;
     };
-    let (sapling, transparent) = match extra {
-        ExtraReceiver::Transparent => (false, true),
-        ExtraReceiver::Sapling => (true, false),
+    use zcash_keys::address::TransparentReceiver;
+    let legacy = matches!(ua.transparent(), Some(TransparentReceiver::Legacy(_)));
+    let pq_p2sh = matches!(ua.transparent(), Some(TransparentReceiver::PqP2sh(_)));
+    let unknown: Vec<u32> = ua.unknown().iter().map(|(t, _)| *t).collect();
+    let want_unknown: &[u32] = match extra {
+        ExtraReceiver::Unknown => &[FIXTURE_UNKNOWN_TYPECODE],
+        _ => &[],
     };
     ua.orchard().is_some()
-        && ua.sapling().is_some() == sapling
-        && ua.transparent().is_some() == transparent
+        && ua.sapling().is_some() == matches!(extra, ExtraReceiver::Sapling)
+        && legacy == matches!(extra, ExtraReceiver::Transparent)
+        && pq_p2sh == matches!(extra, ExtraReceiver::PqP2sh)
+        && unknown == want_unknown
 }
 
 impl FromStr for NetworkKind {
@@ -870,11 +913,11 @@ impl Wallet {
         &mut self,
         request: TransactionRequest,
         split: NoteSplit,
-    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
+    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
         // #219 / ADR-0001 amendment: fund every spend from Ironwood (version 3) notes only.
         // Orchard and Sapling notes are left alone; a wallet that holds funds only there refuses
         // to pay instead of spending them. The change of an Ironwood-funded spend returns to
-        // Ironwood because zcash_client_backend 0.25 puts change in a pool the transaction already
+        // Ironwood because zcash_client_backend 0.26 puts change in a pool the transaction already
         // uses (`select_change_pool`); the fallback pool of the change strategy below applies only
         // to a transaction with no shielded flows (#209).
         self.propose_with(
@@ -912,19 +955,17 @@ impl Wallet {
         request: TransactionRequest,
         split: NoteSplit,
         spend_policy: &SpendPolicy,
-    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
+    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
         let params = self.network.params();
         let account_id = self.account()?;
         let confirmations = ConfirmationsPolicy::default();
-        let (target_height, _) = self
-            .db
+        // Without a known chain tip there is no target height to price at: refuse (fail closed).
+        self.db
             .get_target_and_anchor_heights(confirmations.trusted())
             .map_err(db_err)?
             .ok_or(WalletError::NotSynced)?;
-        let fee_rule = Zip2009FeeRule::new(&params, target_height.into())
-            .ok_or_else(|| WalletError::Proposal("invalid fee rule parameters".into()))?;
         let change_strategy = MultiOutputChangeStrategy::new(
-            fee_rule,
+            StandardFeeRule::Zip317,
             None,
             ShieldedPool::Ironwood,
             DustOutputPolicy::default(),
@@ -939,6 +980,7 @@ impl Wallet {
             request,
             confirmations,
             spend_policy,
+            MaxTransactionSize::ZIP_273_DEFAULT,
             None,
             None,
         );
@@ -965,10 +1007,9 @@ impl Wallet {
     fn build_proposal(
         &mut self,
         seed: &UnlockedSeed,
-        proposal: &Proposal<Zip2009FeeRule, ReceivedNoteId>,
+        proposal: &Proposal<StandardFeeRule, ReceivedNoteId>,
         max_fee_zats: u64,
     ) -> Result<Vec<BuiltTx>, WalletError> {
-        ensure_fee_rule_height(proposal)?;
         ensure_fee_within(proposal_fee_zats(proposal)?, max_fee_zats)?;
 
         let params = self.network.params();
@@ -1044,17 +1085,6 @@ fn proposal_fee_zats<R, N>(proposal: &Proposal<R, N>) -> Result<u64, WalletError
         })
         .map(Zatoshis::into_u64)
         .ok_or_else(|| WalletError::Proposal("fee overflow".into()))
-}
-
-/// Fails closed when the fee rule of a proposal was created for another target height than the
-/// proposal's: its dust threshold would then come from a different height than its fee.
-fn ensure_fee_rule_height<N>(proposal: &Proposal<Zip2009FeeRule, N>) -> Result<(), WalletError> {
-    if proposal.fee_rule().target_height() != proposal.min_target_height() {
-        return Err(WalletError::Proposal(
-            "the fee rule was created for another target height than the proposal".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Fails closed when a proposed fee is above the ceiling the guard accounted for.
@@ -1565,7 +1595,7 @@ mod tests {
         let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
         use zcash_address::ToAddress;
         let net = zcash_protocol::consensus::NetworkType::Test;
-        let sapling_bytes = usk(&seed).sapling().default_address().1.to_bytes();
+        let sapling_bytes = usk(&seed).sapling().unwrap().default_address().1.to_bytes();
         let sapling_only = zcash_address::ZcashAddress::from_sapling(net, sapling_bytes).encode();
         let transparent =
             zcash_address::ZcashAddress::from_transparent_p2pkh(net, [7u8; 20]).encode();
@@ -1585,25 +1615,36 @@ mod tests {
         ));
     }
 
+    /// #211: a Revision 2 Unified Address whose only receiver is a ZIP 273 post-quantum P2SH
+    /// item decodes (zcash_address 0.15), but it has no Orchard receiver, so the payee rule
+    /// refuses it as unshielded.
+    #[test]
+    fn a_ua_with_only_a_pq_p2sh_receiver_is_refused() {
+        use zcash_address::unified::{self, Encoding};
+        let net = zcash_protocol::consensus::NetworkType::Test;
+        let pq = unified::Receiver::PqP2sh(unified::PqP2shReceiver::from_parts(
+            unified::PqScheme::BONSAI,
+            [9u8; 32],
+        ));
+        let ua =
+            unified::Address::try_from_items(unified::Revision::R2, vec![unified::Uitem::Data(pq)])
+                .unwrap();
+        let encoded = ua.encode(&net);
+        let refused = ensure_ironwood_recipient(NetworkKind::Testnet, &encoded);
+        assert!(
+            matches!(refused, Err(WalletError::UnshieldedRecipient)),
+            "{encoded}: {refused:?}"
+        );
+    }
+
     /// A one-step proposal paying `value` to a fresh address of the test seed, funded by one
     /// transparent input, with exactly `fee` as the network fee and no change. It targets height
-    /// 2, with a fee rule created for that height.
+    /// 2.
     fn proposal_with_fee(
         seed: &UnlockedSeed,
         value: u64,
         fee: u64,
-    ) -> Proposal<Zip2009FeeRule, ReceivedNoteId> {
-        proposal_with_fee_rule_at(seed, value, fee, 2)
-    }
-
-    /// [`proposal_with_fee`] with its fee rule created for `rule_height` instead of the
-    /// proposal's target height (2).
-    fn proposal_with_fee_rule_at(
-        seed: &UnlockedSeed,
-        value: u64,
-        fee: u64,
-        rule_height: u32,
-    ) -> Proposal<Zip2009FeeRule, ReceivedNoteId> {
+    ) -> Proposal<StandardFeeRule, ReceivedNoteId> {
         use std::collections::BTreeMap;
         use zcash_client_backend::{fees::TransactionBalance, wallet::WalletTransparentOutput};
         use zcash_protocol::{consensus::BlockHeight, PoolType};
@@ -1641,7 +1682,7 @@ mod tests {
             None,
             BlockHeight::from_u32(1),
             TransactionBalance::new(vec![], Zatoshis::from_u64(fee).unwrap()).unwrap(),
-            Zip2009FeeRule::new(&params, BlockHeight::from_u32(rule_height)).unwrap(),
+            StandardFeeRule::Zip317,
             TargetHeight::from(BlockHeight::from_u32(2)),
             ConfirmationsPolicy::default(),
             false,
@@ -1674,23 +1715,6 @@ mod tests {
             w.build_proposal(&seed, &proposal, 25_000),
             Err(WalletError::NoAccount)
         ));
-    }
-
-    /// #197 / ADR-0038: a proposal whose fee rule was created for another target height than the
-    /// proposal's is refused before the fee check and before any key is derived, so the fee and
-    /// the dust threshold cannot come from two heights.
-    #[test]
-    fn a_proposal_priced_for_another_height_is_refused_before_anything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let seed = test_seed(dir.path());
-        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
-        let proposal = proposal_with_fee_rule_at(&seed, 1_000, 25_000, 3);
-        // A ceiling below the fee: the height check must answer first.
-        let refused = w.build_proposal(&seed, &proposal, 10_000);
-        assert!(
-            matches!(&refused, Err(WalletError::Proposal(m)) if m.contains("target height")),
-            "{refused:?}"
-        );
     }
 
     #[test]
@@ -1868,10 +1892,13 @@ mod tests {
         let k = usk(&seed);
         let secrets: Vec<(&str, Vec<u8>)> = vec![
             ("seed", seed.as_secret().expose_secret().clone()),
-            ("orchard spending key", k.orchard().to_bytes().to_vec()),
+            (
+                "orchard spending key",
+                k.orchard().unwrap().to_bytes().to_vec(),
+            ),
             (
                 "sapling extended spending key",
-                k.sapling().to_bytes().to_vec(),
+                k.sapling().unwrap().to_bytes().to_vec(),
             ),
         ];
         let mut scanned = 0;
@@ -2044,8 +2071,10 @@ mod tests {
     /// A synced-looking wallet database built offline: one account, a scan queue up to `TIP`, a
     /// checkpoint 3 blocks behind the tip (the anchor of the default confirmations policy), and
     /// Ironwood notes written straight into the tables `Wallet::status` reads. The rows follow
-    /// the schema of zcash_client_sqlite 0.23 (a bump of that crate may require updating them).
-    /// `notes` is `(mined_height, value, witness_stabilized, rho)` for each note.
+    /// the schema of zcash_client_sqlite 0.24 (a bump of that crate may require updating them).
+    /// `notes` is `(mined_height, value, settled, rho)` for each note: a settled note gets the
+    /// tip as its `witness_settled_height` (every block from its own through the tip scanned),
+    /// an unsettled one none.
     fn status_fixture(dir: &Path, notes: &[(u32, u64, bool, [u8; 32])]) -> Wallet {
         wallet_fixture(dir, NetworkKind::Testnet, TIP, notes)
     }
@@ -2071,7 +2100,7 @@ mod tests {
         );
         w.db.create_account("fixture", seed.as_secret(), &birthday, None)
             .unwrap();
-        let fvk = orchard::keys::FullViewingKey::from(usk_on(network, &seed).orchard());
+        let fvk = orchard::keys::FullViewingKey::from(usk_on(network, &seed).orchard().unwrap());
         let diversifier = fvk
             .address_at(0u32, orchard::keys::Scope::External)
             .diversifier()
@@ -2091,7 +2120,11 @@ mod tests {
         // policy. Checkpoints at TIP - 2, TIP - 1 and TIP put the anchor at TIP - 2 under the
         // default policy (3 confirmations) and at TIP under a 1-confirmation policy, so a test can
         // tell the two policies apart.
-        for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
+        for table in [
+            "sapling_tree_checkpoints",
+            "orchard_tree_checkpoints",
+            "ironwood_tree_checkpoints",
+        ] {
             for height in [tip - 2, tip - 1, tip] {
                 conn.execute(
                     &format!("INSERT INTO {table} (checkpoint_id, position) VALUES (?1, NULL)"),
@@ -2126,7 +2159,7 @@ mod tests {
                 "INSERT INTO ironwood_received_notes
                     (id, transaction_id, action_index, account_id, diversifier, value, rho, rseed,
                      nf, is_change, commitment_tree_position, recipient_key_scope,
-                     witness_stabilized, note_version)
+                     witness_settled_height, note_version)
                  VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, ?8, 3)",
                 rusqlite::params![
                     id,
@@ -2136,7 +2169,7 @@ mod tests {
                     rho.to_vec(),
                     [7u8; 32].to_vec(),
                     [id as u8; 32].to_vec(),
-                    stabilized
+                    stabilized.then_some(tip)
                 ],
             )
             .unwrap();
@@ -2174,8 +2207,8 @@ mod tests {
             "INSERT INTO orchard_received_notes
                 (id, transaction_id, action_index, account_id, diversifier, value, rho, rseed,
                  nf, is_change, commitment_tree_position, recipient_key_scope,
-                 witness_stabilized, note_version)
-             VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, 1, 2)",
+                 witness_settled_height, note_version)
+             VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?1, 0, ?8, 2)",
             rusqlite::params![
                 id_tx,
                 account_id,
@@ -2184,6 +2217,7 @@ mod tests {
                 rho.to_vec(),
                 [9u8; 32].to_vec(),
                 [id_tx as u8 ^ 0xff; 32].to_vec(),
+                height,
             ],
         )
         .unwrap();
@@ -2254,9 +2288,9 @@ mod tests {
 
     /// #209: a payment's outputs, the payee's and the change, all go to the Ironwood pool, whose
     /// notes the transaction builder writes as note version V3 (lead byte 0x03, ZIP 2005:
-    /// `add_ironwood_output` in zcash_primitives 0.31). The V3 encoding itself is that crate's.
+    /// `add_ironwood_output` in zcash_primitives 0.32). The V3 encoding itself is that crate's.
     /// The change pool follows the pools the transaction spends from (`select_change_pool` in
-    /// zcash_client_backend 0.25), so what keeps change out of Orchard is the Ironwood-only input
+    /// zcash_client_backend 0.26), so what keeps change out of Orchard is the Ironwood-only input
     /// policy (#219): the first proposal shows that, with every pool allowed, the same wallet
     /// sends change to Orchard, so the assertions below can fail. Replacing that policy in
     /// `propose` does not turn this test red (the input selector takes the Ironwood note first
@@ -2320,7 +2354,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
         let split = NoteSplit::new(1, 0).unwrap();
-        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+        for extra in [
+            ExtraReceiver::Transparent,
+            ExtraReceiver::Sapling,
+            ExtraReceiver::PqP2sh,
+            ExtraReceiver::Unknown,
+        ] {
             let what = format!("Orchard + {extra:?}");
             let to = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
             assert!(
@@ -2349,14 +2388,16 @@ mod tests {
     }
 
     /// #186: the pause check (I-211) matches the payee the wallet recorded against the pin
-    /// ignoring letter case and nothing else. zcash_client_sqlite 0.23.0 records an external
+    /// ignoring letter case and nothing else. zcash_client_sqlite 0.24.0 records an external
     /// output's address as `recipient_address.encode()`, where `recipient_address` is the
     /// `ZcashAddress` of the request's payment (`recipient_params`, and `create_proposed_
     /// transactions` takes it from `payment.recipient_address()`). So the premise is that this
     /// re-encoding gives back the pin up to letter case, also for the multi-receiver pins #246
     /// accepts. The test re-encodes the address of the request `payment_request` builds, for
-    /// Orchard + transparent and Orchard + Sapling pins. A pin written in upper or mixed case is
-    /// refused before any request is built, so the wallet never records a payment to one. The fixture
+    /// Orchard + transparent and Orchard + Sapling pins. A pin in mixed case is refused before any
+    /// request is built. From zcash_address 0.15.0 a pin in upper case decodes as its lowercase
+    /// form, so the wallet records the lowercase pin, which the pause check matches (the daemon's
+    /// loader refuses an upper-case pin anyway, policy_file). The fixture
     /// has no commitment tree, so a real built transaction is not stored here.
     /// Red-checked 2026-12-16: it fails when `payment_request` rebuilds the address from its
     /// Orchard receiver alone (another encoding of the same payee).
@@ -2364,7 +2405,12 @@ mod tests {
     fn the_wallet_records_a_multi_receiver_pin_as_the_pin_itself() {
         let dir = tempfile::tempdir().unwrap();
         let w = status_fixture(dir.path(), &[(TIP - 100, 1_000_000, true, rho(1))]);
-        for extra in [ExtraReceiver::Transparent, ExtraReceiver::Sapling] {
+        for extra in [
+            ExtraReceiver::Transparent,
+            ExtraReceiver::Sapling,
+            ExtraReceiver::PqP2sh,
+            ExtraReceiver::Unknown,
+        ] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
             let request = w.payment_request(&pin, 300_000, None).unwrap();
             let recorded: Vec<String> = request
@@ -2388,15 +2434,26 @@ mod tests {
                     }
                 })
                 .collect();
-            for other_case in [pin.to_ascii_uppercase(), mixed] {
-                assert!(
-                    matches!(
-                        w.payment_request(&other_case, 300_000, None),
-                        Err(WalletError::InvalidAddress)
-                    ),
-                    "{extra:?}: a pin in upper or mixed case is refused"
-                );
-            }
+            assert!(
+                matches!(
+                    w.payment_request(&mixed, 300_000, None),
+                    Err(WalletError::InvalidAddress)
+                ),
+                "{extra:?}: a pin in mixed case is refused"
+            );
+            let upper = w
+                .payment_request(&pin.to_ascii_uppercase(), 300_000, None)
+                .unwrap();
+            let recorded: Vec<String> = upper
+                .payments()
+                .values()
+                .map(|p| p.recipient_address().encode())
+                .collect();
+            assert_eq!(
+                recorded,
+                std::slice::from_ref(&pin),
+                "{extra:?}: an upper-case pin is recorded as the lowercase pin"
+            );
         }
     }
 
@@ -2532,7 +2589,7 @@ mod tests {
         tip: u32,
         note_value: u64,
         change_notes: usize,
-    ) -> Result<Proposal<Zip2009FeeRule, ReceivedNoteId>, WalletError> {
+    ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
         let dir = tempfile::tempdir().unwrap();
         let mut w = wallet_fixture(
             dir.path(),
@@ -2547,11 +2604,7 @@ mod tests {
         )])
         .unwrap();
         let proposal = w.propose(request, NoteSplit::new(change_notes, 100_000).unwrap())?;
-        // The rule (and so the dust threshold) is made at the proposal's target height, tip + 1.
-        assert_eq!(
-            proposal.fee_rule().target_height(),
-            proposal.min_target_height()
-        );
+        // The proposal targets tip + 1; upstream's rule prices (fee and dust threshold) at it.
         assert_eq!(
             u32::from(zcash_protocol::consensus::BlockHeight::from(
                 proposal.min_target_height()
@@ -2578,6 +2631,56 @@ mod tests {
         assert_eq!(change, vec![1_500]);
 
         let below = propose_payment(NetworkKind::Mainnet, 3_589_998, 100_000 + 10_000 + 1_500, 1);
+        assert!(
+            matches!(&below, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
+            "{below:?}"
+        );
+    }
+
+    /// #197 / ADR-0038 removal plan: `zcash_client_sqlite` 0.23.0 skipped notes under 5,000 zats
+    /// whatever the height; from 0.24.0 note selection uses the marginal fee at the target height
+    /// (wallet/common.rs). Above the fee reduction height a 4,000-zat note is selected: the
+    /// payment needs it (100,000 + 2,000 fee > 100,000 + change). Below the height the same note
+    /// is under the 5,000-zat floor and the proposal fails for want of funds.
+    #[test]
+    fn a_note_between_the_two_marginal_fees_is_selectable_above_the_fee_reduction_height() {
+        fn propose_with_small_note(
+            network: NetworkKind,
+            tip: u32,
+        ) -> Result<Proposal<StandardFeeRule, ReceivedNoteId>, WalletError> {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = wallet_fixture(
+                dir.path(),
+                network,
+                tip,
+                &[
+                    (tip - 100, 100_000, true, rho(1)),
+                    (tip - 100, 4_000, true, rho(2)),
+                ],
+            );
+            let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
+            let request = TransactionRequest::new(vec![Payment::without_memo(
+                to,
+                Zatoshis::const_from_u64(100_000),
+            )])
+            .unwrap();
+            w.propose(request, NoteSplit::new(1, 100_000).unwrap())
+        }
+        let selected = propose_with_small_note(NetworkKind::Testnet, TIP).unwrap();
+        let step = selected.steps().first();
+        let inputs: Vec<u64> = step
+            .shielded_inputs()
+            .map(|i| {
+                i.notes()
+                    .iter()
+                    .map(|n| n.note().value().into_u64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(inputs.contains(&4_000), "{inputs:?}");
+        assert_eq!(step.balance().fee_required().into_u64(), 2_000);
+
+        let below = propose_with_small_note(NetworkKind::Mainnet, 3_589_998);
         assert!(
             matches!(&below, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
             "{below:?}"
@@ -2725,7 +2828,7 @@ mod tests {
 
     // ---- contract of the wallet-spend query against a database with real sends (#41) ----
 
-    /// One transaction as zcash_client_sqlite 0.23 stores it after the wallet built or saw it.
+    /// One transaction as zcash_client_sqlite 0.24 stores it after the wallet built or saw it.
     struct Tx {
         id: i64,
         /// Mined at this height; its block row carries the block time.
@@ -2955,7 +3058,7 @@ mod tests {
     }
 
     /// The query behind the guard's wallet cross-check, read from a database that holds real
-    /// hand-written rows in the shapes zcash_client_sqlite 0.23 writes them: what it reports (value, fee,
+    /// hand-written rows in the shapes zcash_client_sqlite 0.24 writes them: what it reports (value, fee,
     /// time, txid), and what it must leave out (change, note splits, received funds, sends
     /// before the window, and, for budget accounting only, expired unmined transactions).
     #[test]

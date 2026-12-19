@@ -93,7 +93,7 @@ pub const CLEARNET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CLEARNET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Tor merchant fetch: time to read the response body once its headers arrived. Not set here:
-/// it is `zcash_client_backend` 0.25 `tor::Timeouts::default()`'s `response_body`, which the
+/// it is `zcash_client_backend` 0.26 `tor::Timeouts::default()`'s `response_body`, which the
 /// Tor client is created with; a test fails if the crate's value differs from this one. Only
 /// the tests read it (the help text and the docs quote it), hence test-only.
 #[cfg(test)]
@@ -2537,7 +2537,7 @@ mod tests {
 
     /// The request hyper writes for what the Tor path sends, without the circuit: the parts
     /// `TorFetcher::fetch` hands the Tor client (`tor_request_parts`), put together as
-    /// `zcash_client_backend` 0.25.0 puts them together (`tor/http.rs`, `make_http_request`:
+    /// `zcash_client_backend` 0.26.0 puts them together (`tor/http.rs`, `make_http_request`:
     /// the caller's headers, the method, the whole URL, the body, then `host` set from the
     /// URL), through hyper's http1 encoder over a local pipe.
     async fn tor_wire(req: &HttpRequest) -> Vec<u8> {
