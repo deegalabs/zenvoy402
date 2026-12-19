@@ -4396,6 +4396,24 @@ max_price_zats = 100000
             .following_clock()
     }
 
+    // #186, #243: the payee rule reads network and receivers, not the text, so another valid
+    // encoding of the same receivers is the same payee even when it differs by more than letter
+    // case: here the Revision 2 encoding of `UA`'s Orchard item. Revision and metadata are not
+    // compared (finding NU8-243-O1). A text comparison, exact or case-insensitive, fails this.
+    #[test]
+    fn the_revision_2_encoding_of_the_pin_is_the_same_payee() {
+        use zcash_address::unified::{self, Container, Encoding};
+        let (net, _, ua) = unified::Address::decode(UA).unwrap();
+        let r2 =
+            unified::Address::try_from_items(unified::Revision::R2, ua.items_as_parsed().to_vec())
+                .unwrap()
+                .encode(&net);
+        assert!(!r2.eq_ignore_ascii_case(UA), "{r2}");
+        assert!(payee_key(&r2).is_some(), "{r2}");
+        assert!(same_payee(&r2, UA), "{r2}");
+        assert!(same_payee(UA, &r2), "{r2}");
+    }
+
     // #186: the wallet records the encoding `zcash_address` writes, so the payee rule compares
     // what one decoder reads (network and receivers), never the text. From zcash_address 0.15.0
     // the decoder reads an all-uppercase string as its lowercase form, so a pin written in upper

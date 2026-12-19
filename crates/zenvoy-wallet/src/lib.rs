@@ -190,9 +190,22 @@ pub enum ExtraReceiver {
     /// A ZIP 273 post-quantum P2SH receiver (typecode 0x04), which zcash_address decodes from
     /// 0.15.0 (#211).
     PqP2sh,
+    /// The same PQ P2SH item in a Revision 0 Unified Address (`utest1…`, testnet only):
+    /// [`FIXTURE_R0_PQ_P2SH_UA`]. A producer must not write one, but a consumer accepts it beside
+    /// an Orchard item (zcash_address 0.15 `DataTypecode::PqP2sh`), and the x402 profile's
+    /// `utest1` prefix check lets it through (#211, finding NU8-243-S2).
+    PqP2shInR0,
     /// An item of a typecode no release defines (0x10).
     Unknown,
 }
+
+/// A Revision 0 testnet Unified Address with an Orchard receiver and a ZIP 273 PQ P2SH receiver
+/// (scheme byte 0x01, commitment `[9; 32]`). zcash_address refuses to produce it, so it was
+/// encoded by hand on 2026-12-19: the Orchard item of the guard tests' `UA`, then the PQ P2SH
+/// item, in typecode order, the 16-byte `utest` padding, F4Jumble, Bech32m. Tests check that it
+/// decodes and carries both receivers ([`fixture_ua_carries`]).
+#[cfg(any(test, feature = "test-support"))]
+pub const FIXTURE_R0_PQ_P2SH_UA: &str = "utest1uhme5l6ft9sqfatv8hzu7hks0z708qf99ghz3t5d2jmrlglxv7pazt64fdawus2q2568lenr9mvmwjwu540jf7kftwndzl7sc6nw2tuwz2tx6awvjfw3akap95uegy44t0xgykfzt9p9cw5s0rfeht3hygjj7wuq";
 
 /// The typecode of [`ExtraReceiver::Unknown`]: below the metadata range, defined by no ZIP.
 #[cfg(any(test, feature = "test-support"))]
@@ -202,6 +215,12 @@ const FIXTURE_UNKNOWN_TYPECODE: u32 = 0x10;
 /// receiver and one `extra` receiver, from a fixed key that no wallet of the tests holds (#246).
 #[cfg(any(test, feature = "test-support"))]
 pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<String, WalletError> {
+    if let ExtraReceiver::PqP2shInR0 = extra {
+        return match network {
+            NetworkKind::Testnet => Ok(FIXTURE_R0_PQ_P2SH_UA.to_string()),
+            NetworkKind::Mainnet => Err(WalletError::InvalidAddress),
+        };
+    }
     let params = network.params();
     let usk = UnifiedSpendingKey::from_seed(&params, &[0x46u8; 32], zip32::AccountId::ZERO)
         .map_err(|e| WalletError::Build(format!("fixture key: {e:?}")))?;
@@ -230,6 +249,8 @@ pub fn fixture_payee_ua(network: NetworkKind, extra: ExtraReceiver) -> Result<St
             None,
             None,
         ),
+        // Returned above; zcash_address cannot produce it.
+        ExtraReceiver::PqP2shInR0 => None,
         ExtraReceiver::PqP2sh | ExtraReceiver::Unknown => {
             use zcash_address::unified::{self, Encoding};
             let orchard = orchard.ok_or(WalletError::InvalidAddress)?;
@@ -282,7 +303,7 @@ pub fn fixture_ua_carries(network: NetworkKind, address: &str, extra: ExtraRecei
     ua.orchard().is_some()
         && ua.sapling().is_some() == matches!(extra, ExtraReceiver::Sapling)
         && legacy == matches!(extra, ExtraReceiver::Transparent)
-        && pq_p2sh == matches!(extra, ExtraReceiver::PqP2sh)
+        && pq_p2sh == matches!(extra, ExtraReceiver::PqP2sh | ExtraReceiver::PqP2shInR0)
         && unknown == want_unknown
 }
 
@@ -2358,6 +2379,7 @@ mod tests {
             ExtraReceiver::Transparent,
             ExtraReceiver::Sapling,
             ExtraReceiver::PqP2sh,
+            ExtraReceiver::PqP2shInR0,
             ExtraReceiver::Unknown,
         ] {
             let what = format!("Orchard + {extra:?}");
@@ -2409,6 +2431,7 @@ mod tests {
             ExtraReceiver::Transparent,
             ExtraReceiver::Sapling,
             ExtraReceiver::PqP2sh,
+            ExtraReceiver::PqP2shInR0,
             ExtraReceiver::Unknown,
         ] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
@@ -2641,7 +2664,12 @@ mod tests {
     /// whatever the height; from 0.24.0 note selection uses the marginal fee at the target height
     /// (wallet/common.rs). Above the fee reduction height a 4,000-zat note is selected: the
     /// payment needs it (100,000 + 2,000 fee > 100,000 + change). Below the height the same note
-    /// is under the 5,000-zat floor and the proposal fails for want of funds.
+    /// is under the 5,000-zat floor and the proposal fails for want of funds. The heights are the
+    /// exact boundary on each network: the tip one block below it targets the first block of the
+    /// new fee (target = tip + 1), the tip two blocks below it the last block of the old one. The
+    /// lower case also fails for the fee alone (2 actions at 5,000 > the 4,000 surplus), so it
+    /// pins where the schedule changes, not the note floor by itself; upstream owns both
+    /// (`zip317::marginal_fee`), from the same target height.
     #[test]
     fn a_note_between_the_two_marginal_fees_is_selectable_above_the_fee_reduction_height() {
         fn propose_with_small_note(
@@ -2666,25 +2694,33 @@ mod tests {
             .unwrap();
             w.propose(request, NoteSplit::new(1, 100_000).unwrap())
         }
-        let selected = propose_with_small_note(NetworkKind::Testnet, TIP).unwrap();
-        let step = selected.steps().first();
-        let inputs: Vec<u64> = step
-            .shielded_inputs()
-            .map(|i| {
-                i.notes()
-                    .iter()
-                    .map(|n| n.note().value().into_u64())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(inputs.contains(&4_000), "{inputs:?}");
-        assert_eq!(step.balance().fee_required().into_u64(), 2_000);
+        for (network, first_new_target) in [
+            (NetworkKind::Mainnet, 3_590_000u32),
+            (NetworkKind::Testnet, 4_465_026u32),
+        ] {
+            let at = format!("{network:?} target {first_new_target}");
+            let selected = propose_with_small_note(network, first_new_target - 1)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let step = selected.steps().first();
+            let inputs: Vec<u64> = step
+                .shielded_inputs()
+                .map(|i| {
+                    i.notes()
+                        .iter()
+                        .map(|n| n.note().value().into_u64())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(inputs.contains(&4_000), "{at}: {inputs:?}");
+            assert_eq!(step.balance().fee_required().into_u64(), 2_000, "{at}");
 
-        let below = propose_with_small_note(NetworkKind::Mainnet, 3_589_998);
-        assert!(
-            matches!(&below, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
-            "{below:?}"
-        );
+            let below = propose_with_small_note(network, first_new_target - 2);
+            assert!(
+                matches!(&below, Err(WalletError::Proposal(m)) if m.contains("nsufficient")),
+                "{network:?} target {}: {below:?}",
+                first_new_target - 1
+            );
+        }
     }
 
     /// #197 / ADR-0038: without a known chain tip there is no target height to price at; the

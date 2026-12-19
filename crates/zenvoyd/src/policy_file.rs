@@ -198,6 +198,7 @@ mod tests {
             ExtraReceiver::Transparent,
             ExtraReceiver::Sapling,
             ExtraReceiver::PqP2sh,
+            ExtraReceiver::PqP2shInR0,
             ExtraReceiver::Unknown,
         ] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
@@ -211,30 +212,38 @@ mod tests {
         }
     }
 
-    // #211, #243: zcash_address 0.15 decodes a ZIP 273 post-quantum P2SH item (typecode 0x04),
-    // which only a Revision 2 Unified Address may carry. Such a pin with an Orchard receiver
-    // passes the payee rule and loads, like the #246 pins (the wallet pays only its Orchard
-    // receiver), but the client profile takes only a `payTo` with the Revision 0 prefix
-    // (`utest1` / `u1`, docs/spec/x402-zcash-client.md section 2), so no 402 can ever offer that
-    // pin: every payment to its domain is refused (fails closed). Recorded for #211; whether the
-    // loader should refuse such a pin outright is a decision left open there.
+    // #211, #243: zcash_address 0.15 decodes a ZIP 273 post-quantum P2SH item (typecode 0x04).
+    // A producer writes it only in a Revision 2 Unified Address, but a consumer also accepts it
+    // beside an Orchard item in Revision 0. Both pins pass the payee rule and load, like the #246
+    // pins. The client profile takes only a `payTo` with the Revision 0 prefix (`utest1` / `u1`,
+    // docs/spec/x402-zcash-client.md section 2): no 402 can offer the Revision 2 pin (every
+    // payment to its domain is refused, fail closed), while the Revision 0 one is offered and the
+    // wallet pays its Orchard receiver only (zenvoy-wallet
+    // `a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only`, finding
+    // NU8-243-S2). Whether the loader should refuse such pins outright is left open in #211.
     #[test]
-    fn a_pq_p2sh_pin_loads_but_no_402_can_offer_it() {
+    fn a_pq_p2sh_pin_loads_and_only_its_revision_0_form_reaches_a_402() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use zenvoy_wallet::{fixture_payee_ua, ExtraReceiver};
         use zenvoy_x402::{parse_payment_required, select_option, ZcashNetwork};
-        let pin = fixture_payee_ua(NetworkKind::Testnet, ExtraReceiver::PqP2sh).unwrap();
-        assert!(!pin.starts_with("utest1"), "{pin}: a Revision 2 address");
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), &pin);
-        let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
-        assert_eq!(policy.domains["other.example"].pay_to, pin);
-        let challenge = serde_json::json!({ "x402Version": 2, "accepts": [{
-            "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC", "amount": "1000",
-            "payTo": pin, "maxTimeoutSeconds": 120, "extra": {} }] });
-        let header = STANDARD.encode(serde_json::to_vec(&challenge).unwrap());
-        let pr = parse_payment_required(&header).unwrap();
-        assert!(select_option(&pr, ZcashNetwork::Testnet).is_err());
+        for (extra, offered) in [
+            (ExtraReceiver::PqP2sh, false),
+            (ExtraReceiver::PqP2shInR0, true),
+        ] {
+            let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
+            assert_eq!(pin.starts_with("utest1"), offered, "{extra:?}: {pin}");
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), &pin);
+            let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
+            assert_eq!(policy.domains["other.example"].pay_to, pin, "{extra:?}");
+            let challenge = serde_json::json!({ "x402Version": 2, "accepts": [{
+                "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC", "amount": "1000",
+                "payTo": pin, "maxTimeoutSeconds": 120, "extra": {} }] });
+            let header = STANDARD.encode(serde_json::to_vec(&challenge).unwrap());
+            let pr = parse_payment_required(&header).unwrap();
+            let selected = select_option(&pr, ZcashNetwork::Testnet);
+            assert_eq!(selected.is_ok(), offered, "{extra:?}: {selected:?}");
+        }
     }
 
     // #186: a pin that decodes to the receivers of `UA` but is not the string the wallet and
