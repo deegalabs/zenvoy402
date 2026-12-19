@@ -168,6 +168,41 @@ pub fn recorded_encoding(to: &str) -> Option<String> {
     ZcashAddress::try_from_encoded(to).ok().map(|a| a.encode())
 }
 
+/// A form of Unified Address the daemon refuses as a pin although the wallet could pay its
+/// Orchard receiver (#211, Daniel's decision 2026-12-19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnsupportedPinForm {
+    /// It carries a ZIP 273 post-quantum P2SH receiver (typecode 0x04), in any revision.
+    PqP2sh,
+    /// It is a Revision 2 Unified Address, which the x402 client profile never offers as a
+    /// `payTo` (it takes the Revision 0 prefix). `revision_0` is the Revision 0 encoding of the
+    /// same items, when one exists.
+    Revision2 { revision_0: Option<String> },
+}
+
+/// Whether `to` is a Unified Address in a form the daemon does not support as a pin
+/// ([`UnsupportedPinForm`]). `None` for a supported form and for a string that is not a
+/// Unified Address (the other payee checks refuse those).
+pub fn unsupported_pin_form(to: &str) -> Option<UnsupportedPinForm> {
+    use zcash_address::unified::{self, Container, Encoding};
+    let (net, revision, ua) = unified::Address::decode(to).ok()?;
+    let items = ua.items_as_parsed();
+    if items
+        .iter()
+        .any(|i| matches!(i, unified::Uitem::Data(unified::Receiver::PqP2sh(_))))
+    {
+        return Some(UnsupportedPinForm::PqP2sh);
+    }
+    match revision {
+        unified::Revision::R0 => None,
+        _ => Some(UnsupportedPinForm::Revision2 {
+            revision_0: unified::Address::try_from_items(unified::Revision::R0, items.to_vec())
+                .ok()
+                .map(|r0| r0.encode(&net)),
+        }),
+    }
+}
+
 /// The payee rule: a Unified Address for `network` with an Orchard receiver, so the payment
 /// lands in the Ironwood pool. Transparent and Sapling-only addresses are refused
 /// (`UnshieldedRecipient`), as is anything that does not decode for this network
@@ -210,6 +245,17 @@ pub const FIXTURE_R0_PQ_P2SH_UA: &str = "utest1uhme5l6ft9sqfatv8hzu7hks0z708qf99
 /// The typecode of [`ExtraReceiver::Unknown`]: below the metadata range, defined by no ZIP.
 #[cfg(any(test, feature = "test-support"))]
 const FIXTURE_UNKNOWN_TYPECODE: u32 = 0x10;
+
+/// Test fixture (feature `test-support`): the Revision 2 encoding of the Unified Address `to`
+/// (same items, the `zutest` / `zu` or `tutest` / `tu` prefix), or `None` if `to` is not one.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_revision_2_encoding(to: &str) -> Option<String> {
+    use zcash_address::unified::{self, Container, Encoding};
+    let (net, _, ua) = unified::Address::decode(to).ok()?;
+    let r2 = unified::Address::try_from_items(unified::Revision::R2, ua.items_as_parsed().to_vec())
+        .ok()?;
+    Some(r2.encode(&net))
+}
 
 /// Test fixture (feature `test-support`): a Unified Address on `network` with an Orchard
 /// receiver and one `extra` receiver, from a fixed key that no wallet of the tests holds (#246).

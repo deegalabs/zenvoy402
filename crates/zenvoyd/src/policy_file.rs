@@ -5,13 +5,17 @@
 //! It adds two things to the guard's loader: the uid the file must belong to (the effective
 //! uid of this process, so the service account must own its own policy), and the payee rule
 //! of the wallet applied to every pin. A pin that is not a Unified Address with an Orchard
-//! receiver for this network, or not in the encoding the wallet records for it, refuses the
-//! whole policy, not only its domain.
+//! receiver for this network, or not in the encoding the wallet records for it, or in a form
+//! the daemon does not support (a post-quantum P2SH receiver, a Revision 2 address, #211),
+//! refuses the whole policy, not only its domain.
 
 use std::path::Path;
 
 use zenvoy_guard::{DomainRule, Policy, PolicyError, POLICY_FILE};
-use zenvoy_wallet::{ensure_ironwood_recipient, recorded_encoding, NetworkKind, WalletError};
+use zenvoy_wallet::{
+    ensure_ironwood_recipient, recorded_encoding, unsupported_pin_form, NetworkKind,
+    UnsupportedPinForm, WalletError,
+};
 
 /// Loads, checks and validates `<dir>/policy.toml`; returns it with the SHA-256 of its bytes.
 pub fn load(dir: &Path, network: NetworkKind) -> Result<(Policy, String), PolicyError> {
@@ -36,6 +40,31 @@ fn check_pins(policy: &Policy, network: NetworkKind) -> Result<(), PolicyError> 
                  for {}, and {why}; the whole policy is refused",
                 network_name(network)
             )));
+        }
+        // #211: forms the wallet could pay but the daemon does not support as a pin.
+        match unsupported_pin_form(&rule.pay_to) {
+            None => {}
+            Some(UnsupportedPinForm::PqP2sh) => {
+                return Err(PolicyError::Invalid(format!(
+                    "domain {host:?}: pay_to carries a post-quantum P2SH receiver (ZIP 273), \
+                     which zenvoyd does not support; pin a Unified Address without it (ask the \
+                     merchant for its Orchard address); the whole policy is refused"
+                )));
+            }
+            Some(UnsupportedPinForm::Revision2 { revision_0 }) => {
+                let instead = match revision_0 {
+                    Some(r0) => format!("use {r0}"),
+                    None => "ask the merchant for a Revision 0 Unified Address".to_string(),
+                };
+                return Err(PolicyError::Invalid(format!(
+                    "domain {host:?}: pay_to is a Revision 2 Unified Address, which no 402 can \
+                     offer (the payTo must start with {}); {instead}; the whole policy is refused",
+                    match network {
+                        NetworkKind::Testnet => "utest1",
+                        NetworkKind::Mainnet => "u1",
+                    }
+                )));
+            }
         }
         // #186: merchants and the wallet write an address in the encoding `zcash_address`
         // gives it, and the guard compares a 402's `payTo` with the pin as text. A pin in
@@ -197,8 +226,6 @@ mod tests {
         for extra in [
             ExtraReceiver::Transparent,
             ExtraReceiver::Sapling,
-            ExtraReceiver::PqP2sh,
-            ExtraReceiver::PqP2shInR0,
             ExtraReceiver::Unknown,
         ] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
@@ -212,37 +239,56 @@ mod tests {
         }
     }
 
-    // #211, #243: zcash_address 0.15 decodes a ZIP 273 post-quantum P2SH item (typecode 0x04).
-    // A producer writes it only in a Revision 2 Unified Address, but a consumer also accepts it
-    // beside an Orchard item in Revision 0. Both pins pass the payee rule and load, like the #246
-    // pins. The client profile takes only a `payTo` with the Revision 0 prefix (`utest1` / `u1`,
-    // docs/spec/x402-zcash-client.md section 2): no 402 can offer the Revision 2 pin (every
-    // payment to its domain is refused, fail closed), while the Revision 0 one is offered and the
-    // wallet pays its Orchard receiver only (zenvoy-wallet
-    // `a_payee_ua_with_orchard_and_another_receiver_is_paid_in_ironwood_only`, finding
-    // NU8-243-S2). Whether the loader should refuse such pins outright is left open in #211.
+    // #211, #243 (Daniel's decision 2026-12-19): zcash_address 0.15 decodes a ZIP 273
+    // post-quantum P2SH item (typecode 0x04), in a Revision 2 Unified Address and, as a consumer,
+    // beside an Orchard item in Revision 0. zenvoyd supports neither that receiver nor the
+    // Revision 2 forms (the client profile offers only a `utest1` / `u1` payTo,
+    // docs/spec/x402-zcash-client.md section 2), so such a pin refuses the whole policy, with a
+    // message that says what to pin instead. Before, both loaded (finding NU8-243-S2).
     #[test]
-    fn a_pq_p2sh_pin_loads_and_only_its_revision_0_form_reaches_a_402() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        use zenvoy_wallet::{fixture_payee_ua, ExtraReceiver};
-        use zenvoy_x402::{parse_payment_required, select_option, ZcashNetwork};
-        for (extra, offered) in [
-            (ExtraReceiver::PqP2sh, false),
-            (ExtraReceiver::PqP2shInR0, true),
-        ] {
+    fn a_pin_with_a_pq_p2sh_receiver_refuses_the_whole_policy() {
+        use zenvoy_wallet::{fixture_payee_ua, fixture_ua_carries, ExtraReceiver};
+        for extra in [ExtraReceiver::PqP2sh, ExtraReceiver::PqP2shInR0] {
             let pin = fixture_payee_ua(NetworkKind::Testnet, extra).unwrap();
-            assert_eq!(pin.starts_with("utest1"), offered, "{extra:?}: {pin}");
+            assert!(
+                fixture_ua_carries(NetworkKind::Testnet, &pin, extra),
+                "{extra:?}"
+            );
             let dir = tempfile::tempdir().unwrap();
             write(dir.path(), &pin);
-            let (policy, _) = load(dir.path(), NetworkKind::Testnet).unwrap();
-            assert_eq!(policy.domains["other.example"].pay_to, pin, "{extra:?}");
-            let challenge = serde_json::json!({ "x402Version": 2, "accepts": [{
-                "scheme": "exact", "network": "zcash:testnet", "asset": "ZEC", "amount": "1000",
-                "payTo": pin, "maxTimeoutSeconds": 120, "extra": {} }] });
-            let header = STANDARD.encode(serde_json::to_vec(&challenge).unwrap());
-            let pr = parse_payment_required(&header).unwrap();
-            let selected = select_option(&pr, ZcashNetwork::Testnet);
-            assert_eq!(selected.is_ok(), offered, "{extra:?}: {selected:?}");
+            match load(dir.path(), NetworkKind::Testnet) {
+                Err(PolicyError::Invalid(m)) => {
+                    assert!(m.contains("\"other.example\""), "{m}");
+                    assert!(m.contains("post-quantum P2SH"), "{extra:?}: {m}");
+                    assert!(m.contains("whole policy"), "{m}");
+                }
+                other => panic!("{extra:?}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    // #211, #243: a Revision 2 Unified Address with only an Orchard receiver is a payable
+    // address, but no 402 can offer it (the profile takes a Revision 0 payTo), so every payment
+    // to its domain would be refused. The pin refuses the whole policy, and the message gives
+    // the Revision 0 encoding of the same receiver to pin instead.
+    #[test]
+    fn a_revision_2_pin_refuses_the_whole_policy_with_the_revision_0_form() {
+        use zenvoy_wallet::fixture_revision_2_encoding;
+        let r2 = fixture_revision_2_encoding(UA).unwrap();
+        assert!(!r2.starts_with("utest1"), "{r2}");
+        assert!(
+            ensure_ironwood_recipient(NetworkKind::Testnet, &r2).is_ok(),
+            "{r2} must be payable, or the test proves nothing"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &r2);
+        match load(dir.path(), NetworkKind::Testnet) {
+            Err(PolicyError::Invalid(m)) => {
+                assert!(m.contains("Revision 2"), "{m}");
+                assert!(m.contains(UA), "the message gives the pin to use: {m}");
+                assert!(m.contains("whole policy"), "{m}");
+            }
+            other => panic!("{r2}: expected a refusal, got {other:?}"),
         }
     }
 
