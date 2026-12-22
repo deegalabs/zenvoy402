@@ -6,6 +6,13 @@ cd "$(dirname "$0")/.."
 proof=docs/PROOF.md
 recheck=results/20261222T1112Z-proof-txid-recheck.txt
 fail=0
+ranged() { # ids on stdin, with every "I-a to I-b" expanded
+  local t; t=$(cat)
+  while read -r a _ b; do
+    [ -z "$a" ] || seq -f 'I-%03g' "$((10#${a#I-}))" "$((10#${b#I-}))"
+  done < <(grep -oE 'I-[0-9]{3} to I-[0-9]{3}' <<<"$t")
+  grep -oE 'I-[0-9]{3}' <<<"$t"
+}
 bad() { echo "FAIL $*"; fail=1; }
 
 # Files under results/: every cited one exists, every existing one is cited.
@@ -23,10 +30,10 @@ for s in $(grep -oE '`[0-9a-f]{8}`' "$proof" | tr -d '`' | sort -u); do
 done
 
 # Invariants: each has a row, and none marked UNTESTED stands in a Proof column (field 4).
-for i in $(grep -oE 'I-[0-9]{3}' "$proof" | sort -u); do
+for i in $(ranged <"$proof" | sort -u); do
   grep -qE "^\| $i \|" docs/INVARIANTS.md || bad "invariant without a row: $i"
 done
-for i in $(awk -F'|' 'NF == 6 {print $4}' "$proof" | grep -oE 'I-[0-9]{3}' | sort -u); do
+for i in $(awk -F'|' 'NF == 6 {print $4}' "$proof" | ranged | sort -u); do
   ! grep -E "^\| $i \|" docs/INVARIANTS.md | grep -q UNTESTED || bad "UNTESTED given as proof: $i"
 done
 

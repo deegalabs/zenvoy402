@@ -1,6 +1,6 @@
 # Results
 
-Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a file here, to a txid in [../docs/PROOF.md](../docs/PROOF.md), or to a dated research note that lists its raw samples; the known exceptions are the "no proof" rows of the [index in PROOF.md](../docs/PROOF.md#index-roadmap-phases-and-exit-criteria). Single-run numbers (for example broadcast → mined ≈ 36 s, n=1) are only in the Phase 0 research note, not in a file here.
+Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a file here, to a txid in [../docs/PROOF.md](../docs/PROOF.md), or to a dated research note that lists its raw samples; known exceptions include the "no proof" rows of the [index in PROOF.md](../docs/PROOF.md#index-roadmap-phases-and-exit-criteria). That index covers the roadmap, README, AUDIT and MAINNET-READINESS, not the ADRs or posts, where some measurements have no file here (for example the unlock timings in ADR-0008). Single-run numbers (for example broadcast → mined ≈ 36 s, n=1) are only in the Phase 0 research note, not in a file here.
 
 ## Files
 
@@ -14,7 +14,7 @@ Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a fi
 
 `20261222T1112Z-proof-txid-recheck.txt`: read-only lookup of every txid in [../docs/PROOF.md](../docs/PROOF.md), with its height. Its header says what it does not show.
 
-`check-proof.sh`: checks, offline, that every file, txid and invariant PROOF.md cites exists, and that every file here is cited there. Run it after changing PROOF.md or adding a file here: `results/check-proof.sh`. A txid added later needs its own lookup row in the re-check file, or the script fails. CI does not run it.
+`check-proof.sh`: checks, offline, that every `results/` file, relative link, txid and invariant PROOF.md cites exists, and that every file here is cited there. It does not check heights, Actions runs or anchors. Run it after changing PROOF.md or adding a file here: `results/check-proof.sh`. A txid added later needs its own lookup row in the re-check file, or the script fails. CI does not run it.
 
 Files not described on this page (systemd unit, Tor, birthday sync, reproducible build, playground, pending-store cost, post-quantum handshakes, aws-lc size) are listed in PROOF.md next to the claim each one supports.
 

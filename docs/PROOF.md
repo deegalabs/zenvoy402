@@ -2,7 +2,7 @@
 
 On-chain evidence for claims made in this repository. All transactions are on **Zcash testnet** (post-NU7). Verify a txid with any testnet explorer or with lightwalletd `GetTransaction`. No explorer link is given: on 2026-11-18 `testnet.zcashexplorer.app/transactions/<txid>` and `/tx/<txid>` answered HTTP 403 (they answered 404 on 2026-11-12), and `blockexplorer.one/zcash/testnet/tx/<txid>` answered 200 for a real and for an all-zero txid, so it could not be confirmed to resolve a transaction.
 
-Every txid below was looked up again on 2026-12-22 with lightwalletd, read-only, and found in the block at its height: [../results/20261222T1112Z-proof-txid-recheck.txt](../results/20261222T1112Z-proof-txid-recheck.txt). That shows that the transaction exists and where it was mined. It does not show payee, amount, fee, memo or timing; those rest on the source named in the row. Heights marked † were not recorded at the time and come from that lookup.
+Every txid below was looked up again on 2026-12-22 with one lightwalletd server, read-only, and found in the block at its height: [../results/20261222T1112Z-proof-txid-recheck.txt](../results/20261222T1112Z-proof-txid-recheck.txt). That shows that the transaction exists and where it was mined. It does not show payee, amount, fee, memo, pool or timing; those rest on the source named in the row. Heights marked † were not recorded at the time and come from that lookup.
 
 This page has three parts: the transactions, an [index by roadmap phase](#index-roadmap-phases-and-exit-criteria), and an [index of claims in other documents](#index-claims-in-readme-audit-and-mainnet-readiness).
 
@@ -36,7 +36,7 @@ Benchmarks (not on-chain) live in [../results/](../results/).
 
 One row per result or exit criterion of [roadmap.md](roadmap.md). Read the columns this way:
 
-- **Proof** is one of: a txid of the table above, by its first 8 characters; a file in [../results/](../results/); an invariant (`I-xxx`), whose row in [INVARIANTS.md](INVARIANTS.md) names the tests; or a GitHub Actions run of this repository, by number.
+- **Proof** is one of: a txid of the table above, by its first 8 characters; a file in [../results/](../results/); an invariant (`I-xxx`), whose row in [INVARIANTS.md](INVARIANTS.md) names the tests; or a GitHub Actions run of this repository, by number. A few rows name something else instead: a dated research note, an ADR, or a recount described in the row.
 - **no proof** means that the repository holds no txid, file or test for the claim. The claim may still be true; nobody can check it here.
 - An invariant marked UNTESTED in INVARIANTS.md is a design goal. It is never given here as a proof.
 
@@ -47,11 +47,13 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | 0 | ≈ 1.8 s with a warm key | `7fc85684`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` (1,821 ms) | n=1 |
 | 0 | Exit: ADR-0004 accepted | Status line of [ADR-0004](adr/0004-wallet-library.md) | |
 | 1 | Payment from a separate wallet received; daemon split into 4 notes | `7d53e16a`, `f67ef445` | The lookup shows the transactions, not the note count |
-| 1 | Exit: stays synced on testnet (~9 min) | **no proof**: no log of that run was kept | Later runs show sync rounds (`results/20261111T1759Z-tor-live-transcript.txt`, `results/20261119T2030Z-agent-api-flood.md`), not this one |
+| 1 | Exit: stays synced on testnet (~9 min) | **no proof**: no log of that run was kept | A later run shows repeated sync rounds (`results/20261119T2030Z-agent-api-flood.md`), not this one |
 | 1 | Exit: key never in env, args, logs | I-004, I-005, I-006, I-007 | I-007 does not exercise payment building offline |
 | 1 | Exit: concurrent-spend capacity measured (4 payments in 31 s) | `6afff179`, `5fae205d`, `4578694a`, `e0547366` (three consecutive blocks) | **no proof** for the 31 s and the rejected 5th payment: no transcript was kept |
+| 1 | 17 tests, incl. 5 secret-leak tests | Counted again on 2026-12-22 at commit 083ef8c: same numbers | A count, not a run |
 | 1 | CI matrix on Linux, macOS, Windows | Actions run 42934043040 (commit 083ef8c, 2026-11-11, success) | CI runs on pull requests are Linux only now |
-| 2 | Exit: guard suite green, incl. deletion, corruption, replay | I-010 to I-023, I-030 to I-034, I-059 | |
+| 2 | Exit: guard suite green, incl. deletion, corruption, replay | I-010 to I-023, I-030 to I-034, I-059; Actions run 42935585054 (tests passed at the end of the phase) | |
+| 2 | 32 unit and 9 process-level fail-closed tests | Counted again on 2026-12-22 at commit c429571: same numbers | A count, not a run |
 | 2 | Live payments approved | `5ed13c9d`, `84feef0b` | |
 | 2 | Payee swap, unlisted domain, budget overrun denied live; `ledger verify` OK | **no proof** for that run: no transcript was kept | Later runs show a payee swap and an unlisted domain refused (`results/20261112T1119Z-local-playground-transcript.txt`) |
 | 2 | CI green on Linux, macOS, Windows at the end of the phase | Actions run 42935585054 (commit c429571, 2026-11-11, success) | |
@@ -59,7 +61,7 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | 2.5 | Split prove+sign 8.8 s → 1.8 s with pre-warm | `0f9832bd` for the split | **no proof** for the two timings: no file holds them |
 | 2.5 | Kill switch and policy-change audit | I-021, I-023; the live kill switch is in both isolation demo transcripts (phase 4) | The SIGUSR1 path (I-060) has no automated test |
 | 3 | Strict x402 client, flow, socket API | I-050 to I-058 | |
-| 3 | Live session: status, check, free fetch, http refusal over the 0600 socket | **no proof**: no transcript was kept | The playground transcript shows an http refusal in a later run |
+| 3 | Live session: status, check, free fetch, http refusal over the 0600 socket | **no proof**: no transcript was kept | A later run shows status, a dry-run refusal and an http refusal (`results/20261112T1119Z-local-playground-transcript.txt`) |
 | 3 | Exit: pays a CipherPay-style testnet endpoint | `5328146d`, `b0150d33`, `results/20261120T0115Z-gate2-cipherpay-transcript.txt` | CipherPay's code run locally. **no proof** against a public CipherPay endpoint (none was found) |
 | 3 | Exit: pays the mock merchant | `b8350d4f`, `5f529d7e` | |
 | 4 | Exit: every attack scenario fails | Native Linux: `results/20261124T1326Z-native-linux-demo-transcript.txt` (20 PASS, exit 0). WSL2: `results/20261111T1407Z-phase4-demo-transcript.txt` (20 PASS) | WSL2 is outside the claim (ADR-0023). Limits of the native host: [../results/README.md](../results/README.md) |
@@ -70,17 +72,18 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | 5 | Tor for lightwalletd and merchants | I-090, I-091, I-092, `results/20261111T1759Z-tor-live-transcript.txt` | Circuit isolation was not observed on the wire |
 | 5 | A paid payment over Tor | **no proof**: not done (#19) | |
 | 5 | Tor latency benchmark | `results/1794425676-tor-latency-i7-8750H-wsl2.json` | n=5, one machine, no paid payment |
-| 5 | Hardened systemd unit with a human unlock | I-072, I-073, `results/20261111T1903Z-systemd-unit-transcript.txt` (17 PASS) | |
-| 5 | Paid payment under the systemd unit | `7fc85684`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` | |
+| 5 | Hardened systemd unit with a human unlock | I-072, I-073, `results/20261111T1903Z-systemd-unit-transcript.txt` (17 PASS) | WSL2 only, outside the isolation claim (ADR-0023); debug build |
+| 5 | Paid payment under the systemd unit | `7fc85684`, `results/20261111T1940Z-paid-under-systemd-transcript.txt` | WSL2, one payment, demo merchant |
 | 5 | Coarse wallet birthday | I-043, `results/20261111T1945Z-birthday-bucket-sync.txt` | Sync cost is n=1 |
 | 5 | `--allow-mainnet` opt-in | I-042 | |
 | 5 | Ledger-truncation cross-check | I-034 | |
 | 5 | Hardening tests | I-007, I-041, I-057, I-058 | |
 | 5 | Python and TypeScript SDKs, MCP adapter | Actions run 43043264871 (commit b5c93da, success); live MCP payment `6a0c0d87` | |
-| 5 | Reproducible Linux release artifacts | `results/20261111T2130Z-reproducible-build.txt` | |
+| 5 | Reproducible Linux release artifacts | `results/20261111T2130Z-reproducible-build.txt` | One runner image, commit f7de5cf; not across machines, and the release workflow has not run again since the switch to aws-lc |
 | 5 | Provenance attestation | **no proof**: not created | |
 | 5 | Local playground | `5d6c572b`, `6a0c0d87`, `results/20261112T1119Z-local-playground-transcript.txt` | No isolation by design |
 | 5 | Agent API limits against a running daemon | I-061, I-133, `results/20261119T2030Z-agent-api-flood.md`, `results/20261119T2030Z-agent-api-flood-client.rs` | No payment or merchant body in that run |
+| 5 | Reservations interrupted by shutdown are settled (#22) | I-024, I-062, I-175 | [AUDIT.md](AUDIT.md) section 6 lists the residual limits and what was reviewed, not tested |
 | 5 | External audit, mainnet use, release tag, installers | **no proof**: not done | |
 | After 5 | Error contract (ADR-0029) | I-143 | |
 | After 5 | `zenvoyd doctor` (ADR-0028) | I-145 to I-160, I-210, I-212 | **no proof** on a native host: not run. [INVARIANTS.md](INVARIANTS.md) says the root-only engine test has not run either |
@@ -92,7 +95,7 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | After 5 | Self-pause on an unauthorised spend (#186) | I-211 | |
 | After 5 | ZIP 2009 fee (ADR-0038) | I-201, `16c3ce37`, `2ee06413` | Testnet only |
 | After 5 | Policy acceptance (ADR-0039) | I-206 | |
-| After 5 | Hybrid post-quantum TLS (ADR-0040) | I-207, `results/20261208T1506Z-lightwalletd-pq-handshake-transcript.txt` (zenvoyd), `results/20261208T1137Z-pq-tls-handshake-transcript.txt` (spike client); size cost in `results/20261208T1616Z-aws-lc-release-build-size-and-reproducibility.md` | **no proof** for the Tor paths: read from the dependencies, not measured |
+| After 5 | Hybrid post-quantum TLS (ADR-0040) | I-207, `results/20261208T1506Z-lightwalletd-pq-handshake-transcript.txt` (zenvoyd), `results/20261208T1137Z-pq-tls-handshake-transcript.txt` (spike client); size cost in `results/20261208T1616Z-aws-lc-release-build-size-and-reproducibility.md` | **no proof** for the Tor paths: read from the dependencies, not measured. zenvoyd was measured against testnet.zec.rocks only, and its merchant client in-process only |
 | After 5 | Ironwood-only funding | I-208, I-209 | |
 
 ## Index: claims in README, AUDIT and MAINNET-READINESS
@@ -101,16 +104,17 @@ Only claims that rest on a transaction, a measurement or a run, and that the tab
 
 | Document | Claim | Proof | What it does not show |
 |---|---|---|---|
-| [README](../README.md) | Paid x402 works end to end on testnet | `b8350d4f`, `7fc85684`, `5328146d`, `5f529d7e` | |
+| [README](../README.md) | Paid x402 works end to end on testnet | `b8350d4f`, `7fc85684`, `5328146d`, `5f529d7e` | Demo sellers or CipherPay's code run locally; no public third-party merchant |
 | README | The isolation property, under its deployment requirement | I-070, I-071, I-130, I-131, `results/20261124T1326Z-native-linux-demo-transcript.txt` | One host, one run |
-| README | The quickstart takes about 30 minutes | **no proof**: no timed run was recorded | |
+| README | The quickstart takes about 30 minutes | `results/20261112T1119Z-local-playground-transcript.txt` (11:01 to 11:20 UTC, empty playground directory to paid fetch) | One run, under WSL2, with an incremental build on a machine already set up; **no proof** for the empty machine the quickstart starts from |
+| README | No macOS or Windows CI run in the last 200 runs | Checked again on 2026-12-22 with `gh run list`: still none | A moving window; true on that date |
 | [AUDIT](AUDIT.md) | 1,092 Rust, 36 Python, 30 TypeScript and 34 MCP test functions at a383dba | Counted again on 2026-12-22 at that commit with the grep AUDIT describes: same numbers | A count, not a run |
-| AUDIT | systemd unit: 17 checks, exposure 1.2 | `results/20261111T1903Z-systemd-unit-transcript.txt` | |
+| AUDIT | systemd unit: 17 checks, exposure 1.2 | `results/20261111T1903Z-systemd-unit-transcript.txt` | WSL2 only, outside the isolation claim; debug build |
 | AUDIT | Daemon memory by phase | I-133, `results/20261119T2030Z-agent-api-flood.md` | One machine |
-| AUDIT | 16 unread answers measured 0.8 to 0.9 GiB | **no proof**: the figure is stated in the ADRs too, with no raw file | |
+| AUDIT | 16 unread answers measured 0.8 to 0.9 GiB | **no proof**: the figure is stated in ADR-0017 too, with no raw file | |
 | AUDIT | Container hardening checks in CI | Actions run 50514933044 (commit d66231b, job `docker`, success) | Not an attack demo |
-| [MAINNET-READINESS](MAINNET-READINESS.md) | Payment valid after testnet NU8 | `ca3758bb` | |
+| [MAINNET-READINESS](MAINNET-READINESS.md) | Payment valid after testnet NU8 | `ca3758bb` | One `zenvoyd send` from a debug build; no merchant contacted |
 | MAINNET-READINESS | NU8 date on mainnet | **no proof**: UNVERIFIED there too | |
 | MAINNET-READINESS | Any mainnet flow | **no proof**: no mainnet txid exists | |
 
-[../results/check-proof.sh](../results/check-proof.sh) checks that every file, txid and invariant this page cites exists. It does not check that a proof supports its claim; a reader has to.
+[../results/check-proof.sh](../results/check-proof.sh) checks that every `results/` file, relative link, txid and invariant this page cites exists. It does not check heights, Actions runs or anchors, nor that a proof supports its claim; a reader has to.
