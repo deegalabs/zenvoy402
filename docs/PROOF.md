@@ -52,7 +52,7 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | 1 | Exit: concurrent-spend capacity measured (4 payments in 31 s) | `6afff179`, `5fae205d`, `4578694a`, `e0547366` (three consecutive blocks) | **no proof** for the 31 s and the rejected 5th payment: no transcript was kept |
 | 1 | 17 tests, incl. 5 secret-leak tests | Counted again on 2026-12-22 at commit 083ef8c: same numbers | A count, not a run |
 | 1 | CI matrix on Linux, macOS, Windows | Actions run 42934043040 (commit 083ef8c, 2026-11-11, success) | CI runs on pull requests are Linux only now |
-| 2 | Exit: guard suite green, incl. deletion, corruption, replay | I-010 to I-023, I-030 to I-034, I-059; Actions run 42935585054 (tests passed at the end of the phase) | |
+| 2 | Exit: guard suite green, incl. deletion, corruption, replay | I-010 to I-023, I-030 to I-034, I-059 (the tests as they are now); Actions run 42935585054 (the suite as it was at the end of the phase) | Some of the tests these rows name were added after that run (for example those of I-034 and I-059) |
 | 2 | 32 unit and 9 process-level fail-closed tests | Counted again on 2026-12-22 at commit c429571: same numbers | A count, not a run |
 | 2 | Live payments approved | `5ed13c9d`, `84feef0b` | |
 | 2 | Payee swap, unlisted domain, budget overrun denied live; `ledger verify` OK | **no proof** for that run: no transcript was kept | Later runs show a payee swap and an unlisted domain refused (`results/20261112T1119Z-local-playground-transcript.txt`) |
@@ -107,7 +107,7 @@ Only claims that rest on a transaction, a measurement or a run, and that the tab
 | [README](../README.md) | Paid x402 works end to end on testnet | `b8350d4f`, `7fc85684`, `5328146d`, `5f529d7e` | Demo sellers or CipherPay's code run locally; no public third-party merchant |
 | README | The isolation property, under its deployment requirement | I-070, I-071, I-130, I-131, `results/20261124T1326Z-native-linux-demo-transcript.txt` | One host, one run |
 | README | The quickstart takes about 30 minutes | `results/20261112T1119Z-local-playground-transcript.txt` (11:01 to 11:20 UTC, empty playground directory to paid fetch) | One run, under WSL2, with an incremental build on a machine already set up; **no proof** for the empty machine the quickstart starts from |
-| README | No macOS or Windows CI run in the last 200 runs | Checked again on 2026-12-22 with `gh run list`: still none | A moving window; true on that date |
+| README | No macOS or Windows CI run started by hand in the last 200 runs | Checked again on 2026-12-22 with `gh run list`: no `workflow_dispatch` run of CI among them | A moving window, true on that date. Older pull request and push runs inside it did run macOS and Windows jobs |
 | [AUDIT](AUDIT.md) | 1,092 Rust, 36 Python, 30 TypeScript and 34 MCP test functions at a383dba | Counted again on 2026-12-22 at that commit with the grep AUDIT describes: same numbers | A count, not a run |
 | AUDIT | systemd unit: 17 checks, exposure 1.2 | `results/20261111T1903Z-systemd-unit-transcript.txt` | WSL2 only, outside the isolation claim; debug build |
 | AUDIT | Daemon memory by phase | I-133, `results/20261119T2030Z-agent-api-flood.md` | One machine |
