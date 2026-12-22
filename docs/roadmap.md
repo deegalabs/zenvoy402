@@ -1,6 +1,6 @@
 # Roadmap
 
-Each phase ends with **evidence**, not a feeling of done. Mainnet is opt-in and not ready (see [MAINNET-READINESS.md](MAINNET-READINESS.md)); every claim here rests on testnet evidence. Status updated 2026-12-14.
+Each phase ends with **evidence**, not a feeling of done. Mainnet is opt-in and not ready (see [MAINNET-READINESS.md](MAINNET-READINESS.md)); every claim here rests on testnet evidence. Where the proof of each result and exit criterion is, and which have none: [PROOF.md](PROOF.md#index-roadmap-phases-and-exit-criteria). Status updated 2026-12-14.
 
 ## Phase 0 — Ironwood spend spike (de-risk first) — ✅ DONE 2026-11-10
 
