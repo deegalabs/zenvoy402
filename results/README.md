@@ -1,6 +1,6 @@
 # Results
 
-Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a file here, to a txid in [../docs/PROOF.md](../docs/PROOF.md), or to a dated research note that lists its raw samples. Single-run numbers (for example broadcast → mined ≈ 36 s, n=1) are only in the Phase 0 research note, not in a file here.
+Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a file here, to a txid in [../docs/PROOF.md](../docs/PROOF.md), or to a dated research note that lists its raw samples; the known exceptions are the "no proof" rows of the [index in PROOF.md](../docs/PROOF.md#index-roadmap-phases-and-exit-criteria). Single-run numbers (for example broadcast → mined ≈ 36 s, n=1) are only in the Phase 0 research note, not in a file here.
 
 ## Files
 
@@ -11,6 +11,12 @@ Raw benchmark outputs. Every number quoted in docs, ADRs or posts points to a fi
 `20261124T1326Z-native-linux-demo-transcript.txt`: the isolation attack demo on native Linux (#32), recorded on a Vercel Sandbox microVM (Ubuntu 26.04.1, kernel 6.18.56, own kernel, not WSL), built from cc80b33 (`git archive` of origin/main, release build). 20 PASS, 0 FAIL, exit 0; every precondition line CHECK. Its only header is what the run printed: three comment lines at the top and the exit code at the end. What it does not show: a production or bare-metal host (in the maintainers' assessment, not tested by the demo, root on that host is reachable by the sandbox provider's control plane and not by the agent account); a long-lived deployment (the sandbox was removed after the run); the systemd unit or Docker Compose (the daemon ran from `run-demo.sh`). Two environment steps were taken outside the scripts: `/usr/local/bin` was chowned to root and the data dir was created by hand (the setup defect, fixed in 9a215bd; the built source cc80b33 predates that fix). A4 (the repeated-payment loop check) differs from the WSL2 run: the fresh wallet's note split ran in the same 24 h window and its fee ceiling counts against the budget (I-098), so 100,000 of the 150,000-zat budget was used after the one paid request and attempt 1 was already `budget_exhausted`. The transcript shows the 100,000 total and 75,000 for the merchant; that the other 25,000 is the split's fee ceiling is inferred by subtraction (the transcript does not print the split).
 
 `20261120T0115Z-gate2-cipherpay-transcript.txt`: gate 2, one paid x402 payment on testnet against CipherPay's open-source middleware (`@cipherpay/x402`, git f9b944af) and a self-hosted CipherPay facilitator (cipherpay-api, git 0f2f1fa2), all local in Docker (`demo/gate2-cipherpay/run.sh`, DEMO ONLY). The facilitator read the chain through our explorer shim over lightwalletd, not through its own explorer; not an isolation demonstration.
+
+`20261222T1112Z-proof-txid-recheck.txt`: read-only lookup of every txid in [../docs/PROOF.md](../docs/PROOF.md), with its height. Its header says what it does not show.
+
+`check-proof.sh`: checks, offline, that every file, txid and invariant PROOF.md cites exists, and that every file here is cited there. Run it after changing PROOF.md or adding a file here: `results/check-proof.sh`. A txid added later needs its own lookup row in the re-check file, or the script fails. CI does not run it.
+
+Files not described on this page (systemd unit, Tor, birthday sync, reproducible build, playground, pending-store cost, post-quantum handshakes, aws-lc size) are listed in PROOF.md next to the claim each one supports.
 
 ## Proving benchmark (`zenvoy-bench`)
 
