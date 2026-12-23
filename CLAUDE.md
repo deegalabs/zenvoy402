@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Zenvoy402** is a local-first Rust daemon (`zenvoyd`) that lets AI agents pay HTTP 402 / x402 paywalls with **shielded Zcash (Ironwood pool)**. The property this project is built around (see the [ecosystem research](docs/research/2026-11-10-competitive-analysis.md)):
 
-> A hijacked agent with shell access **cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments** — because those live behind an OS-level boundary (separate service user / container), not behind code the agent can bypass.
+> A hijacked agent with shell access **cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments** — because those live behind an OS-level boundary (a separate service user), not behind code the agent can bypass.
 >
 > This holds under a deployment requirement (ADR-0023): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL.
 
@@ -120,6 +120,8 @@ Target architecture:
                                               │ x402 client ─▶ merchant (HTTPS, Tor)          │
                                               └──────────────────────────────────────────────┘
 ```
+
+The isolation claim is made for the separate service user only; the container shapes are outside it until they are reviewed again.
 
 Demo (DEMO ONLY code, never product):
 - [demo/merchant](demo/merchant) — x402 v2 seller: HTTPS with a local demo CA, memo-bound nonce per challenge, verification by trial decryption with its UFVK, hostile `/rogue` and `/pricey` routes.
