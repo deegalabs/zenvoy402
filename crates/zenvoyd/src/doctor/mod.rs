@@ -410,7 +410,7 @@ pub static WAITING: &[(&CheckDef, &str)] = &[
     ),
     (
         &LOG_01,
-        "not built: it needs the log flag of PR #85, not merged",
+        "not built yet (the log flag it needs, --log-payment-detail, arrived with PR #85)",
     ),
 ];
 
@@ -428,7 +428,7 @@ pub static CHECKS: &[&CheckDef] = &[
 pub static NOT_COVERED: &[&str] = &[
     "ledger integrity chain: needs the passphrase; run `zenvoyd ledger verify`",
     "ledger structure: not read by the doctor",
-    "memory and logs sections: registered, not built (MEM-* are not built yet, LOG-01 waits for PR #85)",
+    "memory and logs sections: registered, not built (MEM-* and LOG-01 are not built yet)",
     "unit properties outside UNIT-03's reference table: not compared",
     "the operator's login outside its home and runtime directory: not checked; OPER-03 covers \
      the home directory and OPER-04 /run/user/<uid> only",

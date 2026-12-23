@@ -44,7 +44,7 @@ Carried into Phase 3: decision log with a stable `type` + `human_readable` field
 
 Result: `zenvoy-x402` (strict client profile + memo-binding extension, docs/spec/x402-zcash-client.md), `pay_and_fetch` flow, single wallet owner (closes #5), https fetcher, socket/named-pipe agent API with `pay_and_fetch` / `check` / `status` (`check` was later removed in favour of `pay_and_fetch` with `dry_run`, #79, [API.md](API.md#versioning)), `zenvoyd agent` reference client, ADR-0011, docs/API.md. Live testnet session: status, check allowed/denied, free fetch passthrough, http refusal over the 0600 socket.
 
-**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint was found (as of 2026-11-13, ADR-0002), and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
+**Moved to Phase 4:** the paid end-to-end against a merchant. No public CipherPay testnet endpoint was found (as of 2026-11-13, ADR-0002; on 2026-12-23 CipherPay's documentation describes a hosted testnet for registered merchants, against which no payment has been made, see the ADR's amendment of that date), and a meaningful test needs a seller that issues x402 v2 challenges over HTTPS and verifies by trial decryption — that is the Phase 4 mock merchant.
 
 Original plan:
 

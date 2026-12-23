@@ -1409,7 +1409,7 @@ impl Guard {
                     })?;
                     report.committed.push((id, txid));
                 }
-                // NU8-243-S1: a payee that no longer decodes (a pin an earlier decoder read, such
+                // #243: a payee that no longer decodes (a pin an earlier decoder read, such
                 // as one with nonzero padding bits before zcash_address 0.15) matches no wallet
                 // record, so the missing match shows nothing: the reservation stays open and
                 // counts until the operator acts.
@@ -1660,7 +1660,7 @@ mod tests {
     use super::*;
 
     // A payee that decodes (the Orchard-only `UA` of the payee tests): reconciliation releases
-    // only a reservation whose payee decodes (NU8-243-S1), so a placeholder would release nothing.
+    // only a reservation whose payee decodes (#243), so a placeholder would release nothing.
     const PAY_TO: &str = "utest1ksj9xh8902883qam6amxxvwnmtxaj3zfs3vpug5zu020v5uzurdxkmx2v2e90twrpyupzpcw9z2hevd3m9835rjjmjk8twrvccrj50r7";
     const T0: u64 = 1_800_000_000;
     /// The `max_fee_zats` of the test policy: every approval also counts this much. A realistic
@@ -4318,10 +4318,10 @@ max_price_zats = 100000
     }
 
     // A payee recorded in another letter case is the pinned payee, for open reservations and
-    // commits alike; any other difference is another payee. `PAY_TO` decodes (NU8-243-S1), so
+    // commits alike; any other difference is another payee. `PAY_TO` decodes (#243), so
     // this runs the decoded arm of `same_payee` (an all-uppercase Bech32m string reads as its
     // lowercase form); the first assertions keep the text arm for payees that do not decode
-    // (placeholders only: the loader refuses such a pin) case-insensitive (NU8-243-R1).
+    // (placeholders only: the loader refuses such a pin) case-insensitive (#243).
     #[test]
     fn a_payee_recorded_in_another_letter_case_is_the_pinned_payee() {
         assert!(payee_key("utest1abc").is_none());
@@ -4412,7 +4412,7 @@ max_price_zats = 100000
     // #186, #243: the payee rule reads network and receivers, not the text, so another valid
     // encoding of the same receivers is the same payee even when it differs by more than letter
     // case: here the Revision 2 encoding of `UA`'s Orchard item. Revision and metadata are not
-    // compared (finding NU8-243-O1). A text comparison, exact or case-insensitive, fails this.
+    // compared. A text comparison, exact or case-insensitive, fails this.
     #[test]
     fn the_revision_2_encoding_of_the_pin_is_the_same_payee() {
         use zcash_address::unified::{self, Container, Encoding};
@@ -4511,11 +4511,11 @@ max_price_zats = 100000
         }
     }
 
-    /// NU8-243-S1: a reservation made in an earlier process for a pin that no longer decodes
+    /// #243: a reservation made in an earlier process for a pin that no longer decodes
     /// (nonzero padding bits, read before zcash_address 0.15) matches no wallet record, not even
     /// the canonical record of the same payment, so reconciliation cannot show it was never
     /// built. It is neither committed nor released: it stays open and counts toward the budget
-    /// until the operator acts (Daniel's decision 2026-12-19, fix (a)).
+    /// until the operator acts (the maintainer's decision, 2026-12-19).
     #[test]
     fn a_stale_reservation_whose_payee_no_longer_decodes_is_never_released() {
         for pin in UA_OTHER_ENCODINGS {
@@ -4540,7 +4540,7 @@ max_price_zats = 100000
     }
 
     /// A string that decodes never matches one that does not, whatever their text: an address
-    /// and a non-address are two payees (#186, ZV-186-T1). Red-checked 2026-12-16: it fails
+    /// and a non-address are two payees (#186). Red-checked 2026-12-16: it fails
     /// when the mixed arm of `same_payee` answers true.
     #[test]
     fn an_address_never_matches_a_string_that_does_not_decode() {

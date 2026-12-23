@@ -41,6 +41,8 @@ The client refuses an option whose payment proof would exceed 4096 bytes, before
 
 The `payTo` and `amount` from the challenge are **never trusted on their own**: the guard (ADR-0010) checks `payTo` against the payee pinned for the request's domain and the amount against the per-call / price caps before anything is built.
 
+**For sellers:** serve one stable `payTo` per domain. The operator pins that address in the policy, and a 402 that carries any other address, a fresh one per payment included, is refused. A pinned address is public by design; what that exposes, and why per-payment addresses are not adopted, is in the ADR-0010 amendment of 2026-12-23.
+
 ## 3. Memo-binding extension (optional)
 
 Purpose: in the base scheme a payment is checked by amount and payee only. With this extension a payment is accepted for exactly one challenge, and a challenge belongs to exactly one request.

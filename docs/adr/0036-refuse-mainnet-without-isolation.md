@@ -1,6 +1,6 @@
 # ADR-0036: Refuse mainnet when the start-up facts show no boundary
 
-- **Status:** Accepted (founders' decision relayed by the coordinator, 2026-11-23)
+- **Status:** Accepted (founders' decision, 2026-11-23)
 - **Date:** 2026-11-23
 - **Refs:** ADR-0023 (isolation precondition), ADR-0028 decision 14 (start-up warning), ADR-0016 (Docker Compose), I-042, invariant 2; research note "ecosystem code reading" items 3-4
 

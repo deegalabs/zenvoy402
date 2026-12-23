@@ -35,3 +35,4 @@ The checks are a guard against honest mistakes, not against an agent that alread
 - `docs/INVARIANTS.md` rows I-130 and I-131 cover the script checks (tested by `demo/test-isolation-checks.sh`).
 - Open: `zenvoyd doctor` (#34) for installed-system checks; a native-Linux transcript (#32).
   *Note 2026-11-28:* the native-Linux transcript exists: `results/20261124T1326Z-native-linux-demo-transcript.txt` (2026-11-24, #32), with the host trust boundary stated in the note under decision 1. `zenvoyd doctor` (#34) stays open.
+  *Note 2026-12-23 (#218):* that run was built from commit cc80b33 (2026-11-23; the transcript's second line names the source and the binary's sha256). It is evidence for that build on that host and does not cover later builds; no later build has been run through the demo on a native host.

@@ -82,6 +82,8 @@ say what the human must see, and there is no reload yet: every change goes throu
   with it until the demo is run again. Migration in [MIGRATIONS.md](../MIGRATIONS.md).
 - A systemd start under an unaccepted policy fails, and the journal shows the error; nothing is
   paid.
+
+*Note 2026-12-23 (#218):* the native-Linux run cited above (`results/20261124T1326Z-native-linux-demo-transcript.txt`) was built from commit cc80b33.
 - Rule 7 of ADR-0018 becomes concrete for restarts: any change, tightening or loosening, needs
   acceptance. A future reload ADR may let a proven tightening apply at once.
 - Invariant I-206.

@@ -9,18 +9,18 @@ use super::sys::{FakeSys, SysError};
 use super::*;
 
 pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash
-daniel:x:1000:1000::/home/daniel:/bin/bash
+opuser:x:1000:1000::/home/opuser:/bin/bash
 polkitd:x:997:997::/:/usr/sbin/nologin
 zenvoy:x:998:998::/var/lib/zenvoy:/usr/sbin/nologin
 agent:x:1001:1001::/home/agent:/bin/bash
 ";
 pub const GROUP: &str = "root:x:0:
-adm:x:4:daniel
-sudo:x:27:daniel
+adm:x:4:opuser
+sudo:x:27:opuser
 docker:x:999:
 polkitd:x:997:
 zenvoy:x:998:
-daniel:x:1000:
+opuser:x:1000:
 agent:x:1001:
 zenvoy-agents:x:1500:agent
 ";
@@ -236,10 +236,10 @@ pub const EACCES: Result<(), i32> = Err(13);
 fn probe_host(s: &mut FakeSys) {
     s.file("/proc/sys/fs/suid_dumpable", 0, 0, 0o644, "2\n")
         .dir("/home", 0, 0, 0o755)
-        .dir("/home/daniel", 1000, 1000, 0o750)
-        .probe("/home/daniel", Access::Read, EACCES)
-        .probe("/home/daniel", Access::Exec, EACCES)
-        .probe("/home/daniel", Access::Write, EACCES)
+        .dir("/home/opuser", 1000, 1000, 0o750)
+        .probe("/home/opuser", Access::Read, EACCES)
+        .probe("/home/opuser", Access::Exec, EACCES)
+        .probe("/home/opuser", Access::Write, EACCES)
         .probe("/home", Access::Write, EACCES)
         // The operator's runtime directory, as logind creates it (OPER-04).
         .dir("/run/user", 0, 0, 0o755)

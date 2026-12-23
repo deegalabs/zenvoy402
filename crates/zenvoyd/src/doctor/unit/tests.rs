@@ -395,9 +395,9 @@ fn trust01_pass_fail_and_not_checked() {
 
     // A CA file the daemon trusts, named in ExecStart, owned by the operator.
     let mut argv = reference_argv().join(" ");
-    argv.push_str(" --extra-root-ca /home/daniel/ca.pem");
+    argv.push_str(" --extra-root-ca /home/opuser/ca.pem");
     let (mut s, o) = with_argv(&argv);
-    s.file("/home/daniel/ca.pem", 1000, 1000, 0o644, "");
+    s.file("/home/opuser/ca.pem", 1000, 1000, 0o644, "");
     let r = go(&s, &o);
     assert_eq!(
         st(&r, "TRUST-01"),
@@ -433,9 +433,9 @@ fn trust02_pass_fail_and_not_checked() {
 
     // A copy in the operator's home: FAIL for the walk, "no" for the comparison.
     let (mut s, o) = reference();
-    s.dir("/home/daniel/bin", 1000, 1000, 0o755)
-        .file("/home/daniel/bin/zenvoyd", 1000, 1000, 0o755, "")
-        .link("/proc/self/exe", 0, "/home/daniel/bin/zenvoyd");
+    s.dir("/home/opuser/bin", 1000, 1000, 0o755)
+        .file("/home/opuser/bin/zenvoyd", 1000, 1000, 0o755, "")
+        .link("/proc/self/exe", 0, "/home/opuser/bin/zenvoyd");
     let r = go(&s, &o);
     assert_eq!(st(&r, "TRUST-02"), Status::Fail);
     assert!(r
@@ -556,7 +556,7 @@ fn unit03_fails_once_per_difference() {
         ),
         (vec![("User", Some(""))], "no_user"),
         (vec![("User", Some("root"))], "root_user"),
-        (vec![("User", Some("daniel"))], "user_differs"),
+        (vec![("User", Some("opuser"))], "user_differs"),
         (vec![("Group", Some(""))], "no_group"),
     ] {
         let (s, o) = with_show(&over);
