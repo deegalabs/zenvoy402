@@ -98,7 +98,7 @@ Progress (2026-11-11):
 **Shipped** (each with its ADR; tests and invariants in [INVARIANTS.md](INVARIANTS.md)):
 - agent API error contract with `retryable` and `owner_action` (ADR-0029, status Proposed);
 - deployment self-test `zenvoyd doctor`, platform, accounts, operator, files, trust and unit sections (ADR-0028; the memory and logs sections are not built; open in #34 and #103);
-- pending payments kept across restarts, so a retried request presents its proof instead of paying again (ADR-0030);
+- pending payments kept across restarts, so a retried request presents its proof instead of paying again until the entry expires (ADR-0030);
 - the guard's clock held to the wallet's chain view (ADR-0031);
 - merchant connections only to publicly routable addresses (ADR-0034);
 - mainnet refused when the start-up facts show no boundary (ADR-0036);

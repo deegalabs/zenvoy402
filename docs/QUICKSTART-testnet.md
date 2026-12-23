@@ -200,7 +200,7 @@ The script logs go to a fresh 0700 directory under `/var/log` (printed at the st
 | `run as root` | The merchant needs port 443 and `/etc/hosts`. In WSL: `wsl -d Ubuntu -u root` |
 | `port 443 is already in use` | Another demo merchant is running. Find it with `ss -ltnp 'sport = :443'` |
 | `try`: `daemon not running` | Run `start` in another terminal and wait for `agent API listening` |
-| `try`: `payment_failed` | `message` says which case it is. Read it and `retryable` in the answer before running `try` again: when `retryable` is false, do not retry (in one case a retry is a new payment). The cases are in [API.md](API.md#error-codes). The daemon log redacts the cause unless the daemon runs with `--log-payment-detail` |
+| `try`: `payment_failed` | `message` says which case it is. Read it and `retryable` in the answer before running `try` again: when `retryable` is false, do not retry (in one case a retry is a new payment). The cases are in [API.md](API.md#error-codes). The daemon log redacts the cause unless the daemon runs with `--log-payment-detail` (the playground's `start` does not pass it) |
 | `try`: `fetch_failed` | The merchant is not running or `api.zenvoy-demo.test` does not resolve. Check `~/.zenvoy-playground/merchant.log`. WSL rewrites `/etc/hosts` on restart, and `start` restores the entry |
 | `address`: `wallet not initialized` | Start the daemon once; it creates the account on first run |
 | `ledger … in use` | The daemon holds the ledger lock. Stop it before running `ledger`, `pause` or `resume` |
