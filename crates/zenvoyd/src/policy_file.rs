@@ -239,12 +239,12 @@ mod tests {
         }
     }
 
-    // #211, #243 (Daniel's decision 2026-12-19): zcash_address 0.15 decodes a ZIP 273
+    // #211, #243 (the maintainer's decision 2026-12-19): zcash_address 0.15 decodes a ZIP 273
     // post-quantum P2SH item (typecode 0x04), in a Revision 2 Unified Address and, as a consumer,
     // beside an Orchard item in Revision 0. zenvoyd supports neither that receiver nor the
     // Revision 2 forms (the client profile offers only a `utest1` / `u1` payTo,
     // docs/spec/x402-zcash-client.md section 2), so such a pin refuses the whole policy, with a
-    // message that says what to pin instead. Before, both loaded (finding NU8-243-S2).
+    // message that says what to pin instead. Before, both loaded.
     #[test]
     fn a_pin_with_a_pq_p2sh_receiver_refuses_the_whole_policy() {
         use zenvoy_wallet::{fixture_payee_ua, fixture_ua_carries, ExtraReceiver};

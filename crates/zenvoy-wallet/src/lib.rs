@@ -169,7 +169,7 @@ pub fn recorded_encoding(to: &str) -> Option<String> {
 }
 
 /// A form of Unified Address the daemon refuses as a pin although the wallet could pay its
-/// Orchard receiver (#211, Daniel's decision 2026-12-19).
+/// Orchard receiver (#211, the maintainer's decision 2026-12-19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnsupportedPinForm {
     /// It carries a ZIP 273 post-quantum P2SH receiver (typecode 0x04), in any revision.
@@ -228,7 +228,7 @@ pub enum ExtraReceiver {
     /// The same PQ P2SH item in a Revision 0 Unified Address (`utest1…`, testnet only):
     /// [`FIXTURE_R0_PQ_P2SH_UA`]. A producer must not write one, but a consumer accepts it beside
     /// an Orchard item (zcash_address 0.15 `DataTypecode::PqP2sh`), and the x402 profile's
-    /// `utest1` prefix check lets it through (#211, finding NU8-243-S2).
+    /// `utest1` prefix check lets it through (#211).
     PqP2shInR0,
     /// An item of a typecode no release defines (0x10).
     Unknown,
