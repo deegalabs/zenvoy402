@@ -139,7 +139,8 @@ cmd_address() {
   echo
   note "Run (on another machine with Node.js; version 1.2.1 was the one used on 2026-11-17):  npx zcash-faucet@1.2.1 $addr"
   note "It solves a proof-of-work and sends 0.1 TAZ in about a minute. The daemon sees the coins"
-  note "after a block or two, splits them into 4 notes, and payments work once that split is mined."
+  note "after a block or two, splits them into 4 notes once they have 10 confirmations, and payments"
+  note "work once that split is confirmed."
 }
 
 cmd_start() {
@@ -191,7 +192,8 @@ cmd_try() {
   fi
   if [ "${notes:-0}" -lt 1 ]; then
     note "No spendable notes yet. Fund the wallet ('$ME address' prints the faucet command), wait"
-    note "for the daemon's split to be mined (watch its log), then run 'try' again."; exit 1
+    note "for the daemon's split to be confirmed, then run 'try' again: spendable_notes above must be"
+    note "above 0. The daemon log shows 'split broadcast' when the split is sent, not when it confirms."; exit 1
   fi
 
   say "2. Agent asks for a paid resource: zenvoyd pays the 402 and returns the content"
@@ -203,8 +205,10 @@ cmd_try() {
     pass "paid and received the resource"
     note "txid $txid (shielded: a block explorer shows the transaction, not amount, sender or memo)"
   elif [ "$(field code "$out")" = payment_failed ]; then
-    fail "paid fetch: the wallet could not pay yet. Coins need confirmations: wait until the daemon"
-    note "log shows ironwood_spendable above 0"
+    fail "paid fetch: payment_failed. Read \"message\" and \"retryable\" in the answer above before"
+    note "running 'try' again: when retryable is false, do not retry (in one case a retry is a new"
+    note "payment). The cases are listed under payment_failed in docs/API.md. The daemon log redacts"
+    note "the cause unless the daemon runs with --log-payment-detail."
   else
     fail "paid fetch (merchant log: $PG/merchant.log)"
   fi

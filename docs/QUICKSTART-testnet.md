@@ -88,10 +88,10 @@ On the first start, the daemon creates the account and syncs. You should see:
 INFO zenvoy_wallet: wallet account created birthday=4610000 tip=4611570
 INFO zenvoyd: proving key warmed ms=2063
 INFO zenvoyd::ipc: agent API listening socket=/root/.zenvoy-playground/wallet/zenvoyd.sock mode=600
-INFO zenvoyd::service: synced tip=4611571 … ironwood_spendable=0 ironwood_total=0 notes_above_min=0
+INFO zenvoyd::service: synced tip=4611571 scanned=4611571 sync_ms=…
 ```
 
-A `synced` line appears every 15 seconds.
+A `synced` line appears every 15 seconds. It carries chain heights only: by default the daemon log does not show the balance or the note counts (at debug level they are printed as `<redacted>`, unless the operator starts the daemon with `--log-payment-detail`).
 
 ## 4. Fund the wallet
 
@@ -113,16 +113,16 @@ In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proo
 
 **Then wait.** This is the slow part, and it is normal:
 
-| What happens | What the daemon log shows | Typical wait (measured 2026-11-12) |
+| What happens | What you can see | Typical wait (measured 2026-11-12) |
 |---|---|---|
-| The coins are mined | `ironwood_total=10000000`, but `ironwood_spendable=0` | 1–2 blocks |
-| They become spendable (coins from someone else need 10 confirmations) | `ironwood_spendable=10000000` | about 10 more blocks |
-| The daemon splits them into 4 notes, so several payments can run at once | `split broadcast txid=…` | right away |
-| The split is mined and confirmed | `ironwood_spendable` above 0 again | a few blocks |
+| The coins are mined | Nothing in the daemon log; the agent's status still says `"spendable_notes": 0` | 1–2 blocks |
+| They become spendable (coins from someone else need 10 confirmations) | Nothing in the daemon log; the daemon starts the split as soon as a sync shows them | about 10 more blocks |
+| The daemon splits them into 4 notes, so several payments can run at once | Daemon log: `note count below target; splitting`, then `split broadcast txid=<redacted:…>` | right away |
+| The split is mined and confirmed | The agent's status says `"spendable_notes": 4` | a few blocks |
+
+The agent's status is the first thing `bash demo/local-playground.sh try` prints; when no note is spendable yet it stops there, so you can run it again until the count is above 0. The balance in zats is shown by `bash demo/local-playground.sh info`, only while the daemon is stopped.
 
 Testnet blocks arrived about every 70 s during our run. From the faucet to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
-
-> The agent's `status` counts only notes that are spendable now, so `spendable_notes` stays at 0 until the coins are confirmed.
 
 ## 5. Run the agent scenarios
 
@@ -200,7 +200,7 @@ The script logs go to a fresh 0700 directory under `/var/log` (printed at the st
 | `run as root` | The merchant needs port 443 and `/etc/hosts`. In WSL: `wsl -d Ubuntu -u root` |
 | `port 443 is already in use` | Another demo merchant is running. Find it with `ss -ltnp 'sport = :443'` |
 | `try`: `daemon not running` | Run `start` in another terminal and wait for `agent API listening` |
-| `try`: `payment_failed` | Coins not confirmed yet. Wait for `ironwood_spendable` above 0 in the daemon log |
+| `try`: `payment_failed` | `message` says which case it is. Read it and `retryable` in the answer before running `try` again: when `retryable` is false, do not retry (in one case a retry is a new payment). The cases are in [API.md](API.md#error-codes). The daemon log redacts the cause unless the daemon runs with `--log-payment-detail` |
 | `try`: `fetch_failed` | The merchant is not running or `api.zenvoy-demo.test` does not resolve. Check `~/.zenvoy-playground/merchant.log`. WSL rewrites `/etc/hosts` on restart, and `start` restores the entry |
 | `address`: `wallet not initialized` | Start the daemon once; it creates the account on first run |
 | `ledger … in use` | The daemon holds the ledger lock. Stop it before running `ledger`, `pause` or `resume` |
