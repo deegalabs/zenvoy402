@@ -1,9 +1,18 @@
 name: Release artifacts
 
 # Builds the Linux zenvoyd binary twice from separate checkouts and fails unless both builds are
-# bit-identical. Then publishes the binary, SHA256SUMS and a build-provenance attestation.
-# Manual runs keep the artifacts in the workflow run. Tag pushes (v*) also attach them to a
-# GitHub release.
+# bit-identical. Then publishes the binary, the systemd unit, SHA256SUMS and, where available, a
+# build-provenance attestation. Every run keeps the artifacts in the workflow run. Runs on a v* tag also attach
+# them to a GitHub release.
+#
+# Two jobs, so that the code that compiles never holds a token that can write to the repository,
+# sign an attestation or create a release. It can still change the files it hands over.
+# - `build` has a read-only token and does not leave it in the checkouts. It runs cargo, and with
+#   it every dependency's build script, and hands over dist/ as a workflow artifact.
+# - `publish` holds the write permissions. It checks out nothing and compiles nothing: it
+#   downloads dist/, requires exactly the three expected files with matching hashes, attests the
+#   binary and, on a tag, creates the release.
+# No job restores or saves an Actions cache (`cache-mode: none`).
 
 on:
   workflow_dispatch:
@@ -11,9 +20,9 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write        # create the release on tag pushes
-  id-token: write        # sign the provenance attestation
-  attestations: write
+  contents: read
+
+cache-mode: none
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,9 +41,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: a
+          persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: b
+          persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         working-directory: a
         run: rustup show
@@ -68,23 +79,56 @@ jobs:
           mkdir dist
           cp a/target/release/zenvoyd dist/zenvoyd-x86_64-linux-gnu
           cp a/deploy/systemd/zenvoyd.service dist/
-          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - name: Provenance attestation
-        # Needs a public repository or GitHub Enterprise Cloud for private ones; if unavailable,
-        # SHA256SUMS plus the reproducibility check above remain the evidence.
-        continue-on-error: true
-        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
-        with:
-          subject-path: dist/zenvoyd-x86_64-linux-gnu
+          cd dist && sha256sum zenvoyd-x86_64-linux-gnu zenvoyd.service > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zenvoyd-x86_64-linux-gnu
           path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write        # create the release on tag pushes
+      id-token: write        # sign the provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zenvoyd-x86_64-linux-gnu
+          path: dist/
+      - name: Exactly the expected files, with the hashes SHA256SUMS states
+        working-directory: dist
+        run: |
+          ls -la
+          files='zenvoyd-x86_64-linux-gnu zenvoyd.service'
+          if [ "$(find . -mindepth 1 -printf x)" != xxx ]; then
+            echo "::error::dist/ must hold exactly the binary, the unit and SHA256SUMS"
+            exit 1
+          fi
+          for f in $files SHA256SUMS; do
+            if [ ! -f "$f" ] || [ -L "$f" ]; then
+              echo "::error::$f is missing or not a regular file"
+              exit 1
+            fi
+          done
+          sha256sum $files | cmp - SHA256SUMS
+      - name: Provenance attestation
+        # Needs a public repository or GitHub Enterprise Cloud for private ones; if unavailable,
+        # SHA256SUMS plus the reproducibility check in the build job remain the evidence.
+        continue-on-error: true
+        uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
+        with:
+          subject-path: dist/zenvoyd-x86_64-linux-gnu
       - name: GitHub release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" \
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/zenvoyd-x86_64-linux-gnu dist/zenvoyd.service dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" --prerelease \
             --notes "Pre-alpha, unaudited, testnet by default. Verify with: sha256sum -c SHA256SUMS. See docs/MAINNET-READINESS.md."
