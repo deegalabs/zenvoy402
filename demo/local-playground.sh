@@ -203,8 +203,8 @@ cmd_try() {
     pass "paid and received the resource"
     note "txid $txid (shielded: a block explorer shows the transaction, not amount, sender or memo)"
   elif [ "$(field code "$out")" = payment_failed ]; then
-    fail "paid fetch: the wallet could not pay yet. Coins need confirmations: wait until the daemon"
-    note "log shows ironwood_spendable above 0"
+    fail "paid fetch: the wallet could not pay yet. The coins or the daemon's split may still need"
+    note "confirmations: wait a few blocks and run 'try' again (step 1 prints spendable_notes)"
   else
     fail "paid fetch (merchant log: $PG/merchant.log)"
   fi
