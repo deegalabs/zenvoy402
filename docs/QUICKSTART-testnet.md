@@ -91,7 +91,7 @@ INFO zenvoyd::ipc: agent API listening socket=/root/.zenvoy-playground/wallet/ze
 INFO zenvoyd::service: synced tip=4611571 scanned=4611571 sync_ms=…
 ```
 
-A `synced` line appears every 15 seconds. It carries chain heights only: the daemon log does not show the balance or the note counts (at debug level they are printed as `<redacted>`).
+A `synced` line appears every 15 seconds. It carries chain heights only: by default the daemon log does not show the balance or the note counts (at debug level they are printed as `<redacted>`, unless the operator starts the daemon with `--log-payment-detail`).
 
 ## 4. Fund the wallet
 
@@ -123,8 +123,6 @@ In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proo
 The agent's status is the first thing `bash demo/local-playground.sh try` prints; when no note is spendable yet it stops there, so you can run it again until the count is above 0. The balance in zats is shown by `bash demo/local-playground.sh info`, only while the daemon is stopped.
 
 Testnet blocks arrived about every 70 s during our run. From the faucet to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
-
-> The agent's `status` counts only notes that are spendable now, so `spendable_notes` stays at 0 until the coins are confirmed.
 
 ## 5. Run the agent scenarios
 
@@ -202,7 +200,7 @@ The script logs go to a fresh 0700 directory under `/var/log` (printed at the st
 | `run as root` | The merchant needs port 443 and `/etc/hosts`. In WSL: `wsl -d Ubuntu -u root` |
 | `port 443 is already in use` | Another demo merchant is running. Find it with `ss -ltnp 'sport = :443'` |
 | `try`: `daemon not running` | Run `start` in another terminal and wait for `agent API listening` |
-| `try`: `payment_failed` | The coins or the daemon's split are not confirmed yet. Wait a few blocks and run `try` again: its first step prints `spendable_notes` |
+| `try`: `payment_failed` | `message` says which case it is. Read it and `retryable` in the answer before running `try` again: when `retryable` is false, do not retry (in one case a retry is a new payment). The cases are in [API.md](API.md#error-codes). The daemon log redacts the cause unless the daemon runs with `--log-payment-detail` |
 | `try`: `fetch_failed` | The merchant is not running or `api.zenvoy-demo.test` does not resolve. Check `~/.zenvoy-playground/merchant.log`. WSL rewrites `/etc/hosts` on restart, and `start` restores the entry |
 | `address`: `wallet not initialized` | Start the daemon once; it creates the account on first run |
 | `ledger … in use` | The daemon holds the ledger lock. Stop it before running `ledger`, `pause` or `resume` |
