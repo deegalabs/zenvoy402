@@ -50,8 +50,8 @@ How to contribute, the commit rules and how AI use is disclosed: [CONTRIBUTING.m
 | Platform | Builds and tests (CI) | OS-level isolation |
 |---|---|---|
 | Linux | configured on every pull request; GitHub did not start the jobs of the runs of 2026-12-22 (checked 2026-12-23; the last run with results is of 2026-12-19), so later changes were checked by hand | Attack demo against a separate service user passed on native Linux (20 checks, one run, built from cc80b33); scope and limits in [Isolation claim](#isolation-claim). Demonstrated on WSL2 only, outside the claim: the hardened systemd unit ([ADR-0014](docs/adr/0014-systemd-unlock.md)) and Docker Compose ([guide](docs/DEPLOY-docker.md), [ADR-0020](docs/adr/0020-compose-hardening.md)) |
-| macOS | no CI on pull requests; the workflow runs it only when started by hand (no such run exists in the last 200 runs, checked 2026-12-14) | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
-| Windows | no CI on pull requests; the workflow runs it only when started by hand (no such run exists in the last 200 runs, checked 2026-12-14) | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
+| macOS | no CI on pull requests; the workflow runs it only when started by hand (no manually started run exists, checked 2026-12-23) | **Not yet tested.** Running the agent and zenvoyd as the same user gives no isolation. Tracked in #16 |
+| Windows | no CI on pull requests; the workflow runs it only when started by hand (no manually started run exists, checked 2026-12-23) | **Not yet tested.** The named-pipe API works, but a separate service account is not set up or verified. Tracked in #16 |
 
 Until #16 lands, use Linux (bare metal or a VM) with the agent under its own account, as the [Isolation claim](#isolation-claim) requires, wherever the agent could be hostile; a container deployment (the Docker Compose shapes) is outside the claim.
 

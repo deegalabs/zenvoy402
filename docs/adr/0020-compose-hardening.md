@@ -6,6 +6,8 @@
 
 **Amendment 2026-11-18 (ADR-0023):** the isolation described here holds only under a deployment requirement: the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL; see [ADR-0023](0023-isolation-precondition-and-trusted-artefacts.md). Control of the Docker daemon remains the condition stated in the Docker guide. The decision above is otherwise unchanged.
 
+**Amendment 2026-12-23 (#40):** where this ADR says the isolation claim covers the systemd reference deployment, read: the claim is made for the boundary of a separate service user (ADR-0012), which the native-Linux run exercised (one run, built from cc80b33); the hardened systemd unit (ADR-0014) has run on WSL2 only. The line stays as written.
+
 **Amendment 2026-12-07 (#204):** two statements below are out of date and stay as written. (1) Under "Alternatives rejected" and "Open", this ADR says the daemon does not turn TTY echo off after unlock. It does now: `zenvoyd run` turns terminal echo off on its stdin terminal once the passphrase is read and restores the saved settings on exit while it is in the terminal's foreground process group (I-123, test `run_turns_terminal_echo_off_and_restores_it_on_exit`); a container attach end to end is still not tested. The `backup` refusal inside a container listed under "Open" is also done (I-122). (2) The isolation claim (ADR-0023) covers the systemd reference deployment. The Compose shapes this ADR hardens are outside that claim until they are reviewed again; the hardening stays in force.
 
 ## Context

@@ -4,7 +4,7 @@ Decisions: [ADR-0016](adr/0016-docker-deployment.md), [ADR-0020](adr/0020-compos
 
 ## Scope of the isolation claim
 
-The isolation claim ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)) covers the systemd reference deployment. The Docker Compose shapes described here are outside that claim until they are reviewed again. The hardening below still applies; it is not evidence for the claim.
+The isolation claim ([ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md)) is made for the boundary of a separate service user ([ADR-0012](adr/0012-isolated-reference-deployment.md)), which the native-Linux run exercised (one run, built from cc80b33); the hardened systemd unit has run on WSL2 only. The Docker Compose shapes described here are outside that claim until they are reviewed again. The hardening below still applies; it is not evidence for the claim.
 
 ## The one condition
 

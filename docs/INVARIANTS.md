@@ -157,7 +157,7 @@ Numbered properties that must always hold. Each cites the tests that prove it an
 
 ## Deployment self-test (ADR-0028)
 
-Every row is tested against a fake host, plus a few tool-runner, probe-child and whole-run tests on the build machine (unprivileged). The root-only engine test has not run yet: the live CI job that runs it (`doctor-live`, .github/ci/doctor-live.sh) is in the tree, and it has not run: the job runs on manual CI runs only (.github/workflows/ci.yml), and none has been started since it landed (checked 2026-12-23); the native-Linux demo run of #32 did not run this test.
+Every row is tested against a fake host, plus a few tool-runner, probe-child and whole-run tests on the build machine (unprivileged). The root-only engine test has not run yet: the live CI job that runs it (`doctor-live`, .github/ci/doctor-live.sh) is in the tree, and it has not run: the two push runs on `main` after it landed (2026-11-20) skipped it, and since 2026-12-06 the job runs on manual CI runs only (.github/workflows/ci.yml), none of which has been started (checked 2026-12-23); the native-Linux demo run of #32 did not run this test.
 
 | ID | Invariant | Attack | Tests |
 |---|---|---|---|
