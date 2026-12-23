@@ -23,7 +23,7 @@
 #    where the sudo-rs text, if that image uses sudo-rs, is read).
 # 5. Mutation: a sudoers rule for the agent. On ubuntu-24.04 the set of checks that changed must
 #    be exactly ACCT-05 (PASS -> FAIL).
-# 6. With fs.suid_dumpable=1 exactly the eleven probe checks listed there are NOT CHECKED with the
+# 6. With fs.suid_dumpable=1 each of the eleven probe checks listed there is NOT CHECKED with the
 #    precondition's reason code.
 # A doctor run that exits other than 0, 1 or 3 (no report) fails the script.
 # The sudoers rule and fs.suid_dumpable are restored by an EXIT trap on every exit bash controls
