@@ -2,7 +2,7 @@
 
 A local-first Rust daemon that lets AI agents pay HTTP 402 (x402) paywalls with shielded Zcash (Ironwood pool) — designed so that a hijacked agent, even with shell access, cannot read the spending key, raise spend limits, reset the spend ledger, or redirect payments.
 
-Zenvoy402 is buyer side only: it holds the spending key and decides whether to pay. The agent talks to it over a local socket and never sees keys, policy internals or raw transactions. Payments use the x402 v2 headers with the CipherPay-compatible Zcash `exact` format, plus a memo-bound nonce against replay ([client profile](docs/spec/x402-zcash-client.md)).
+Zenvoy402 is buyer side only: it holds the spending key and decides whether to pay. The agent talks to it over a local socket and never sees keys, policy internals or raw transactions. Payments use the x402 v2 headers with the CipherPay-compatible Zcash `exact` format, and, with merchants that support it, a memo-bound nonce against replay ([client profile](docs/spec/x402-zcash-client.md)).
 
 **Status:** pre-alpha. Supported on testnet only; mainnet runs behind explicit flags and is not ready, no release yet (build from source). Paid x402 works end to end on testnet ([on-chain proof](docs/PROOF.md)). Nothing here is audited or ready for real funds ([mainnet readiness](docs/MAINNET-READINESS.md)).
 
