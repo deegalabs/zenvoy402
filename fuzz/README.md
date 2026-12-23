@@ -57,5 +57,6 @@ and for this crate against `zenvoyd`, `zenvoy-guard` and `zenvoy-x402`):
 `zenvoyd::fuzz_corpus::the_fuzz_lockfile_matches_the_product_for_shared_crates` fails otherwise
 (normal test job) and names the `cargo update --precise` that aligns it. Features are not
 compared. The deny job in `ci.yml` checks it
-(advisories, licenses, bans, sources) and the daily advisories workflow checks its advisories.
+(advisories, licenses, bans, sources). The daily advisories workflow, which also checks its
+advisories, is switched off on GitHub (checked 2026-12-23).
 `libfuzzer-sys` is `(MIT OR Apache-2.0) AND NCSA`; NCSA is allowed in this tree only.
