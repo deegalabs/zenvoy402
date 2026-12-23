@@ -159,7 +159,7 @@ fn acct01_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s, &o2), "ACCT-01"), Status::Fail);
     // the operator as agent
     let mut o3 = o.clone();
-    o3.agent_users = vec!["daniel".into()];
+    o3.agent_users = vec!["opuser".into()];
     let r = go(&s, &o3);
     assert_eq!(st(&r, "ACCT-01"), Status::Fail);
     assert_eq!(by_id(&r, "ACCT-01").reason_code, "operator_uid");
@@ -987,7 +987,7 @@ fn oper01_pass_and_not_checked_from_each_source() {
     assert_eq!(st(&go(&s2, &o), "OPER-01"), Status::Pass);
     let mut s3 = reference().0;
     s3.remove("/proc/self/loginuid");
-    s3.env.insert("DOAS_USER", "daniel".into());
+    s3.env.insert("DOAS_USER", "opuser".into());
     assert_eq!(st(&go(&s3, &o), "OPER-01"), Status::Pass);
     let mut o4 = o.clone();
     o4.operator_user = Some("ghost".into());
@@ -1026,7 +1026,7 @@ fn oper02_pass_fail_and_not_checked() {
         PASSWD,
         &GROUP.replace(
             "zenvoy-agents:x:1500:agent",
-            "zenvoy-agents:x:1500:agent,daniel",
+            "zenvoy-agents:x:1500:agent,opuser",
         ),
     );
     // Membership makes the operator an agent too, so both failures are reported.
@@ -1234,9 +1234,9 @@ fn acct05_pass_fail_and_not_checked() {
 
     // Two agents, one with rules.
     let (mut s, mut o) = reference();
-    o.agent_users = vec!["daniel".into()];
+    o.agent_users = vec!["opuser".into()];
     s.run_full(
-        "/usr/bin/sudo -n -l -U daniel",
+        "/usr/bin/sudo -n -l -U opuser",
         sudo_out(&listing.clone(), b""),
     );
     assert_eq!(st(&go(&s, &o), "ACCT-05"), Status::Fail);

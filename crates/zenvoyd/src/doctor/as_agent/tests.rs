@@ -175,7 +175,7 @@ fn probe02_pass_not_checked_without_a_path_and_a_denial_withdraws_the_agents_pas
     o.agents_group = None;
     o.agent_users = vec!["agent".into()];
     let mut s = s;
-    let group = "root:x:0:\nadm:x:4:daniel\nsudo:x:27:daniel\ndocker:x:999:\npolkitd:x:997:\nzenvoy:x:998:\ndaniel:x:1000:\nagent:x:1001:\nzenvoy-agents:x:1500:\n";
+    let group = "root:x:0:\nadm:x:4:opuser\nsudo:x:27:opuser\ndocker:x:999:\npolkitd:x:997:\nzenvoy:x:998:\nopuser:x:1000:\nagent:x:1001:\nzenvoy-agents:x:1500:\n";
     s.file("/etc/group", 0, 0, 0o644, group);
     s.nss = Some((crate::doctor::tests::PASSWD.to_string(), group.to_string()));
     let r = go(&s, &o);
@@ -636,15 +636,15 @@ fn oper03_pass_fail_and_not_checked() {
 
     // A 0755 home: the agent can enter and list it.
     let (mut s, o) = reference();
-    s.dir("/home/daniel", 1000, 1000, 0o755)
-        .probe("/home/daniel", Access::Read, Ok(()))
-        .probe("/home/daniel", Access::Exec, Ok(()));
+    s.dir("/home/opuser", 1000, 1000, 0o755)
+        .probe("/home/opuser", Access::Read, Ok(()))
+        .probe("/home/opuser", Access::Exec, Ok(()));
     let r = go(&s, &o);
     assert_eq!(st(&r, "OPER-03"), Status::Fail);
     assert!(by_id(&r, "OPER-03").reason.contains("0755"));
 
     let (mut s, o) = reference();
-    s.probe("/home/daniel", Access::Write, Ok(()));
+    s.probe("/home/opuser", Access::Write, Ok(()));
     assert_eq!(st(&go(&s, &o), "OPER-03"), Status::Fail);
 
     // Operator unknown.
@@ -656,14 +656,14 @@ fn oper03_pass_fail_and_not_checked() {
 
     // Home absent: NOT CHECKED, never a PASS on absence.
     let (mut s, o) = reference();
-    s.remove("/home/daniel");
+    s.remove("/home/opuser");
     let r = go(&s, &o);
     assert_eq!(st(&r, "OPER-03"), Status::NotChecked);
     assert_eq!(by_id(&r, "OPER-03").reason_code, "home_absent");
 
     // EPERM is not a denial.
     let (mut s, o) = reference();
-    s.probe("/home/daniel", Access::Exec, Err(1));
+    s.probe("/home/opuser", Access::Exec, Err(1));
     assert_eq!(st(&go(&s, &o), "OPER-03"), Status::NotChecked);
 }
 
@@ -765,8 +765,8 @@ fn oper03_and_oper04_refuse_a_lookup_that_answers_another_uid() {
         "passwd: files\ngroup: files\n",
     );
     let passwd = crate::doctor::tests::PASSWD.replace(
-        "daniel:x:1000:1000",
-        "1000:x:2000:2000::/home/other:/bin/bash\ndaniel:x:1000:1000",
+        "opuser:x:1000:1000",
+        "1000:x:2000:2000::/home/other:/bin/bash\nopuser:x:1000:1000",
     );
     s.file("/etc/passwd", 0, 0, 0o644, &passwd);
     s.dir("/run/user/1000", 1000, 1000, 0o777)
@@ -832,7 +832,7 @@ fn oper04_needs_a_runtime_dir_owned_by_the_operator_and_shows_it() {
 #[test]
 fn oper03_and_oper04_observe_the_directory_that_holds_their_path() {
     for (id, parent, path) in [
-        ("OPER-03", "/home", "/home/daniel"),
+        ("OPER-03", "/home", "/home/opuser"),
         ("OPER-04", "/run/user", OPER_RUN),
     ] {
         // The reference: root-owned 0755, write denied as the agent, and said in the PASS.
@@ -963,8 +963,8 @@ fn oper04_without_an_account_or_an_answer_for_the_operator_probes_nothing() {
 #[test]
 fn oper04_does_not_depend_on_the_operators_home() {
     let passwd = crate::doctor::tests::PASSWD.replace(
-        "daniel:x:1000:1000::/home/daniel:",
-        "daniel:x:1000:1000::home/daniel:",
+        "opuser:x:1000:1000::/home/opuser:",
+        "opuser:x:1000:1000::home/opuser:",
     );
     let (mut s, o) = reference();
     s.file("/etc/passwd", 0, 0, 0o644, &passwd);
@@ -983,7 +983,7 @@ fn oper04_does_not_depend_on_the_operators_home() {
 /// The path is built from the operator's uid, not its gid.
 #[test]
 fn oper04_uses_the_operators_uid_not_its_gid() {
-    let passwd = crate::doctor::tests::PASSWD.replace("daniel:x:1000:1000:", "daniel:x:1000:1234:");
+    let passwd = crate::doctor::tests::PASSWD.replace("opuser:x:1000:1000:", "opuser:x:1000:1234:");
     let (mut s, o) = reference();
     s.file("/etc/passwd", 0, 0, 0o644, &passwd);
     s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
@@ -1002,8 +1002,8 @@ fn oper04_uses_the_operators_uid_not_its_gid() {
 /// Sets the operator's home in both account sources the doctor reads.
 fn operator_home(s: &mut FakeSys, home: &str) {
     let passwd = crate::doctor::tests::PASSWD.replace(
-        "daniel:x:1000:1000::/home/daniel:",
-        &format!("daniel:x:1000:1000::{home}:"),
+        "opuser:x:1000:1000::/home/opuser:",
+        &format!("opuser:x:1000:1000::{home}:"),
     );
     s.file("/etc/passwd", 0, 0, 0o644, &passwd);
     s.nss = Some((passwd, crate::doctor::tests::GROUP.to_string()));
@@ -1022,12 +1022,12 @@ fn deny_all(s: &mut FakeSys, path: &str) {
 fn oper03_and_oper04_walk_every_directory_from_root_to_their_path() {
     // The home three levels below a directory owned by another account.
     let (mut s, o) = reference();
-    operator_home(&mut s, "/srv/a/b/daniel");
+    operator_home(&mut s, "/srv/a/b/opuser");
     s.dir("/srv", 4321, 4321, 0o755)
         .dir("/srv/a", 0, 0, 0o755)
         .dir("/srv/a/b", 0, 0, 0o755)
-        .dir("/srv/a/b/daniel", 1000, 1000, 0o700);
-    deny_all(&mut s, "/srv/a/b/daniel");
+        .dir("/srv/a/b/opuser", 1000, 1000, 0o700);
+    deny_all(&mut s, "/srv/a/b/opuser");
     for d in ["/srv", "/srv/a", "/srv/a/b"] {
         s.probe(d, Access::Write, EACCES);
     }
@@ -1036,7 +1036,7 @@ fn oper03_and_oper04_walk_every_directory_from_root_to_their_path() {
     assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
     assert_eq!(c.reason_code, "untrusted_parent", "{}", c.reason);
     assert!(c.reason.contains("/srv"), "{}", c.reason);
-    assert_eq!(asked(&s, "/srv/a/b/daniel"), 0);
+    assert_eq!(asked(&s, "/srv/a/b/opuser"), 0);
 
     // The same for the runtime directory: /run owned by another account.
     let (mut s, o) = reference();
@@ -1077,18 +1077,18 @@ fn oper03_and_oper04_walk_every_directory_from_root_to_their_path() {
 #[test]
 fn oper03_a_home_entry_that_is_a_link_is_not_pass() {
     let (mut s, o) = reference();
-    s.remove("/home/daniel")
-        .link("/home/daniel", 0, "/data/daniel")
+    s.remove("/home/opuser")
+        .link("/home/opuser", 0, "/data/opuser")
         .dir("/data", 0, 0, 0o755)
-        .dir("/data/daniel", 1000, 1000, 0o700);
-    deny_all(&mut s, "/home/daniel");
-    deny_all(&mut s, "/data/daniel");
+        .dir("/data/opuser", 1000, 1000, 0o700);
+    deny_all(&mut s, "/home/opuser");
+    deny_all(&mut s, "/data/opuser");
     let r = go(&s, &o);
     let c = by_id(&r, "OPER-03");
     assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
     assert_eq!(c.reason_code, "not_a_directory", "{}", c.reason);
-    assert_eq!(asked(&s, "/home/daniel"), 0);
-    assert_eq!(asked(&s, "/data/daniel"), 0);
+    assert_eq!(asked(&s, "/home/opuser"), 0);
+    assert_eq!(asked(&s, "/data/opuser"), 0);
 }
 
 /// A normal host passes: the holding directories root-owned without group or other write, in
@@ -1114,27 +1114,27 @@ fn oper03_and_oper04_pass_on_normal_hosts() {
 fn oper03_needs_a_home_directory_owned_by_the_operator_and_shows_it() {
     for owner in [0, 998, 4321] {
         let (mut s, o) = reference();
-        s.dir("/home/daniel", owner, owner, 0o700);
+        s.dir("/home/opuser", owner, owner, 0o700);
         let r = go(&s, &o);
         let c = by_id(&r, "OPER-03");
         assert_eq!(c.status, Status::NotChecked, "{owner}: {}", c.reason);
         assert_eq!(c.reason_code, "unexpected_owner", "{owner}: {}", c.reason);
         assert!(c.reason.contains(&format!("uid {owner}")), "{}", c.reason);
-        assert_eq!(asked(&s, "/home/daniel"), 0, "{owner}");
+        assert_eq!(asked(&s, "/home/opuser"), 0, "{owner}");
     }
     for kind in ["file", "socket"] {
         let (mut s, o) = reference();
-        s.remove("/home/daniel");
+        s.remove("/home/opuser");
         if kind == "file" {
-            s.file("/home/daniel", 1000, 1000, 0o600, "");
+            s.file("/home/opuser", 1000, 1000, 0o600, "");
         } else {
-            s.socket("/home/daniel", 1000, 1000, 0o600);
+            s.socket("/home/opuser", 1000, 1000, 0o600);
         }
         let r = go(&s, &o);
         let c = by_id(&r, "OPER-03");
         assert_eq!(c.status, Status::NotChecked, "{kind}: {}", c.reason);
         assert_eq!(c.reason_code, "not_a_directory", "{kind}: {}", c.reason);
-        assert_eq!(asked(&s, "/home/daniel"), 0, "{kind}");
+        assert_eq!(asked(&s, "/home/opuser"), 0, "{kind}");
     }
     let (s, o) = reference();
     let r = go(&s, &o);
@@ -1142,7 +1142,7 @@ fn oper03_needs_a_home_directory_owned_by_the_operator_and_shows_it() {
     assert_eq!(c.status, Status::Pass, "{}", c.reason);
     assert!(
         c.reason
-            .contains("/home/daniel: a directory owned by uid 1000, mode 0750"),
+            .contains("/home/opuser: a directory owned by uid 1000, mode 0750"),
         "{}",
         c.reason
     );
@@ -1155,12 +1155,12 @@ fn a_link_in_the_parent_chain_is_followed_and_named() {
     let host = |target_owner: u32| {
         let (mut s, o) = reference();
         s.remove("/home")
-            .remove("/home/daniel")
+            .remove("/home/opuser")
             .link("/home", 0, "/data/home")
             .dir("/data", 0, 0, 0o755)
             .dir("/data/home", target_owner, 0, 0o755)
-            .dir("/data/home/daniel", 1000, 1000, 0o750);
-        deny_all(&mut s, "/data/home/daniel");
+            .dir("/data/home/opuser", 1000, 1000, 0o750);
+        deny_all(&mut s, "/data/home/opuser");
         for d in ["/data", "/data/home"] {
             s.probe(d, Access::Write, EACCES);
         }
@@ -1171,7 +1171,7 @@ fn a_link_in_the_parent_chain_is_followed_and_named() {
     let c = by_id(&r, "OPER-03");
     assert_eq!(c.status, Status::Pass, "{}", c.reason);
     assert!(c.reason.contains("symlink"), "{}", c.reason);
-    assert!(c.reason.contains("/data/home/daniel"), "{}", c.reason);
+    assert!(c.reason.contains("/data/home/opuser"), "{}", c.reason);
 
     let (s, o) = host(4321);
     let r = go(&s, &o);
@@ -1179,7 +1179,7 @@ fn a_link_in_the_parent_chain_is_followed_and_named() {
     assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
     assert_eq!(c.reason_code, "untrusted_parent", "{}", c.reason);
     assert!(c.reason.contains("symlink"), "{}", c.reason);
-    assert_eq!(asked(&s, "/data/home/daniel"), 0);
+    assert_eq!(asked(&s, "/data/home/opuser"), 0);
 }
 
 /// A holding directory that is not a directory is named as such, never described by its owner
@@ -1188,7 +1188,7 @@ fn a_link_in_the_parent_chain_is_followed_and_named() {
 fn oper03_a_holding_path_that_is_not_a_directory_says_so() {
     for kind in ["file", "device"] {
         let (mut s, o) = reference();
-        s.remove("/home/daniel").remove("/home");
+        s.remove("/home/opuser").remove("/home");
         if kind == "file" {
             s.file("/home", 0, 0, 0o644, "");
         } else {
@@ -1229,12 +1229,12 @@ fn oper03_a_denial_on_the_agents_own_home_is_not_counted() {
 #[test]
 fn oper03_a_holding_directory_inside_the_agents_directory_is_not_pass() {
     let (mut s, o) = reference();
-    operator_home(&mut s, "/home/agent/ops/daniel");
+    operator_home(&mut s, "/home/agent/ops/opuser");
     s.dir("/home/agent/ops", 0, 0, 0o755)
-        .dir("/home/agent/ops/daniel", 1000, 1000, 0o700)
+        .dir("/home/agent/ops/opuser", 1000, 1000, 0o700)
         .probe("/home/agent/ops", Access::Write, EACCES)
         .probe("/home/agent", Access::Write, EACCES);
-    deny_all(&mut s, "/home/agent/ops/daniel");
+    deny_all(&mut s, "/home/agent/ops/opuser");
     let r = go(&s, &o);
     let c = by_id(&r, "OPER-03");
     assert_ne!(c.status, Status::Pass, "{}", c.reason);
