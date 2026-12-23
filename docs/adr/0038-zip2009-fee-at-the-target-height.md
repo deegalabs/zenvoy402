@@ -66,7 +66,7 @@ writing; see Consequences for the payment made since.
 
 ## Alternatives rejected
 
-- **Wait for the librustzcash release.** This was the first recommendation. Daniel rejected it on
+- **Wait for the librustzcash release.** This was the first recommendation. The maintainer rejected it on
   2026-12-04: mainnet already pays five times the fee, and the fee marks every Zenvoy transaction.
   The release date is unknown.
 - **One fixed `non_standard` rule per proposal, without a custom type.** It works for one height,
@@ -127,7 +127,7 @@ writing; see Consequences for the payment made since.
   and its siblings, which run through `propose` at controlled tips) unchanged, as regression tests
   that the bump changes no fee. Add a selection test: a note of 1,001 to 5,000 zats becomes
   selectable after the bump (the note-selection limit above). Tracked in #197.
-- **Testnet evidence.** On 2026-12-06, with Daniel's OK, a guard-checked `zenvoyd send` from
+- **Testnet evidence.** On 2026-12-06, with the maintainer's OK, a guard-checked `zenvoyd send` from
   this branch paid a 2,000-zat fee for a 2-action payment, mined at testnet height 4,704,402
   (txid `16c3ce37…1352`). The same wallet's 4-way note split paid 5,000 for 5 actions, mined at
   4,704,396. Both are in docs/PROOF.md. This is one payment on testnet through

@@ -62,9 +62,9 @@ One row per result or exit criterion of [roadmap.md](roadmap.md). Read the colum
 | 2.5 | Kill switch and policy-change audit | I-021, I-023; the live kill switch is in both isolation demo transcripts (phase 4) | The SIGUSR1 path (I-060) has no automated test |
 | 3 | Strict x402 client, flow, socket API | I-050 to I-058 | |
 | 3 | Live session: status, check, free fetch, http refusal over the 0600 socket | **no proof**: no transcript was kept | A later run shows status, a dry-run refusal and an http refusal (`results/20261112T1119Z-local-playground-transcript.txt`) |
-| 3 | Exit: pays a CipherPay-style testnet endpoint | `5328146d`, `b0150d33`, `results/20261120T0115Z-gate2-cipherpay-transcript.txt` | CipherPay's code run locally. **no proof** against a public CipherPay endpoint (none was found) |
+| 3 | Exit: pays a CipherPay-style testnet endpoint | `5328146d`, `b0150d33`, `results/20261120T0115Z-gate2-cipherpay-transcript.txt` | CipherPay's code run locally. **no proof** against a public CipherPay endpoint: none was found on 2026-11-13; on 2026-12-23 CipherPay's documentation describes a hosted testnet for registered merchants (<https://cipherpay.app/en/docs/sandbox>), no payment has been made against it, and neither that page nor the x402 page states that x402 is served there |
 | 3 | Exit: pays the mock merchant | `b8350d4f`, `5f529d7e` | |
-| 4 | Exit: every attack scenario fails | Native Linux: `results/20261124T1326Z-native-linux-demo-transcript.txt` (20 PASS, exit 0). WSL2: `results/20261111T1407Z-phase4-demo-transcript.txt` (20 PASS) | WSL2 is outside the claim (ADR-0023). Limits of the native host: [../results/README.md](../results/README.md) |
+| 4 | Exit: every attack scenario fails | Native Linux: `results/20261124T1326Z-native-linux-demo-transcript.txt` (20 PASS, exit 0; built from cc80b33 of 2026-11-23, later builds not covered). WSL2: `results/20261111T1407Z-phase4-demo-transcript.txt` (20 PASS) | WSL2 is outside the claim (ADR-0023). Limits of the native host: [../results/README.md](../results/README.md) |
 | 4 | Exit: benchmarks published | `results/1794400688-prove-i7-8750H-wsl2.json`, `results/20261120T1032Z-e2e-payment-time.md`, `results/20261120T1032Z-e2e-payment-time.json` | One machine each |
 | 4 | Exit: video recorded | **no proof**: not recorded | |
 | 4 | Isolation on macOS and Windows | **no proof**: not run (#16) | |
@@ -105,7 +105,7 @@ Only claims that rest on a transaction, a measurement or a run, and that the tab
 | Document | Claim | Proof | What it does not show |
 |---|---|---|---|
 | [README](../README.md) | Paid x402 works end to end on testnet | `b8350d4f`, `7fc85684`, `5328146d`, `5f529d7e` | Demo sellers or CipherPay's code run locally; no public third-party merchant |
-| README | The isolation property, under its deployment requirement | I-070, I-071, I-130, I-131, `results/20261124T1326Z-native-linux-demo-transcript.txt` | One host, one run |
+| README | The isolation property, under its deployment requirement | I-070, I-071, I-130, I-131, `results/20261124T1326Z-native-linux-demo-transcript.txt` | One host, one run, one build (cc80b33); later builds not covered |
 | README | The quickstart takes about 30 minutes | `results/20261112T1119Z-local-playground-transcript.txt` (11:01 to 11:20 UTC, empty playground directory to paid fetch) | One run, under WSL2, with an incremental build on a machine already set up; **no proof** for the empty machine the quickstart starts from |
 | README | No macOS or Windows CI run started by hand in the last 200 runs | Checked again on 2026-12-22 with `gh run list`: no `workflow_dispatch` run of CI among them | A moving window, true on that date. Older pull request and push runs inside it did run macOS and Windows jobs |
 | [AUDIT](AUDIT.md) | 1,092 Rust, 36 Python, 30 TypeScript and 34 MCP test functions at a383dba | Counted again on 2026-12-22 at that commit with the grep AUDIT describes: same numbers | A count, not a run |
