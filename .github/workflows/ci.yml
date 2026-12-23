@@ -9,8 +9,8 @@ name: CI
 #   Manual runs run everything.
 # - `ci-ok` (.github/ci/ci-ok.sh) always reports. It fails unless every job ended exactly as its
 #   gate says (success when the gate's `changes` outputs are all 'true', skipped otherwise), so
-#   branch protection can require that one check (protection is off today: GET
-#   branches/main/protection returns 404).
+#   branch protection can require that one check. Whether it is required is a repository
+#   setting, not something this file can state.
 # - Rust caches are saved from main only and restored by pull requests; with no runs on main, only
 #   a manual run on main saves one.
 # - New-job rule (the same text is in CONTRIBUTING.md#ci): every job other than `changes` and
