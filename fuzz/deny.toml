@@ -1,5 +1,6 @@
 # cargo-deny configuration for the fuzz crate (own workspace, own lockfile; ADR-0025). Used by
-# the deny job in ci.yml and the daily advisories workflow. The fuzz tree never ships.
+# the deny job in ci.yml and the daily advisories workflow (switched off on GitHub, checked
+# 2026-12-23). The fuzz tree never ships.
 
 [graph]
 all-features = false

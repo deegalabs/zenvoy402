@@ -208,7 +208,7 @@ cmd_try() {
     fail "paid fetch: payment_failed. Read \"message\" and \"retryable\" in the answer above before"
     note "running 'try' again: when retryable is false, do not retry (in one case a retry is a new"
     note "payment). The cases are listed under payment_failed in docs/API.md. The daemon log redacts"
-    note "the cause unless the daemon runs with --log-payment-detail."
+    note "the cause unless the daemon runs with --log-payment-detail (this script's start does not pass it)."
   else
     fail "paid fetch (merchant log: $PG/merchant.log)"
   fi
