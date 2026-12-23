@@ -14,6 +14,7 @@ Each item must be closed, with its evidence linked, before this document can say
 | Privacy | Tor is available with `--tor` (ADR-0013) and stays opt-in after the latency benchmark of 2026-11-11 ([results/1794425676-tor-latency-i7-8750H-wsl2.json](../results/1794425676-tor-latency-i7-8750H-wsl2.json), n=5, i7-8750H under WSL2). That benchmark did not include a paid x402 payment over Tor; a default-on decision still needs one. The wallet birthday is bucketed to ~2.9-day windows (ADR-0015); the scan cost on mainnet is unmeasured. | ADR-0013, ADR-0015, #19 |
 | Deployment | Linux has a hardened systemd unit with a human unlock (ADR-0014) and a Docker Compose deployment checked in CI (ADR-0016). There are no macOS/Windows isolation equivalents. | #16 |
 | Supply chain | Seven advisory exceptions are open (`deny.toml`). Sapling parameters are bundled rather than downloaded and verified. | #1, #2, #3, #6, #17, #18, #66, `deny.toml` |
+| Payments | A paid request repeated after its pending entry ended can be paid a second time while the first transaction is still valid (120 blocks, about 50 minutes); the entry can end after as little as 1 s, and the merchant sets part of its life. Both payments stay inside the caps and budgets. No code change yet. | [Threat model](threat-model.md#accepted-residuals-of-the-payment-flow-2026-11-18) |
 | Evidence | No mainnet txid has been recorded for any flow. | [PROOF.md](PROOF.md) |
 
 ## What is already in place
