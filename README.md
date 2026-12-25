@@ -23,6 +23,7 @@ The isolation holds only under a deployment requirement ([ADR-0023](docs/adr/002
 |---|---|
 | An operator (runs zenvoyd, holds the key) | [Quickstart (testnet)](docs/QUICKSTART-testnet.md), then [Docker deployment](docs/DEPLOY-docker.md) and [operator migrations](docs/MIGRATIONS.md) |
 | An agent developer (calls zenvoyd) | [Agent API and error codes](docs/API.md), SDKs for [Python](sdk/python/README.md), [TypeScript](sdk/typescript/README.md) and [MCP](sdk/mcp/README.md) |
+| A developer of a seller, a wallet or another tool that should be compatible | [Specifications](docs/spec/README.md) |
 | A reviewer or auditor | [Audit guide](docs/AUDIT.md), [threat model](docs/threat-model.md), [security policy and how to report a vulnerability](SECURITY.md) |
 
 The quickstart takes about 30 minutes, mostly waiting for testnet blocks. You set up a wallet and a spend policy, start a demo paywall, and have an agent (a script or Claude Code over MCP) pay it with shielded testnet ZEC. Then you watch zenvoyd refuse a swapped payee, an inflated price and an unlisted domain.
