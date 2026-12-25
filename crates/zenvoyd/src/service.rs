@@ -2188,6 +2188,105 @@ mod tests {
         );
     }
 
+    // ---- #267: a split the daemon built, waiting for its block, is not a stray spend ----
+
+    /// A funded wallet in `dir` whose daemon has just built a note split through the guarded
+    /// split path (the real build: propose, prove, sign, store). The broadcast is withheld, so
+    /// the split stays unmined, as it does between its broadcast and its block.
+    async fn wallet_with_a_waiting_split(
+        dir: &std::path::Path,
+        now: u64,
+    ) -> (Wallet, Arc<Mutex<Guard>>, NoteSplit) {
+        let seed = test_seed(dir);
+        let mut wallet = Wallet::open(dir, NetworkKind::Testnet).unwrap();
+        wallet
+            .fixture_funded_account(&seed, &[5_000_000], now)
+            .unwrap();
+        let guard = Arc::new(Mutex::new(guard_at(dir, true)));
+        prepare_guard(&wallet, &guard, now).unwrap();
+        let split = NoteSplit::new(4, 1_000_000).unwrap();
+        let mut sent = 0;
+        authorize_build_and_send_split(
+            &guard,
+            "auto split",
+            async |max_fee_zats| Ok(((), wallet.build_split(&seed, split, max_fee_zats)?)),
+            async |_, _| {
+                sent += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 1, "one split transaction was built");
+        (wallet, guard, split)
+    }
+
+    /// A payment to someone else that no decision of the ledger accounts for, recorded beside
+    /// whatever the wallet in `dir` already holds.
+    fn add_a_stray_spend(wallet: &Wallet, now: u64) {
+        wallet
+            .fixture_record_payment(&zenvoy_wallet::FixturePayment {
+                to: STRAY_TO.into(),
+                zats: STRAY_ZATS,
+                fee_zats: Some(10_000),
+                txid: STRAY_TXID,
+                created_unix: now - 600,
+            })
+            .unwrap();
+    }
+
+    /// Two rounds over `wallet`: the first sighting never pauses, so the answer is the second.
+    fn paused_after_two_rounds(
+        wallet: &Wallet,
+        guard: &Arc<Mutex<Guard>>,
+        split: NoteSplit,
+    ) -> bool {
+        for _ in 0..2 {
+            after_sync(wallet, guard, split, Duration::ZERO).unwrap();
+        }
+        guard.lock().unwrap().is_paused()
+    }
+
+    // The split waits through several rounds without a pause. The same guard, over the same
+    // wallet, then pauses on a stray spend at its second sighting: the check was running all
+    // along, and a waiting split hides nothing beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_split_waiting_for_its_block_does_not_pause_and_a_stray_spend_beside_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let (wallet, guard, split) = wallet_with_a_waiting_split(dir.path(), now).await;
+        assert!(!paused_after_two_rounds(&wallet, &guard, split));
+        assert!(!paused_after_two_rounds(&wallet, &guard, split));
+        add_a_stray_spend(&wallet, now);
+        after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
+        assert!(!guard.lock().unwrap().is_paused(), "first sighting");
+        after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
+        assert!(guard.lock().unwrap().is_paused(), "second sighting");
+        drop(guard);
+        assert_eq!(pause_rows(dir.path()), 1);
+    }
+
+    // The same after a restart with the split still unmined: a new guard over the ledger and a
+    // reopened wallet database, startup and rounds, no pause; then the stray spend pauses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_restart_a_waiting_split_does_not_pause_and_a_stray_spend_beside_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::unix_now();
+        let (wallet, guard, split) = wallet_with_a_waiting_split(dir.path(), now).await;
+        drop(guard);
+        drop(wallet);
+        let wallet = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let guard = Arc::new(Mutex::new(guard_at(dir.path(), false)));
+        prepare_guard(&wallet, &guard, now).unwrap();
+        assert!(!guard.lock().unwrap().is_paused(), "startup");
+        assert!(!paused_after_two_rounds(&wallet, &guard, split));
+        assert!(!paused_after_two_rounds(&wallet, &guard, split));
+        add_a_stray_spend(&wallet, now);
+        assert!(paused_after_two_rounds(&wallet, &guard, split));
+        drop(guard);
+        assert_eq!(pause_rows(dir.path()), 1);
+    }
+
     // #162-style canary: the pause's log line carries no host, amount, payee or txid.
     #[test]
     fn the_unmatched_pause_log_line_carries_no_payment_metadata() {
