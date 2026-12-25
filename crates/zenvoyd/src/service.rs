@@ -2257,17 +2257,29 @@ mod tests {
         let (wallet, guard, split) = wallet_with_a_waiting_split(dir.path(), now).await;
         assert!(!paused_after_two_rounds(&wallet, &guard, split));
         assert!(!paused_after_two_rounds(&wallet, &guard, split));
+        // The export reads the same data directory: no wallet spend while only the split waits.
+        let reader = zenvoy_wallet::WalletReader::open(dir.path()).unwrap();
+        let (window, _) = audit_window(&reader, 0, now, CEILING).unwrap();
+        assert!(window.spends.is_empty());
         add_a_stray_spend(&wallet, now);
         after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
         assert!(!guard.lock().unwrap().is_paused(), "first sighting");
         after_sync(&wallet, &guard, split, Duration::ZERO).unwrap();
         assert!(guard.lock().unwrap().is_paused(), "second sighting");
+        // And the export lists the stray spend, classed as not authorised.
+        let (window, _) = audit_window(&reader, 0, now, CEILING).unwrap();
+        assert_eq!(window.spends.len(), 1);
+        assert_eq!(window.spends[0].amount_zats, STRAY_ZATS);
+        let classified =
+            zenvoy_guard::audit::classify(guard.lock().unwrap().ledger_events(), &window);
+        assert_eq!(classified.unauthorised(), 1);
         drop(guard);
         assert_eq!(pause_rows(dir.path()), 1);
     }
 
     // The same after a restart with the split still unmined: a new guard over the ledger and a
-    // reopened wallet database, startup and rounds, no pause; then the stray spend pauses.
+    // reopened wallet database, startup and rounds, no pause; then a stray spend pauses, here
+    // one of the split's own amount: the amount is not what makes an output own.
     #[tokio::test(flavor = "multi_thread")]
     async fn after_a_restart_a_waiting_split_does_not_pause_and_a_stray_spend_beside_it_does() {
         let dir = tempfile::tempdir().unwrap();
@@ -2281,7 +2293,15 @@ mod tests {
         assert!(!guard.lock().unwrap().is_paused(), "startup");
         assert!(!paused_after_two_rounds(&wallet, &guard, split));
         assert!(!paused_after_two_rounds(&wallet, &guard, split));
-        add_a_stray_spend(&wallet, now);
+        wallet
+            .fixture_record_payment(&zenvoy_wallet::FixturePayment {
+                to: STRAY_TO.into(),
+                zats: 1_000,
+                fee_zats: Some(5_000),
+                txid: STRAY_TXID,
+                created_unix: now,
+            })
+            .unwrap();
         assert!(paused_after_two_rounds(&wallet, &guard, split));
         drop(guard);
         assert_eq!(pause_rows(dir.path()), 1);

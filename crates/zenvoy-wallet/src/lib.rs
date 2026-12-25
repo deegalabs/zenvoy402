@@ -2331,34 +2331,44 @@ mod tests {
     /// else: the wallet database records it as a sent output with no receiving account until a
     /// scan sees it mined, and the outgoing query must already know the address as its own.
     /// Also the tripwire for the text match: the string the library records for the split's
-    /// output is the string it stored for the address.
+    /// output is the string it stored for the address. Two splits wait at once, each paid to
+    /// an address of its own, so the rule cannot be "the latest address".
     #[test]
     fn a_split_built_and_not_mined_is_not_an_outgoing_payment() {
         let dir = tempfile::tempdir().unwrap();
         let seed = test_seed(dir.path());
         let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
-        w.fixture_funded_account(&seed, &[5_000_000], SENDS_NOW)
+        w.fixture_funded_account(&seed, &[5_000_000, 5_000_000], SENDS_NOW)
             .unwrap();
-        let built = w
-            .build_split(&seed, NoteSplit::new(4, 1_000_000).unwrap(), 25_000)
-            .unwrap();
-        assert_eq!(built.len(), 1);
+        let split = NoteSplit::new(4, 1_000_000).unwrap();
+        for _ in 0..2 {
+            assert_eq!(w.build_split(&seed, split, 25_000).unwrap().len(), 1);
+        }
 
-        // What the library stored: the split's own output as a sent row without a receiving
+        // What the library stored: each split's own output as a sent row without a receiving
         // account, in a transaction that is not mined.
         let conn = rusqlite::Connection::open(&w.path).unwrap();
-        let stored: Vec<(i64, Option<i64>, Option<i64>)> = conn
+        // (value, receiving account, mined height, transaction, address)
+        type Stored = (i64, Option<i64>, Option<i64>, i64, String);
+        let stored: Vec<Stored> = conn
             .prepare(
-                "SELECT s.value, s.to_account_id, t.mined_height
+                "SELECT s.value, s.to_account_id, t.mined_height, s.transaction_id, s.to_address
                  FROM sent_notes s JOIN transactions t ON t.id_tx = s.transaction_id
                  WHERE s.to_account_id IS NULL",
             )
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(stored, vec![(1_000, None, None)]);
+        assert_eq!(stored.len(), 2);
+        for row in &stored {
+            assert_eq!((row.0, row.1, row.2), (1_000, None, None));
+        }
+        assert_ne!(stored[0].3, stored[1].3, "two transactions");
+        assert_ne!(stored[0].4, stored[1].4, "two own addresses");
         drop(conn);
 
         for expired in [Expired::Exclude, Expired::Include] {
@@ -2392,8 +2402,8 @@ mod tests {
         let listed = reader
             .outgoing_since(0, SENDS_NOW, Expired::Include)
             .unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].zats, 1_000);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|p| p.zats == 1_000));
     }
 
     /// #267, the other side: while a split waits for its block, every output to someone else
@@ -2402,7 +2412,10 @@ mod tests {
     /// split's output to the wallet's own address is left out. This is the only test that
     /// fails when the own-address rule is widened: to the whole transaction (the 41,000 row),
     /// to an output with no address (42,000), to a compare that ignores letter case (43,000)
-    /// or to a prefix compare (44,000).
+    /// or to a prefix compare (44,000). The rows after those are look-alikes: the own address
+    /// with a space before or after it or with its last character cut, an empty address, and
+    /// an outside output of the split's own amount. At the end the split expires unmined: it
+    /// leaves the budget view with the rest of its transaction and the export view is the same.
     #[test]
     fn an_outside_payment_is_still_outgoing_while_a_split_waits() {
         let dir = tempfile::tempdir().unwrap();
@@ -2437,11 +2450,18 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let rows: [(i64, Option<String>, i64); 4] = [
+        let mut cut = own.clone();
+        cut.pop();
+        let rows: [(i64, Option<String>, i64); 9] = [
             (7, Some(outside.clone()), 41_000),
             (8, None, 42_000),
             (9, Some(own.to_uppercase()), 43_000),
             (10, Some(format!("{own}q")), 44_000),
+            (11, Some(format!("{own} ")), 45_000),
+            (12, Some(format!(" {own}")), 46_000),
+            (13, Some(cut), 47_000),
+            (14, Some(String::new()), 48_000),
+            (15, Some(outside.clone()), 1_000),
         ];
         for (index, to, value) in &rows {
             conn.execute(
@@ -2452,7 +2472,19 @@ mod tests {
             )
             .unwrap();
         }
+        let expiry: u32 = conn
+            .query_row(
+                "SELECT expiry_height FROM transactions WHERE id_tx = ?1",
+                [split_tx],
+                |r| r.get(0),
+            )
+            .unwrap();
         drop(conn);
+        let in_split_tx: Vec<u64> = vec![
+            1_000, 41_000, 42_000, 43_000, 44_000, 45_000, 46_000, 47_000, 48_000,
+        ];
+        let mut all = in_split_tx.clone();
+        all.push(73_519);
 
         let reader = WalletReader::open(dir.path()).unwrap();
         for seen in [
@@ -2464,9 +2496,29 @@ mod tests {
         ] {
             let mut zats: Vec<u64> = seen.iter().map(|p| p.zats).collect();
             zats.sort_unstable();
-            assert_eq!(zats, vec![41_000, 42_000, 43_000, 44_000, 73_519]);
+            assert_eq!(zats, all);
             assert!(seen.iter().all(|p| p.to != own), "{seen:?}");
         }
+
+        // The split's transaction expires unmined: the wallet has seen a block at its expiry.
+        w.fixture_scanned_block(expiry, SENDS_NOW).unwrap();
+        let zats = |seen: Vec<OutgoingPayment>| {
+            let mut zats: Vec<u64> = seen.iter().map(|p| p.zats).collect();
+            zats.sort_unstable();
+            zats
+        };
+        assert_eq!(
+            zats(w.outgoing_since(0, SENDS_NOW, Expired::Exclude).unwrap()),
+            vec![73_519]
+        );
+        assert_eq!(
+            zats(
+                reader
+                    .outgoing_since(0, SENDS_NOW, Expired::Include)
+                    .unwrap()
+            ),
+            all
+        );
     }
 
     /// A payment request of `zats` to the wallet's own next address.
