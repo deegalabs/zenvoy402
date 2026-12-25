@@ -67,6 +67,8 @@ AI agents are untrusted actors: prompt injection and hallucination can turn them
 - [Ecosystem research](docs/research/2026-11-10-competitive-analysis.md) (read 2026-11-10, at commits that were not recorded)
 - [PCZT remote signer feasibility](docs/research/2026-11-23-pczt-remote-signer.md)
 
+News: [@Zenvoy402 on X](https://x.com/Zenvoy402).
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
