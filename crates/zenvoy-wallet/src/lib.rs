@@ -6,6 +6,8 @@
 //! [`UnlockedSeed`] only for the duration of a build call and are never stored.
 
 mod cache;
+#[cfg(any(test, feature = "test-support"))]
+mod funded_fixture;
 
 use std::{
     num::NonZeroUsize,
@@ -605,8 +607,8 @@ pub struct Wallet {
     path: PathBuf,
 }
 
-/// What [`Wallet::fixture_account_with_payment`] records.
-#[cfg(feature = "test-support")]
+/// What [`Wallet::fixture_account_with_payment`] and [`Wallet::fixture_record_payment`] record.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct FixturePayment {
     pub to: String,
@@ -645,8 +647,21 @@ pub enum Expired {
     Include,
 }
 
-/// External outputs sent by any wallet account. Self-transfers (splits, change) have a
-/// receiving account and are excluded.
+/// Outputs any wallet account sent to someone else. An output back to the wallet is excluded
+/// in the two ways the database records one:
+///
+/// - with a receiving account: change, always; a note split's own output once a scan has seen
+///   it mined;
+/// - as a sent output whose address the wallet derived itself (`addresses`): a note split's
+///   own output from the moment it is built until it is mined. The library records a shielded
+///   output to an own address as an external one and leaves the receiving account to the scan
+///   (zcash_client_sqlite 0.24.0, `store_transaction_to_be_sent`), so without this a split
+///   waiting for its block read as a payment to someone else (#267).
+///
+/// `addresses` holds only addresses derived from this wallet's own key: the library's writers
+/// of a foreign address are behind `transparent-inputs`, which this wallet is built without
+/// (pinned by `transparent_value_is_not_counted_by_this_wallet`; review this query if that
+/// feature is ever enabled). An output with no recorded address is reported (fail closed).
 const OUTGOING_SQL: &str = "
     SELECT o.to_address,
            o.value,
@@ -657,7 +672,8 @@ const OUTGOING_SQL: &str = "
     JOIN transactions t ON t.id_tx = o.transaction_id
     LEFT JOIN blocks b ON b.height = t.mined_height
     WHERE o.from_account_uuid IS NOT NULL
-      AND o.to_account_uuid IS NULL";
+      AND o.to_account_uuid IS NULL
+      AND NOT EXISTS (SELECT 1 FROM addresses a WHERE a.address = o.to_address)";
 
 /// Appended to [`OUTGOING_SQL`] for [`Expired::Exclude`].
 const NOT_EXPIRED_SQL: &str = "
@@ -748,13 +764,21 @@ impl Wallet {
         self.db
             .create_account("fixture", seed.as_secret(), &birthday, None)
             .map_err(db_err)?;
+        self.fixture_record_payment(payment)
+    }
+
+    /// Test fixture (feature `test-support`): records one payment to someone else in the
+    /// existing account, as the wallet database would hold it after building it: a transaction
+    /// that is not mined, with one sent output and no receiving account.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_record_payment(&self, payment: &FixturePayment) -> Result<(), WalletError> {
         let conn = rusqlite::Connection::open(&self.path).map_err(db_err)?;
         let account_id: i64 = conn
             .query_row("SELECT id FROM accounts", [], |r| r.get(0))
             .map_err(db_err)?;
         conn.execute(
-            "INSERT INTO transactions (id_tx, txid, created, fee, expiry_height, min_observed_height)
-             VALUES (1, ?1, datetime(?2, 'unixepoch'), ?3, 5000000, 1)",
+            "INSERT INTO transactions (txid, created, fee, expiry_height, min_observed_height)
+             VALUES (?1, datetime(?2, 'unixepoch'), ?3, 5000000, 1)",
             rusqlite::params![
                 payment.txid.to_vec(),
                 payment.created_unix as i64,
@@ -765,8 +789,13 @@ impl Wallet {
         conn.execute(
             "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
                                      from_account_id, to_address, value)
-             VALUES (1, 3, 0, ?1, ?2, ?3)",
-            rusqlite::params![account_id, payment.to, payment.zats as i64],
+             VALUES (?1, 3, 0, ?2, ?3, ?4)",
+            rusqlite::params![
+                conn.last_insert_rowid(),
+                account_id,
+                payment.to,
+                payment.zats as i64
+            ],
         )
         .map_err(db_err)?;
         Ok(())
@@ -2290,6 +2319,132 @@ mod tests {
         .unwrap();
     }
 
+    /// #267: a note split pays the wallet's own address. Built and stored by the real build
+    /// path (propose, prove, sign, store) and not yet mined, it is not a payment to someone
+    /// else: the wallet database records it as a sent output with no receiving account until a
+    /// scan sees it mined, and the outgoing query must already know the address as its own.
+    /// Also the tripwire for the text match: the string the library records for the split's
+    /// output is the string it stored for the address.
+    #[test]
+    fn a_split_built_and_not_mined_is_not_an_outgoing_payment() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        w.fixture_funded_account(&seed, &[5_000_000], SENDS_NOW)
+            .unwrap();
+        let built = w
+            .build_split(&seed, NoteSplit::new(4, 1_000_000).unwrap(), 25_000)
+            .unwrap();
+        assert_eq!(built.len(), 1);
+
+        // What the library stored: the split's own output as a sent row without a receiving
+        // account, in a transaction that is not mined.
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let stored: Vec<(i64, Option<i64>, Option<i64>)> = conn
+            .prepare(
+                "SELECT s.value, s.to_account_id, t.mined_height
+                 FROM sent_notes s JOIN transactions t ON t.id_tx = s.transaction_id
+                 WHERE s.to_account_id IS NULL",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored, vec![(1_000, None, None)]);
+        drop(conn);
+
+        for expired in [Expired::Exclude, Expired::Include] {
+            assert_eq!(w.outgoing_since(0, SENDS_NOW, expired).unwrap(), vec![]);
+        }
+        // After a restart, and through the export's read-only view.
+        drop(w);
+        let reopened = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        assert_eq!(
+            reopened
+                .outgoing_since(0, SENDS_NOW, Expired::Include)
+                .unwrap(),
+            vec![]
+        );
+        let reader = WalletReader::open(dir.path()).unwrap();
+        assert_eq!(
+            reader
+                .outgoing_since(0, SENDS_NOW, Expired::Include)
+                .unwrap(),
+            vec![]
+        );
+    }
+
+    /// #267, the other side: while a split waits for its block, every output to someone else
+    /// is still reported: a payment in a transaction of its own, an outside output inside the
+    /// split's own transaction, and an output the database holds no address for. Only the
+    /// split's output to the wallet's own address is left out.
+    #[test]
+    fn an_outside_payment_is_still_outgoing_while_a_split_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        w.fixture_funded_account(&seed, &[5_000_000], SENDS_NOW)
+            .unwrap();
+        w.build_split(&seed, NoteSplit::new(4, 1_000_000).unwrap(), 25_000)
+            .unwrap();
+        let outside = fixture_payee_ua(NetworkKind::Testnet, ExtraReceiver::Sapling).unwrap();
+        w.fixture_record_payment(&FixturePayment {
+            to: outside.clone(),
+            zats: 73_519,
+            fee_zats: Some(2_000),
+            txid: [0xcd; 32],
+            created_unix: SENDS_NOW - 600,
+        })
+        .unwrap();
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let (split_tx, account_id): (i64, i64) = conn
+            .query_row(
+                "SELECT transaction_id, from_account_id FROM sent_notes WHERE value = 1000",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // The own address in another case, or with a byte appended, is not the own address.
+        let own: String = conn
+            .query_row(
+                "SELECT to_address FROM sent_notes WHERE value = 1000",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let rows: [(i64, Option<String>, i64); 4] = [
+            (7, Some(outside.clone()), 41_000),
+            (8, None, 42_000),
+            (9, Some(own.to_uppercase()), 43_000),
+            (10, Some(format!("{own}q")), 44_000),
+        ];
+        for (index, to, value) in &rows {
+            conn.execute(
+                "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                         from_account_id, to_address, value)
+                 VALUES (?1, 4, ?2, ?3, ?4, ?5)",
+                rusqlite::params![split_tx, index, account_id, to, value],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let reader = WalletReader::open(dir.path()).unwrap();
+        for seen in [
+            w.outgoing_since(0, SENDS_NOW, Expired::Exclude).unwrap(),
+            w.outgoing_since(0, SENDS_NOW, Expired::Include).unwrap(),
+            reader
+                .outgoing_since(0, SENDS_NOW, Expired::Include)
+                .unwrap(),
+        ] {
+            let mut zats: Vec<u64> = seen.iter().map(|p| p.zats).collect();
+            zats.sort_unstable();
+            assert_eq!(zats, vec![41_000, 42_000, 43_000, 44_000, 73_519]);
+            assert!(seen.iter().all(|p| p.to != own), "{seen:?}");
+        }
+    }
+
     /// A payment request of `zats` to the wallet's own next address.
     fn self_payment(w: &mut Wallet, zats: u64) -> TransactionRequest {
         let to = ZcashAddress::from_str(&w.next_address().unwrap()).unwrap();
@@ -2923,7 +3078,8 @@ mod tests {
         paid: Vec<(i64, i64, &'static str, u64)>,
         /// Outputs back to the wallet's own account, `(output index, value, is_change)`: each is a
         /// `sent_notes` row to the own account plus the matching Ironwood received note, which is
-        /// how a send's change and a note split are recorded.
+        /// how a send's change is recorded, and a note split's own output once a scan has seen
+        /// it mined (before that: `a_split_built_and_not_mined_is_not_an_outgoing_payment`).
         own: Vec<(i64, u64, bool)>,
         /// A received note without any `sent_notes` row (funds that arrived).
         received_only: Option<u64>,

@@ -29,6 +29,9 @@ tracing.workspace = true
 # tonic and zcash_client_backend; no new crate.
 tokio.workspace = true
 zip32 = { version = "0.3", optional = true }
+# Test-only (`funded_fixture`): the `Domain` trait, to read the ephemeral key of a note the
+# fixture encrypts. Already in the tree through orchard, at the same version (no new crate).
+zcash_note_encryption = { version = "=0.5.1", optional = true }
 zcash_transparent = { version = "=0.13.1", optional = true }
 
 [features]
@@ -37,7 +40,7 @@ zcash_transparent = { version = "=0.13.1", optional = true }
 # `fixture_payee_ua` (#246) builds its address from a fixed key and a transparent receiver: both
 # crates below are already in the tree through zcash_keys and zcash_client_backend, at the same
 # versions as the dev-dependencies (no new crate), and only this feature turns them on.
-test-support = ["dep:zip32", "dep:zcash_transparent"]
+test-support = ["dep:zip32", "dep:zcash_transparent", "dep:zcash_note_encryption"]
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -50,6 +53,7 @@ tracing-subscriber.workspace = true
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "aws_lc_rs"] }
 zip32 = "0.3"
+zcash_note_encryption = "=0.5.1"
 # Test-only: a transparent input lets a test build a proposal with a chosen fee. Same version
 # as the one already in the tree through zcash_client_backend (no new crate).
 zcash_transparent = "=0.13.1"
