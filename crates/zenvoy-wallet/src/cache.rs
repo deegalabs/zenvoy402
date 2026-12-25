@@ -21,6 +21,21 @@ use zcash_protocol::consensus::BlockHeight;
 pub struct MemBlockCache(Arc<Mutex<BTreeMap<u32, CompactBlock>>>);
 
 impl MemBlockCache {
+    /// Test fixture: a cache that already holds `blocks`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn from_blocks(blocks: Vec<CompactBlock>) -> Self {
+        let cache = Self::default();
+        {
+            let mut held = cache.guard();
+            for block in blocks {
+                if let Ok(height) = u32::try_from(block.height) {
+                    held.insert(height, block);
+                }
+            }
+        }
+        cache
+    }
+
     fn guard(&self) -> MutexGuard<'_, BTreeMap<u32, CompactBlock>> {
         // A poisoned lock only means another sync task panicked mid-insert; the map is still
         // structurally valid and blocks are re-validated by the scanner.

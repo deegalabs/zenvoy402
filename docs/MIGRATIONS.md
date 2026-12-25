@@ -2,6 +2,14 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-25: a note split waiting for its block no longer pauses the daemon (#267)
+
+**What changed.** The wallet database listed the daemon's own note split as a payment to someone else until the split was mined, and the check of #186 paused the daemon on the second sync round after a split (I-211; seen on testnet on 2026-12-24 with `zcash_client_sqlite` 0.24.0, and read in its code; binaries between 2026-12-15 and the 2026-12-19 crate bump UNVERIFIED). The wallet's outgoing view now leaves out an output to an address the wallet derived itself, before and after mining (ADR-0037 amendment 2026-12-25). A spend to any other address that no guard decision accounts for still pauses, also while a split waits.
+
+**A daemon this paused stays paused.** The `pause` row is in the ledger and the upgrade does not remove it. With the daemon stopped, run `zenvoyd ledger export --out <new-file>`: with the new binary the split is no longer listed. If no row is classed `unauthorised`, run `zenvoyd resume`. If one is, it is not this defect: follow the 2026-12-15 note below.
+
+**Rollback.** An older binary pauses again on its next split.
+
 ## 2026-12-19: Zcash crates bumped for NU8 (#243)
 
 **What changed.** The Zcash crates move to the NU8 set (`zcash_client_backend` 0.26.0, `zcash_client_sqlite` 0.24.0, `zcash_protocol` 0.12.1, `zcash_address` 0.15.1, `orchard` 0.17.0; MSRV 1.91). Testnet NU8 is known to the wallet, so it can build testnet payments again (a guard-checked payment mined at 4,763,158 on 2026-12-19, [PROOF.md](PROOF.md)). The fee is upstream's ZIP 317 with the ZIP 2009 schedule (ADR-0038 amendment 2026-12-19): the same values as before. Notes of 1,001 to 5,000 zats become spendable above the fee reduction height.
