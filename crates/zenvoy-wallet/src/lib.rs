@@ -658,10 +658,15 @@ pub enum Expired {
 ///   (zcash_client_sqlite 0.24.0, `store_transaction_to_be_sent`), so without this a split
 ///   waiting for its block read as a payment to someone else (#267).
 ///
-/// `addresses` holds only addresses derived from this wallet's own key: the library's writers
-/// of a foreign address are behind `transparent-inputs`, which this wallet is built without
-/// (pinned by `transparent_value_is_not_counted_by_this_wallet`; review this query if that
-/// feature is ever enabled). An output with no recorded address is reported (fail closed).
+/// Only rows the library derived from an account's own key count (`key_scope >= 0`; an
+/// imported or post-quantum row has a negative scope). In this build every row is such a
+/// row: the library's writers of any other address are behind its `transparent-inputs` and
+/// `transparent-key-import` features, which this wallet is built without, and the product
+/// never imports an account (see `transparent_value_is_not_counted_by_this_wallet`; review
+/// this query if either changes). An output with no recorded address is reported (fail
+/// closed): both NULL guards are needed, a bare `NOT IN` would hide that row, and a NULL in
+/// the list would hide every row. The list form is evaluated once per query; a correlated
+/// `NOT EXISTS` scans `addresses`, which has no index on `address`, once per sent output.
 const OUTGOING_SQL: &str = "
     SELECT o.to_address,
            o.value,
@@ -673,7 +678,9 @@ const OUTGOING_SQL: &str = "
     LEFT JOIN blocks b ON b.height = t.mined_height
     WHERE o.from_account_uuid IS NOT NULL
       AND o.to_account_uuid IS NULL
-      AND NOT EXISTS (SELECT 1 FROM addresses a WHERE a.address = o.to_address)";
+      AND (o.to_address IS NULL
+           OR o.to_address NOT IN (SELECT a.address FROM addresses a
+                                   WHERE a.address IS NOT NULL AND a.key_scope >= 0))";
 
 /// Appended to [`OUTGOING_SQL`] for [`Expired::Exclude`].
 const NOT_EXPIRED_SQL: &str = "
@@ -747,7 +754,7 @@ impl Wallet {
     /// Test fixture (feature `test-support`): creates the account offline at a fixed birthday
     /// and records one payment to someone else as the wallet database would hold it after
     /// building it, with the transaction's fee when one is given.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_account_with_payment(
         &mut self,
         seed: &UnlockedSeed,
@@ -2373,12 +2380,29 @@ mod tests {
                 .unwrap(),
             vec![]
         );
+
+        // Only an address derived from the account's own key makes an output own: with the
+        // rows marked as imported (a negative key scope) the same output is reported.
+        let conn = rusqlite::Connection::open(dir.path().join(WALLET_DB_FILE)).unwrap();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE addresses SET key_scope = -1;",
+        )
+        .unwrap();
+        drop(conn);
+        let listed = reader
+            .outgoing_since(0, SENDS_NOW, Expired::Include)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].zats, 1_000);
     }
 
     /// #267, the other side: while a split waits for its block, every output to someone else
     /// is still reported: a payment in a transaction of its own, an outside output inside the
     /// split's own transaction, and an output the database holds no address for. Only the
-    /// split's output to the wallet's own address is left out.
+    /// split's output to the wallet's own address is left out. This is the only test that
+    /// fails when the own-address rule is widened: to the whole transaction (the 41,000 row),
+    /// to an output with no address (42,000), to a compare that ignores letter case (43,000)
+    /// or to a prefix compare (44,000).
     #[test]
     fn an_outside_payment_is_still_outgoing_while_a_split_waits() {
         let dir = tempfile::tempdir().unwrap();

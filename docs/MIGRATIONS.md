@@ -4,7 +4,7 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 ## 2026-12-25: a note split waiting for its block no longer pauses the daemon (#267)
 
-**What changed.** The wallet database listed the daemon's own note split as a payment to someone else until the split was mined, and the check of #186 paused the daemon on the second sync round after a split (I-211; seen on testnet on 2026-12-24 with `zcash_client_sqlite` 0.24.0, and read in its code; binaries between 2026-12-15 and the 2026-12-19 crate bump UNVERIFIED). The wallet's outgoing view now leaves out an output to an address the wallet derived itself, before and after mining (ADR-0037 amendment 2026-12-25). A payment to any other address still pauses, also while a split waits.
+**What changed.** The wallet database listed the daemon's own note split as a payment to someone else until the split was mined, and the check of #186 paused the daemon on the second sync round after a split (I-211; seen on testnet on 2026-12-24 with `zcash_client_sqlite` 0.24.0, and read in its code; binaries between 2026-12-15 and the 2026-12-19 crate bump UNVERIFIED). The wallet's outgoing view now leaves out an output to an address the wallet derived itself, before and after mining (ADR-0037 amendment 2026-12-25). A spend to any other address that no guard decision accounts for still pauses, also while a split waits.
 
 **A daemon this paused stays paused.** The `pause` row is in the ledger and the upgrade does not remove it. With the daemon stopped, run `zenvoyd ledger export --out <new-file>`: with the new binary the split is no longer listed. If no row is classed `unauthorised`, run `zenvoyd resume`. If one is, it is not this defect: follow the 2026-12-15 note below.
 
