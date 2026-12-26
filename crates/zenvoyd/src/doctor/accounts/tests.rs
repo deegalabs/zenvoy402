@@ -612,6 +612,44 @@ fn acct07_does_not_pass_on_polkits_owner_while_an_agent_is_not_resolved() {
     o.agent_users.push("nobody-here".into());
     let r = go(&s, &o);
     assert_eq!(code_of(&r, "ACCT-07"), "NC:agent_unresolved");
+    // The same while the members of the agents group cannot be listed.
+    let (mut s, o) = reference();
+    s.dir("/etc/polkit-1/rules.d", 997, 0, 0o700);
+    s.run_ok("/usr/bin/getent group", 2, "");
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-07"), "NC:agent_unresolved");
+}
+
+/// The entry that carries the word as its uid can come from the lookup alone, with a source
+/// that does not list its accounts: the listed entry named with the word still makes two.
+#[test]
+fn a_key_in_digits_answered_by_a_source_that_does_not_list_it_is_still_compared() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.run_ok(
+        "/usr/bin/getent passwd -- 1002",
+        0,
+        "bob:x:1002:1002::/home/bob:/bin/sh\n",
+    );
+    let listed = format!("{PASSWD}1002:x:1001:1002::/home/other:/bin/sh\n");
+    s.run_ok("/usr/bin/getent passwd", 0, &listed);
+    s.run_ok("/usr/bin/id -G -- 1002", 0, "1002\n");
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o644,
+        "permit nopass 1002 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
 }
 
 /// A listed group name with a second entry: an agent in either gid is in the listed group.

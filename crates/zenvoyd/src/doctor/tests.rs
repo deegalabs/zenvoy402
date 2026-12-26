@@ -1034,6 +1034,10 @@ fn a_unit_user_in_digits_is_looked_up_as_that_uid() {
                 "files_only={files_only} {id}: {}",
                 c.reason
             );
+            // The stand-in is where a lookup by name and a lookup by uid part ways.
+            if files_only && id != "ACCT-02" {
+                assert!(c.reason.contains("the lookup of uid"), "{id}: {}", c.reason);
+            }
         }
     }
     // The control: the same unit on a host without that account.
