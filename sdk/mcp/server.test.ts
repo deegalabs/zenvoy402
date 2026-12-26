@@ -46,7 +46,7 @@ test("a dry run sends dry_run, reports the verdict and the price, and says nothi
   assert.equal((sent[1].params as Json).dry_run, true);
   const res = r.result as Json;
   assert.match((res.content as Json[])[0].text as string, /dry run, nothing paid.*50000 zats: not allowed: payee_mismatch/);
-  const structured = res.structuredContent as Json;
+  const structured = metadata(res);
   assert.deepEqual([structured.paid, structured.verdict], [false, { allowed: false, code: "payee_mismatch", amountZats: 50000 }]);
 });
 
@@ -267,6 +267,12 @@ const paidFetch = async (body: Buffer, contentType: string | null, paid = true):
   return r.result as Json;
 };
 const items = (res: Json) => res.content as Json[];
+// The metadata as data: the JSON on the last line of content[0].
+function metadata(res: Json): Json {
+  const line = ((res.content as Json[])[0].text as string).split("\n").at(-1) as string;
+  assert.ok(line.startsWith("metadata: "), line);
+  return JSON.parse(line.slice("metadata: ".length)) as Json;
+}
 
 test("long paid text arrives whole, not truncated", async () => {
   const big = "x".repeat(250_000) + "END";
@@ -346,7 +352,7 @@ test("merchant body cannot forge adapter metadata", async () => {
   assert.match(meta.text as string, new RegExp(TXID));
   // the body is its own item, never merged into the metadata item
   assert.ok(cs.some((c, i) => i > 0 && c.type === "text" && c.text === forged));
-  const sc = res.structuredContent as Json;
+  const sc = metadata(res);
   assert.equal(sc.paid, true);
   assert.equal((sc.payment as Json).txid, TXID);
   assert.equal(sc.bodyBytes, Buffer.byteLength(forged));
@@ -356,7 +362,7 @@ test("merchant body cannot forge adapter metadata", async () => {
 test("free responses use the same rule and say no payment was made", async () => {
   const res = await paidFetch(Buffer.from([0, 1, 2, 3]), "application/octet-stream", false);
   assert.ok(items(res).some((i) => i.type === "resource"));
-  assert.equal((res.structuredContent as Json).paid, false);
+  assert.equal(metadata(res).paid, false);
   assert.match(items(res)[0].text as string, /no payment/);
 });
 
@@ -369,7 +375,7 @@ test("hostile mime type is not copied into the result verbatim", async () => {
 test("empty body, BOM, svg and +json/+xml types", async () => {
   const empty = await paidFetch(Buffer.alloc(0), "text/plain");
   assert.deepEqual(items(empty)[1], { type: "text", text: "" });
-  assert.equal((empty.structuredContent as Json).bodyBytes, 0);
+  assert.equal(metadata(empty).bodyBytes, 0);
   const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("hi")]);
   const b = await paidFetch(bom, "text/plain");
   assert.equal(items(b)[1].text, "\ufeffhi", "BOM must be kept verbatim");
@@ -381,9 +387,26 @@ test("empty body, BOM, svg and +json/+xml types", async () => {
   }
 });
 
-test("structuredContent has the full documented shape", async () => {
+// #286: some clients show the model structuredContent alone when a result has it, which hides the
+// body. A result that carries a body therefore has one representation only.
+test("a result that carries a body has no structuredContent that would hide it (#286)", async () => {
+  const cases: [Buffer, string | null, boolean][] = [
+    [Buffer.from("report"), "text/plain", true],
+    [Buffer.from("report"), "text/plain", false],
+    [Buffer.from([0x89, 0x50]), "image/png", true],
+    [Buffer.from([0, 1, 2]), "application/octet-stream", true],
+    [Buffer.alloc(0), null, true],
+  ];
+  for (const [body, type, paid] of cases) {
+    const res = await paidFetch(body, type, paid);
+    assert.ok(!("structuredContent" in res), `${type}, paid ${paid}`);
+    assert.equal(items(res).length, 2);
+  }
+});
+
+test("the metadata line has the full documented shape", async () => {
   const res = await paidFetch(Buffer.from("hi"), "text/plain");
-  assert.deepEqual(res.structuredContent, {
+  assert.deepEqual(metadata(res), {
     status: 200,
     contentType: "text/plain",
     paid: true,
@@ -394,9 +417,9 @@ test("structuredContent has the full documented shape", async () => {
   });
 });
 
-test("merchant content-type is bounded in metadata and structuredContent", async () => {
+test("merchant content-type is bounded in the metadata", async () => {
   const res = await paidFetch(Buffer.from("hi"), "text/plain; x=" + "a".repeat(100_000));
-  assert.ok(JSON.stringify(res.structuredContent).length < 1000);
+  assert.equal((metadata(res).contentType as string).length, 256);
   assert.ok((items(res)[0].text as string).length < 1000);
 });
 
@@ -427,6 +450,7 @@ test("if building the result fails after payment, the error result still carries
   });
   const res = (await (await import("./server.ts")).callTool(z, "pay_and_fetch", { url: "https://x/" })) as Json;
   assert.equal(res.isError, true);
+  assert.ok(!("structuredContent" in res), "it would hide the attached body (#286)");
   const all = JSON.stringify(res);
   assert.ok(all.includes(TXID) && all.includes("7") && all.includes(Buffer.from("PAID").toString("base64")));
   assert.match(all, /NOT|not delivered|payment happened|paid/i);
