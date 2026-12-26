@@ -2,6 +2,14 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-26: `zenvoyd doctor` judges every account that carries an agent's uid
+
+**What changed.** The agent set of the account checks holds, beside the accounts named with `--agent-user` and the members of the agents group, every other account that the account database gives the same uid. Each is judged by its own groups and its own sudo and doas rules. When the accounts of an agent's uid cannot be listed, or the list does not carry the agent's own account, ACCT-01 to ACCT-06 and ACCT-12 do not pass (ADR-0028, decision 70).
+
+**What to do.** `getent passwd | awk -F: '$3 == <agent uid>'` shows the accounts. Remove the extra account, or take it out of the groups and rules the checks name. When the command does not print the agent's account at all (a directory service with enumeration turned off), those checks stay NOT CHECKED.
+
+**Configurations that reached exit 0 before and may now give exit 1 or 3:** a host with a second account for an agent's uid; a host where `getent passwd` fails; a host whose agent account `getent passwd <name>` finds and `getent passwd` does not list.
+
 ## 2026-12-26: `zenvoyd doctor` needs one home directory for the operator's uid
 
 **What changed.** OPER-03 is NOT CHECKED (`operator_uid_shared`) when the account database gives the operator's uid to more than one account and their home directories differ, and (`lookup_failed`) when the accounts cannot be listed or the list does not carry the operator's own account (ADR-0028, amendment 2026-12-26).

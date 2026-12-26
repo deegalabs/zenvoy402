@@ -306,6 +306,90 @@ fn acct04_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s, &o4), "ACCT-04"), Status::NotChecked);
 }
 
+// ---- the agent set: every account of an agent's uid ----
+
+/// `helper` carries the agent's uid 1001 with its own primary group; it is not named and is not
+/// in the agents group.
+const HELPER: &str = "helper:x:1001:1002::/home/helper:/bin/sh\n";
+
+fn with_helper(group: &str) -> (FakeSys, Options) {
+    let (mut s, o) = reference();
+    accounts(
+        &mut s,
+        &format!("{PASSWD}{HELPER}"),
+        &format!("{group}helper:x:1002:\n"),
+    );
+    (s, o)
+}
+
+#[test]
+fn an_account_with_an_agents_uid_is_judged_by_its_own_groups() {
+    // In a listed group: ACCT-03 names it.
+    let (s, o) = with_helper(&GROUP.replace("docker:x:999:", "docker:x:999:helper"));
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert_eq!(c.reason_code, "listed_group");
+    assert!(c.reason.contains("helper"), "{}", c.reason);
+
+    // In the service account's group: ACCT-04 names it.
+    let (s, o) = with_helper(&GROUP.replace("zenvoy:x:998:", "zenvoy:x:998:helper"));
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-04");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(c.reason.contains("helper"), "{}", c.reason);
+
+    // With no such group both checks still look at it, and sudo is asked about it too: no
+    // scripted answer for that question, so ACCT-05 is not a PASS.
+    let (s, o) = with_helper(GROUP);
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+    assert!(s
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/usr/bin/sudo -n -l -U helper"));
+    assert_ne!(st(&r, "ACCT-05"), Status::Pass);
+}
+
+#[test]
+fn the_agent_set_is_not_judged_when_the_accounts_of_its_uid_cannot_be_listed() {
+    // The enumeration fails: no group check passes on the named account alone.
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent passwd", 1, "");
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04", "ACCT-05"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+    }
+    for id in ["ACCT-01", "ACCT-02", "ACCT-06", "ACCT-12"] {
+        let c = by_id(&r, id);
+        assert_ne!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+    // The enumeration answers without the agent's own account: the list is not the whole set.
+    let (mut s, o) = reference();
+    s.run_ok(
+        "/usr/bin/getent passwd",
+        0,
+        &PASSWD.replace("agent:x:1001:1001::/home/agent:/bin/bash\n", ""),
+    );
+    s.file(
+        "/etc/passwd",
+        0,
+        0,
+        0o644,
+        &PASSWD.replace("agent:x:1001:1001::/home/agent:/bin/bash\n", ""),
+    );
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+    }
+}
+
 // ---- ACCT-06 ----
 
 fn doas_vectors() -> Vec<(String, String, String)> {

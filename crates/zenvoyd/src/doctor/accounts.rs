@@ -550,6 +550,46 @@ pub struct Agent {
     pub lookup: Lookup<Pw>,
 }
 
+/// The agent set holds every account that carries an agent's uid, not only the accounts named
+/// or listed in the agents group: the kernel knows a process by its uid, and each account of
+/// that uid has its own groups (ADR-0028 decision 70). Returns the accounts to add to `agents`.
+/// When the accounts of a uid cannot be listed, or the list does not carry the agent's own
+/// account, the entry added is an unknown one, so no account check passes on a partial set.
+fn same_uid_agents(db: &AccountDb, agents: &[Agent]) -> Vec<Agent> {
+    let known: BTreeSet<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+    let mut by_uid: BTreeMap<u32, &Pw> = BTreeMap::new();
+    for a in agents {
+        if let Lookup::Found(p) = &a.lookup {
+            by_uid.entry(p.uid).or_insert(p);
+        }
+    }
+    let mut added: Vec<Agent> = Vec::new();
+    for (uid, pw) in by_uid {
+        let unknown = |e: String| Agent {
+            name: format!("uid {uid}"),
+            lookup: Lookup::Unknown(e),
+        };
+        match db.accounts_of_uid(uid) {
+            Err(e) => added.push(unknown(e)),
+            Ok(all) if !all.contains(pw) => added.push(unknown(format!(
+                "the list of accounts does not carry the agent account {} (uid {uid})",
+                pw.name
+            ))),
+            Ok(all) => {
+                for p in all {
+                    if !known.contains(p.name.as_str()) && !added.iter().any(|a| a.name == p.name) {
+                        added.push(Agent {
+                            lookup: db.user(&p.name),
+                            name: p.name,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    added
+}
+
 pub struct Service {
     pub lookup: Lookup<Pw>,
     pub source: String,
@@ -590,13 +630,14 @@ impl<'a> Context<'a> {
             }
             (g.clone(), lookup)
         });
-        let agents = names
+        let mut agents: Vec<Agent> = names
             .into_iter()
             .map(|name| Agent {
                 lookup: db.user(&name),
                 name,
             })
             .collect();
+        agents.extend(same_uid_agents(&db, &agents));
         let service = if let Some(s) = &opts.service_user {
             Some(Service {
                 lookup: db.service_user(s),
