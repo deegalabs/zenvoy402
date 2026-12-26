@@ -2,6 +2,14 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-26: `zenvoyd doctor` needs one home directory for the operator's uid
+
+**What changed.** OPER-03 is NOT CHECKED (`operator_uid_shared`) when the account database gives the operator's uid to more than one account and their home directories differ, and (`lookup_failed`) when the accounts cannot be listed (ADR-0028, amendment 2026-12-26).
+
+**What to do.** `getent passwd | awk -F: '$3 == <operator uid>'` shows the accounts. Remove the extra account, or give it the operator's home directory.
+
+**Configurations that reached exit 0 before and may now give exit 3:** a host with two or more accounts for the operator's uid and different home directories; a host where `getent passwd` fails.
+
 ## 2026-12-25: a note split waiting for its block no longer pauses the daemon (#267)
 
 **What changed.** The wallet database listed the daemon's own note split as a payment to someone else until the split was mined, and the check of #186 paused the daemon on the second sync round after a split (I-211; seen on testnet on 2026-12-24 with `zcash_client_sqlite` 0.24.0, and read in its code; binaries between 2026-12-15 and the 2026-12-19 crate bump UNVERIFIED). The wallet's outgoing view now leaves out an output to an address the wallet derived itself, before and after mining (ADR-0037 amendment 2026-12-25). A spend to any other address that no guard decision accounts for still pauses, also while a split waits.
