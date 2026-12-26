@@ -485,17 +485,8 @@ fn operator_paths(ctx: &Context) -> OperatorPaths {
 fn one_home(ctx: &Context, uid: u32, pw: &Pw) -> Result<(), (&'static str, String)> {
     let all = ctx
         .db
-        .accounts_of_uid(uid)
+        .accounts_of_uid(uid, pw)
         .map_err(|e| ("lookup_failed", e))?;
-    if !all.contains(pw) {
-        return Err((
-            "lookup_failed",
-            format!(
-                "the list of accounts does not carry the operator account {} (uid {uid})",
-                pw.name
-            ),
-        ));
-    }
     let mut names: BTreeSet<&str> = all
         .iter()
         .filter(|p| p.home != pw.home)

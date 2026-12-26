@@ -4,11 +4,11 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 ## 2026-12-26: `zenvoyd doctor` judges every account that carries an agent's uid
 
-**What changed.** The agent set of the account checks holds, beside the accounts named with `--agent-user` and the members of the agents group, every other account that the account database gives the same uid. Each is judged by its own groups and its own sudo and doas rules. When the accounts of an agent's uid cannot be listed, or the list does not carry the agent's own account, ACCT-01 to ACCT-06 and ACCT-12 do not pass (ADR-0028, decision 70).
+**What changed.** The agent set of the account checks holds, beside the accounts named with `--agent-user` and the members of the agents group, every other account that the account database gives the same uid. Each is judged by its own groups and its own sudo and doas rules. When the accounts of an agent's uid cannot be listed, or the list does not carry the agent's own account, ACCT-01 to ACCT-04, ACCT-06, ACCT-12 and OPER-02 do not pass, nor ACCT-05 where sudo is installed. ACCT-12 is NOT CHECKED, where it was FAIL, for a process that holds a group only the added account has (ADR-0028, decision 70).
 
-**What to do.** `getent passwd | awk -F: '$3 == <agent uid>'` shows the accounts. Remove the extra account, or take it out of the groups and rules the checks name. When the command does not print the agent's account at all (a directory service with enumeration turned off), those checks stay NOT CHECKED.
+**What to do.** `getent passwd | awk -F: '$3 == <agent uid>'` shows the accounts; the doctor also reads `/etc/passwd`. Remove the extra account, or take it out of the groups and rules the checks name. When neither lists the agent's account (a directory service with enumeration turned off), those checks stay NOT CHECKED.
 
-**Configurations that reached exit 0 before and may now give exit 1 or 3:** a host with a second account for an agent's uid; a host where `getent passwd` fails; a host whose agent account `getent passwd <name>` finds and `getent passwd` does not list.
+**Configurations that reached exit 0 before and may now give exit 1 or 3:** a host with a second account for an agent's uid; a host where `getent passwd` fails; a host whose agent account `getent passwd <name>` finds and neither `getent passwd` nor `/etc/passwd` lists.
 
 ## 2026-12-26: `zenvoyd doctor` needs one home directory for the operator's uid
 

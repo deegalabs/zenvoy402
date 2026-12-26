@@ -525,13 +525,20 @@ impl<'a> AccountDb<'a> {
     }
 
     /// Every account that carries `uid` (NSS enumeration and the local file), each entry once.
-    /// Two accounts may share a uid; the caller gets all of them.
-    pub fn accounts_of_uid(&self, uid: u32) -> Result<Vec<Pw>, String> {
+    /// Two accounts may share a uid; the caller gets all of them. `pw` is an account the caller
+    /// already knows to carry it: a list without `pw` is not the whole set and is an error.
+    pub fn accounts_of_uid(&self, uid: u32, pw: &Pw) -> Result<Vec<Pw>, String> {
         let mut found: Vec<Pw> = Vec::new();
         for p in self.all_users()? {
             if p.uid == uid && !found.contains(&p) {
                 found.push(p);
             }
+        }
+        if !found.contains(pw) {
+            return Err(format!(
+                "the list of accounts does not carry the account {} (uid {uid})",
+                pw.name
+            ));
         }
         Ok(found)
     }
@@ -552,35 +559,31 @@ pub struct Agent {
 
 /// The agent set holds every account that carries an agent's uid, not only the accounts named
 /// or listed in the agents group: the kernel knows a process by its uid, and each account of
-/// that uid has its own groups (ADR-0028 decision 70). Returns the accounts to add to `agents`.
-/// When the accounts of a uid cannot be listed, or the list does not carry the agent's own
-/// account, the entry added is an unknown one, so no account check passes on a partial set.
+/// that uid has its own groups and rules (ADR-0028 decision 70). Returns the entries to add to
+/// `agents`: each listed account that is not one of the resolved agents, as the list gave it
+/// (it is not looked up again by name: a name may be another account's uid in digits). When
+/// the accounts of an agent's uid cannot be listed, or the list does not carry that agent's
+/// own account, the entry added is an unresolved one.
 fn same_uid_agents(db: &AccountDb, agents: &[Agent]) -> Vec<Agent> {
-    let known: BTreeSet<&str> = agents.iter().map(|a| a.name.as_str()).collect();
-    let mut by_uid: BTreeMap<u32, &Pw> = BTreeMap::new();
-    for a in agents {
-        if let Lookup::Found(p) = &a.lookup {
-            by_uid.entry(p.uid).or_insert(p);
-        }
-    }
+    let known: Vec<&Pw> = agents.iter().filter_map(|a| a.lookup.found()).collect();
     let mut added: Vec<Agent> = Vec::new();
-    for (uid, pw) in by_uid {
-        let unknown = |e: String| Agent {
-            name: format!("uid {uid}"),
-            lookup: Lookup::Unknown(e),
-        };
-        match db.accounts_of_uid(uid) {
-            Err(e) => added.push(unknown(e)),
-            Ok(all) if !all.contains(pw) => added.push(unknown(format!(
-                "the list of accounts does not carry the agent account {} (uid {uid})",
-                pw.name
-            ))),
+    for pw in &known {
+        match db.accounts_of_uid(pw.uid, pw) {
+            Err(e) => {
+                let unknown = Lookup::Unknown(e);
+                if !added.iter().any(|a| a.lookup == unknown) {
+                    added.push(Agent {
+                        name: format!("uid {}", pw.uid),
+                        lookup: unknown,
+                    });
+                }
+            }
             Ok(all) => {
                 for p in all {
-                    if !known.contains(p.name.as_str()) && !added.iter().any(|a| a.name == p.name) {
+                    if !known.contains(&&p) && !added.iter().any(|a| a.lookup.found() == Some(&p)) {
                         added.push(Agent {
-                            lookup: db.user(&p.name),
-                            name: p.name,
+                            name: p.name.clone(),
+                            lookup: Lookup::Found(p),
                         });
                     }
                 }
@@ -773,7 +776,7 @@ fn agnt01(ctx: &Context) -> Check {
             (None, _) => check.not_checked(
                 "no_agents_group",
                 format!(
-                    "no --agents-group given, so the agent set is only the accounts named ({s})"
+                    "no --agents-group given, so the agent set is only the accounts named and the other accounts of their uids ({s})"
                 ),
             ),
             (Some(_), Some(e)) => check.not_checked("members_unlisted", e.clone()),

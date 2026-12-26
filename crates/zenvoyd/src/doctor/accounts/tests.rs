@@ -365,7 +365,7 @@ fn the_agent_set_is_not_judged_when_the_accounts_of_its_uid_cannot_be_listed() {
         let c = by_id(&r, id);
         assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
     }
-    for id in ["ACCT-01", "ACCT-02", "ACCT-06", "ACCT-12"] {
+    for id in ["ACCT-01", "ACCT-02", "ACCT-06", "ACCT-12", "OPER-02"] {
         let c = by_id(&r, id);
         assert_ne!(c.status, Status::Pass, "{id}: {}", c.reason);
     }
@@ -387,6 +387,73 @@ fn the_agent_set_is_not_judged_when_the_accounts_of_its_uid_cannot_be_listed() {
     for id in ["ACCT-03", "ACCT-04"] {
         let c = by_id(&r, id);
         assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+    }
+}
+
+/// A listed account is judged as the list gave it, whatever its name is: digits that are its
+/// own uid, digits that are another account's uid, or a name given with `--agent-user`.
+#[test]
+fn an_account_of_an_agents_uid_with_a_name_in_digits_is_judged() {
+    // 1001 is the agent's uid, 997 is polkitd's (in no listed group), 1000 is the operator's.
+    for name in ["1001", "997", "1000"] {
+        for stand_in in [false, true] {
+            let (mut s, o) = reference();
+            let passwd = format!("{PASSWD}{name}:x:1001:1002::/home/other:/bin/sh\n");
+            let group = format!(
+                "{}other:x:1002:\n",
+                GROUP.replace("docker:x:999:", &format!("docker:x:999:{name}"))
+            );
+            accounts(&mut s, &passwd, &group);
+            if stand_in {
+                // No getent and no id on the host: the local files answer.
+                s.nss = None;
+                s.remove("/usr/bin/getent");
+                s.remove("/usr/bin/id");
+            }
+            let r = go(&s, &o);
+            let c = by_id(&r, "ACCT-03");
+            assert_ne!(c.status, Status::Pass, "{name} {stand_in}: {}", c.reason);
+            if !stand_in {
+                assert_eq!(c.status, Status::Fail, "{name}: {}", c.reason);
+                assert!(
+                    c.reason.contains(&format!("{name} is in listed group")),
+                    "{name}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+    // The same account also named with --agent-user: still judged, once or twice.
+    let (mut s, mut o) = reference();
+    let passwd = format!("{PASSWD}1001:x:1001:1002::/home/other:/bin/sh\n");
+    let group = format!(
+        "{}other:x:1002:\n",
+        GROUP.replace("docker:x:999:", "docker:x:999:1001")
+    );
+    accounts(&mut s, &passwd, &group);
+    o.agent_users.push("1001".into());
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(c.reason.contains("1001 is in listed group"), "{}", c.reason);
+}
+
+/// Two named agents share a uid and the list of accounts carries only the first: the list is
+/// not the whole set for the second either.
+#[test]
+fn every_named_agent_must_be_in_the_list_of_its_uid() {
+    let (mut s, mut o) = reference();
+    let listed = PASSWD.to_string();
+    let helper = "helper:x:1001:1002::/home/helper:/bin/sh\n";
+    accounts(&mut s, &listed, &format!("{GROUP}helper:x:1002:\n"));
+    s.run_ok("/usr/bin/getent passwd -- helper", 0, helper);
+    s.run_ok("/usr/bin/id -G -- helper", 0, "1002\n");
+    o.agent_users.push("helper".into());
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+        assert_eq!(c.reason_code, "lookup_failed", "{id}: {}", c.reason);
     }
 }
 
