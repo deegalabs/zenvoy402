@@ -1183,8 +1183,8 @@ fn oper03_is_not_checked_when_the_accounts_cannot_be_listed() {
 /// does not enumerate), the check is NOT CHECKED (`lookup_failed`) and nothing is probed.
 #[test]
 fn oper03_is_not_checked_when_the_list_of_accounts_does_not_carry_the_operator() {
-    // The list without the operator's account, and the list with another account of the same
-    // uid and home in its place.
+    // The local file never carries the operator's account. The enumeration is the same list, or
+    // that list with another account of the same uid and home in the operator's place.
     for instead in ["", "alias:x:1000:1000::/home/opuser:/bin/bash\n"] {
         let (mut s, o) = reference();
         let listed: String = crate::doctor::tests::PASSWD
@@ -1198,7 +1198,14 @@ fn oper03_is_not_checked_when_the_list_of_accounts_does_not_carry_the_operator()
             })
             .collect();
         assert!(!listed.contains("opuser:x:"));
-        s.file("/etc/passwd", 0, 0, 0o644, &listed);
+        let local = listed.replace(instead, "");
+        s.file(
+            "/etc/passwd",
+            0,
+            0,
+            0o644,
+            if instead.is_empty() { &listed } else { &local },
+        );
         s.run_ok("/usr/bin/getent passwd", 0, &listed);
         let r = go(&s, &o);
         let c = by_id(&r, "OPER-03");

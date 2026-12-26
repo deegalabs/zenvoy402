@@ -3370,7 +3370,7 @@ mod tests {
                  VALUES (?1, ?2,
                          -- As the library stores it: the date and time, then a fraction and an offset.
                          CASE WHEN ?3 IS NULL THEN NULL
-                              ELSE datetime(?3, 'unixepoch') || '.123456789 +00:00' END,
+                              ELSE datetime(?3, 'unixepoch') || '.123456789+00:00' END,
                          ?4, ?4, ?5, ?6, 1)",
                 rusqlite::params![
                     t.id,

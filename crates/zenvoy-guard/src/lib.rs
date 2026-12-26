@@ -342,7 +342,8 @@ impl ReservationId {
 /// recovers from the chain), independent of the ledger. See [`Guard::set_observed_spends`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedSpend {
-    /// Block time if mined, otherwise creation time (unix seconds).
+    /// The later of the wallet's build time and the block time; the one it has when the other
+    /// is missing (unix seconds).
     pub ts: u64,
     pub pay_to: String,
     /// The value paid to `pay_to` (compare with a reservation's price).
