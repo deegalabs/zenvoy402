@@ -184,10 +184,13 @@ The playground runs everything as one user, so a hijacked agent here *could* rea
 Build from a clone that only root can write (for example `git clone … /root/zenvoy402-src`, built as root into `/root/zenvoy-target`), not from your working checkout or any `target/` the agent can write. Run both scripts from that clone (`cd /root/zenvoy402-src`) in a root login that is not the agent's account. They refuse to run when the scripts or the build source are not root-owned or are group/other-writable anywhere up the path, print the SHA-256 of what they install, and refuse an agent account that is root, has sudo or doas rules, is in a group that reaches root or the logs, or is your account. When they cannot tell who the operator is (a direct root login) they print NOT CHECKED for that item; the agent must not be your account.
 
 ```sh
-SRC_TARGET=/root/zenvoy-target/release bash demo/setup-isolation.sh
+CARGO_TARGET_DIR=/root/zenvoy-target cargo build --release -p zenvoyd -p zenvoy-demo-merchant
+SRC_TARGET=/root/zenvoy-target/release WALLET_SRC=/root/.zenvoy-playground/wallet bash demo/setup-isolation.sh
 umask 077; read -rs -p 'passphrase: ' P; printf '%s\n' "$P" > /root/zenvoy-demo-pass; unset P   # not in shell history, root-only file
 PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh
 ```
+
+The scripts do not create or fund a wallet, and the demo pays. `WALLET_SRC` is the wallet they copy: use a funded playground wallet that has not yet run `try`.
 
 The script logs go to a fresh 0700 directory under `/var/log` (printed at the start). Do not copy a wallet that holds real value into the demo (`WALLET_SRC`). Do not run the isolation demo on WSL expecting evidence for the claim.
 

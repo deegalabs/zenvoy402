@@ -4,7 +4,7 @@
 
 Email security@deegalabs.com. Email is not encrypted: send only what we need to reach you, and share a proof of concept after we reply.
 
-You can also use GitHub private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability**.
+You can also use GitHub private vulnerability reporting: open the repository's **Security and quality** tab and choose **Report a vulnerability**.
 
 Please do not open public issues, pull requests or discussions for unfixed vulnerabilities.
 
