@@ -1,4 +1,4 @@
-# Competitive and Ecosystem Analysis — 2026-11-10
+# Ecosystem research: 2026-11-10
 
 Method: source code read (shallow clones, not executed) plus primary docs. README claims are distinguished from observed code. Re-verify before citing externally; these projects move fast.
 
@@ -32,10 +32,6 @@ Note (2026-12-26): the entries for Zipher and Kage were shortened to the facts t
 
 ### zcash-toolkit (sammy-XXIV)
 - TypeScript project (2026-10-27), Orchard only.
-
-### Grants
-- ZCG #445 "Shielded x402" — **declined**; no wire format published.
-- Forum "x402-Compatible Payment Bridge" — **declined** 2026-02-16 (custodial-style gateway).
 
 ### CipherPay (merchant side)
 - x402 v2 middleware (npm `@cipherpay/x402` 0.7.0, version noted 2026-11-10), `exact` / `zcash:<net>`, payload `{txid}`; backend trial-decrypts Orchard + Ironwood; replay = txid consumed once per merchant; code requires ≥1 confirmation (spec says mempool "typically sufficient"); defaults to hosted `api.cipherpay.app`.
