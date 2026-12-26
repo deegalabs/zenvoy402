@@ -96,7 +96,7 @@ zenvoy-bench --label <machine> --samples 5    # staged proving benchmark → res
 zenvoyd agent status | fetch [--dry-run] <https-url>   # agent-side client of the local API (needs `zenvoyd run`)
 ```
 
-Testnet funds: `npx zcash-faucet@1.2.1 <utest1…>`, third-party code, so run it on another machine or in a throwaway container (Argon2id PoW). The pinned version is the one used in the gate 2 run ([results/20261120T0115Z-gate2-cipherpay-transcript.txt](results/20261120T0115Z-gate2-cipherpay-transcript.txt)). The Valar faucet failed when tested after NU7 ([docs/research/2026-11-10-phase0-results.md](docs/research/2026-11-10-phase0-results.md)).
+Testnet funds: paste the `utest1…` address into <https://faucet.testnet.valargroup.dev> (0.125 TAZ per request, one per IP address every 24 hours). Last tried 2026-12-24: it paid, txid `c3db5f9d7928e749b24b28271bef9169864df3dad04e466689780372681f9006`. It is a third-party service and needs only the address. `zcash-faucet` 1.2.1 from npm, used in older transcripts, stopped working when NU8 activated on testnet (#284).
 
 ## Architecture (see ADRs for rationale)
 

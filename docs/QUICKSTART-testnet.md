@@ -27,7 +27,7 @@ When the agent fetches a paid URL, zenvoyd reads the challenge and checks it aga
 
 The reference platform is Linux. On Windows, use **WSL2 with Ubuntu**; its default user is root, which the playground needs (it listens on port 443 and edits `/etc/hosts`).
 
-> **Testnet and throwaway only.** Never use real value with this guide: the playground runs as one user with no isolation by design, several steps run as root, and the faucet is third-party code (pin its version, run it on another machine). The isolation claim holds only under the deployment requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. WSL2 is fine for trying the playground; the isolation demo's PASS lines are not evidence for a WSL deployment (#32).
+> **Testnet and throwaway only.** Never use real value with this guide: the playground runs as one user with no isolation by design, several steps run as root, and the faucet is a third-party service. The isolation claim holds only under the deployment requirement in [ADR-0023](adr/0023-isolation-precondition-and-trusted-artefacts.md): the agent runs under its own account, separate from the operator's login account, with no path to root (no sudo or doas rights, no control of a container runtime) and no access to the daemon's logs; the daemon, unit and scripts are installed from a tree only root can write; and the host is native Linux, not WSL. WSL2 is fine for trying the playground; the isolation demo's PASS lines are not evidence for a WSL deployment (#32).
 
 In Ubuntu (WSL or native), as root:
 
@@ -39,7 +39,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --defaul
 
 The repository's `rust-toolchain.toml` makes rustup install the right Rust version on the first build.
 
-For Claude Code (Step 6) you also need **Node.js 22.18 or newer inside Linux**, because the MCP adapter must run where the daemon's socket is. Ubuntu's own package is usually older, so check `node --version`. For the faucet (Step 4), Node.js on Windows is enough.
+For Claude Code (Step 6) you also need **Node.js 22.18 or newer inside Linux**, because the MCP adapter must run where the daemon's socket is. Ubuntu's own package is usually older, so check `node --version`.
 
 Get the code into Linux. From WSL, the Windows checkout works as is:
 
@@ -101,15 +101,15 @@ Open a **second terminal** in the same folder:
 bash demo/local-playground.sh address
 ```
 
-It prints a `utest1…` address and the faucet command. Run that command on any machine with Node.js (Windows PowerShell is fine):
+It prints a `utest1…` address and the faucet's page. Open the page in any browser, paste the address and press the request button:
 
-```sh
-npx zcash-faucet@1.2.1 utest1…
-```
+<https://faucet.testnet.valargroup.dev>
 
-Pin an exact version you have looked at, and run it on a different machine from the wallet: it is third-party code that the project has not reviewed. The faucet needs only the address.
+The faucet is a third-party service that the project does not run. It needs only the address; it also sees the IP address you ask from. It gives one payment per IP address every 24 hours.
 
-In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proof-of-work for 28 s and sent **0.1 TAZ** (10,000,000 zats). The pinned 1.2.1 was used in the gate 2 run of 2026-11-20 ([transcript](../results/20261120T0115Z-gate2-cipherpay-transcript.txt)).
+We last tried it on 2026-12-24: it sent **0.125 TAZ** (12,500,000 zats) in transaction `c3db5f9d7928e749b24b28271bef9169864df3dad04e466689780372681f9006`, mined at testnet block 4,780,036.
+
+Our older transcripts use `zcash-faucet` 1.2.1 from npm. It stopped working when the NU8 upgrade activated on testnet: the network refuses its transactions with "transaction uses an incorrect consensus branch id" (seen on 2026-12-24).
 
 **Then wait.** This is the slow part, and it is normal:
 
@@ -122,7 +122,7 @@ In our run of 2026-11-12 (faucet version not recorded), the faucet solved a proo
 
 The agent's status is the first thing `bash demo/local-playground.sh try` prints; when no note is spendable yet it stops there, so you can run it again until the count is above 0. The balance in zats is shown by `bash demo/local-playground.sh info`, only while the daemon is stopped.
 
-Testnet blocks arrived about every 70 s during our run. From the faucet to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
+Testnet blocks arrived about every 70 s during our run. That run used the older faucet. From its payment to the first payable state took **about 12 minutes**; plan for 15 to 25 ([transcript](../results/20261112T1119Z-local-playground-transcript.txt)). After that, payments take seconds.
 
 ## 5. Run the agent scenarios
 
@@ -208,4 +208,4 @@ The script logs go to a fresh 0700 directory under `/var/log` (printed at the st
 
 ## Clean up
 
-Stop the daemon (`Ctrl+C`), then run `rm -rf ~/.zenvoy-playground`. The testnet coins in it are lost, but they are free. To give them back first, use `npx zcash-faucet@1.2.1 --donate` on another machine (the faucet needs only the address). Remove the hosts entry with `sed -i '/api.zenvoy-demo.test/d' /etc/hosts` if you like.
+Stop the daemon (`Ctrl+C`), then run `rm -rf ~/.zenvoy-playground`. The testnet coins in it are lost, but they are free. To give them back first, send them to the address under "Give back" on the faucet's page (<https://faucet.testnet.valargroup.dev>). Remove the hosts entry with `sed -i '/api.zenvoy-demo.test/d' /etc/hosts` if you like.

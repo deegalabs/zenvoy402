@@ -39,6 +39,8 @@ ZENVOYD_SHA=${ZENVOYD_SHA:-6282929add95c2c6d96b125638dcf341c6f235b5}
 TOOLS_SHA=${TOOLS_SHA:-$(git -C "$REPO" rev-parse HEAD)}
 CIPHERPAY_API_SHA=0f2f1fa28728197a821b566eff0ee0219a98c7e7
 CIPHERPAY_X402_SHA=f9b944af37cd7cdf6288929bcac323fc2390f795
+# This run is pinned to 2026-11-20. This faucet version stopped working when NU8 activated on testnet;
+# to run the demo again, fund the address by hand (docs/QUICKSTART-testnet.md, step 4).
 FAUCET_PKG=zcash-faucet@1.2.1
 FAUCET_INTEGRITY=sha512-O1pWRlKq8wcm+QIzG7xVq8EB2jKqBFIrst2pIMWjSOI7E7ljKsqAYyMaVMZadjzKrKqnqxImma2oQ+rRdc6LnA==
 BUSYBOX=busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
