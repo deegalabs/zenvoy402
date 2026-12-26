@@ -652,6 +652,56 @@ fn a_key_in_digits_answered_by_a_source_that_does_not_list_it_is_still_compared(
     assert_ne!(c.status, Status::Pass, "{}", c.reason);
 }
 
+/// The same for a group: the entry that carries the word as its gid comes from the lookup
+/// alone, and a listed group named with the word still makes two.
+#[test]
+fn a_group_key_in_digits_answered_by_a_source_that_does_not_list_it_is_still_compared() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.run_ok("/usr/bin/getent group -- 1700", 0, "ops:x:1700:\n");
+    let listed = format!("{GROUP}1700:x:1001:\n");
+    s.run_ok("/usr/bin/getent group", 0, &listed);
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o644,
+        "permit nopass :1700 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
+}
+
+/// An entry of the agents gid that only the local group file carries, while the enumeration
+/// answers without it: its members are agents all the same.
+#[test]
+fn an_entry_of_the_agents_gid_only_in_the_local_file_counts() {
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}other:x:1003:1003::/home/other:/bin/sh\n");
+    let listed = format!(
+        "{}other:x:1003:\n",
+        GROUP.replace("docker:x:999:", "docker:x:999:other")
+    );
+    accounts(&mut s, &passwd, &listed);
+    let local = format!("{listed}agents2:x:1500:other\n");
+    s.file("/etc/group", 0, 0, 0o644, &local);
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(
+        c.reason.contains("other is in listed group"),
+        "{}",
+        c.reason
+    );
+}
+
 /// A listed group name with a second entry: an agent in either gid is in the listed group.
 #[test]
 fn every_entry_of_a_listed_group_name_counts() {
