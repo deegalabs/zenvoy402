@@ -920,7 +920,8 @@ fn empty_success_answers_are_not_answers() {
 /// #240: a host whose account database lists first an account named with a uid in digits
 /// but carrying another uid. Two ways the doctor reads it: the account files directly (the
 /// fallback when getent and id are absent and nsswitch.conf names only `files`), where a key
-/// matches by name or uid; and the emulated getent, which matches the same way.
+/// matches by name or uid; and the emulated getent, which reads a key in digits as a uid, as
+/// getent does, so its answer and the local file's differ and the lookup is not answered.
 fn impostor_host(line: &str, files_only: bool) -> FakeSys {
     let (mut s, _) = reference();
     let passwd = format!("{line}\n{PASSWD}");
@@ -952,7 +953,14 @@ fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator()
         let wrong: Vec<String> = ["OPER-02", "OPER-03", "OPER-04"]
             .into_iter()
             .map(|id| by_id(&r, id))
-            .filter(|c| c.status != Status::NotChecked || !c.reason.contains("uid 1234"))
+            .filter(|c| {
+                let named = if files_only {
+                    c.reason.contains("uid 1234")
+                } else {
+                    c.reason.contains("NSS and the local file disagree")
+                };
+                c.status != Status::NotChecked || !named
+            })
             .map(|c| format!("{} {:?}: {}", c.def.id, c.status, c.reason))
             .collect();
         assert!(wrong.is_empty(), "files_only={files_only}: {wrong:#?}");
@@ -970,11 +978,12 @@ fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator()
             "files_only={files_only}: {}",
             c.reason
         );
-        assert!(
-            c.reason.contains("uid 4321"),
-            "files_only={files_only}: {}",
-            c.reason
-        );
+        let named = if files_only {
+            c.reason.contains("uid 4321")
+        } else {
+            c.reason.contains("NSS and the local file disagree")
+        };
+        assert!(named, "files_only={files_only}: {}", c.reason);
     }
 }
 

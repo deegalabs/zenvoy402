@@ -352,8 +352,31 @@ impl<'a> AccountDb<'a> {
         }
     }
 
-    /// A user by name or numeric uid.
+    /// A user by name or numeric uid. A key in digits that is answered by uid, while the list of
+    /// accounts carries an account with that name and another uid, names two accounts: the
+    /// programs that read such a word do not agree on which one it is, so it is not answered.
     pub fn user(&self, key: &str) -> Lookup<Pw> {
+        let found = self.user_by_key(key);
+        let Lookup::Found(pw) = &found else {
+            return found;
+        };
+        if pw.name == key || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return found;
+        }
+        match self.all_users() {
+            Err(e) => Lookup::Unknown(format!("account {key}: {e}")),
+            Ok(all) => match all.iter().find(|p| p.name == key && p.uid != pw.uid) {
+                Some(p) => Lookup::Unknown(format!(
+                    "account {key}: it is the uid of the account {} and the name of an account with uid {}",
+                    pw.name, p.uid
+                )),
+                None => found,
+            },
+        }
+    }
+
+    /// The first account a key matches, by name or by uid.
+    fn user_by_key(&self, key: &str) -> Lookup<Pw> {
         // A success answer must contain the entry asked for; an empty one is not an answer.
         let nss = self.getent("passwd", Some(key)).and_then(|o| match o {
             None => Ok(None),
@@ -380,7 +403,7 @@ impl<'a> AccountDb<'a> {
     /// that uid (#240, ADR-0028): a lookup by digits may also match an account so named, and
     /// a check that reports on an identified uid must not report on another account.
     pub fn user_by_uid(&self, uid: u32) -> Lookup<Pw> {
-        match self.user(&uid.to_string()) {
+        match self.user_by_key(&uid.to_string()) {
             Lookup::Found(pw) if pw.uid != uid => Lookup::Unknown(format!(
                 "the lookup of uid {uid} answered the account {} with uid {}",
                 pw.name, pw.uid
@@ -400,8 +423,46 @@ impl<'a> AccountDb<'a> {
         }
     }
 
-    /// A group by name or numeric gid. Members are the union of both sources' lists.
+    /// The group a unit's `Group=` names: a key that is a gid's canonical digits is that gid,
+    /// as systemd reads it, and the answer must carry it; any other key is a name.
+    pub fn service_group(&self, key: &str) -> Lookup<Gr> {
+        match uid_key(key) {
+            Some(gid) => match self.group_by_key(key) {
+                Lookup::Found(gr) if gr.gid != gid => Lookup::Unknown(format!(
+                    "the lookup of gid {gid} answered the group {} with gid {}",
+                    gr.name, gr.gid
+                )),
+                other => other,
+            },
+            None => self.group(key),
+        }
+    }
+
+    /// A group by name or numeric gid. Members are the union of both sources' lists. A key in
+    /// digits that names two groups (the gid of one, the name of another) is not answered, as
+    /// in [`Self::user`].
     pub fn group(&self, key: &str) -> Lookup<Gr> {
+        let found = self.group_by_key(key);
+        let Lookup::Found(gr) = &found else {
+            return found;
+        };
+        if gr.name == key || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return found;
+        }
+        match self.all_groups() {
+            Err(e) => Lookup::Unknown(format!("group {key}: {e}")),
+            Ok(all) => match all.iter().find(|g| g.name == key && g.gid != gr.gid) {
+                Some(g) => Lookup::Unknown(format!(
+                    "group {key}: it is the gid of the group {} and the name of a group with gid {}",
+                    gr.name, g.gid
+                )),
+                None => found,
+            },
+        }
+    }
+
+    /// The first group a key matches, by name or by gid.
+    fn group_by_key(&self, key: &str) -> Lookup<Gr> {
         let nss = self.getent("group", Some(key)).and_then(|o| match o {
             None => Ok(None),
             Some(t) => parse_group(&t)
@@ -513,6 +574,27 @@ impl<'a> AccountDb<'a> {
         }
     }
 
+    /// Every group entry, from the same sources and under the same rule as [`Self::all_users`].
+    pub fn all_groups(&self) -> Result<Vec<Gr>, String> {
+        match self.getent("group", None) {
+            Ok(Some(t)) => {
+                let mut all = parse_group(&t);
+                if all.is_empty() {
+                    return Err("getent group: success with no entry".into());
+                }
+                if let Ok(f) = &self.group {
+                    all.extend(f.iter().cloned());
+                }
+                Ok(all)
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => match &self.group {
+                Ok(f) if self.files_stand_in(&self.getent) => Ok(f.clone()),
+                _ => Err(e),
+            },
+        }
+    }
+
     /// Accounts whose primary group is `gid` (NSS enumeration and the local file).
     pub fn primary_members(&self, gid: u32) -> Result<Vec<String>, String> {
         let names: BTreeSet<String> = self
@@ -545,7 +627,7 @@ impl<'a> AccountDb<'a> {
 
     /// Group name for a gid, or the number when it has none.
     pub fn group_name(&self, gid: u32) -> String {
-        match self.group(&gid.to_string()) {
+        match self.group_by_key(&gid.to_string()) {
             Lookup::Found(g) => g.name,
             _ => gid.to_string(),
         }
@@ -623,6 +705,15 @@ impl<'a> Context<'a> {
             match &lookup {
                 Lookup::Found(gr) => {
                     names.extend(gr.members.iter().cloned());
+                    // A gid may have more than one group entry; the members of each hold it.
+                    match db.all_groups() {
+                        Ok(all) => names.extend(
+                            all.into_iter()
+                                .filter(|g| g.gid == gr.gid)
+                                .flat_map(|g| g.members),
+                        ),
+                        Err(e) => incomplete = Some(e),
+                    }
                     match db.primary_members(gr.gid) {
                         Ok(m) => names.extend(m),
                         Err(e) => incomplete = Some(e),
@@ -873,6 +964,15 @@ fn acct03(ctx: &Context) -> Check {
     for name in listed_groups() {
         match ctx.db.group(name) {
             Lookup::Found(g) => {
+                // A name may have more than one group entry, each with its own gid.
+                match ctx.db.all_groups() {
+                    Ok(all) => {
+                        for other in all.into_iter().filter(|o| o.name == g.name) {
+                            listed.insert(other.gid, other.name);
+                        }
+                    }
+                    Err(e) => unknown.push(e),
+                }
                 listed.insert(g.gid, g.name);
             }
             Lookup::Absent => {}
@@ -1815,6 +1915,12 @@ fn acct07(ctx: &Context) -> Check {
     let polkit_uids: BTreeSet<u32> = ["polkitd", "polkit"]
         .iter()
         .filter_map(|n| ctx.db.user(n).found().map(|p| p.uid))
+        // A uid that an agent account carries owns nothing here on polkit's behalf.
+        .filter(|uid| {
+            !ctx.agents
+                .iter()
+                .any(|a| a.lookup.found().is_some_and(|p| p.uid == *uid))
+        })
         .collect();
     // Names the mention scan looks for: agents and their groups.
     let mut names: Vec<String> = Vec::new();

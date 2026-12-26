@@ -1578,7 +1578,7 @@ pub fn unit04(ctx: &Context, view: &UnitView) -> Check {
         }
         Lookup::Unknown(e) => return check.not_checked("lookup_failed", e),
     };
-    let gid = match ctx.db.group(&group) {
+    let gid = match ctx.db.service_group(&group) {
         Lookup::Found(g) => g.gid,
         Lookup::Absent => {
             return check.not_checked("unknown_group", format!("Group={group} does not exist"))
@@ -1688,7 +1688,7 @@ pub fn agnt02(ctx: &Context, opts: &Options, view: &UnitView) -> Check {
     let unit_gid = match (&view.props, view.group()) {
         (Err(w), _) => return nc(&AGNT_02, w),
         (Ok(_), None) => return check.not_checked("no_group", "the unit sets no Group="),
-        (Ok(_), Some(g)) => match ctx.db.group(&g) {
+        (Ok(_), Some(g)) => match ctx.db.service_group(&g) {
             Lookup::Found(gr) => (g, gr.gid),
             Lookup::Absent => {
                 return check.not_checked("unknown_group", format!("Group={g} does not exist"))

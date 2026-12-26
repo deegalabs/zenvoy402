@@ -986,7 +986,9 @@ mod fake {
             text.lines()
                 .find(|l| {
                     let f: Vec<&str> = l.split(':').collect();
-                    f.len() > 2 && (f[0] == key || f[2] == key)
+                    // getent reads a key in digits as an id, never as a name.
+                    let by_id = key.bytes().all(|b| b.is_ascii_digit());
+                    f.len() > 2 && if by_id { f[2] == key } else { f[0] == key }
                 })
                 .map(|l| format!("{l}\n"))
         };
