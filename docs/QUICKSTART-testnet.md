@@ -190,7 +190,7 @@ umask 077; read -rs -p 'passphrase: ' P; printf '%s\n' "$P" > /root/zenvoy-demo-
 PASSFILE=/root/zenvoy-demo-pass bash demo/run-demo.sh
 ```
 
-The scripts do not create or fund a wallet, and the demo pays. `WALLET_SRC` is the wallet they copy: stop the playground first, then use a funded playground wallet that has made no payment in the last 24 hours (no `try`, no fetch from Claude Code). The path above is for a playground run as root; for another user, give that user's `.zenvoy-playground/wallet`. The passphrase asked for above is that wallet's. If `/var/lib/zenvoy/testnet` already exists, it is kept and `WALLET_SRC` is not copied.
+The scripts do not create or fund a wallet, and the demo pays. `WALLET_SRC` is the wallet they copy: stop the playground first, then use a funded playground wallet that has made no payment in the last 24 hours (no `try`, no fetch from Claude Code). The path above is for a playground run from a root login. If yours keeps its data elsewhere (`sudo` that kept your `HOME`, or `PLAYGROUND_DIR`), give that directory's `wallet` folder instead (`bash demo/local-playground.sh info` prints it, when run the same way). The passphrase asked for above is that wallet's. If `/var/lib/zenvoy/testnet` already exists, it is kept and `WALLET_SRC` is not copied.
 
 The script logs go to a fresh 0700 directory under `/var/log` (printed at the start). Do not copy a wallet that holds real value into the demo (`WALLET_SRC`). Do not run the isolation demo on WSL expecting evidence for the claim.
 
