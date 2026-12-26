@@ -787,6 +787,7 @@ fn oper03_and_oper04_refuse_a_lookup_that_answers_another_uid() {
         let c = by_id(&r, id);
         assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
         assert_eq!(c.reason_code, "lookup_failed", "{id}: {}", c.reason);
+        assert!(c.reason.contains("the lookup of uid"), "{id}: {}", c.reason);
         assert!(c.reason.contains("uid 2000"), "{id}: {}", c.reason);
     }
     let asked = s.probes_asked.borrow();

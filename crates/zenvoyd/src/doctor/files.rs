@@ -423,7 +423,7 @@ fn file04(sys: &dyn Sys, opts: &Options, svc: &Result<u32, Why>, agents_gid: Opt
 /// The daemon's primary gid: the unit's `Group=`, else the service account's primary group.
 fn daemon_gid(ctx: &Context, view: &UnitView) -> Result<u32, Why> {
     if let Some(g) = view.group() {
-        return match ctx.db.group(&g) {
+        return match ctx.db.service_group(&g) {
             Lookup::Found(gr) => Ok(gr.gid),
             Lookup::Absent => Err(("unknown_group", format!("Group={g} does not exist"))),
             Lookup::Unknown(e) => Err(("lookup_failed", e)),

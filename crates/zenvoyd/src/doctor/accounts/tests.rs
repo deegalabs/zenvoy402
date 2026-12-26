@@ -306,6 +306,502 @@ fn acct04_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s, &o4), "ACCT-04"), Status::NotChecked);
 }
 
+// ---- the agent set: every account of an agent's uid ----
+
+/// `helper` carries the agent's uid 1001 with its own primary group; it is not named and is not
+/// in the agents group.
+const HELPER: &str = "helper:x:1001:1002::/home/helper:/bin/sh\n";
+
+fn with_helper(group: &str) -> (FakeSys, Options) {
+    let (mut s, o) = reference();
+    accounts(
+        &mut s,
+        &format!("{PASSWD}{HELPER}"),
+        &format!("{group}helper:x:1002:\n"),
+    );
+    (s, o)
+}
+
+#[test]
+fn an_account_with_an_agents_uid_is_judged_by_its_own_groups() {
+    // In a listed group: ACCT-03 names it.
+    let (s, o) = with_helper(&GROUP.replace("docker:x:999:", "docker:x:999:helper"));
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert_eq!(c.reason_code, "listed_group");
+    assert!(c.reason.contains("helper"), "{}", c.reason);
+
+    // In the service account's group: ACCT-04 names it.
+    let (s, o) = with_helper(&GROUP.replace("zenvoy:x:998:", "zenvoy:x:998:helper"));
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-04");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(c.reason.contains("helper"), "{}", c.reason);
+
+    // With no such group both checks still look at it, and sudo is asked about it too: no
+    // scripted answer for that question, so ACCT-05 is not a PASS.
+    let (s, o) = with_helper(GROUP);
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+    assert!(s
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c == "/usr/bin/sudo -n -l -U helper"));
+    assert_ne!(st(&r, "ACCT-05"), Status::Pass);
+}
+
+#[test]
+fn the_agent_set_is_not_judged_when_the_accounts_of_its_uid_cannot_be_listed() {
+    // The enumeration fails: no group check passes on the named account alone.
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent passwd", 1, "");
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04", "ACCT-05"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+    }
+    for id in ["ACCT-01", "ACCT-02", "ACCT-06", "ACCT-12", "OPER-02"] {
+        let c = by_id(&r, id);
+        assert_ne!(c.status, Status::Pass, "{id}: {}", c.reason);
+    }
+    // The enumeration answers without the agent's own account: the list is not the whole set.
+    let (mut s, o) = reference();
+    s.run_ok(
+        "/usr/bin/getent passwd",
+        0,
+        &PASSWD.replace("agent:x:1001:1001::/home/agent:/bin/bash\n", ""),
+    );
+    s.file(
+        "/etc/passwd",
+        0,
+        0,
+        0o644,
+        &PASSWD.replace("agent:x:1001:1001::/home/agent:/bin/bash\n", ""),
+    );
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+    }
+}
+
+/// No getent and no id on the host, and both databases name only `files`: the local files
+/// answer.
+fn files_only(s: &mut FakeSys) {
+    s.nss = None;
+    s.remove("/usr/bin/getent").remove("/usr/bin/id");
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files\ngroup: files\n",
+    );
+}
+
+/// A word in digits that is one account's uid and another account's name is not taken for
+/// either: the account checks are not passed on it. The same for a group.
+#[test]
+fn a_key_that_is_one_accounts_uid_and_anothers_name_is_not_answered() {
+    // An agents group member named with another account's uid.
+    for stand_in in [false, true] {
+        for by_flag in [false, true] {
+            let (mut s, mut o) = reference();
+            let gid = if by_flag { 1002 } else { 1500 };
+            let passwd = format!(
+                "{PASSWD}bob:x:1002:1002::/home/bob:/bin/sh\n1002:x:1003:{gid}::/home/other:/bin/sh\n"
+            );
+            let group = format!(
+                "{}bob:x:1002:\n",
+                GROUP.replace("docker:x:999:", "docker:x:999:1002")
+            );
+            accounts(&mut s, &passwd, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            if by_flag {
+                o.agent_users.push("1002".into());
+            }
+            let r = go(&s, &o);
+            for id in ["ACCT-03", "ACCT-04"] {
+                let c = by_id(&r, id);
+                assert_eq!(
+                    c.status,
+                    Status::NotChecked,
+                    "{id} {stand_in} {by_flag}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+    // A rule that names such a word, as a user and as a group.
+    let (mut s, o) = reference();
+    let passwd = format!(
+        "{PASSWD}bob:x:1002:1002::/home/bob:/bin/sh\n1002:x:1001:1002::/home/other:/bin/sh\n"
+    );
+    accounts(&mut s, &passwd, &format!("{GROUP}bob:x:1002:\n"));
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass 1002 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
+    let (mut s, o) = reference();
+    let group = format!("{GROUP}first:x:1060:\n1060:x:1600:agent\n");
+    accounts(&mut s, PASSWD, &group);
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass :1060 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
+    // A word in digits that names one account only is still answered.
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o400,
+        "permit nopass 1000 as root\n",
+    );
+    assert_eq!(st(&go(&s, &o), "ACCT-06"), Status::Pass);
+}
+
+/// The members of every group entry that carries the agents group's gid are agents.
+#[test]
+fn the_members_of_every_entry_of_the_agents_gid_are_agents() {
+    let passwd = format!("{PASSWD}other:x:1003:1003::/home/other:/bin/sh\n");
+    let docker = GROUP.replace("docker:x:999:", "docker:x:999:other");
+    for (extra, by_gid, stand_in) in [
+        ("agents2:x:1500:other\n", false, false),
+        ("zenvoy-agents:x:1500:other\n", false, false),
+        ("1500:x:1500:other\n", true, false),
+        ("agents2:x:1500:other\n", false, true),
+    ] {
+        let (mut s, mut o) = reference();
+        accounts(&mut s, &passwd, &format!("{docker}other:x:1003:\n{extra}"));
+        if stand_in {
+            files_only(&mut s);
+        }
+        if by_gid {
+            o.agents_group = Some("1500".into());
+        }
+        let r = go(&s, &o);
+        let c = by_id(&r, "ACCT-03");
+        assert_eq!(c.status, Status::Fail, "{extra} {stand_in}: {}", c.reason);
+        assert!(
+            c.reason.contains("other is in listed group"),
+            "{extra}: {}",
+            c.reason
+        );
+    }
+    // The other entry listed first, the group given by its gid.
+    let (mut s, mut o) = reference();
+    let group = format!(
+        "agents2:x:1500:other\n{}other:x:1003:\n",
+        GROUP.replace("docker:x:999:", "docker:x:999:agent")
+    );
+    accounts(&mut s, &passwd, &group);
+    o.agents_group = Some("1500".into());
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(
+        c.reason.contains("agent is in listed group"),
+        "{}",
+        c.reason
+    );
+    // The groups cannot be listed, while every other lookup answers: the agent set is not
+    // known to be whole.
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent group", 2, "");
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "AGNT-01"), "NC:members_unlisted");
+    assert_ne!(st(&r, "ACCT-03"), Status::Pass);
+    // A member of the other entry that carries the operator's uid.
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}opuser2:x:1000:1000::/home/opuser:/bin/sh\n");
+    accounts(&mut s, &passwd, &format!("{GROUP}agents2:x:1500:opuser2\n"));
+    assert_eq!(st(&go(&s, &o), "OPER-02"), Status::Fail);
+}
+
+/// The same word, with the entry that carries it as a name listed before the entry that
+/// carries it as an id, on both lookup paths.
+#[test]
+fn a_key_in_digits_that_names_two_accounts_is_not_answered_in_either_order() {
+    for stand_in in [false, true] {
+        for by_flag in [false, true] {
+            let (mut s, mut o) = reference();
+            let gid = if by_flag { 1002 } else { 1500 };
+            let passwd = format!(
+                "1002:x:1003:{gid}::/home/other:/bin/sh\n{PASSWD}bob:x:1002:1002::/home/bob:/bin/sh\n"
+            );
+            let group = format!(
+                "{}bob:x:1002:\n",
+                GROUP.replace("docker:x:999:", "docker:x:999:1002")
+            );
+            accounts(&mut s, &passwd, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            if by_flag {
+                o.agent_users.push("1002".into());
+            }
+            let r = go(&s, &o);
+            for id in ["ACCT-03", "ACCT-04"] {
+                let c = by_id(&r, id);
+                assert_eq!(
+                    c.status,
+                    Status::NotChecked,
+                    "{id} {stand_in} {by_flag}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+}
+
+/// The same for a group word given with `--agents-group`, in both orders, on both paths.
+#[test]
+fn a_key_in_digits_that_names_two_groups_is_not_answered_in_either_order() {
+    for stand_in in [false, true] {
+        for name_first in [false, true] {
+            let (mut s, mut o) = reference();
+            let group = if name_first {
+                format!("1500:x:1600:opuser\n{GROUP}")
+            } else {
+                format!("{GROUP}1500:x:1600:opuser\n")
+            };
+            accounts(&mut s, PASSWD, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            o.agents_group = Some("1500".into());
+            let r = go(&s, &o);
+            for id in ["AGNT-01", "ACCT-03", "OPER-02"] {
+                let c = by_id(&r, id);
+                assert_eq!(
+                    c.status,
+                    Status::NotChecked,
+                    "{id} {stand_in} {name_first}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+}
+
+/// ACCT-07 does not pass on a path owned by polkit's account while an agent is not resolved.
+#[test]
+fn acct07_does_not_pass_on_polkits_owner_while_an_agent_is_not_resolved() {
+    let (mut s, mut o) = reference();
+    s.dir("/etc/polkit-1/rules.d", 997, 0, 0o700);
+    o.agent_users.push("nobody-here".into());
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-07"), "NC:agent_unresolved");
+    // The same while the members of the agents group cannot be listed.
+    let (mut s, o) = reference();
+    s.dir("/etc/polkit-1/rules.d", 997, 0, 0o700);
+    s.run_ok("/usr/bin/getent group", 2, "");
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-07"), "NC:agent_unresolved");
+}
+
+/// The entry that carries the word as its uid can come from the lookup alone, with a source
+/// that does not list its accounts: the listed entry named with the word still makes two.
+#[test]
+fn a_key_in_digits_answered_by_a_source_that_does_not_list_it_is_still_compared() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.run_ok(
+        "/usr/bin/getent passwd -- 1002",
+        0,
+        "bob:x:1002:1002::/home/bob:/bin/sh\n",
+    );
+    let listed = format!("{PASSWD}1002:x:1001:1002::/home/other:/bin/sh\n");
+    s.run_ok("/usr/bin/getent passwd", 0, &listed);
+    s.run_ok("/usr/bin/id -G -- 1002", 0, "1002\n");
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o644,
+        "permit nopass 1002 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
+}
+
+/// The same for a group: the entry that carries the word as its gid comes from the lookup
+/// alone, and a listed group named with the word still makes two.
+#[test]
+fn a_group_key_in_digits_answered_by_a_source_that_does_not_list_it_is_still_compared() {
+    let (mut s, o) = reference();
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.run_ok("/usr/bin/getent group -- 1700", 0, "ops:x:1700:\n");
+    let listed = format!("{GROUP}1700:x:1001:\n");
+    s.run_ok("/usr/bin/getent group", 0, &listed);
+    s.file(
+        "/etc/doas.conf",
+        0,
+        0,
+        0o644,
+        "permit nopass :1700 as root\n",
+    );
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-06");
+    assert_ne!(c.status, Status::Pass, "{}", c.reason);
+}
+
+/// An entry of the agents gid that only the local group file carries, while the enumeration
+/// answers without it: its members are agents all the same.
+#[test]
+fn an_entry_of_the_agents_gid_only_in_the_local_file_counts() {
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}other:x:1003:1003::/home/other:/bin/sh\n");
+    let listed = format!(
+        "{}other:x:1003:\n",
+        GROUP.replace("docker:x:999:", "docker:x:999:other")
+    );
+    accounts(&mut s, &passwd, &listed);
+    let local = format!("{listed}agents2:x:1500:other\n");
+    s.file("/etc/group", 0, 0, 0o644, &local);
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(
+        c.reason.contains("other is in listed group"),
+        "{}",
+        c.reason
+    );
+}
+
+/// A listed group name with a second entry: an agent in either gid is in the listed group.
+#[test]
+fn every_entry_of_a_listed_group_name_counts() {
+    let (mut s, o) = reference();
+    let group = format!("{GROUP}docker:x:1700:agent\n");
+    accounts(&mut s, PASSWD, &group);
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+}
+
+/// A polkit rule tree owned by polkit's account is accepted only while no agent carries that
+/// account's uid.
+#[test]
+fn acct07_does_not_accept_an_owner_whose_uid_an_agent_carries() {
+    let (mut s, o) = reference();
+    let passwd = PASSWD.replace("polkitd:x:997:997:", "polkitd:x:1001:1001:");
+    assert_ne!(passwd, PASSWD);
+    accounts(&mut s, &passwd, GROUP);
+    s.dir("/etc/polkit-1/rules.d", 1001, 0, 0o700);
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-07");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert_eq!(c.reason_code, "bad_owner", "{}", c.reason);
+    // An agent named polkit.
+    let (mut s, mut o) = reference();
+    let passwd = format!("{PASSWD}polkit:x:1005:1005::/home/polkit:/bin/sh\n");
+    accounts(&mut s, &passwd, &format!("{GROUP}polkit:x:1005:\n"));
+    s.dir("/etc/polkit-1/rules.d", 1005, 0, 0o700);
+    o.agent_users.push("polkit".into());
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-07");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    // The owner that is polkit's and no agent's is still accepted.
+    let (mut s, o) = reference();
+    s.dir("/etc/polkit-1/rules.d", 997, 0, 0o700);
+    assert_eq!(st(&go(&s, &o), "ACCT-07"), Status::Pass);
+}
+
+/// A listed account is judged as the list gave it, whatever its name is: digits that are its
+/// own uid, digits that are another account's uid, or a name given with `--agent-user`.
+#[test]
+fn an_account_of_an_agents_uid_with_a_name_in_digits_is_judged() {
+    // 1001 is the agent's uid, 997 is polkitd's (in no listed group), 1000 is the operator's.
+    for name in ["1001", "997", "1000"] {
+        for stand_in in [false, true] {
+            let (mut s, o) = reference();
+            let passwd = format!("{PASSWD}{name}:x:1001:1002::/home/other:/bin/sh\n");
+            let group = format!(
+                "{}other:x:1002:\n",
+                GROUP.replace("docker:x:999:", &format!("docker:x:999:{name}"))
+            );
+            accounts(&mut s, &passwd, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            let r = go(&s, &o);
+            let c = by_id(&r, "ACCT-03");
+            assert_eq!(c.status, Status::Fail, "{name} {stand_in}: {}", c.reason);
+            assert!(
+                c.reason.contains(&format!("{name} is in listed group")),
+                "{name} {stand_in}: {}",
+                c.reason
+            );
+        }
+    }
+    // The same account also named with --agent-user: still judged, once or twice.
+    let (mut s, mut o) = reference();
+    let passwd = format!("{PASSWD}1001:x:1001:1002::/home/other:/bin/sh\n");
+    let group = format!(
+        "{}other:x:1002:\n",
+        GROUP.replace("docker:x:999:", "docker:x:999:1001")
+    );
+    accounts(&mut s, &passwd, &group);
+    o.agent_users.push("1001".into());
+    let r = go(&s, &o);
+    let c = by_id(&r, "ACCT-03");
+    assert_eq!(c.status, Status::Fail, "{}", c.reason);
+    assert!(c.reason.contains("1001 is in listed group"), "{}", c.reason);
+}
+
+/// Two named agents share a uid and the list of accounts carries only the first: the list is
+/// not the whole set for the second either.
+#[test]
+fn every_named_agent_must_be_in_the_list_of_its_uid() {
+    let (mut s, mut o) = reference();
+    let listed = PASSWD.to_string();
+    let helper = "helper:x:1001:1002::/home/helper:/bin/sh\n";
+    accounts(&mut s, &listed, &format!("{GROUP}helper:x:1002:\n"));
+    s.run_ok("/usr/bin/getent passwd -- helper", 0, helper);
+    s.run_ok("/usr/bin/id -G -- helper", 0, "1002\n");
+    o.agent_users.push("helper".into());
+    let r = go(&s, &o);
+    for id in ["ACCT-03", "ACCT-04"] {
+        let c = by_id(&r, id);
+        assert_eq!(c.status, Status::NotChecked, "{id}: {}", c.reason);
+        assert_eq!(c.reason_code, "lookup_failed", "{id}: {}", c.reason);
+    }
+}
+
 // ---- ACCT-06 ----
 
 fn doas_vectors() -> Vec<(String, String, String)> {

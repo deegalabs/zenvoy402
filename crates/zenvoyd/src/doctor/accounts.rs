@@ -352,8 +352,42 @@ impl<'a> AccountDb<'a> {
         }
     }
 
-    /// A user by name or numeric uid.
+    /// A user by name or numeric uid. A key in digits, when one account carries it as its uid
+    /// (the lookup's answer, or an entry of the list of accounts) and a listed account carries
+    /// it as its name with another uid, names two accounts, whichever of them the lookup
+    /// answered: the programs that read such a word do not agree on which one it is, so it is
+    /// not answered.
     pub fn user(&self, key: &str) -> Lookup<Pw> {
+        let found = self.user_by_key(key);
+        let answered = match &found {
+            Lookup::Found(p) if key.bytes().all(|b| b.is_ascii_digit()) => {
+                (p.uid.to_string() == key).then(|| p.name.clone())
+            }
+            _ => return found,
+        };
+        let all = match self.all_users() {
+            Ok(all) => all,
+            Err(e) => return Lookup::Unknown(format!("account {key}: {e}")),
+        };
+        let by_uid = answered.or_else(|| {
+            all.iter()
+                .find(|p| p.uid.to_string() == key)
+                .map(|p| p.name.clone())
+        });
+        let by_name = all
+            .iter()
+            .find(|p| p.name == key && p.uid.to_string() != key);
+        match (by_uid, by_name) {
+            (Some(u), Some(n)) => Lookup::Unknown(format!(
+                "account {key}: it is the uid of the account {u} and the name of an account with uid {}",
+                n.uid
+            )),
+            _ => found,
+        }
+    }
+
+    /// The first account a key matches, by name or by uid.
+    fn user_by_key(&self, key: &str) -> Lookup<Pw> {
         // A success answer must contain the entry asked for; an empty one is not an answer.
         let nss = self.getent("passwd", Some(key)).and_then(|o| match o {
             None => Ok(None),
@@ -380,7 +414,7 @@ impl<'a> AccountDb<'a> {
     /// that uid (#240, ADR-0028): a lookup by digits may also match an account so named, and
     /// a check that reports on an identified uid must not report on another account.
     pub fn user_by_uid(&self, uid: u32) -> Lookup<Pw> {
-        match self.user(&uid.to_string()) {
+        match self.user_by_key(&uid.to_string()) {
             Lookup::Found(pw) if pw.uid != uid => Lookup::Unknown(format!(
                 "the lookup of uid {uid} answered the account {} with uid {}",
                 pw.name, pw.uid
@@ -400,8 +434,55 @@ impl<'a> AccountDb<'a> {
         }
     }
 
-    /// A group by name or numeric gid. Members are the union of both sources' lists.
+    /// The group a unit's `Group=` names: a key that is a gid's canonical digits is that gid,
+    /// as systemd reads it, and the answer must carry it; any other key is a name.
+    pub fn service_group(&self, key: &str) -> Lookup<Gr> {
+        match uid_key(key) {
+            Some(gid) => match self.group_by_key(key) {
+                Lookup::Found(gr) if gr.gid != gid => Lookup::Unknown(format!(
+                    "the lookup of gid {gid} answered the group {} with gid {}",
+                    gr.name, gr.gid
+                )),
+                other => other,
+            },
+            None => self.group(key),
+        }
+    }
+
+    /// A group by name or numeric gid. Members are the union of both sources' lists. A key in
+    /// digits that names two groups (the gid of one, the name of another) is not answered,
+    /// whichever of them the lookup answered, as in [`Self::user`].
     pub fn group(&self, key: &str) -> Lookup<Gr> {
+        let found = self.group_by_key(key);
+        let answered = match &found {
+            Lookup::Found(g) if key.bytes().all(|b| b.is_ascii_digit()) => {
+                (g.gid.to_string() == key).then(|| g.name.clone())
+            }
+            _ => return found,
+        };
+        let all = match self.all_groups() {
+            Ok(all) => all,
+            Err(e) => return Lookup::Unknown(format!("group {key}: {e}")),
+        };
+        let by_gid = answered.or_else(|| {
+            all.iter()
+                .find(|g| g.gid.to_string() == key)
+                .map(|g| g.name.clone())
+        });
+        let by_name = all
+            .iter()
+            .find(|g| g.name == key && g.gid.to_string() != key);
+        match (by_gid, by_name) {
+            (Some(i), Some(n)) => Lookup::Unknown(format!(
+                "group {key}: it is the gid of the group {i} and the name of a group with gid {}",
+                n.gid
+            )),
+            _ => found,
+        }
+    }
+
+    /// The first group a key matches, by name or by gid.
+    fn group_by_key(&self, key: &str) -> Lookup<Gr> {
         let nss = self.getent("group", Some(key)).and_then(|o| match o {
             None => Ok(None),
             Some(t) => parse_group(&t)
@@ -513,6 +594,27 @@ impl<'a> AccountDb<'a> {
         }
     }
 
+    /// Every group entry, from the same sources and under the same rule as [`Self::all_users`].
+    pub fn all_groups(&self) -> Result<Vec<Gr>, String> {
+        match self.getent("group", None) {
+            Ok(Some(t)) => {
+                let mut all = parse_group(&t);
+                if all.is_empty() {
+                    return Err("getent group: success with no entry".into());
+                }
+                if let Ok(f) = &self.group {
+                    all.extend(f.iter().cloned());
+                }
+                Ok(all)
+            }
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => match &self.group {
+                Ok(f) if self.files_stand_in(&self.getent) => Ok(f.clone()),
+                _ => Err(e),
+            },
+        }
+    }
+
     /// Accounts whose primary group is `gid` (NSS enumeration and the local file).
     pub fn primary_members(&self, gid: u32) -> Result<Vec<String>, String> {
         let names: BTreeSet<String> = self
@@ -525,20 +627,27 @@ impl<'a> AccountDb<'a> {
     }
 
     /// Every account that carries `uid` (NSS enumeration and the local file), each entry once.
-    /// Two accounts may share a uid; the caller gets all of them.
-    pub fn accounts_of_uid(&self, uid: u32) -> Result<Vec<Pw>, String> {
+    /// Two accounts may share a uid; the caller gets all of them. `pw` is an account the caller
+    /// already knows to carry it: a list without `pw` is not the whole set and is an error.
+    pub fn accounts_of_uid(&self, uid: u32, pw: &Pw) -> Result<Vec<Pw>, String> {
         let mut found: Vec<Pw> = Vec::new();
         for p in self.all_users()? {
             if p.uid == uid && !found.contains(&p) {
                 found.push(p);
             }
         }
+        if !found.contains(pw) {
+            return Err(format!(
+                "the list of accounts does not carry the account {} (uid {uid})",
+                pw.name
+            ));
+        }
         Ok(found)
     }
 
     /// Group name for a gid, or the number when it has none.
     pub fn group_name(&self, gid: u32) -> String {
-        match self.group(&gid.to_string()) {
+        match self.group_by_key(&gid.to_string()) {
             Lookup::Found(g) => g.name,
             _ => gid.to_string(),
         }
@@ -548,6 +657,42 @@ impl<'a> AccountDb<'a> {
 pub struct Agent {
     pub name: String,
     pub lookup: Lookup<Pw>,
+}
+
+/// The agent set holds every account that carries an agent's uid, not only the accounts named
+/// or listed in the agents group: the kernel knows a process by its uid, and each account of
+/// that uid has its own groups and rules (ADR-0028 decision 70). Returns the entries to add to
+/// `agents`: each listed account that is not one of the resolved agents, as the list gave it
+/// (it is not looked up again by name: a name may be another account's uid in digits). When
+/// the accounts of an agent's uid cannot be listed, or the list does not carry that agent's
+/// own account, the entry added is an unresolved one.
+fn same_uid_agents(db: &AccountDb, agents: &[Agent]) -> Vec<Agent> {
+    let known: Vec<&Pw> = agents.iter().filter_map(|a| a.lookup.found()).collect();
+    let mut added: Vec<Agent> = Vec::new();
+    for pw in &known {
+        match db.accounts_of_uid(pw.uid, pw) {
+            Err(e) => {
+                let unknown = Lookup::Unknown(e);
+                if !added.iter().any(|a| a.lookup == unknown) {
+                    added.push(Agent {
+                        name: format!("uid {}", pw.uid),
+                        lookup: unknown,
+                    });
+                }
+            }
+            Ok(all) => {
+                for p in all {
+                    if !known.contains(&&p) && !added.iter().any(|a| a.lookup.found() == Some(&p)) {
+                        added.push(Agent {
+                            name: p.name.clone(),
+                            lookup: Lookup::Found(p),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    added
 }
 
 pub struct Service {
@@ -580,6 +725,15 @@ impl<'a> Context<'a> {
             match &lookup {
                 Lookup::Found(gr) => {
                     names.extend(gr.members.iter().cloned());
+                    // A gid may have more than one group entry; the members of each hold it.
+                    match db.all_groups() {
+                        Ok(all) => names.extend(
+                            all.into_iter()
+                                .filter(|g| g.gid == gr.gid)
+                                .flat_map(|g| g.members),
+                        ),
+                        Err(e) => incomplete = Some(e),
+                    }
                     match db.primary_members(gr.gid) {
                         Ok(m) => names.extend(m),
                         Err(e) => incomplete = Some(e),
@@ -590,13 +744,14 @@ impl<'a> Context<'a> {
             }
             (g.clone(), lookup)
         });
-        let agents = names
+        let mut agents: Vec<Agent> = names
             .into_iter()
             .map(|name| Agent {
                 lookup: db.user(&name),
                 name,
             })
             .collect();
+        agents.extend(same_uid_agents(&db, &agents));
         let service = if let Some(s) = &opts.service_user {
             Some(Service {
                 lookup: db.service_user(s),
@@ -732,7 +887,7 @@ fn agnt01(ctx: &Context) -> Check {
             (None, _) => check.not_checked(
                 "no_agents_group",
                 format!(
-                    "no --agents-group given, so the agent set is only the accounts named ({s})"
+                    "no --agents-group given, so the agent set is only the accounts named and the other accounts of their uids ({s})"
                 ),
             ),
             (Some(_), Some(e)) => check.not_checked("members_unlisted", e.clone()),
@@ -829,6 +984,15 @@ fn acct03(ctx: &Context) -> Check {
     for name in listed_groups() {
         match ctx.db.group(name) {
             Lookup::Found(g) => {
+                // A name may have more than one group entry, each with its own gid.
+                match ctx.db.all_groups() {
+                    Ok(all) => {
+                        for other in all.into_iter().filter(|o| o.name == g.name) {
+                            listed.insert(other.gid, other.name);
+                        }
+                    }
+                    Err(e) => unknown.push(e),
+                }
                 listed.insert(g.gid, g.name);
             }
             Lookup::Absent => {}
@@ -1771,6 +1935,12 @@ fn acct07(ctx: &Context) -> Check {
     let polkit_uids: BTreeSet<u32> = ["polkitd", "polkit"]
         .iter()
         .filter_map(|n| ctx.db.user(n).found().map(|p| p.uid))
+        // A uid that an agent account carries owns nothing here on polkit's behalf.
+        .filter(|uid| {
+            !ctx.agents
+                .iter()
+                .any(|a| a.lookup.found().is_some_and(|p| p.uid == *uid))
+        })
         .collect();
     // Names the mention scan looks for: agents and their groups.
     let mut names: Vec<String> = Vec::new();
@@ -1791,6 +1961,8 @@ fn acct07(ctx: &Context) -> Check {
     let mut absent = Vec::new();
     let mut scanned = 0usize;
     let mut budget = DIR_MAX;
+    let agents_unresolved =
+        ctx.agents_incomplete.is_some() || ctx.agents.iter().any(|a| a.lookup.found().is_none());
     for tree in RULE_TREES {
         let path = Path::new(tree.path);
         let meta = match ctx.sys.lstat(path) {
@@ -1823,6 +1995,18 @@ fn acct07(ctx: &Context) -> Check {
         let mut queue = vec![(path.to_path_buf(), meta, 0usize)];
         while let Some((p, m, depth)) = queue.pop() {
             let owner_ok = m.uid == 0 || (tree.polkit && polkit_uids.contains(&m.uid));
+            if m.uid != 0 && owner_ok && agents_unresolved {
+                // Whether an agent carries this uid is not known: one was not resolved, or
+                // the members of the agents group were not all listed.
+                findings.push(Finding::not_checked(
+                    "agent_unresolved",
+                    format!(
+                        "{} is owned by uid {}, and the agent accounts are not all known",
+                        p.display(),
+                        m.uid
+                    ),
+                ));
+            }
             if m.kind == Kind::Symlink {
                 match walk_consumed(ctx.sys, &p) {
                     Walk::Trusted => {

@@ -790,6 +790,14 @@ fn agnt02_pass_fail_and_not_checked() {
     let (s, o) = with_show(&[("Group", Some("zenvoy"))]);
     assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Fail);
 
+    // `Group=` in digits is that gid, also on a host with a group named with the digits.
+    let (mut s, o) = with_show(&[("Group", Some("1500"))]);
+    assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Pass);
+    let group = format!("{}1500:x:1600:\n", crate::doctor::tests::GROUP);
+    s.file("/etc/group", 0, 0, 0o644, &group);
+    s.nss = Some((crate::doctor::tests::PASSWD.to_string(), group));
+    assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Pass);
+
     let (mut s, o) = reference();
     s.dir("/run/zenvoy", 998, 998, 0o750);
     assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Fail);
@@ -802,6 +810,23 @@ fn agnt02_pass_fail_and_not_checked() {
     let (s, mut o) = reference();
     o.unit = None;
     assert_eq!(code(&go(&s, &o), "AGNT-02"), "NC:no_unit");
+}
+
+/// `Group=` in digits is that gid for the checks of the socket directory and of the unit as
+/// well, also on a host with a group named with the digits.
+#[test]
+fn a_unit_group_in_digits_is_that_gid_for_the_socket_and_unit_checks() {
+    let (s, o) = reference();
+    let base = go(&s, &o);
+    let (mut s, o) = with_show(&[("Group", Some("1500"))]);
+    let group = format!("{}1500:x:1600:\n", crate::doctor::tests::GROUP);
+    s.file("/etc/group", 0, 0, 0o644, &group);
+    s.nss = Some((crate::doctor::tests::PASSWD.to_string(), group));
+    let r = go(&s, &o);
+    for id in ["SOCK-01", "UNIT-04"] {
+        assert_eq!(st(&base, id), Status::Pass, "{id}");
+        assert_eq!(code(&r, id), code(&base, id), "{id}");
+    }
 }
 
 // ---- how the ExecStart words are established ----
