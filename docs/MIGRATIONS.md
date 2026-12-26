@@ -4,11 +4,11 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 ## 2026-12-26: `zenvoyd doctor` needs one home directory for the operator's uid
 
-**What changed.** OPER-03 is NOT CHECKED (`operator_uid_shared`) when the account database gives the operator's uid to more than one account and their home directories differ, and (`lookup_failed`) when the accounts cannot be listed (ADR-0028, amendment 2026-12-26).
+**What changed.** OPER-03 is NOT CHECKED (`operator_uid_shared`) when the account database gives the operator's uid to more than one account and their home directories differ, and (`lookup_failed`) when the accounts cannot be listed or the list does not carry the operator's own account (ADR-0028, amendment 2026-12-26).
 
-**What to do.** `getent passwd | awk -F: '$3 == <operator uid>'` shows the accounts. Remove the extra account, or give it the operator's home directory.
+**What to do.** `getent passwd | awk -F: '$3 == <operator uid>'` shows the accounts. Remove the extra account, or give it the operator's home directory. When the command does not print the operator's account at all (a directory service with enumeration turned off), OPER-03 stays NOT CHECKED: run the doctor for an operator account that `getent passwd` lists.
 
-**Configurations that reached exit 0 before and may now give exit 3:** a host with two or more accounts for the operator's uid and different home directories; a host where `getent passwd` fails.
+**Configurations that reached exit 0 before and may now give exit 3:** a host with two or more accounts for the operator's uid and different home directories; a host where `getent passwd` fails; a host whose operator account `getent passwd <name>` finds and `getent passwd` does not list.
 
 ## 2026-12-25: a note split waiting for its block no longer pauses the daemon (#267)
 
