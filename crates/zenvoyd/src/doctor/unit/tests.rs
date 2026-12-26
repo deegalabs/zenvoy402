@@ -790,6 +790,14 @@ fn agnt02_pass_fail_and_not_checked() {
     let (s, o) = with_show(&[("Group", Some("zenvoy"))]);
     assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Fail);
 
+    // `Group=` in digits is that gid, also on a host with a group named with the digits.
+    let (mut s, o) = with_show(&[("Group", Some("1500"))]);
+    assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Pass);
+    let group = format!("{}1500:x:1600:\n", crate::doctor::tests::GROUP);
+    s.file("/etc/group", 0, 0, 0o644, &group);
+    s.nss = Some((crate::doctor::tests::PASSWD.to_string(), group));
+    assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Pass);
+
     let (mut s, o) = reference();
     s.dir("/run/zenvoy", 998, 998, 0o750);
     assert_eq!(st(&go(&s, &o), "AGNT-02"), Status::Fail);

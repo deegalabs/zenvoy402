@@ -955,7 +955,7 @@ fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator()
             .map(|id| by_id(&r, id))
             .filter(|c| {
                 let named = if files_only {
-                    c.reason.contains("uid 1234")
+                    c.reason.contains("the lookup of uid") && c.reason.contains("uid 1234")
                 } else {
                     c.reason.contains("NSS and the local file disagree")
                 };
@@ -979,7 +979,7 @@ fn an_account_named_with_the_operators_uid_but_another_uid_is_not_the_operator()
             c.reason
         );
         let named = if files_only {
-            c.reason.contains("uid 4321")
+            c.reason.contains("the lookup of uid") && c.reason.contains("uid 4321")
         } else {
             c.reason.contains("NSS and the local file disagree")
         };

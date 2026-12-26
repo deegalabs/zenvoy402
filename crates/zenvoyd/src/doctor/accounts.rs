@@ -352,26 +352,27 @@ impl<'a> AccountDb<'a> {
         }
     }
 
-    /// A user by name or numeric uid. A key in digits that is answered by uid, while the list of
-    /// accounts carries an account with that name and another uid, names two accounts: the
-    /// programs that read such a word do not agree on which one it is, so it is not answered.
+    /// A user by name or numeric uid. A key in digits, when the list of accounts carries one
+    /// account with that uid and another account with that name and another uid, names two
+    /// accounts, whichever of them the lookup answered: the programs that read such a word do
+    /// not agree on which one it is, so it is not answered.
     pub fn user(&self, key: &str) -> Lookup<Pw> {
         let found = self.user_by_key(key);
-        let Lookup::Found(pw) = &found else {
-            return found;
-        };
-        if pw.name == key || !key.bytes().all(|b| b.is_ascii_digit()) {
+        if !matches!(found, Lookup::Found(_)) || !key.bytes().all(|b| b.is_ascii_digit()) {
             return found;
         }
-        match self.all_users() {
-            Err(e) => Lookup::Unknown(format!("account {key}: {e}")),
-            Ok(all) => match all.iter().find(|p| p.name == key && p.uid != pw.uid) {
-                Some(p) => Lookup::Unknown(format!(
-                    "account {key}: it is the uid of the account {} and the name of an account with uid {}",
-                    pw.name, p.uid
-                )),
-                None => found,
-            },
+        let all = match self.all_users() {
+            Ok(all) => all,
+            Err(e) => return Lookup::Unknown(format!("account {key}: {e}")),
+        };
+        let by_uid = all.iter().find(|p| p.uid.to_string() == key);
+        let by_name = all.iter().find(|p| p.name == key);
+        match (by_uid, by_name) {
+            (Some(u), Some(n)) if u.uid != n.uid => Lookup::Unknown(format!(
+                "account {key}: it is the uid of the account {} and the name of an account with uid {}",
+                u.name, n.uid
+            )),
+            _ => found,
         }
     }
 
@@ -439,25 +440,25 @@ impl<'a> AccountDb<'a> {
     }
 
     /// A group by name or numeric gid. Members are the union of both sources' lists. A key in
-    /// digits that names two groups (the gid of one, the name of another) is not answered, as
-    /// in [`Self::user`].
+    /// digits that names two groups (the gid of one, the name of another) is not answered,
+    /// whichever of them the lookup answered, as in [`Self::user`].
     pub fn group(&self, key: &str) -> Lookup<Gr> {
         let found = self.group_by_key(key);
-        let Lookup::Found(gr) = &found else {
-            return found;
-        };
-        if gr.name == key || !key.bytes().all(|b| b.is_ascii_digit()) {
+        if !matches!(found, Lookup::Found(_)) || !key.bytes().all(|b| b.is_ascii_digit()) {
             return found;
         }
-        match self.all_groups() {
-            Err(e) => Lookup::Unknown(format!("group {key}: {e}")),
-            Ok(all) => match all.iter().find(|g| g.name == key && g.gid != gr.gid) {
-                Some(g) => Lookup::Unknown(format!(
-                    "group {key}: it is the gid of the group {} and the name of a group with gid {}",
-                    gr.name, g.gid
-                )),
-                None => found,
-            },
+        let all = match self.all_groups() {
+            Ok(all) => all,
+            Err(e) => return Lookup::Unknown(format!("group {key}: {e}")),
+        };
+        let by_gid = all.iter().find(|g| g.gid.to_string() == key);
+        let by_name = all.iter().find(|g| g.name == key);
+        match (by_gid, by_name) {
+            (Some(i), Some(n)) if i.gid != n.gid => Lookup::Unknown(format!(
+                "group {key}: it is the gid of the group {} and the name of a group with gid {}",
+                i.name, n.gid
+            )),
+            _ => found,
         }
     }
 
@@ -1941,6 +1942,7 @@ fn acct07(ctx: &Context) -> Check {
     let mut absent = Vec::new();
     let mut scanned = 0usize;
     let mut budget = DIR_MAX;
+    let agents_unresolved = ctx.agents.iter().any(|a| a.lookup.found().is_none());
     for tree in RULE_TREES {
         let path = Path::new(tree.path);
         let meta = match ctx.sys.lstat(path) {
@@ -1973,6 +1975,17 @@ fn acct07(ctx: &Context) -> Check {
         let mut queue = vec![(path.to_path_buf(), meta, 0usize)];
         while let Some((p, m, depth)) = queue.pop() {
             let owner_ok = m.uid == 0 || (tree.polkit && polkit_uids.contains(&m.uid));
+            if m.uid != 0 && owner_ok && agents_unresolved {
+                // Whether an agent carries this uid is not known.
+                findings.push(Finding::not_checked(
+                    "agent_unresolved",
+                    format!(
+                        "{} is owned by uid {}, and an agent account was not resolved",
+                        p.display(),
+                        m.uid
+                    ),
+                ));
+            }
             if m.kind == Kind::Symlink {
                 match walk_consumed(ctx.sys, &p) {
                     Walk::Trusted => {

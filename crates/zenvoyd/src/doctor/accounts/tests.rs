@@ -524,12 +524,94 @@ fn the_members_of_every_entry_of_the_agents_gid_are_agents() {
         "{}",
         c.reason
     );
-    // The groups cannot be listed: the agent set is not known to be whole.
+    // The groups cannot be listed, while every other lookup answers: the agent set is not
+    // known to be whole.
     let (mut s, o) = reference();
-    s.nss = None;
-    s.run_ok("/usr/bin/getent group", 1, "");
+    s.run_ok("/usr/bin/getent group", 2, "");
     let r = go(&s, &o);
-    assert_ne!(st(&r, "AGNT-01"), Status::Pass);
+    assert_eq!(code_of(&r, "AGNT-01"), "NC:members_unlisted");
+    assert_ne!(st(&r, "ACCT-03"), Status::Pass);
+    // A member of the other entry that carries the operator's uid.
+    let (mut s, o) = reference();
+    let passwd = format!("{PASSWD}opuser2:x:1000:1000::/home/opuser:/bin/sh\n");
+    accounts(&mut s, &passwd, &format!("{GROUP}agents2:x:1500:opuser2\n"));
+    assert_eq!(st(&go(&s, &o), "OPER-02"), Status::Fail);
+}
+
+/// The same word, with the entry that carries it as a name listed before the entry that
+/// carries it as an id, on both lookup paths.
+#[test]
+fn a_key_in_digits_that_names_two_accounts_is_not_answered_in_either_order() {
+    for stand_in in [false, true] {
+        for by_flag in [false, true] {
+            let (mut s, mut o) = reference();
+            let gid = if by_flag { 1002 } else { 1500 };
+            let passwd = format!(
+                "1002:x:1003:{gid}::/home/other:/bin/sh\n{PASSWD}bob:x:1002:1002::/home/bob:/bin/sh\n"
+            );
+            let group = format!(
+                "{}bob:x:1002:\n",
+                GROUP.replace("docker:x:999:", "docker:x:999:1002")
+            );
+            accounts(&mut s, &passwd, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            if by_flag {
+                o.agent_users.push("1002".into());
+            }
+            let r = go(&s, &o);
+            for id in ["ACCT-03", "ACCT-04"] {
+                let c = by_id(&r, id);
+                assert_eq!(
+                    c.status,
+                    Status::NotChecked,
+                    "{id} {stand_in} {by_flag}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+}
+
+/// The same for a group word given with `--agents-group`, in both orders, on both paths.
+#[test]
+fn a_key_in_digits_that_names_two_groups_is_not_answered_in_either_order() {
+    for stand_in in [false, true] {
+        for name_first in [false, true] {
+            let (mut s, mut o) = reference();
+            let group = if name_first {
+                format!("1500:x:1600:opuser\n{GROUP}")
+            } else {
+                format!("{GROUP}1500:x:1600:opuser\n")
+            };
+            accounts(&mut s, PASSWD, &group);
+            if stand_in {
+                files_only(&mut s);
+            }
+            o.agents_group = Some("1500".into());
+            let r = go(&s, &o);
+            for id in ["AGNT-01", "ACCT-03", "OPER-02"] {
+                let c = by_id(&r, id);
+                assert_eq!(
+                    c.status,
+                    Status::NotChecked,
+                    "{id} {stand_in} {name_first}: {}",
+                    c.reason
+                );
+            }
+        }
+    }
+}
+
+/// ACCT-07 does not pass on a path owned by polkit's account while an agent is not resolved.
+#[test]
+fn acct07_does_not_pass_on_polkits_owner_while_an_agent_is_not_resolved() {
+    let (mut s, mut o) = reference();
+    s.dir("/etc/polkit-1/rules.d", 997, 0, 0o700);
+    o.agent_users.push("nobody-here".into());
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "ACCT-07"), "NC:agent_unresolved");
 }
 
 /// A listed group name with a second entry: an agent in either gid is in the listed group.
