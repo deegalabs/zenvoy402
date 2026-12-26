@@ -101,10 +101,9 @@ impl Wallet {
         self.fixture_funded_account_served(seed, notes, tip_time, |_, _| Ok(Vec::new()))
     }
 
-    /// [`Self::fixture_funded_account`], with the server choosing more of the funding block:
-    /// `served` runs once the account exists and before anything is scanned, with the
-    /// account's own address, and the transactions it returns are served after the funding
-    /// transaction in the same block.
+    /// [`Self::fixture_funded_account`], with more transactions in the funding block: `served`
+    /// runs once the account exists and before anything is scanned, with the account's own
+    /// address, and the transactions it returns follow the funding transaction in the same block.
     pub fn fixture_funded_account_served(
         &mut self,
         seed: &UnlockedSeed,

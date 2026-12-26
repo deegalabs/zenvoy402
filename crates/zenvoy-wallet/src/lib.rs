@@ -623,7 +623,8 @@ pub struct FixturePayment {
 /// also recovered from the chain via the OVK on rescan).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingPayment {
-    /// Block time if mined, otherwise the local creation time (unix seconds).
+    /// The later of the time the wallet recorded when it built the transaction and its
+    /// block's time; the one it has when the other is missing (unix seconds).
     pub ts: u64,
     pub to: String,
     pub zats: u64,
@@ -648,8 +649,9 @@ pub enum Expired {
 }
 
 /// Outputs any wallet account sent to someone else, read from the rows the wallet wrote when
-/// it built the transaction (`sent_notes`): whether a payment counts is decided by those rows
-/// alone. An output back to the wallet is excluded in the two ways a sent row records one:
+/// it built the transaction (`sent_notes`): whether an output counts as sent to someone else
+/// is decided from those rows and the wallet's own addresses. An output back to the wallet is
+/// excluded in the two ways a sent row records one:
 ///
 /// - with a receiving account (`to_account_id`): change;
 /// - with an address the wallet derived itself (`addresses`): a note split's own output,
@@ -2331,11 +2333,9 @@ mod tests {
     }
 
     /// A wallet with one funded note and one payment to `outside` (73,519 zats, built 10
-    /// minutes before `SENDS_NOW`), mined in a scanned block whose header time is `tip_time`
-    /// less the fixture's block spacing. The sent rows are written as the build path stores
-    /// them (Ironwood, pool 4, output 0, no receiving account); the block is scanned by the
-    /// library and carries, for the payment's txid, a note to the wallet's own address at the
-    /// same output index.
+    /// minutes before `SENDS_NOW`), mined in a scanned block with header time `tip_time` less
+    /// the block spacing. The sent rows are written as the build path stores them (Ironwood,
+    /// pool 4, output 0, no receiving account); the block is scanned by the library.
     fn wallet_with_a_mined_payment(dir: &Path, tip_time: u64) -> (Wallet, String, [u8; 32]) {
         use zcash_client_backend::proto::compact_formats::CompactTx;
         let seed = test_seed(dir);
@@ -2407,9 +2407,8 @@ mod tests {
     }
 
     /// The time of a payment the wallet built is never earlier than the time the wallet
-    /// recorded when it built it: with a block time three days older, the payment built 10
-    /// minutes ago is inside the 24 h window, at the time it was built. With a block time
-    /// later than the build time, the block time is the payment's time.
+    /// recorded when it built it: the payment's time is the later of the build time and the
+    /// block time, with the block time on either side of the build time.
     #[test]
     fn a_mined_payment_is_never_dated_before_the_time_the_wallet_built_it() {
         let built = SENDS_NOW - 600;
@@ -2495,8 +2494,8 @@ mod tests {
 
     /// #267: a note split pays the wallet's own address. Built and stored by the real build
     /// path (propose, prove, sign, store) and not yet mined, it is not a payment to someone
-    /// else: the wallet database records it as a sent output with no receiving account until a
-    /// scan sees it mined, and the outgoing query must already know the address as its own.
+    /// else: the wallet database records it as a sent output with no receiving account, and
+    /// the outgoing query knows the address as its own.
     /// Also the tripwire for the text match: the string the library records for the split's
     /// output is the string it stored for the address. Two splits wait at once, each paid to
     /// an address of its own, so the rule cannot be "the latest address".
@@ -3321,8 +3320,9 @@ mod tests {
         paid: Vec<(i64, i64, &'static str, u64)>,
         /// Outputs back to the wallet's own account, `(output index, value, is_change)`: each is a
         /// `sent_notes` row to the own account plus the matching Ironwood received note, which is
-        /// how a send's change is recorded, and a note split's own output once a scan has seen
-        /// it mined (before that: `a_split_built_and_not_mined_is_not_an_outgoing_payment`).
+        /// how a send's change is recorded, and one of the two ways a note split's own output
+        /// is recorded (the other, by its address alone:
+        /// `a_split_built_and_not_mined_is_not_an_outgoing_payment`).
         own: Vec<(i64, u64, bool)>,
         /// A received note without any `sent_notes` row (funds that arrived).
         received_only: Option<u64>,
@@ -3367,7 +3367,10 @@ mod tests {
             conn.execute(
                 "INSERT INTO transactions (id_tx, txid, created, block, mined_height, fee,
                                            expiry_height, min_observed_height)
-                 VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE datetime(?3, 'unixepoch') END,
+                 VALUES (?1, ?2,
+                         -- As the library stores it: the date and time, then a fraction and an offset.
+                         CASE WHEN ?3 IS NULL THEN NULL
+                              ELSE datetime(?3, 'unixepoch') || '.123456789 +00:00' END,
                          ?4, ?4, ?5, ?6, 1)",
                 rusqlite::params![
                     t.id,
@@ -3448,18 +3451,19 @@ mod tests {
                 id: 2,
                 mined: None,
                 created: Some(1_800_095_000),
-                expiry: 5_000_000,
+                // One above the highest block the wallet has: not expired yet.
+                expiry: 4_600_012,
                 fee: Some(12_000),
                 paid: vec![(4, 0, "utest1payee2", 2_000)],
                 own: vec![(1, 80_000, true)],
                 received_only: None,
             },
-            // 3: unmined and expired (the wallet has seen a block above its expiry height).
+            // 3: unmined and expired (the wallet has seen the block at its expiry height).
             Tx {
                 id: 3,
                 mined: None,
                 created: Some(1_800_096_000),
-                expiry: 4_600_005,
+                expiry: 4_600_011,
                 fee: Some(10_000),
                 paid: vec![(4, 0, "utest1payee3", 3_000)],
                 own: vec![],
@@ -3535,6 +3539,17 @@ mod tests {
                 own: vec![],
                 received_only: None,
             },
+            // 10: mined, with no build time: dated by its block.
+            Tx {
+                id: 10,
+                mined: Some((4_600_011, 1_800_091_000)),
+                created: None,
+                expiry: 5_000_000,
+                fee: Some(10_000),
+                paid: vec![(4, 0, "utest1payee10", 10_000)],
+                own: vec![],
+                received_only: None,
+            },
         ]
     }
 
@@ -3562,6 +3577,7 @@ mod tests {
             row("utest1payee7b", 7_100, Some(15_000), 1_800_091_000, 7),
             row("utest1payee8", 8_000, None, 1_800_098_000, 8),
             row("utest1payee9", 9_000, Some(10_000), SENDS_NOW, 9),
+            row("utest1payee10", 10_000, Some(10_000), 1_800_091_000, 10),
         ];
         let mut got = w
             .outgoing_since(since, SENDS_NOW, Expired::Exclude)

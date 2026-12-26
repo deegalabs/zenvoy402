@@ -29,8 +29,9 @@ const MAX_DENIALS_PER_MINUTE: usize = 20;
 const MAX_RESOURCE_BYTES: usize = 256;
 /// What a denial of a host outside the policy is recorded under.
 const UNLISTED_HOST_LABEL: &str = "<unlisted>";
-/// How far before its reservation a wallet spend may be dated and still match it: a mined
-/// spend carries the miner's block time, which can trail the local clock.
+/// How far before its reservation a wallet spend may be dated and still match it: a spend is
+/// dated the later of the wallet's build time and its block's time, and one without a build
+/// time carries the miner's block time, which can trail the local clock.
 pub const RECONCILE_SLACK_SECS: u64 = 2 * 3_600;
 /// Recorded as the txid when a matching wallet spend has no known txid.
 const UNKNOWN_TXID: &str = "unknown (reconciled from wallet)";

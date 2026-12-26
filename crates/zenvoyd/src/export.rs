@@ -424,7 +424,7 @@ impl Document<'_> {
             ),
             ("note_refusals", "refusals are throttled: one row per host and code per minute; `suppressed` counts the refusals not written".into()),
             ("note_fee", "a row with fee_from_current_policy=true was written before fee ceilings were stored; it shows the current policy's max_fee_zats, as the guard counts it".into()),
-            ("note_wallet", "the command does not sync: wallet spends are as last synced, and up to 2 h of the newest ones can be missing even when complete; spends dated before ledger_genesis are before_ledger; wallet times come from the block headers lightwalletd served".into()),
+            ("note_wallet", "the command does not sync: wallet spends are as last synced, and up to 2 h of the newest ones can be missing even when complete; spends dated before ledger_genesis are before_ledger; a wallet spend's time is the later of the wallet's build time and the block time lightwalletd served".into()),
             ("note_blind_spots", "only transactions this wallet database built are listed: a spend built elsewhere with the same seed (a copied seed or wallet) never appears, and neither do self-transfers, so an unauthorised one of those is not detected".into()),
             ("note_rows", "rows are dated by the reservation; a wallet_spend's reservation can be dated before window_start; a file without the final `# end` line was cut off".into()),
             ("note_integrity", "this file carries no MAC: a transaction missing from it can be found against the wallet's history, a row added to it cannot be checked without the passphrase".into()),
