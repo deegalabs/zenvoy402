@@ -318,6 +318,26 @@ fn request_target(uri: &Uri) -> String {
         .map_or_else(|| uri.path().to_string(), |p| p.as_str().to_string())
 }
 
+/// The Orchard receiver of `address`, when the address is a Unified Address of this network and
+/// that receiver is one the viewing key derives for receiving (any diversifier, not only the
+/// default one). The shop verifies payments by decrypting with the key: an address of another
+/// key would be advertised and never seen paid. The errors name neither the key nor the address.
+fn own_receiver(ufvk: &UnifiedFullViewingKey, address: &str) -> Result<orchard::Address> {
+    let receiver = match Address::decode(&PARAMS, address) {
+        Some(Address::Unified(ua)) => *ua
+            .orchard()
+            .ok_or_else(|| anyhow!("address has no Orchard receiver"))?,
+        _ => bail!("address.txt is not a Unified Address of this network"),
+    };
+    let fvk = ufvk
+        .orchard()
+        .ok_or_else(|| anyhow!("merchant.ufvk has no Orchard key"))?;
+    if fvk.scope_for_address(&receiver) != Some(orchard::keys::Scope::External) {
+        bail!("address.txt is not an address of the key in merchant.ufvk");
+    }
+    Ok(receiver)
+}
+
 async fn serve(
     dir: &Path,
     listen: SocketAddr,
@@ -335,12 +355,7 @@ async fn serve(
     let address = std::fs::read_to_string(dir.join("address.txt"))?
         .trim()
         .to_string();
-    let orchard_receiver = match Address::decode(&PARAMS, &address) {
-        Some(Address::Unified(ua)) => *ua
-            .orchard()
-            .ok_or_else(|| anyhow!("address has no Orchard receiver"))?,
-        _ => bail!("address.txt is not a Unified Address"),
-    };
+    let orchard_receiver = own_receiver(&ufvk, &address)?;
     let merchant = Arc::new(Merchant {
         host,
         price,
@@ -652,6 +667,121 @@ mod tests {
             .default_address(UnifiedAddressRequest::ORCHARD)
             .unwrap();
         (*ua.orchard().unwrap(), ua.encode(&PARAMS), ufvk)
+    }
+
+    /// `serve` on a directory that holds `ufvk`'s key and `address`, and no certificate: the
+    /// error it stops with.
+    async fn serve_error(name: &str, ufvk: &UnifiedFullViewingKey, address: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("zenvoy-shop-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("merchant.ufvk"), ufvk.encode(&PARAMS).unwrap()).unwrap();
+        std::fs::write(dir.join("address.txt"), address).unwrap();
+        let err = serve(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            "shop.test".into(),
+            1_000,
+            1,
+            "https://lightwalletd.invalid".into(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        err
+    }
+
+    /// The shop does not start with an address of another key: `serve` stops with the refusal
+    /// before it reads its certificate. With an address of its own key it gets past the check
+    /// (and stops at the certificate this directory does not have).
+    #[tokio::test]
+    async fn the_shop_does_not_start_with_an_address_of_another_key() {
+        const REFUSAL: &str = "address.txt is not an address of the key in merchant.ufvk";
+        let (_, own, ours) = receiver_and_address(7);
+        let (_, theirs, _) = receiver_and_address(8);
+        assert_eq!(serve_error("other", &ours, &theirs).await, REFUSAL);
+        assert_ne!(serve_error("own", &ours, &own).await, REFUSAL);
+        assert_ne!(
+            serve_error("later", &ours, &address_at(&ours, 5)).await,
+            REFUSAL
+        );
+    }
+
+    /// The address of `ufvk` at diversifier index `index`, Orchard receiver only.
+    fn address_at(ufvk: &UnifiedFullViewingKey, index: u32) -> String {
+        ufvk.address(index.into(), UnifiedAddressRequest::ORCHARD)
+            .unwrap()
+            .encode(&PARAMS)
+    }
+
+    #[test]
+    fn the_shop_refuses_an_address_of_another_key() {
+        let (_, _, ours) = receiver_and_address(7);
+        let (_, theirs, _) = receiver_and_address(8);
+        let err = own_receiver(&ours, &theirs).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "address.txt is not an address of the key in merchant.ufvk"
+        );
+    }
+
+    #[test]
+    fn the_shop_accepts_the_default_and_a_later_address_of_its_own_key() {
+        let (receiver, default, ufvk) = receiver_and_address(7);
+        assert_eq!(own_receiver(&ufvk, &default).unwrap(), receiver);
+        for index in [1u32, 2, 1000] {
+            let later = address_at(&ufvk, index);
+            assert_ne!(later, default);
+            let Some(Address::Unified(ua)) = Address::decode(&PARAMS, &later) else {
+                panic!("the fixture address is a Unified Address");
+            };
+            let got = own_receiver(&ufvk, &later).unwrap();
+            assert_eq!(got, *ua.orchard().unwrap());
+            assert_ne!(got, receiver);
+        }
+    }
+
+    #[test]
+    fn the_shop_refuses_its_own_key_s_change_address() {
+        let (_, _, ufvk) = receiver_and_address(7);
+        let internal = ufvk
+            .orchard()
+            .unwrap()
+            .address_at(0u32, orchard::keys::Scope::Internal);
+        let ua = zcash_keys::address::UnifiedAddress::from_receivers(
+            Some(internal),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = own_receiver(&ufvk, &ua.encode(&PARAMS)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "address.txt is not an address of the key in merchant.ufvk"
+        );
+    }
+
+    #[test]
+    fn the_shop_refuses_an_address_of_another_network_or_another_kind() {
+        let (_, _, ufvk) = receiver_and_address(7);
+        let mainnet = ufvk
+            .default_address(UnifiedAddressRequest::ORCHARD)
+            .unwrap()
+            .0
+            .encode(&zcash_protocol::consensus::MAIN_NETWORK);
+        // A valid address of this network that is not a Unified Address.
+        let tex = Address::Tex([7u8; 20]).encode(&PARAMS);
+        assert!(matches!(
+            Address::decode(&PARAMS, &tex),
+            Some(Address::Tex(_))
+        ));
+        for bad in [mainnet.as_str(), tex.as_str(), "", "not an address"] {
+            let err = own_receiver(&ufvk, bad).unwrap_err().to_string();
+            assert_eq!(err, "address.txt is not a Unified Address of this network");
+        }
     }
 
     fn merchant() -> Merchant {
