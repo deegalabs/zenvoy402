@@ -525,7 +525,7 @@ impl<'a> AccountDb<'a> {
     }
 
     /// Every account that carries `uid` (NSS enumeration and the local file), each entry once.
-    /// A lookup by key answers the first match only, and two accounts may share a uid.
+    /// Two accounts may share a uid; the caller gets all of them.
     pub fn accounts_of_uid(&self, uid: u32) -> Result<Vec<Pw>, String> {
         let mut found: Vec<Pw> = Vec::new();
         for p in self.all_users()? {

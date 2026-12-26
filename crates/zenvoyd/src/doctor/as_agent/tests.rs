@@ -1124,6 +1124,28 @@ fn oper03_is_not_checked_when_the_accounts_cannot_be_listed() {
     assert_eq!(asked(&s, "/home/opuser"), 0);
 }
 
+/// The operator's own account must be in the list OPER-03 compares: when a lookup finds the
+/// account and the list of every account does not carry it (a source that answers a lookup and
+/// does not enumerate), the check is NOT CHECKED (`lookup_failed`) and nothing is probed.
+#[test]
+fn oper03_is_not_checked_when_the_list_of_accounts_does_not_carry_the_operator() {
+    let (mut s, o) = reference();
+    let listed: String = crate::doctor::tests::PASSWD
+        .lines()
+        .filter(|l| !l.starts_with("opuser:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(listed.len() < crate::doctor::tests::PASSWD.len());
+    s.file("/etc/passwd", 0, 0, 0o644, &listed);
+    s.run_ok("/usr/bin/getent passwd", 0, &listed);
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "lookup_failed", "{}", c.reason);
+    assert!(c.reason.contains("opuser"), "{}", c.reason);
+    assert_eq!(asked(&s, "/home/opuser"), 0);
+}
+
 /// OPER-03 and OPER-04 walk every directory from `/` to the one that holds their path, with the
 /// walk FILE-02 uses (links followed as the kernel does): a directory owned by another account
 /// anywhere above the path is NOT CHECKED, even with every probe denied.
