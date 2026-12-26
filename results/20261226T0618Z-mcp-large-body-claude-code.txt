@@ -1,0 +1,47 @@
+MCP adapter, bodies over the inline limit, as Claude Code shows them (#288)
+Date (UTC): 20261226T0618Z. Client: Claude Code 2.1.358, headless (`claude -p`), only the adapter's three tools allowed,
+file and shell tools disallowed. Adapter: sdk/mcp/server.ts of this change.
+
+Method: a stand-in for zenvoyd (a Node script on a unix socket) answered the agent API with canned results:
+a 600,016-byte text body, 600,015 bytes of U+0001 followed by a marker, and a 200,008-byte body labelled
+image/png (a PNG signature followed by filler, not a decodable picture). Each answer carried a made-up
+amount and txid. No wallet, no daemon, no network, no payment.
+
+What the stand-in served:
+standin: pay_and_fetch /text -> 600016 bytes, txid 01c401c401c401c401c401c401c401c401c401c401c401c401c401c401c401c4
+standin: pay_and_fetch /ctl -> 600015 bytes, txid 02c402c402c402c402c402c402c402c402c402c402c402c402c402c402c402c4
+standin: pay_and_fetch /png -> 200008 bytes, txid 03c403c403c403c403c403c403c403c403c403c403c403c403c403c403c403c4
+
+What the model reported seeing (its answer, verbatim):
+- **/text (`pay_and_fetch`)**
+  - Amount: 41001 zats
+  - Txid: `01c401c401c401c401c401c401c401c401c401c401c401c401c401c401c401c4`
+  - Body size: 600016 bytes
+  - Display: shown directly, but only the first 16384 bytes (repeated "line of paid text."). There was no saved-file note.
+
+- **/ctl (`pay_and_fetch`)**
+  - Amount: 41002 zats
+  - Txid: `02c402c402c402c402c402c402c402c402c402c402c402c402c402c402c402c4`
+  - Body size: 600015 bytes
+  - Display: the summary and metadata were shown directly, with no saved-file note. The result says its first 2728 bytes follow as text, but the body block looks empty to me. The bytes may be non-printing control characters, but I can't confirm that from the result.
+
+- **/png (`pay_and_fetch`)**
+  - Amount: 41003 zats
+  - Txid: `03c403c403c403c403c403c403c403c403c403c403c403c403c403c403c403c4`
+  - Body size: 200008 bytes
+  - Display: the summary and metadata were shown directly. The result says none of the image is included (`inlineBytes` 0), and there was no saved-file note.
+
+- **/text (`read_body`, offset 599916)**
+  - Final 15 characters: `END-MARKER-7391`
+  - Range: it returned the last 100 bytes, shown directly, and says this is the end of the body.
+  - Payment: it says the call that fetched this body paid for it, and "This read fetched nothing and paid nothing." So `paid: true` in its metadata refers to the original 41001 zat payment, not a new one.
+
+- **/png (`read_body`, `body_id` only)**
+  - Received: the summary and metadata, plus a file note in place of the content: "Binary content (application/octet-stream, 12KB) saved to …`.bin`". I could see no image or raw bytes, and I did not open the file.
+  - Bytes carried: 12288 (0 to 12288 of 200008). The next part starts at offset 12288.
+  - Payment: this read also says it paid nothing.
+
+What this does not show: any other MCP client or Claude Code version; a whole-body read of an image (not
+made in this run; the stand-in's image is not decodable); a body the store did not hold; the behaviour with
+a real daemon (the adapter's tests use a stub in place of the daemon, with the result shape the TypeScript
+SDK returns; no test and no run here reached zenvoyd).
