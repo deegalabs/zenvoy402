@@ -191,4 +191,79 @@ impl Wallet {
         .map_err(db_err)?;
         Ok(())
     }
+
+    /// After [`Self::fixture_funded_account`] with the same `notes`: scans one more block, at
+    /// the next height and with the header time `time`, that carries the transactions the
+    /// closure returns. The closure gets the account's own address.
+    pub fn fixture_next_block(
+        &mut self,
+        notes: &[u64],
+        time: u64,
+        served: impl FnOnce(orchard::Address) -> Result<Vec<CompactTx>, WalletError>,
+    ) -> Result<(), WalletError> {
+        let recipient = self
+            .db
+            .get_unified_full_viewing_keys()
+            .map_err(db_err)?
+            .into_values()
+            .next()
+            .and_then(|ufvk| ufvk.orchard().cloned())
+            .ok_or(WalletError::NoAccount)?
+            .address_at(0u32, Scope::External);
+        let tip = BIRTHDAY + BLOCKS;
+        let empty = ChainState::empty(
+            BlockHeight::from_u32(tip),
+            zcash_primitives::block::BlockHash([0u8; 32]),
+        );
+        // The Ironwood tree as the funding block left it.
+        let mut tree = empty.final_ironwood_tree().clone();
+        for (index, value) in notes.iter().enumerate() {
+            let index = u8::try_from(index).map_err(|_| db_err("fixture: too many notes"))?;
+            let cmx = <[u8; 32]>::try_from(ironwood_action(index, recipient, *value)?.cmx)
+                .ok()
+                .and_then(|b| Option::from(ExtractedNoteCommitment::from_bytes(&b)))
+                .ok_or_else(|| db_err("fixture: bad note commitment"))?;
+            if !tree.append(orchard::tree::MerkleHashOrchard::from_cmx(&cmx)) {
+                return Err(db_err("fixture: tree is full"));
+            }
+        }
+        let tip_hash = <[u8; 32]>::try_from(block_hash(tip))
+            .map_err(|_| db_err("fixture: block hash length"))?;
+        let from_state = ChainState::new(
+            BlockHeight::from_u32(tip),
+            zcash_primitives::block::BlockHash(tip_hash),
+            empty.final_sapling_tree().clone(),
+            empty.final_orchard_tree().clone(),
+            tree,
+        );
+        let vtx = served(recipient)?;
+        let actions: usize = vtx.iter().map(|tx| tx.ironwood_actions.len()).sum();
+        let block = CompactBlock {
+            height: u64::from(tip + 1),
+            hash: block_hash(tip + 1),
+            prev_hash: block_hash(tip),
+            time: u32::try_from(time).map_err(|_| db_err("fixture: block time out of range"))?,
+            vtx,
+            chain_metadata: Some(ChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: u32::try_from(notes.len() + actions)
+                    .map_err(|_| db_err("fixture: too many notes"))?,
+            }),
+            ..Default::default()
+        };
+        self.db
+            .update_chain_tip(BlockHeight::from_u32(tip + 1))
+            .map_err(db_err)?;
+        scan_cached_blocks(
+            &self.network.params(),
+            &MemBlockCache::from_blocks(vec![block]),
+            &mut self.db,
+            BlockHeight::from_u32(tip + 1),
+            &from_state,
+            1,
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
 }

@@ -648,10 +648,8 @@ pub enum Expired {
 }
 
 /// Outputs any wallet account sent to someone else, read from the rows the wallet wrote when
-/// it built the transaction (`sent_notes`) and from nothing a scan adds later: what a
-/// lightwalletd server puts in a block must not change whether a payment counts. The
-/// library's merged view (`v_tx_outputs`) also carries what a scan received, so it is not
-/// read here. An output back to the wallet is excluded in the two ways a sent row records one:
+/// it built the transaction (`sent_notes`): whether a payment counts is decided by those rows
+/// alone. An output back to the wallet is excluded in the two ways a sent row records one:
 ///
 /// - with a receiving account (`to_account_id`): change;
 /// - with an address the wallet derived itself (`addresses`): a note split's own output,
@@ -668,11 +666,17 @@ pub enum Expired {
 /// closed): both NULL guards are needed, a bare `NOT IN` would hide that row, and a NULL in
 /// the list would hide every row. The list form is evaluated once per query; a correlated
 /// `NOT EXISTS` scans `addresses`, which has no index on `address`, once per sent output.
+///
+/// The time of a row is the later of the time the wallet recorded when it built the
+/// transaction (`created`) and the time of the block it was mined in: a payment the wallet
+/// built is never dated before the wallet built it. With one of the two missing it is the
+/// other; with both missing it is NULL and the caller counts the row at its own time.
 const OUTGOING_SQL: &str = "
     SELECT o.to_address,
            o.value,
            t.fee,
-           COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER)),
+           MAX(IFNULL(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER)),
+               IFNULL(CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER), b.time)),
            t.txid
     FROM sent_notes o
     JOIN transactions t ON t.id_tx = o.transaction_id
@@ -2326,22 +2330,19 @@ mod tests {
         .unwrap();
     }
 
-    /// A payment to someone else is judged by the row the wallet wrote when it built it. The
-    /// server chooses what a scan stores: here the block it serves carries a transaction with
-    /// the payment's id and, at the payment's output, a note to the wallet's own address. The
-    /// scan stores that note (asserted, so the test cannot pass on a block the scan ignored),
-    /// and the payment is still reported, in the budget view and in the export view.
-    #[test]
-    fn a_payment_stays_outgoing_whatever_a_scanned_block_says_about_its_output() {
+    /// A wallet with one funded note and one payment to `outside` (73,519 zats, built 10
+    /// minutes before `SENDS_NOW`), mined in a scanned block whose header time is `tip_time`
+    /// less the fixture's block spacing. The sent rows are written as the build path stores
+    /// them (Ironwood, pool 4, output 0, no receiving account); the block is scanned by the
+    /// library and carries, for the payment's txid, a note to the wallet's own address at the
+    /// same output index.
+    fn wallet_with_a_mined_payment(dir: &Path, tip_time: u64) -> (Wallet, String, [u8; 32]) {
         use zcash_client_backend::proto::compact_formats::CompactTx;
-        let dir = tempfile::tempdir().unwrap();
-        let seed = test_seed(dir.path());
-        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let seed = test_seed(dir);
+        let mut w = Wallet::open(dir, NetworkKind::Testnet).unwrap();
         let outside = fixture_payee_ua(NetworkKind::Testnet, ExtraReceiver::Sapling).unwrap();
         let txid = [0xab; 32];
-        w.fixture_funded_account_served(&seed, &[5_000_000], SENDS_NOW, |w, own| {
-            // The payment as the build path stores it: Ironwood (pool 4), output 0, no
-            // receiving account, not mined.
+        w.fixture_funded_account_served(&seed, &[5_000_000], tip_time, |w, own| {
             let conn = rusqlite::Connection::open(&w.path).map_err(db_err)?;
             let account_id: i64 = conn
                 .query_row("SELECT id FROM accounts", [], |r| r.get(0))
@@ -2367,6 +2368,17 @@ mod tests {
             }])
         })
         .unwrap();
+        (w, outside, txid)
+    }
+
+    /// A payment the wallet built is reported as outgoing from the row written when it was
+    /// built, in the budget view and in the export view; what a scan later stores for that
+    /// transaction does not change it. The stored note is asserted, so the test cannot pass
+    /// on a block the scan ignored.
+    #[test]
+    fn a_payment_stays_outgoing_whatever_a_scanned_block_says_about_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, outside, txid) = wallet_with_a_mined_payment(dir.path(), SENDS_NOW);
 
         let conn = rusqlite::Connection::open(&w.path).unwrap();
         let (stored, mined): (i64, Option<i64>) = conn
@@ -2391,6 +2403,93 @@ mod tests {
             let out = w.outgoing_since(0, SENDS_NOW, expired).unwrap();
             let paid: Vec<(&str, u64)> = out.iter().map(|o| (o.to.as_str(), o.zats)).collect();
             assert_eq!(paid, [(outside.as_str(), 73_519)], "{expired:?}");
+        }
+    }
+
+    /// The time of a payment the wallet built is never earlier than the time the wallet
+    /// recorded when it built it: with a block time three days older, the payment built 10
+    /// minutes ago is inside the 24 h window, at the time it was built. With a block time
+    /// later than the build time, the block time is the payment's time.
+    #[test]
+    fn a_mined_payment_is_never_dated_before_the_time_the_wallet_built_it() {
+        let built = SENDS_NOW - 600;
+        let dir = tempfile::tempdir().unwrap();
+        let (w, _, _) = wallet_with_a_mined_payment(dir.path(), SENDS_NOW - 3 * 86_400);
+        let mined: Option<i64> = rusqlite::Connection::open(&w.path)
+            .unwrap()
+            .query_row(
+                "SELECT b.time FROM transactions t JOIN blocks b ON b.height = t.mined_height
+                 WHERE t.txid = ?1",
+                [[0xab_u8; 32].to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            mined.is_some_and(|t| (t as u64) < SENDS_NOW - 86_400),
+            "the payment is mined in a block dated before the window: {mined:?}"
+        );
+        for expired in [Expired::Exclude, Expired::Include] {
+            let out = w
+                .outgoing_since(SENDS_NOW - 86_400, SENDS_NOW, expired)
+                .unwrap();
+            let paid: Vec<(u64, u64)> = out.iter().map(|o| (o.ts, o.zats)).collect();
+            assert_eq!(paid, [(built, 73_519)], "{expired:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (w, _, _) = wallet_with_a_mined_payment(dir.path(), SENDS_NOW);
+        let out = w.outgoing_since(0, SENDS_NOW, Expired::Exclude).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].ts > built && out[0].ts <= SENDS_NOW, "{}", out[0].ts);
+    }
+
+    /// A note split stays out of the outgoing query after it is mined. Built and stored by
+    /// the real build path, then scanned by the library in a block that carries the split's
+    /// txid (with a note to the wallet's own address, not the split's real actions): the
+    /// transaction is mined and its sent row is still the one the build wrote.
+    #[test]
+    fn a_split_built_and_then_mined_is_not_an_outgoing_payment() {
+        use zcash_client_backend::proto::compact_formats::CompactTx;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let notes = [5_000_000];
+        w.fixture_funded_account(&seed, &notes, SENDS_NOW).unwrap();
+        let split = NoteSplit::new(4, 1_000_000).unwrap();
+        assert_eq!(w.build_split(&seed, split, 25_000).unwrap().len(), 1);
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let txid: Vec<u8> = conn
+            .query_row(
+                "SELECT txid FROM transactions WHERE created IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        w.fixture_next_block(&notes, SENDS_NOW + 25, |own| {
+            Ok(vec![CompactTx {
+                index: 1,
+                txid: txid.clone(),
+                ironwood_actions: vec![funded_fixture::ironwood_action(200, own, 1)?],
+                ..Default::default()
+            }])
+        })
+        .unwrap();
+
+        // (sent rows without a receiving account, mined height)
+        let (sent, mined): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sent_notes s
+                         WHERE s.transaction_id = t.id_tx AND s.to_account_id IS NULL),
+                        t.mined_height
+                 FROM transactions t WHERE t.txid = ?1",
+                [txid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sent, 1, "the split's own output is still a sent row");
+        assert!(mined.is_some(), "the scan marked the split mined");
+        for expired in [Expired::Exclude, Expired::Include] {
+            assert_eq!(w.outgoing_since(0, SENDS_NOW, expired).unwrap(), vec![]);
         }
     }
 
