@@ -38,8 +38,10 @@ limit    body     calls  body kind             payment  runs  survived  peak (Mi
 256 MiB  10 MiB   20     ascii                 yes      3     3         172 to 175
 512 MiB  32 MiB   6      control               yes      2     2         307 to 311
 
-3. Whole reads sent at once (one pay_and_fetch, then the stated number of read_body calls with max_bytes = the
-body's size written to the adapter's stdin without waiting for an answer, the answers read as they came). The
+3. Reads sent at once (one pay_and_fetch, then the stated number of read_body calls at offset 0 with max_bytes =
+the body's size written to the adapter's stdin without waiting for an answer, the answers read as they came). One
+result is capped at 8 MiB, so each call returned the first part: 1,398,101 bytes of the control body, 8,388,608 of
+the wide one. The later parts were not asked for in these runs. The
 adapter builds and writes read_body results one at a time.
 
 limit    body     reads at once  body kind  payment  runs  survived  peak (MiB)
@@ -49,6 +51,9 @@ limit    body     reads at once  body kind  payment  runs  survived  peak (MiB)
 256 MiB  10 MiB   16             wide       yes      3     3         181 to 197
 256 MiB  10 MiB   32             control    yes      3     3         124 to 125
 256 MiB  10 MiB   32             wide       yes      3     3         206 to 214
+
+The six rows were repeated after the last change to the adapter's serve loop: 18 of 18 survived, peaks 113 to 125
+(control) and 153 to 206 (wide).
 
 For comparison, main at 59a1777 (holds no body), one run each: 256 MiB, 10 MiB x 40 wide, no payment: survived,
 peak 229; 256 MiB, 16 MiB x 10 ascii: survived, peak 238.

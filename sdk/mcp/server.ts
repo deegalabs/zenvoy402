@@ -427,11 +427,21 @@ function errorResult(e: ZenvoyError): Json {
   };
 }
 
+// The tool a `tools/call` names: a string, or no tool. `handle` and `serve` both ask here.
+function toolName(msg: Json): string {
+  const params = msg.params as Json | null | undefined;
+  return params !== null && typeof params === "object" && typeof params.name === "string" ? params.name : "";
+}
+
 export async function handle(z: Zenvoy, msg: Json, store: BodyStore = new BodyStore()): Promise<Json | null> {
   if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
     return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
   }
   const id = msg.id;
+  // An id is a string, a number or null (JSON-RPC 2.0); nothing else is echoed back.
+  if (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "number") {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
+  }
   const isRequest = id !== undefined && id !== null;
   const reply = (result: Json) => ({ jsonrpc: "2.0", id, result });
   const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
@@ -448,7 +458,7 @@ export async function handle(z: Zenvoy, msg: Json, store: BodyStore = new BodySt
       return reply({ tools: TOOLS });
     case "tools/call": {
       const p = (msg.params as Json | undefined) ?? {};
-      return reply(await callTool(z, String(p.name), (p.arguments as Json | undefined) ?? {}, store));
+      return reply(await callTool(z, toolName(msg), (p.arguments as Json | undefined) ?? {}, store));
     }
     default:
       if (typeof msg.method === "string" && msg.method.startsWith("notifications/")) return null;
@@ -468,30 +478,33 @@ export function serve(z: Zenvoy, input: NodeJS.ReadableStream, output: NodeJS.Wr
       return { jsonrpc: "2.0", id: (msg as Json | null)?.id ?? null, error: { code: -32603, message: "internal error" } };
     }
   };
-  const isRead = (msg: Json): boolean => {
-    if (msg === null || typeof msg !== "object" || msg.method !== "tools/call") return false;
-    const params = msg.params as Json | null | undefined;
-    return params !== null && typeof params === "object" && params.name === "read_body";
-  };
+  const isRead = (msg: Json): boolean =>
+    msg !== null && typeof msg === "object" && !Array.isArray(msg) && msg.method === "tools/call" && toolName(msg) === "read_body";
+  // One answer written; resolves when the stream took it or refused it. Never rejects.
+  const send = (resp: Json | null): Promise<void> =>
+    new Promise((taken) => {
+      if (!resp) return taken();
+      try {
+        output.write(JSON.stringify(resp) + "\n", () => taken());
+      } catch {
+        taken();
+      }
+    });
   let reads: Promise<void> = Promise.resolve();
-  rl.on("line", async (line) => {
+  rl.on("line", (line) => {
     if (!line.trim()) return;
     let msg: Json;
     try {
       msg = JSON.parse(line) as Json;
     } catch {
-      output.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }) + "\n");
+      void send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
       return;
     }
     if (isRead(msg)) {
-      reads = reads.then(async () => {
-        const resp = await answer(msg);
-        if (resp) await new Promise<void>((taken) => output.write(JSON.stringify(resp) + "\n", () => taken()));
-      });
+      reads = reads.then(async () => send(await answer(msg)));
       return;
     }
-    const resp = await answer(msg);
-    if (resp) output.write(JSON.stringify(resp) + "\n");
+    void answer(msg).then(send);
   });
   return new Promise((resolve) => rl.on("close", () => resolve()));
 }

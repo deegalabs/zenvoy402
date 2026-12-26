@@ -1129,3 +1129,84 @@ test("read_body results are built one at a time: the next only after the client 
   input.end();
   await done;
 });
+
+const readCall = (n: number | string, body_id: string, name: unknown = "read_body") =>
+  JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name, arguments: { body_id } } }) + "\n";
+
+test("the next read_body result is not built before the client took the last", async () => {
+  const store = new BodyStore();
+  const id = store.put(Buffer.alloc(1024, 0x61), { kind: "text" }, true) as string;
+  let built = 0;
+  const get = store.get.bind(store);
+  store.get = (i: string) => {
+    built++;
+    return get(i);
+  };
+  const input = new PassThrough();
+  const held: (() => void)[] = [];
+  const done = serve(stub({}), input, new Writable({ write(_c, _e, cb) { held.push(cb); } }), store);
+  for (const n of [1, 2, 3]) input.write(readCall(n, id));
+  for (let taken = 0; taken < 3; taken++) {
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(built, taken + 1);
+    held[taken]();
+  }
+  input.end();
+  await done;
+});
+
+test("a call that is not read_body does not wait for a read the client has not taken", async () => {
+  const store = new BodyStore();
+  const id = store.put(Buffer.alloc(1024, 0x61), { kind: "text" }, true) as string;
+  const input = new PassThrough();
+  const output = new Writable({ write() { /* the client takes nothing */ } });
+  const handed: unknown[] = [];
+  const write = output.write.bind(output);
+  output.write = ((s: string, cb?: () => void) => {
+    handed.push(JSON.parse(s).id);
+    return write(s, cb);
+  }) as typeof output.write;
+  const done = serve(stub({ height: 1 }), input, output, store);
+  input.write(readCall(1, id));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "zenvoy_status" } }) + "\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: null }) + "\n");
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }) + "\n");
+  input.write(readCall(5, id));
+  await new Promise((r) => setTimeout(r, 30));
+  // Read 5 waits behind read 1; the three other calls were answered beside it.
+  assert.deepEqual(handed.sort(), [1, 2, 3, 4]);
+  input.end();
+  await done;
+});
+
+test("a tool name that is not a string names no tool, and reads nothing", async () => {
+  const store = new BodyStore();
+  const id = store.put(Buffer.alloc(1024, 0x61), { kind: "text" }, true) as string;
+  for (const name of [["read_body"], { toString: "read_body" }, 7, null]) {
+    const resp = await handle(stub({}), JSON.parse(readCall(1, id, name)), store);
+    assert.equal(resp?.result.isError, true);
+    assert.match(resp?.result.content[0].text, /^unknown tool/);
+    assert.doesNotMatch(JSON.stringify(resp), /aaaa/);
+  }
+});
+
+test("an id that is not a string, a number or null is refused and the adapter goes on", async () => {
+  for (const id of [[], {}, true, [[1]]]) {
+    const resp = await handle(stub({}), { jsonrpc: "2.0", id, method: "ping" });
+    assert.deepEqual(resp, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } });
+  }
+  const store = new BodyStore();
+  const body = store.put(Buffer.alloc(1024, 0x61), { kind: "text" }, true) as string;
+  const input = new PassThrough();
+  const seen: unknown[] = [];
+  const output = new Writable({ write(c, _e, cb) { seen.push(JSON.parse(c.toString()).id); cb(); } });
+  const done = serve(stub({}), input, output, store);
+  const deep = "[".repeat(100_000) + "]".repeat(100_000);
+  input.write(`{"jsonrpc":"2.0","id":${deep},"method":"tools/call","params":{"name":"read_body","arguments":{"body_id":"${body}"}}}\n`);
+  input.write(readCall(2, body));
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }) + "\n");
+  input.end();
+  await done;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(seen.sort(), [2, 3, null]);
+});
