@@ -36,7 +36,7 @@ Every row also holds only at the time of the run: a later change invalidates it.
 | Actor | Capability assumed |
 |---|---|
 | Hijacked agent (prompt injection / hallucination) | Arbitrary API calls to zenvoyd; **shell access as the agent's OS user** |
-| Malicious or compromised merchant | Controls the 402 challenge (amount, `payTo`, nonce), response timing |
+| Malicious or compromised merchant | Controls the 402 challenge (amount, `payTo`, nonce), response timing, and the response body, which the agent reads and which can carry a prompt injection |
 | Network observer / lightwalletd operator | Sees IPs, timing, broadcast origin |
 | Malicious dependency | Code execution inside the process that loads it |
 | Operator (trusted human, not an adversary; ADR-0018, accepted 2026-11-23) | Holds the passphrase and writes the policy; acts as root or the service user today. Listed because the operator's account and whatever the operator is shown are targets: where the operator and the agent share an OS account there is no boundary between them, and anything an agent or merchant caused that reaches an operator view is untrusted input |
