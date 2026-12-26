@@ -215,7 +215,7 @@ The two booleans depend only on what the error already shows: the code, its fixe
 
 | Case | `txid` | `retryable` | `owner_action` |
 |---|---|---|---|
-| "the wallet could not make the payment": nothing was sent (the cause, a fee above the ceiling included, stays in the log) | no | true | true |
+| "the wallet could not make the payment": nothing was sent. The cause, a fee above the ceiling included, is not in the answer. The daemon's log has it only when the operator started the daemon with `--log-payment-detail`; by default the log line prints `detail=<redacted>`. The operator can also read it in the `reason` of the `released` row that `zenvoyd ledger export` writes for that payment | no | true | true |
 | "the wallet could not confirm the payment; it may have been sent …": a retry of the same request reuses it | yes | true | false |
 | "the wallet could not confirm the payment": the id is unknown, so a retry is a new payment decision and may pay again | no | false | true |
 | "invalid txid": the proof could not be built, and the same request fails the same way | yes | false | true |
