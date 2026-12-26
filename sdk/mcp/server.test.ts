@@ -1210,3 +1210,66 @@ test("an id that is not a string, a number or null is refused and the adapter go
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(seen.sort(), [2, 3, null]);
 });
+
+// What a client reads from the adapter for the given lines, in the order written.
+async function served(lines: string[]): Promise<Json[]> {
+  const input = new PassThrough();
+  const out: Json[] = [];
+  const output = new Writable({ write(c, _e, cb) { out.push(JSON.parse(c.toString()) as Json); cb(); } });
+  const done = serve(stub({}), input, output);
+  for (const l of lines) input.write(l + "\n");
+  input.end();
+  await done;
+  await new Promise((r) => setTimeout(r, 30));
+  return out;
+}
+
+test("a string id, a number id and a null id are answered as JSON-RPC says; a notification gets no line", async () => {
+  for (const id of ["a", "", 0, 7, -1.5]) {
+    assert.deepEqual(await handle(stub({}), { jsonrpc: "2.0", id, method: "ping" }), { jsonrpc: "2.0", id, result: {} });
+  }
+  assert.deepEqual(await handle(stub({}), { jsonrpc: "2.0", id: null, method: "ping" }), { jsonrpc: "2.0", id: null, result: {} });
+  const out = await served([
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    "",
+    "   ",
+    JSON.stringify({ jsonrpc: "2.0", method: "no/such" }),
+    JSON.stringify({ jsonrpc: "2.0", id: "s", method: "ping" }),
+  ]);
+  assert.deepEqual(out, [{ jsonrpc: "2.0", id: "s", result: {} }]);
+});
+
+test("a request the adapter cannot handle gets an internal error with its id, and the next is answered", async () => {
+  const out = await served([
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: { toString: 1, valueOf: 1 } } }),
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" }),
+    JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+  ]);
+  assert.deepEqual(out.find((r) => r.id === 1), { jsonrpc: "2.0", id: 1, error: { code: -32603, message: "internal error" } });
+  assert.equal(out.find((r) => r.id === 2)?.result.isError, true);
+  assert.deepEqual(out.find((r) => r.id === 3), { jsonrpc: "2.0", id: 3, result: {} });
+  assert.equal(out.length, 3);
+});
+
+test("an answer the stream refuses does not stop the answers after it", async () => {
+  const store = new BodyStore();
+  const id = store.put(Buffer.alloc(1024, 0x61), { kind: "text" }, true) as string;
+  const input = new PassThrough();
+  const seen: unknown[] = [];
+  let first = true;
+  const output = new Writable({ write(c, _e, cb) { seen.push(JSON.parse(c.toString()).id); cb(); } });
+  const write = output.write.bind(output);
+  output.write = ((s: string, cb?: () => void) => {
+    if (first) {
+      first = false;
+      throw new Error("refused");
+    }
+    return write(s, cb);
+  }) as typeof output.write;
+  const done = serve(stub({}), input, output, store);
+  for (const n of [1, 2, 3]) input.write(readCall(n, id));
+  input.end();
+  await done;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(seen, [2, 3]);
+});
