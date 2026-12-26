@@ -446,15 +446,18 @@ fn operator_paths(ctx: &Context) -> OperatorPaths {
     };
     match ctx.db.user_by_uid(uid) {
         Lookup::Found(pw) => OperatorPaths {
-            home: match pw.home {
-                Some(h) if h.starts_with('/') => Ok((PathBuf::from(h), uid)),
-                _ => Err((
-                    "no_home",
-                    format!(
-                        "the operator account {} has no absolute home directory",
-                        pw.name
-                    ),
-                )),
+            home: match one_home(ctx, uid, &pw) {
+                Err(e) => Err(e),
+                Ok(()) => match pw.home {
+                    Some(h) if h.starts_with('/') => Ok((PathBuf::from(h), uid)),
+                    _ => Err((
+                        "no_home",
+                        format!(
+                            "the operator account {} has no absolute home directory",
+                            pw.name
+                        ),
+                    )),
+                },
             },
             runtime: Ok((PathBuf::from(format!("/run/user/{uid}")), uid)),
         },
@@ -473,6 +476,42 @@ fn operator_paths(ctx: &Context) -> OperatorPaths {
             runtime: Err(("lookup_failed", e)),
         },
     }
+}
+
+/// OPER-03 reports on one home directory. The operator is identified as a uid, and a uid that
+/// several accounts carry with different home directories does not say which home is the
+/// operator's: that case, and a list of accounts that cannot be read, is NOT CHECKED (ADR-0028
+/// decision 69). `pw` is the account the lookup by uid answered.
+fn one_home(ctx: &Context, uid: u32, pw: &Pw) -> Result<(), (&'static str, String)> {
+    let all = ctx
+        .db
+        .accounts_of_uid(uid)
+        .map_err(|e| ("lookup_failed", e))?;
+    if !all.contains(pw) {
+        return Err((
+            "lookup_failed",
+            format!(
+                "the list of accounts does not carry the operator account {} (uid {uid})",
+                pw.name
+            ),
+        ));
+    }
+    let mut names: BTreeSet<&str> = all
+        .iter()
+        .filter(|p| p.home != pw.home)
+        .map(|p| p.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.insert(pw.name.as_str());
+    Err((
+        "operator_uid_shared",
+        format!(
+            "operator uid {uid} belongs to accounts with different home directories ({}); which home is the operator's cannot be told",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    ))
 }
 
 fn kind_text(kind: Kind) -> &'static str {
