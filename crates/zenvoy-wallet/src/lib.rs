@@ -647,16 +647,17 @@ pub enum Expired {
     Include,
 }
 
-/// Outputs any wallet account sent to someone else. An output back to the wallet is excluded
-/// in the two ways the database records one:
+/// Outputs any wallet account sent to someone else, read from the rows the wallet wrote when
+/// it built the transaction (`sent_notes`) and from nothing a scan adds later: what a
+/// lightwalletd server puts in a block must not change whether a payment counts. The
+/// library's merged view (`v_tx_outputs`) also carries what a scan received, so it is not
+/// read here. An output back to the wallet is excluded in the two ways a sent row records one:
 ///
-/// - with a receiving account: change, always; a note split's own output once a scan has seen
-///   it mined;
-/// - as a sent output whose address the wallet derived itself (`addresses`): a note split's
-///   own output from the moment it is built until it is mined. The library records a shielded
-///   output to an own address as an external one and leaves the receiving account to the scan
-///   (zcash_client_sqlite 0.24.0, `store_transaction_to_be_sent`), so without this a split
-///   waiting for its block read as a payment to someone else (#267).
+/// - with a receiving account (`to_account_id`): change;
+/// - with an address the wallet derived itself (`addresses`): a note split's own output,
+///   before and after it is mined. The library records a shielded output to an own address
+///   as an external one (zcash_client_sqlite 0.24.0, `store_transaction_to_be_sent`), so
+///   without this a split read as a payment to someone else (#267).
 ///
 /// Only rows the library derived from an account's own key count (`key_scope >= 0`; an
 /// imported or post-quantum row has a negative scope). In this build every row is such a
@@ -673,11 +674,10 @@ const OUTGOING_SQL: &str = "
            t.fee,
            COALESCE(b.time, CAST(strftime('%s', substr(t.created, 1, 19)) AS INTEGER)),
            t.txid
-    FROM v_tx_outputs o
+    FROM sent_notes o
     JOIN transactions t ON t.id_tx = o.transaction_id
     LEFT JOIN blocks b ON b.height = t.mined_height
-    WHERE o.from_account_uuid IS NOT NULL
-      AND o.to_account_uuid IS NULL
+    WHERE o.to_account_id IS NULL
       AND (o.to_address IS NULL
            OR o.to_address NOT IN (SELECT a.address FROM addresses a
                                    WHERE a.address IS NOT NULL AND a.key_scope >= 0))";
@@ -2324,6 +2324,74 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// A payment to someone else is judged by the row the wallet wrote when it built it. The
+    /// server chooses what a scan stores: here the block it serves carries a transaction with
+    /// the payment's id and, at the payment's output, a note to the wallet's own address. The
+    /// scan stores that note (asserted, so the test cannot pass on a block the scan ignored),
+    /// and the payment is still reported, in the budget view and in the export view.
+    #[test]
+    fn a_payment_stays_outgoing_whatever_a_scanned_block_says_about_its_output() {
+        use zcash_client_backend::proto::compact_formats::CompactTx;
+        let dir = tempfile::tempdir().unwrap();
+        let seed = test_seed(dir.path());
+        let mut w = Wallet::open(dir.path(), NetworkKind::Testnet).unwrap();
+        let outside = fixture_payee_ua(NetworkKind::Testnet, ExtraReceiver::Sapling).unwrap();
+        let txid = [0xab; 32];
+        w.fixture_funded_account_served(&seed, &[5_000_000], SENDS_NOW, |w, own| {
+            // The payment as the build path stores it: Ironwood (pool 4), output 0, no
+            // receiving account, not mined.
+            let conn = rusqlite::Connection::open(&w.path).map_err(db_err)?;
+            let account_id: i64 = conn
+                .query_row("SELECT id FROM accounts", [], |r| r.get(0))
+                .map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO transactions (txid, created, fee, expiry_height, min_observed_height)
+                 VALUES (?1, datetime(?2, 'unixepoch'), 2000, 5000000, 1)",
+                rusqlite::params![txid.to_vec(), (SENDS_NOW - 600) as i64],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO sent_notes (transaction_id, output_pool, output_index,
+                                         from_account_id, to_address, value)
+                 VALUES (?1, 4, 0, ?2, ?3, 73519)",
+                rusqlite::params![conn.last_insert_rowid(), account_id, outside],
+            )
+            .map_err(db_err)?;
+            Ok(vec![CompactTx {
+                index: 1,
+                txid: txid.to_vec(),
+                ironwood_actions: vec![funded_fixture::ironwood_action(200, own, 1)?],
+                ..Default::default()
+            }])
+        })
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&w.path).unwrap();
+        let (stored, mined): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(t.mined_height)
+                 FROM ironwood_received_notes r JOIN transactions t ON t.id_tx = r.transaction_id
+                 WHERE t.txid = ?1 AND r.action_index = 0",
+                [txid.to_vec()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            stored, 1,
+            "the scan stored the served note at the payment's output"
+        );
+        assert!(
+            mined.is_some(),
+            "the scan marked the payment's transaction mined"
+        );
+
+        for expired in [Expired::Exclude, Expired::Include] {
+            let out = w.outgoing_since(0, SENDS_NOW, expired).unwrap();
+            let paid: Vec<(&str, u64)> = out.iter().map(|o| (o.to.as_str(), o.zats)).collect();
+            assert_eq!(paid, [(outside.as_str(), 73_519)], "{expired:?}");
+        }
     }
 
     /// #267: a note split pays the wallet's own address. Built and stored by the real build

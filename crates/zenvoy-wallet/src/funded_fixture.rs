@@ -49,8 +49,9 @@ fn small_field_bytes(n: u8) -> [u8; 32] {
     bytes
 }
 
-/// A version 3 (Ironwood) compact action paying `value` zats to `recipient`.
-fn ironwood_action(
+/// A version 3 (Ironwood) compact action paying `value` zats to `recipient`. `index` picks
+/// the action's nullifier: no two actions of one fixture may share it.
+pub fn ironwood_action(
     index: u8,
     recipient: orchard::Address,
     value: u64,
@@ -97,6 +98,20 @@ impl Wallet {
         notes: &[u64],
         tip_time: u64,
     ) -> Result<(), WalletError> {
+        self.fixture_funded_account_served(seed, notes, tip_time, |_, _| Ok(Vec::new()))
+    }
+
+    /// [`Self::fixture_funded_account`], with the server choosing more of the funding block:
+    /// `served` runs once the account exists and before anything is scanned, with the
+    /// account's own address, and the transactions it returns are served after the funding
+    /// transaction in the same block.
+    pub fn fixture_funded_account_served(
+        &mut self,
+        seed: &UnlockedSeed,
+        notes: &[u64],
+        tip_time: u64,
+        served: impl FnOnce(&Self, orchard::Address) -> Result<Vec<CompactTx>, WalletError>,
+    ) -> Result<(), WalletError> {
         let params = self.network.params();
         let from_state = ChainState::empty(
             BlockHeight::from_u32(BIRTHDAY),
@@ -126,8 +141,12 @@ impl Wallet {
                 .ironwood_actions
                 .push(ironwood_action(index, recipient, *value)?);
         }
-        let note_count =
-            u32::try_from(notes.len()).map_err(|_| db_err("fixture: too many notes"))?;
+        let extra = served(self, recipient)?;
+        let extra_actions: usize = extra.iter().map(|tx| tx.ironwood_actions.len()).sum();
+        let note_count = u32::try_from(notes.len() + extra_actions)
+            .map_err(|_| db_err("fixture: too many notes"))?;
+        let mut funding_block = vec![funding];
+        funding_block.extend(extra);
 
         let tip = BIRTHDAY + BLOCKS;
         let mut blocks = Vec::new();
@@ -145,7 +164,7 @@ impl Wallet {
                 },
                 time,
                 vtx: if height == BIRTHDAY + 1 {
-                    vec![funding.clone()]
+                    funding_block.clone()
                 } else {
                     Vec::new()
                 },
