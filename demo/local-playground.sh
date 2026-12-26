@@ -6,7 +6,7 @@
 #
 #   demo/local-playground.sh setup    build, create the merchant, the wallet and the policy
 #   demo/local-playground.sh start    run the merchant (background) and zenvoyd (foreground, asks the passphrase)
-#   demo/local-playground.sh address  print the address to fund and the faucet command
+#   demo/local-playground.sh address  print the address to fund and the faucet's page
 #   demo/local-playground.sh try      in a second terminal: scripted agent scenarios, PASS/FAIL each
 #   demo/local-playground.sh mcp      print the commands that connect Claude Code to the running daemon
 #   demo/local-playground.sh info     paths, wallet status, how to remove the playground
@@ -137,8 +137,8 @@ cmd_address() {
   echo
   echo "    $addr"
   echo
-  note "Run (on another machine with Node.js; version 1.2.1 was the one used on 2026-11-17):  npx zcash-faucet@1.2.1 $addr"
-  note "It solves a proof-of-work and sends 0.1 TAZ in about a minute. The daemon sees the coins"
+  note "Paste it into https://faucet.testnet.valargroup.dev (a third-party service; last tried 2026-12-24)"
+  note "It sends 0.125 TAZ, one payment per IP address every 24 hours. The daemon sees the coins"
   note "after a block or two, splits them into 4 notes once they have 10 confirmations, and payments"
   note "work once that split is confirmed."
 }
@@ -191,7 +191,7 @@ cmd_try() {
     note "Still syncing. Run 'try' again in a minute."; exit 1
   fi
   if [ "${notes:-0}" -lt 1 ]; then
-    note "No spendable notes yet. Fund the wallet ('$ME address' prints the faucet command), wait"
+    note "No spendable notes yet. Fund the wallet ('$ME address' prints the faucet's page), wait"
     note "for the daemon's split to be confirmed, then run 'try' again: spendable_notes above must be"
     note "above 0. The daemon log shows 'split broadcast' when the split is sent, not when it confirms."; exit 1
   fi
