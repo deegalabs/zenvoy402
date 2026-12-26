@@ -37,7 +37,9 @@ The pin check on a challenge is an exact string comparison of `payTo` with the p
 
 ## Context
 
-The wallets reviewed on 2026-11-10 (Zipher and Kage, unversioned; research note) enforce limits with env-var policies and plain files the agent can edit or delete (deleting Kage's ledger or Zipher's `audit.sqlite` resets the daily cap). Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
+Limits kept where the agent's OS user can change or delete them do not bind an agent with shell access. Threat model A2–A5 require: policy immutable from the agent side, budgets that survive tampering, payee pinning, and every spend path going through one decision point.
+
+Note (2026-12-26): the description of other projects in this section was shortened and corrected; the decision is unchanged.
 
 ## Decision
 

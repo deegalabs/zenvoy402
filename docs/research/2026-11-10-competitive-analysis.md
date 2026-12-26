@@ -4,6 +4,8 @@ Method: source code read (shallow clones, not executed) plus primary docs. READM
 
 Note (2026-11-28): the projects below were read at commits that were not recorded; the claims are the reviewer's reading of the code on 2026-11-10, not verified statements by those projects.
 
+Note (2026-12-26): the entries for Zipher and Kage were shortened to the facts that shaped this project's compatibility choices, and out-of-date or wrong statements about both were removed after reading them again (Zipher at `b719f62`, Kage at `1bc5a82`). This page compares designs; it is not a security review of either project.
+
 ## Ecosystem facts
 
 - **NU6.3 Ironwood** activated 2026-07-28, block 3,428,143, after an Orchard circuit soundness flaw (found May 2026; emergency NU6.2 in June). Orchard is exit-only. Sources: [ZIP 258](https://zips.z.cash/zip-0258), [z.cash NU6.3](https://z.cash/upgrade/nu6-3/), [protocol spec v2026.8.0](https://zips.z.cash/protocol/protocol.pdf).
@@ -18,19 +20,15 @@ Note (2026-11-28): the projects below were read at commits that were not recorde
 ## Projects reviewed
 
 ### Zipher (atmospherelabs-dev/zipher-app)
-- Rust engine (~26.7k LOC) + CLI + MCP (~40 tools) + Flutter app; librustzcash 0.24/0.22 + "zakura" forks; also EVM/Solana/BTC, swaps, Polymarket.
-- x402 **v2**, CipherPay `exact` format, payload `{txid}`, **memo = None** (no request binding).
-- Key: OWS vault unlocked by `OWS_PASSPHRASE` env var; decrypted mnemonic held as plain `String` in the MCP server process (same OS user as agent).
-- Policy: `policy.toml` editable via unauthenticated CLI; daily spend summed from deletable `audit.sqlite`. Also: MCP blocks agent-initiated unlock/approve.
-- Ironwood only on unmerged release branch (default branch stale since 2026-06-08). Tor available only in mobile path. Global payment mutex. Verification via hosted CipherPay (merchant hands over UFVK).
-- MIT, 1,057 commits, self-performed audit only.
+- Wallet with a Rust engine, CLI, MCP server and mobile app, built on librustzcash. MIT.
+- x402 v2, CipherPay `exact` format, payload `{txid}`, which carries no request binding.
+- Ironwood is supported on the main branch (read 2026-12-26).
+- Its documentation states the trust boundary of a wallet that runs as the same OS user as an agent with shell access, and recommends a separate OS user or a container (`docs/hitl-relay-protocol.md`, read 2026-12-26).
 
 ### Kage (nicolasholman/kage-zcash)
-- Rust workspace incl. crate `spendguard`; scheme `zcash-shielded`, payload `{txid, memoNonce}`, nonce in encrypted memo, own facilitator verifying via UIVK.
-- x402 **v1 only**; testnet only (mainnet hard-blocked); Ironwood works (10 testnet txids recorded).
-- Key: seed in `X402Z_AGENT_SEED` env var / 0600 file, same user as agent. Policy from env vars; ledger sealed but **missing file = empty ledger** (cap reset). No per-call cap, no `payTo` pinning.
-- Also: LLM cannot approve its own payments (host-held secret), blind-RSA "Tab" tokens for latency/unlinkability, idempotent no-double-pay, CI with 131 Rust tests and live testnet jobs.
-- Commits 2026-10-20..28, MIT, no Tor.
+- Rust workspace and SDK; its own scheme `zcash-shielded` on x402 v1, payload `{txid, memoNonce}`, with the nonce in the encrypted memo; its own facilitator verifies with a UIVK. MIT.
+- Testnet only; Ironwood payments recorded on testnet.
+- The model cannot approve its own payments; blind-RSA "Tab" tokens reduce latency and linkability.
 
 ### zcash-toolkit (sammy-XXIV)
 - TypeScript project (2026-10-27), Orchard only.
@@ -44,4 +42,4 @@ Note (2026-11-28): the projects below were read at commits that were not recorde
 
 ## Gap Zenvoy402 targets
 
-Both projects read with working payment code (Zipher, Kage) keep key and policy under the agent's OS user. None binds payment to request in the dominant format; none uses Tor on the agent path; all serialize payments; none publishes payment latency. → OS-level isolation + tamper-resistant guard + memo binding (compatible extension) + Tor + concurrency, proven by attack demos.
+In both projects read with working payment code (Zipher, Kage), the wallet runs by default under the same OS user as the agent. The dominant wire format (CipherPay `exact`) does not bind a payment to a request; Kage binds in its own scheme. → OS-level isolation + tamper-resistant guard + memo binding (compatible extension) + Tor + concurrency, proven by attack demos.
