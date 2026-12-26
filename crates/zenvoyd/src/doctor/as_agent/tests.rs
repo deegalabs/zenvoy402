@@ -1062,6 +1062,11 @@ fn oper03_is_not_checked_when_the_operators_uid_has_two_home_directories() {
         (first_listed("alias"), Some("opuser")),
         (first_listed("1000"), None),
         (first_listed("1000"), Some("opuser")),
+        // Two entries with the operator's own name and different home directories.
+        (second_listed("opuser"), None),
+        (second_listed("opuser"), Some("opuser")),
+        (first_listed("opuser"), None),
+        (first_listed("opuser"), Some("opuser")),
     ];
     for (passwd, flag) in &cases {
         for files_only in [false, true] {
