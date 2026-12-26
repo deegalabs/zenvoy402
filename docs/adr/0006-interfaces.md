@@ -5,7 +5,9 @@
 
 ## Context
 
-A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a local CA), which contradicts the sovereignty thesis. In Zipher (unversioned; read 2026-11-10; research note), the wallet engine runs inside the MCP server process, so the LLM-facing process holds the seed.
+A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a local CA), which contradicts the sovereignty thesis. When the wallet engine runs inside the MCP server process, the process that serves the model also holds the seed.
+
+Note (2026-12-26): the description of other projects in this section was shortened; the decision is unchanged.
 
 ## Decision
 
@@ -17,7 +19,7 @@ A transparent HTTP proxy cannot see a 402 inside TLS without MITM (installing a 
 ## Alternatives rejected
 
 - MITM proxy with local CA: large attack surface, breaks sovereignty claim.
-- Engine-in-MCP: the LLM-facing process would hold the seed (the arrangement in Zipher as read on 2026-11-10).
+- Engine-in-MCP: the LLM-facing process would hold the seed.
 
 ## Security and privacy trade-offs
 

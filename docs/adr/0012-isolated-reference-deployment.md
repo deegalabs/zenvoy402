@@ -31,7 +31,7 @@ ADR-0003 promised that a hijacked agent with shell access cannot reach the key, 
 ## Alternatives rejected
 
 - Docker Compose as the only demo: same property, extra moving parts, and not runnable on the dev machine today. Kept as a packaging follow-up (issue).
-- Running the agent as the same user with "careful code": the arrangement in the Zcash agent wallets reviewed on 2026-11-10 (docs/research/2026-11-10-competitive-analysis.md), which this project is designed to avoid.
+- Running the agent as the same user as the wallet: the default arrangement in the Zcash agent wallets reviewed on 2026-11-10 (docs/research/2026-11-10-competitive-analysis.md), which this project is designed to avoid. (Wording corrected 2026-12-26; the decision is unchanged.)
 - A remote control socket for pause/resume: more attack surface than a signal for one bit of state. Pointer added 2026-11-21: ADR-0018 (Proposed) would narrow this rejection to remote channels; [ADR-0035](0035-no-remote-operator-access-before-mvp.md) (Proposed) would record that no remote operator channel exists before MVP and when one could be considered.
 
 ## Security and privacy trade-offs

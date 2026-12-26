@@ -9,7 +9,9 @@
 
 ## Context
 
-Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access. The two Zcash agent wallets with x402 support reviewed on 2026-11-10 (Zipher and Kage, both unversioned; [research note](../research/2026-11-10-competitive-analysis.md)) keep the seed/passphrase and spend policy under the agent's OS user (env vars, editable files, deletable ledgers), so a prompt-injected agent can steal funds or lift limits. Separating them is this project's design goal.
+Agents that matter most (Claude Code, Cursor, autonomous bots) have shell access. The two Zcash agent wallets with x402 support reviewed on 2026-11-10 (Zipher and Kage, both unversioned; [research note](../research/2026-11-10-competitive-analysis.md)) run by default under the agent's OS user. An agent with shell access as the same user as a wallet can reach what that wallet can reach, its key and its limits included. Separating them is this project's design goal.
+
+Note (2026-12-26): the description of other projects in this section was shortened and corrected; the decision is unchanged.
 
 ## Decision
 

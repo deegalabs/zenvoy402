@@ -65,7 +65,7 @@ AI agents are untrusted actors: prompt injection and hallucination can turn them
 - [Architecture decisions](docs/adr/)
 - [Roadmap](docs/roadmap.md)
 - [Invariants and their tests](docs/INVARIANTS.md) · [On-chain proof](docs/PROOF.md) · [Glossary](docs/GLOSSARY.md)
-- [Ecosystem research](docs/research/2026-11-10-competitive-analysis.md) (read 2026-11-10, at commits that were not recorded)
+- [Ecosystem research](docs/research/2026-11-10-competitive-analysis.md) (read 2026-11-10 at commits that were not recorded; the Zipher and Kage entries re-read 2026-12-26)
 - [PCZT remote signer feasibility](docs/research/2026-11-23-pczt-remote-signer.md)
 
 News: [@Zenvoy402 on X](https://x.com/Zenvoy402).
