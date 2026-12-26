@@ -491,37 +491,49 @@ impl<'a> AccountDb<'a> {
         Ok(gids)
     }
 
-    /// Accounts whose primary group is `gid` (NSS enumeration and the local file).
-    pub fn primary_members(&self, gid: u32) -> Result<Vec<String>, String> {
-        let mut names = BTreeSet::new();
-        let file = self.passwd.as_ref().map(|all| {
-            all.iter()
-                .filter(|p| p.gid == gid)
-                .map(|p| p.name.clone())
-                .collect::<Vec<_>>()
-        });
+    /// Every account entry, from the NSS enumeration and from the local file: both when both
+    /// answer, the file alone only where it may stand in for the tool.
+    fn all_users(&self) -> Result<Vec<Pw>, String> {
         match self.getent("passwd", None) {
-            Ok(Some(t)) if parse_passwd(&t).is_empty() => {
-                return Err("getent passwd: success with no entry".into())
-            }
             Ok(Some(t)) => {
-                names.extend(
-                    parse_passwd(&t)
-                        .into_iter()
-                        .filter(|p| p.gid == gid)
-                        .map(|p| p.name),
-                );
-                if let Ok(f) = file {
-                    names.extend(f);
+                let mut all = parse_passwd(&t);
+                if all.is_empty() {
+                    return Err("getent passwd: success with no entry".into());
                 }
+                if let Ok(f) = &self.passwd {
+                    all.extend(f.iter().cloned());
+                }
+                Ok(all)
             }
-            Ok(None) => {}
-            Err(e) => match file {
-                Ok(f) if self.files_stand_in(&self.getent) => names.extend(f),
-                _ => return Err(e),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => match &self.passwd {
+                Ok(f) if self.files_stand_in(&self.getent) => Ok(f.clone()),
+                _ => Err(e),
             },
         }
+    }
+
+    /// Accounts whose primary group is `gid` (NSS enumeration and the local file).
+    pub fn primary_members(&self, gid: u32) -> Result<Vec<String>, String> {
+        let names: BTreeSet<String> = self
+            .all_users()?
+            .into_iter()
+            .filter(|p| p.gid == gid)
+            .map(|p| p.name)
+            .collect();
         Ok(names.into_iter().collect())
+    }
+
+    /// Every account that carries `uid` (NSS enumeration and the local file), each entry once.
+    /// Two accounts may share a uid; the caller gets all of them.
+    pub fn accounts_of_uid(&self, uid: u32) -> Result<Vec<Pw>, String> {
+        let mut found: Vec<Pw> = Vec::new();
+        for p in self.all_users()? {
+            if p.uid == uid && !found.contains(&p) {
+                found.push(p);
+            }
+        }
+        Ok(found)
     }
 
     /// Group name for a gid, or the number when it has none.

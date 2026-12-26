@@ -49,8 +49,9 @@ fn small_field_bytes(n: u8) -> [u8; 32] {
     bytes
 }
 
-/// A version 3 (Ironwood) compact action paying `value` zats to `recipient`.
-fn ironwood_action(
+/// A version 3 (Ironwood) compact action paying `value` zats to `recipient`. `index` picks
+/// the action's nullifier: no two actions of one fixture may share it.
+pub fn ironwood_action(
     index: u8,
     recipient: orchard::Address,
     value: u64,
@@ -97,6 +98,19 @@ impl Wallet {
         notes: &[u64],
         tip_time: u64,
     ) -> Result<(), WalletError> {
+        self.fixture_funded_account_served(seed, notes, tip_time, |_, _| Ok(Vec::new()))
+    }
+
+    /// [`Self::fixture_funded_account`], with more transactions in the funding block: `served`
+    /// runs once the account exists and before anything is scanned, with the account's own
+    /// address, and the transactions it returns follow the funding transaction in the same block.
+    pub fn fixture_funded_account_served(
+        &mut self,
+        seed: &UnlockedSeed,
+        notes: &[u64],
+        tip_time: u64,
+        served: impl FnOnce(&Self, orchard::Address) -> Result<Vec<CompactTx>, WalletError>,
+    ) -> Result<(), WalletError> {
         let params = self.network.params();
         let from_state = ChainState::empty(
             BlockHeight::from_u32(BIRTHDAY),
@@ -126,8 +140,12 @@ impl Wallet {
                 .ironwood_actions
                 .push(ironwood_action(index, recipient, *value)?);
         }
-        let note_count =
-            u32::try_from(notes.len()).map_err(|_| db_err("fixture: too many notes"))?;
+        let extra = served(self, recipient)?;
+        let extra_actions: usize = extra.iter().map(|tx| tx.ironwood_actions.len()).sum();
+        let note_count = u32::try_from(notes.len() + extra_actions)
+            .map_err(|_| db_err("fixture: too many notes"))?;
+        let mut funding_block = vec![funding];
+        funding_block.extend(extra);
 
         let tip = BIRTHDAY + BLOCKS;
         let mut blocks = Vec::new();
@@ -145,7 +163,7 @@ impl Wallet {
                 },
                 time,
                 vtx: if height == BIRTHDAY + 1 {
-                    vec![funding.clone()]
+                    funding_block.clone()
                 } else {
                     Vec::new()
                 },
@@ -168,6 +186,81 @@ impl Wallet {
             BlockHeight::from_u32(BIRTHDAY + 1),
             &from_state,
             BLOCKS as usize,
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// After [`Self::fixture_funded_account`] with the same `notes`: scans one more block, at
+    /// the next height and with the header time `time`, that carries the transactions the
+    /// closure returns. The closure gets the account's own address.
+    pub fn fixture_next_block(
+        &mut self,
+        notes: &[u64],
+        time: u64,
+        served: impl FnOnce(orchard::Address) -> Result<Vec<CompactTx>, WalletError>,
+    ) -> Result<(), WalletError> {
+        let recipient = self
+            .db
+            .get_unified_full_viewing_keys()
+            .map_err(db_err)?
+            .into_values()
+            .next()
+            .and_then(|ufvk| ufvk.orchard().cloned())
+            .ok_or(WalletError::NoAccount)?
+            .address_at(0u32, Scope::External);
+        let tip = BIRTHDAY + BLOCKS;
+        let empty = ChainState::empty(
+            BlockHeight::from_u32(tip),
+            zcash_primitives::block::BlockHash([0u8; 32]),
+        );
+        // The Ironwood tree as the funding block left it.
+        let mut tree = empty.final_ironwood_tree().clone();
+        for (index, value) in notes.iter().enumerate() {
+            let index = u8::try_from(index).map_err(|_| db_err("fixture: too many notes"))?;
+            let cmx = <[u8; 32]>::try_from(ironwood_action(index, recipient, *value)?.cmx)
+                .ok()
+                .and_then(|b| Option::from(ExtractedNoteCommitment::from_bytes(&b)))
+                .ok_or_else(|| db_err("fixture: bad note commitment"))?;
+            if !tree.append(orchard::tree::MerkleHashOrchard::from_cmx(&cmx)) {
+                return Err(db_err("fixture: tree is full"));
+            }
+        }
+        let tip_hash = <[u8; 32]>::try_from(block_hash(tip))
+            .map_err(|_| db_err("fixture: block hash length"))?;
+        let from_state = ChainState::new(
+            BlockHeight::from_u32(tip),
+            zcash_primitives::block::BlockHash(tip_hash),
+            empty.final_sapling_tree().clone(),
+            empty.final_orchard_tree().clone(),
+            tree,
+        );
+        let vtx = served(recipient)?;
+        let actions: usize = vtx.iter().map(|tx| tx.ironwood_actions.len()).sum();
+        let block = CompactBlock {
+            height: u64::from(tip + 1),
+            hash: block_hash(tip + 1),
+            prev_hash: block_hash(tip),
+            time: u32::try_from(time).map_err(|_| db_err("fixture: block time out of range"))?,
+            vtx,
+            chain_metadata: Some(ChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: u32::try_from(notes.len() + actions)
+                    .map_err(|_| db_err("fixture: too many notes"))?,
+            }),
+            ..Default::default()
+        };
+        self.db
+            .update_chain_tip(BlockHeight::from_u32(tip + 1))
+            .map_err(db_err)?;
+        scan_cached_blocks(
+            &self.network.params(),
+            &MemBlockCache::from_blocks(vec![block]),
+            &mut self.db,
+            BlockHeight::from_u32(tip + 1),
+            &from_state,
+            1,
         )
         .map_err(db_err)?;
         Ok(())

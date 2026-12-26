@@ -1015,6 +1015,207 @@ fn deny_all(s: &mut FakeSys, path: &str) {
     }
 }
 
+/// Sets the account database, read through NSS or, with `files_only`, from the local file
+/// alone (no `getent`, no `id`, `passwd: files`).
+fn set_passwd(s: &mut FakeSys, passwd: &str, files_only: bool) {
+    s.file("/etc/passwd", 0, 0, 0o644, passwd);
+    if files_only {
+        s.remove("/usr/bin/getent").remove("/usr/bin/id");
+        s.file(
+            "/etc/nsswitch.conf",
+            0,
+            0,
+            0o644,
+            "passwd: files\ngroup: files\n",
+        );
+        s.nss = None;
+    } else {
+        s.nss = Some((passwd.to_string(), crate::doctor::tests::GROUP.to_string()));
+    }
+}
+
+/// OPER-03 reports on one home directory, the operator's. A uid that two accounts carry, with
+/// two home directories, does not say which: the check is NOT CHECKED (`operator_uid_shared`),
+/// names the accounts and probes neither home, whichever of the two the database lists first,
+/// whether the operator came from the flag or from the login uid, and whether a name is made
+/// of the uid's digits. OPER-04's path is made from the uid and is still judged.
+#[test]
+fn oper03_is_not_checked_when_the_operators_uid_has_two_home_directories() {
+    let second_listed = |name: &str| {
+        crate::doctor::tests::PASSWD.replace(
+            "polkitd:x:997",
+            &format!("{name}:x:1000:1000::/home/other:/bin/bash\npolkitd:x:997"),
+        )
+    };
+    let first_listed = |name: &str| {
+        crate::doctor::tests::PASSWD.replace(
+            "opuser:x:1000:1000",
+            &format!("{name}:x:1000:1000::/home/other:/bin/bash\nopuser:x:1000:1000"),
+        )
+    };
+    // (account database, --operator-user)
+    let cases = [
+        (second_listed("bob"), Some("bob")),
+        (second_listed("bob"), Some("opuser")),
+        (second_listed("bob"), None),
+        (first_listed("alias"), None),
+        (first_listed("alias"), Some("opuser")),
+        (first_listed("1000"), None),
+        (first_listed("1000"), Some("opuser")),
+        // Two entries with the operator's own name and different home directories.
+        (second_listed("opuser"), None),
+        (second_listed("opuser"), Some("opuser")),
+        (first_listed("opuser"), None),
+        (first_listed("opuser"), Some("opuser")),
+    ];
+    for (passwd, flag) in &cases {
+        for files_only in [false, true] {
+            let (mut s, mut o) = reference();
+            set_passwd(&mut s, passwd, files_only);
+            // One home shut, the other open: either verdict would be about the wrong one for
+            // somebody.
+            s.dir("/home/other", 1000, 1000, 0o755);
+            for a in [Access::Read, Access::Exec, Access::Write] {
+                s.probe("/home/other", a, Ok(()));
+            }
+            o.operator_user = flag.map(str::to_string);
+            let r = go(&s, &o);
+            let c = by_id(&r, "OPER-03");
+            let case = format!("flag {flag:?}, files_only {files_only}: {}", c.reason);
+            assert_eq!(c.status, Status::NotChecked, "{case}");
+            assert_eq!(c.reason_code, "operator_uid_shared", "{case}");
+            assert!(c.reason.contains("opuser"), "{case}");
+            for other in ["bob", "alias"] {
+                if passwd.contains(&format!("{other}:x:1000:")) {
+                    assert!(c.reason.contains(other), "{case}");
+                }
+            }
+            assert!(c.reason.contains("uid 1000"), "{case}");
+            assert_eq!(asked(&s, "/home/opuser"), 0, "{case}");
+            assert_eq!(asked(&s, "/home/other"), 0, "{case}");
+            let c = by_id(&r, "OPER-04");
+            assert_eq!(c.status, Status::Pass, "{case}: OPER-04 {}", c.reason);
+        }
+    }
+}
+
+/// An account of the operator's uid with an empty home directory field does not share the
+/// operator's home: NOT CHECKED (`operator_uid_shared`), and nothing is probed.
+#[test]
+fn oper03_is_not_checked_when_another_account_of_the_uid_has_no_home_directory() {
+    for files_only in [false, true] {
+        let (mut s, o) = reference();
+        let passwd = crate::doctor::tests::PASSWD.replace(
+            "polkitd:x:997",
+            "bob:x:1000:1000:::/bin/bash\npolkitd:x:997",
+        );
+        set_passwd(&mut s, &passwd, files_only);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        let case = format!("files_only {files_only}: {}", c.reason);
+        assert_eq!(c.status, Status::NotChecked, "{case}");
+        assert_eq!(c.reason_code, "operator_uid_shared", "{case}");
+        assert!(c.reason.contains("bob"), "{case}");
+        assert_eq!(asked(&s, "/home/opuser"), 0, "{case}");
+    }
+}
+
+/// The accounts of the operator's uid are read from the NSS enumeration and from the local
+/// file together: a second account with another home in only one of them is still seen.
+#[test]
+fn oper03_sees_a_second_account_that_only_one_account_source_lists() {
+    let with_bob = crate::doctor::tests::PASSWD.replace(
+        "polkitd:x:997",
+        "bob:x:1000:1000::/home/other:/bin/bash\npolkitd:x:997",
+    );
+    let without = crate::doctor::tests::PASSWD.to_string();
+    for (file, nss) in [(&with_bob, &without), (&without, &with_bob)] {
+        let (mut s, o) = reference();
+        s.file("/etc/passwd", 0, 0, 0o644, file);
+        s.nss = Some((nss.clone(), crate::doctor::tests::GROUP.to_string()));
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        let case = format!("in the file {}: {}", file == &with_bob, c.reason);
+        assert_eq!(c.status, Status::NotChecked, "{case}");
+        assert_eq!(c.reason_code, "operator_uid_shared", "{case}");
+        assert!(c.reason.contains("bob"), "{case}");
+        assert_eq!(asked(&s, "/home/opuser"), 0, "{case}");
+    }
+}
+
+/// Two accounts with one uid and one home directory name one home: OPER-03 judges it.
+#[test]
+fn oper03_judges_a_home_that_every_account_of_the_operators_uid_shares() {
+    for files_only in [false, true] {
+        let (mut s, o) = reference();
+        let passwd = crate::doctor::tests::PASSWD.replace(
+            "polkitd:x:997",
+            "bob:x:1000:1000::/home/opuser:/bin/zsh\npolkitd:x:997",
+        );
+        set_passwd(&mut s, &passwd, files_only);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        assert_eq!(
+            c.status,
+            Status::Pass,
+            "files_only {files_only}: {}",
+            c.reason
+        );
+        assert!(asked(&s, "/home/opuser") > 0);
+    }
+}
+
+/// The list of every account is part of OPER-03's answer: when it cannot be read, the check is
+/// NOT CHECKED (`lookup_failed`) and nothing is probed.
+#[test]
+fn oper03_is_not_checked_when_the_accounts_cannot_be_listed() {
+    let (mut s, o) = reference();
+    s.run_ok("/usr/bin/getent passwd", 1, "");
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-03");
+    assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+    assert_eq!(c.reason_code, "lookup_failed", "{}", c.reason);
+    assert_eq!(asked(&s, "/home/opuser"), 0);
+}
+
+/// The operator's own account must be in the list OPER-03 compares: when a lookup finds the
+/// account and the list of every account does not carry it (a source that answers a lookup and
+/// does not enumerate), the check is NOT CHECKED (`lookup_failed`) and nothing is probed.
+#[test]
+fn oper03_is_not_checked_when_the_list_of_accounts_does_not_carry_the_operator() {
+    // The local file never carries the operator's account. The enumeration is the same list, or
+    // that list with another account of the same uid and home in the operator's place.
+    for instead in ["", "alias:x:1000:1000::/home/opuser:/bin/bash\n"] {
+        let (mut s, o) = reference();
+        let listed: String = crate::doctor::tests::PASSWD
+            .lines()
+            .map(|l| {
+                if l.starts_with("opuser:") {
+                    instead.to_string()
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        assert!(!listed.contains("opuser:x:"));
+        let local = listed.replace(instead, "");
+        s.file(
+            "/etc/passwd",
+            0,
+            0,
+            0o644,
+            if instead.is_empty() { &listed } else { &local },
+        );
+        s.run_ok("/usr/bin/getent passwd", 0, &listed);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-03");
+        assert_eq!(c.status, Status::NotChecked, "{}", c.reason);
+        assert_eq!(c.reason_code, "lookup_failed", "{}", c.reason);
+        assert!(c.reason.contains("opuser"), "{}", c.reason);
+        assert_eq!(asked(&s, "/home/opuser"), 0);
+    }
+}
+
 /// OPER-03 and OPER-04 walk every directory from `/` to the one that holds their path, with the
 /// walk FILE-02 uses (links followed as the kernel does): a directory owned by another account
 /// anywhere above the path is NOT CHECKED, even with every probe denied.
