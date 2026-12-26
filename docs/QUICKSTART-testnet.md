@@ -147,7 +147,7 @@ In the daemon terminal, step 2 shows the payment being proven (about 2 s), broad
 
 ## 6. Use Claude Code as the agent
 
-The MCP adapter ([sdk/mcp](../sdk/mcp)) gives Claude Code two tools: `pay_and_fetch` (with an optional `dry_run` that shows the price and the policy's verdict without paying) and `zenvoy_status`. It holds no secrets, and it has no tool to pay an arbitrary address or to change the policy.
+The MCP adapter ([sdk/mcp](../sdk/mcp)) gives Claude Code three tools: `pay_and_fetch` (with an optional `dry_run` that shows the price and the policy's verdict without paying), `zenvoy_status`, and `read_body`, which reads the rest of a body too large for one result from the adapter's memory. It holds no secrets, and it has no tool to pay an arbitrary address or to change the policy.
 
 ```sh
 bash demo/local-playground.sh mcp
