@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { createServer } from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -1056,4 +1056,76 @@ test("the adapter's --timeout is the wait it applies to the daemon", { timeout: 
     for (const c of held) c.destroy();
     daemon.close();
   }
+});
+
+// ---- the part cutter and the read limit, value by value ----
+const noDaemon = makeClient("x", async () => { throw new Error("no daemon"); });
+const partMeta = (r: Json) => JSON.parse(((r.content as Json[])[0].text as string).split("\nmetadata: ")[1]);
+const readPart = async (st: BodyStore, id: string, offset: number, max?: number) =>
+  callTool(noDaemon, "read_body", { body_id: id, offset, ...(max ? { max_bytes: max } : {}) }, st);
+
+test("parts of two-byte and three-byte characters join to the body, from every alignment", async () => {
+  for (const c of ["\u0800", "\u0e01", "\u00a9", "\u0080"]) for (const pre of [0, 1, 2, 3]) {
+    const st = new BodyStore(), b = Buffer.from("a".repeat(pre) + c.repeat(20000)), id = st.put(b, { kind: "text" }, true) as string;
+    const out: Buffer[] = [];
+    for (let o: number | null = 0; o !== null; ) {
+      const r = await readPart(st, id, o);
+      out.push(Buffer.from((r.content as Json[])[1].text as string));
+      o = partMeta(r).nextOffset;
+    }
+    assert.ok(Buffer.concat(out).equals(b), `U+${c.codePointAt(0)?.toString(16)} after ${pre}`);
+  }
+});
+
+test("for every ASCII byte a part is the longest that costs 16,384 at most", async () => {
+  for (let v = 0; v < 128; v++) {
+    const st = new BodyStore(), id = st.put(Buffer.alloc(40000, v), { kind: "text" }, true) as string;
+    const per = JSON.stringify(String.fromCharCode(v)).length - 2;
+    assert.equal(partMeta(await readPart(st, id, 0)).bytes, Math.floor(16384 / per), `byte ${v}`);
+  }
+});
+
+test("the read limit is 8 MiB and bounds the bytes of a whole read of wide text", async () => {
+  assert.equal(READ_MAX_COST, 8 * 1024 * 1024);
+  const st = new BodyStore(), b = Buffer.from("\u2713".repeat(3_000_000)), id = st.put(b, { kind: "text" }, true) as string;
+  const m = partMeta(await readPart(st, id, 0, b.length));
+  assert.ok(m.bytes <= READ_MAX_COST && m.nextOffset === m.bytes, JSON.stringify(m));
+});
+
+test("an image of exactly the binary read limit is offered whole", async () => {
+  const r = await paidFetch(Buffer.alloc(6 * 1024 * 1024, 0xfe), "image/png", true, new BodyStore());
+  assert.match((r.content as Json[])[0].text as string, /returns it whole/);
+});
+
+test("a control byte in first position makes a large body a blob", () => {
+  assert.equal(classifyBody(Buffer.concat([Buffer.from([0]), Buffer.alloc(20000, 0x61)]), null).kind, "blob");
+});
+
+test("read_body results are built one at a time: the next only after the client took the last", async () => {
+  const store = new BodyStore();
+  const size = 1024 * 1024;
+  const id = store.put(Buffer.alloc(size, 0x61), { kind: "text" }, true) as string;
+  const input = new PassThrough();
+  const written: number[] = [];
+  const held: (() => void)[] = [];
+  const output = new Writable({
+    highWaterMark: 1024,
+    write(chunk, _enc, cb) {
+      written.push(JSON.parse(chunk.toString()).id);
+      held.push(cb);
+    },
+  });
+  const done = serve(stub({}), input, output, store);
+  for (const n of [1, 2, 3]) {
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: n, method: "tools/call", params: { name: "read_body", arguments: { body_id: id, max_bytes: size } } }) + "\n");
+  }
+  for (let taken = 0; taken < 3; taken++) {
+    await new Promise((r) => setTimeout(r, 30));
+    // One result is with the client, not taken yet; no other has been built behind it.
+    assert.deepEqual(written, [1, 2, 3].slice(0, taken + 1));
+    assert.ok(output.writableLength < 2 * size, `${output.writableLength} bytes waiting`);
+    held[taken]();
+  }
+  input.end();
+  await done;
 });

@@ -1,6 +1,8 @@
 MCP adapter, bodies over the inline limit, as Claude Code shows them (#288)
 Date (UTC): 20261226T0618Z. Client: Claude Code 2.1.358, headless (`claude -p`), only the adapter's three tools allowed,
-file and shell tools disallowed. Adapter: sdk/mcp/server.ts of this change.
+file and shell tools disallowed. Adapter: sdk/mcp/server.ts of this change, before its part cutter
+was rewritten to return the longest part that fits: the first part of the control-character body is 2,730 bytes
+now, 2,728 in this transcript. The run was not repeated after that.
 
 Method: a stand-in for zenvoyd (a Node script on a unix socket) answered the agent API with canned results:
 a 600,016-byte text body, 600,015 bytes of U+0001 followed by a marker, and a 200,008-byte body labelled

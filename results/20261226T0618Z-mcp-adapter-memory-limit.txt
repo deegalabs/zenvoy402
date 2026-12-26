@@ -4,8 +4,8 @@ Adapter: sdk/mcp/server.ts of this change (store of 32 MiB).
 
 Method: the adapter process alone in a container (--memory and --memory-swap at the limit, --network none,
 --read-only, no capabilities, uid 1000), its stdin and stdout driven from outside. A stand-in for zenvoyd on a
-unix socket outside the container answered every pay_and_fetch with one text body of the stated size, with a
-made-up payment or none. "wide" is ASCII with one character above U+00FF, "ascii" is ASCII only. A run is a
+unix socket outside the container answered every pay_and_fetch with one body of the stated size (text, or in
+section 2 also bytes declared as an image), with a made-up payment or none. "wide" is ASCII with one character above U+00FF, "ascii" is ASCII only. A run is a
 number of calls in a row; it survives when every call is answered and the container is still running, and
 fails when the kernel stops the container for memory. No wallet, no daemon, no network, no payment. The adapter
 was the only process in the container: an agent beside it needs its own memory.
@@ -38,6 +38,18 @@ limit    body     calls  body kind             payment  runs  survived  peak (Mi
 256 MiB  10 MiB   20     ascii                 yes      3     3         172 to 175
 512 MiB  32 MiB   6      control               yes      2     2         307 to 311
 
+3. Whole reads sent at once (one pay_and_fetch, then the stated number of read_body calls with max_bytes = the
+body's size written to the adapter's stdin without waiting for an answer, the answers read as they came). The
+adapter builds and writes read_body results one at a time.
+
+limit    body     reads at once  body kind  payment  runs  survived  peak (MiB)
+256 MiB  10 MiB   8              control    yes      3     3         124 to 125
+256 MiB  10 MiB   8              wide       yes      3     3         153 to 197
+256 MiB  10 MiB   16             control    yes      3     3         124 to 125
+256 MiB  10 MiB   16             wide       yes      3     3         181 to 197
+256 MiB  10 MiB   32             control    yes      3     3         124 to 125
+256 MiB  10 MiB   32             wide       yes      3     3         206 to 214
+
 For comparison, main at 59a1777 (holds no body), one run each: 256 MiB, 10 MiB x 40 wide, no payment: survived,
 peak 229; 256 MiB, 16 MiB x 10 ascii: survived, peak 238.
 
@@ -46,5 +58,6 @@ reading back. Above the
 default, 256 MiB is not enough; 512 MiB was enough at the largest limit (32 MiB) in these runs.
 
 What this does not show: other Node versions, musl, macOS or Windows; native Linux (cgroup accounting under WSL2
-may differ); bodies of other kinds (images, blobs); concurrent calls; a real daemon; an agent process in the same container; more than the runs counted
+may differ); bodies of kinds not in the tables above; pay_and_fetch calls at once, a pay_and_fetch beside reads (not bounded by the adapter: under 256 MiB make one call
+with a large body at a time), or reads at once of more than one body; a real daemon; an agent process in the same container; more than the runs counted
 above. Peaks are the cgroup's memory.peak and include the Node runtime.

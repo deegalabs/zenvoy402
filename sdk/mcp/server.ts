@@ -456,9 +456,24 @@ export async function handle(z: Zenvoy, msg: Json, store: BodyStore = new BodySt
   }
 }
 
-export function serve(z: Zenvoy, input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Promise<void> {
+// A `read_body` result can be megabytes of JSON. They are built and written one at a time, the
+// next only after the client took the last, so several reads sent at once cost the memory of
+// one. Other calls do not wait for them.
+export function serve(z: Zenvoy, input: NodeJS.ReadableStream, output: NodeJS.WritableStream, store: BodyStore = new BodyStore()): Promise<void> {
   const rl = createInterface({ input, crlfDelay: Infinity });
-  const store = new BodyStore();
+  const answer = async (msg: Json): Promise<Json | null> => {
+    try {
+      return await handle(z, msg, store);
+    } catch {
+      return { jsonrpc: "2.0", id: (msg as Json | null)?.id ?? null, error: { code: -32603, message: "internal error" } };
+    }
+  };
+  const isRead = (msg: Json): boolean => {
+    if (msg === null || typeof msg !== "object" || msg.method !== "tools/call") return false;
+    const params = msg.params as Json | null | undefined;
+    return params !== null && typeof params === "object" && params.name === "read_body";
+  };
+  let reads: Promise<void> = Promise.resolve();
   rl.on("line", async (line) => {
     if (!line.trim()) return;
     let msg: Json;
@@ -468,12 +483,14 @@ export function serve(z: Zenvoy, input: NodeJS.ReadableStream, output: NodeJS.Wr
       output.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }) + "\n");
       return;
     }
-    let resp: Json | null;
-    try {
-      resp = await handle(z, msg, store);
-    } catch {
-      resp = { jsonrpc: "2.0", id: (msg as Json | null)?.id ?? null, error: { code: -32603, message: "internal error" } };
+    if (isRead(msg)) {
+      reads = reads.then(async () => {
+        const resp = await answer(msg);
+        if (resp) await new Promise<void>((taken) => output.write(JSON.stringify(resp) + "\n", () => taken()));
+      });
+      return;
     }
+    const resp = await answer(msg);
     if (resp) output.write(JSON.stringify(resp) + "\n");
   });
   return new Promise((resolve) => rl.on("close", () => resolve()));
