@@ -1011,6 +1011,9 @@ fn the_load_refuses_a_store_that_is_not_a_regular_file() {
     assert!(err.to_string().contains("pending discard"), "{err}");
 }
 
+// Windows reports a path below a regular file as "not found", so there is no failed inspection
+// to provoke this way there.
+#[cfg(unix)]
 #[test]
 fn a_failed_inspection_does_not_point_the_discard_command_at_itself() {
     let (_d, dir) = unlocked_with_two_entries();
@@ -1033,9 +1036,13 @@ fn a_backup_name_counts_as_free_only_when_nothing_is_there() {
     std::fs::write(backup_path(dir, T0), b"x").unwrap();
     let err = ensure_backup_free(&backup_path(dir, T0)).unwrap_err();
     assert!(matches!(err, PendingError::BackupExists(_)), "{err}");
-    // A name that cannot be inspected is not free either.
-    let err = ensure_backup_free(&backup_path(&backup_path(dir, T0), T0)).unwrap_err();
-    assert!(matches!(err, PendingError::Inspect(_)), "{err}");
+    // A name that cannot be inspected is not free either. Windows reports a path below a
+    // regular file as "not found", which is a free name.
+    #[cfg(unix)]
+    {
+        let err = ensure_backup_free(&backup_path(&backup_path(dir, T0), T0)).unwrap_err();
+        assert!(matches!(err, PendingError::Inspect(_)), "{err}");
+    }
 }
 
 #[test]

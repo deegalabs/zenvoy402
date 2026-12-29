@@ -1245,5 +1245,7 @@ pub fn checks(
     (out, halves)
 }
 
+// The doctor describes a Linux deployment; its fixtures use Unix paths and owners.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;

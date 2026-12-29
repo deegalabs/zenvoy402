@@ -412,7 +412,9 @@ fn components(path: &Path) -> VecDeque<OsString> {
         .collect()
 }
 
+// The doctor describes a Linux deployment; its fixtures use Unix paths and owners.
 #[cfg(test)]
+#[cfg(unix)]
 pub(crate) mod tests {
     use super::*;
     use crate::doctor::sys::FakeSys;

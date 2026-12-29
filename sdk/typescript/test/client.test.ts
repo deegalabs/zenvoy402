@@ -269,8 +269,10 @@ test("a lost answer to pay_and_fetch is not retryable and says a payment may hav
 // #118: a daemon that reads at most `readBytes` of a large pay_and_fetch request, writes `answer`
 // (or nothing) and closes with the rest unread, as zenvoyd does for an oversized request
 // (`invalid_request`) or a connection over its cap (`busy`, nothing read).
+// Each call gets its own pipe name: on Windows the previous one can still be in use.
+let earlyPipes = 0;
 async function earlyClose(answer: Json | string | null, readBytes: number, transport: (endpoint: string) => Zenvoy = (e) => new Zenvoy(e, socketTransport(e, 5000))): Promise<ZenvoyError> {
-  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-early-${process.pid}-${readBytes}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\zenvoy-sdk-early-${process.pid}-${++earlyPipes}` : join(mkdtempSync(join(tmpdir(), "zv-")), "zenvoyd.sock");
   const server = createServer((conn) => {
     conn.on("error", () => {});
     let got = 0;
