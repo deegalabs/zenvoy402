@@ -2374,5 +2374,7 @@ fn acct12(ctx: &Context) -> Check {
     )
 }
 
+// The doctor describes a Linux deployment; its fixtures use Unix paths and owners.
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;
