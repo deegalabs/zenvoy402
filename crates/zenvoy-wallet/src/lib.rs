@@ -619,8 +619,7 @@ pub struct FixturePayment {
     pub created_unix: u64,
 }
 
-/// A payment this wallet sent to someone else, as recorded in its own database (sent notes are
-/// also recovered from the chain via the OVK on rescan).
+/// A payment this wallet sent to someone else, as recorded in its own database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingPayment {
     /// The later of the time the wallet recorded when it built the transaction and its

@@ -338,8 +338,8 @@ impl ReservationId {
     }
 }
 
-/// An outgoing payment observed by the wallet itself (from its own sent notes, which it
-/// recovers from the chain), independent of the ledger. See [`Guard::set_observed_spends`].
+/// An outgoing payment observed by the wallet itself (from its own sent notes), independent of
+/// the ledger. See [`Guard::set_observed_spends`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedSpend {
     /// The later of the wallet's build time and the block time; the one it has when the other
