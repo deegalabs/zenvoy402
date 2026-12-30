@@ -4,7 +4,7 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 ## 2026-12-29: `zenvoyd doctor` judges every account of the operator's uid in OPER-02
 
-**What changed.** OPER-02 judges the agents group membership of every account that carries the operator's uid, not of one. An account of that uid in the agents group is FAIL. When the accounts cannot be listed, the list does not carry the account the lookup by uid answers, or the groups of one of them cannot be read, OPER-02 does not pass (ADR-0028, decision 71).
+**What changed.** OPER-02 judges the agents group membership of every account that carries the operator's uid, not of one. It judges the account the lookup by uid answers and every listed one, and one of them in the agents group is FAIL. When the accounts cannot be listed (it then judges only the first), the list does not carry the account the lookup answers, or the groups of one of them cannot be read, OPER-02 does not pass: it is NOT CHECKED unless one of its other findings is FAIL (ADR-0028, decision 71).
 
 **What to do.** `{ getent passwd; getent passwd <operator uid>; cat /etc/passwd; } | awk -F: '$3 == <operator uid>' | sort -u` shows the accounts, and `id -G -- <name>` the groups of each. Remove the extra account, or take it out of the agents group. When neither `getent passwd` nor `/etc/passwd` lists the account that `getent passwd <operator uid>` prints (a directory service with enumeration turned off), OPER-02 does not pass.
 
