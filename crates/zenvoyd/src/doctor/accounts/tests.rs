@@ -1553,6 +1553,69 @@ fn oper02_pass_fail_and_not_checked() {
     assert_eq!(st(&go(&s5, &o), "OPER-02"), Status::NotChecked);
 }
 
+/// OPER-02 judges every account of the operator's uid by its own groups, not only the account
+/// the lookup by uid answers.
+#[test]
+fn oper02_judges_every_account_of_the_operators_uid() {
+    let passwd = format!("{PASSWD}opuser2:x:1000:1000::/home/opuser:/bin/sh\n");
+    // (answer of `id -G` for the second account, exit code, expected result)
+    for (gids, exit, want) in [
+        ("1000 1500\n", 0, "FAIL:operator_in_agents_group"),
+        ("1000\n", 0, "PASS:agent_not_operator"),
+        ("", 1, "NC:groups_unknown"),
+    ] {
+        let (mut s, o) = reference();
+        accounts(&mut s, &passwd, GROUP);
+        s.run_ok("/usr/bin/id -G -- opuser2", exit, gids);
+        let r = go(&s, &o);
+        assert_eq!(code_of(&r, "OPER-02"), want, "{gids:?}");
+        assert!(
+            by_id(&r, "OPER-02").reason.contains("opuser2"),
+            "{}",
+            by_id(&r, "OPER-02").reason
+        );
+    }
+}
+
+/// The operator's account comes from a source that does not list it: another account of the
+/// uid could be there too, so OPER-02 does not pass, and still fails on what it did see.
+#[test]
+fn oper02_does_not_pass_when_the_accounts_of_the_operators_uid_are_not_all_known() {
+    let listed: String = PASSWD
+        .lines()
+        .filter(|l| !l.starts_with("opuser:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let operator = PASSWD
+        .lines()
+        .find(|l| l.starts_with("opuser:"))
+        .map(|l| format!("{l}\n"))
+        .unwrap();
+    for (gids, want) in [
+        ("1000\n", "NC:lookup_failed"),
+        ("1000 1500\n", "FAIL:operator_in_agents_group"),
+    ] {
+        let (mut s, o) = reference();
+        accounts(&mut s, &listed, GROUP);
+        s.file(
+            "/etc/nsswitch.conf",
+            0,
+            0,
+            0o644,
+            "passwd: files ldap\ngroup: files ldap\n",
+        );
+        s.run_ok("/usr/bin/getent passwd -- 1000", 0, &operator);
+        s.run_ok("/usr/bin/id -G -- opuser", 0, gids);
+        let r = go(&s, &o);
+        assert_eq!(
+            code_of(&r, "OPER-02"),
+            want,
+            "{}",
+            by_id(&r, "OPER-02").reason
+        );
+    }
+}
+
 // ---- ACCT-05 ----
 
 fn sudo_file(name: &str) -> Vec<u8> {
