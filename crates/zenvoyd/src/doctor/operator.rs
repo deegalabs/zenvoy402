@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use super::{
-    accounts::{AccountDb, Context, Lookup},
+    accounts::{AccountDb, Context, Gr, Lookup, Pw},
     combine,
     sys::{OperatorVar, Sys},
     Check, Finding, OPER_01, OPER_02,
@@ -176,36 +176,61 @@ fn oper02(ctx: &Context) -> Check {
             "no agent account known; pass --agent-user or --agents-group",
         ));
     }
-    findings.push(match (&ctx.agents_group, ctx.db.user_by_uid(op)) {
-        (None, _) => Finding::not_checked(
+    findings.extend(match (&ctx.agents_group, ctx.db.user_by_uid(op)) {
+        (None, _) => vec![Finding::not_checked(
             "no_agents_group",
             "no --agents-group given, so the operator's membership was not checked",
-        ),
-        (Some((g, Lookup::Found(gr))), Lookup::Found(pw)) => match ctx.db.gids_of(&pw) {
-            Ok(gids) if gids.contains(&gr.gid) || gr.members.contains(&pw.name) => Finding::fail(
-                "operator_in_agents_group",
-                format!("the operator account {} is a member of {g}", pw.name),
-            ),
-            Ok(_) => Finding::pass(
-                "operator_not_in_agents_group",
-                format!("the operator account {} is not a member of {g}", pw.name),
-            ),
-            Err(e) => Finding::not_checked("groups_unknown", e),
-        },
-        (Some(_), Lookup::Absent) => Finding::not_checked(
+        )],
+        (Some((g, Lookup::Found(gr))), Lookup::Found(pw)) => membership(ctx, op, &pw, g, gr),
+        (Some(_), Lookup::Absent) => vec![Finding::not_checked(
             "operator_unnamed",
             format!(
                 "operator uid {op} has no account name, so its group membership was not checked"
             ),
-        ),
-        (Some(_), Lookup::Unknown(e)) => Finding::not_checked("lookup_failed", e),
-        (Some((g, Lookup::Absent)), _) => Finding::not_checked(
+        )],
+        (Some(_), Lookup::Unknown(e)) => vec![Finding::not_checked("lookup_failed", e)],
+        (Some((g, Lookup::Absent)), _) => vec![Finding::not_checked(
             "no_agents_group",
             format!("agents group {g} does not exist"),
-        ),
-        (Some((_, Lookup::Unknown(e))), _) => Finding::not_checked("lookup_failed", e.clone()),
+        )],
+        (Some((_, Lookup::Unknown(e))), _) => {
+            vec![Finding::not_checked("lookup_failed", e.clone())]
+        }
     });
     combine(&OPER_02, &findings, ("not_run", "not run"))
+}
+
+/// One finding for each account of the operator's uid: is it in the agents group `gr`, given
+/// as `g`? The operator is identified as a uid, and each account of that uid has its own
+/// groups (ADR-0028 decision 71). `pw` is the account the lookup by uid answered. Every known
+/// account is judged also when they may not be all, which is a finding of its own.
+fn membership(ctx: &Context, op: u32, pw: &Pw, g: &str, gr: &Gr) -> Vec<Finding> {
+    let (accounts, incomplete) = ctx.db.known_accounts_of_uid(op, pw);
+    let member = |p: &Pw| {
+        Finding::fail(
+            "operator_in_agents_group",
+            format!("the operator account {} is a member of {g}", p.name),
+        )
+    };
+    let mut findings: Vec<Finding> = accounts
+        .iter()
+        .map(|p| {
+            // What the account and group entries say needs no answer from `id`.
+            if p.gid == gr.gid || gr.members.contains(&p.name) {
+                return member(p);
+            }
+            match ctx.db.gids_of(p) {
+                Ok(gids) if gids.contains(&gr.gid) => member(p),
+                Ok(_) => Finding::pass(
+                    "operator_not_in_agents_group",
+                    format!("the operator account {} is not a member of {g}", p.name),
+                ),
+                Err(e) => Finding::not_checked("groups_unknown", e),
+            }
+        })
+        .collect();
+    findings.extend(incomplete.map(|e| Finding::not_checked("lookup_failed", e)));
+    findings
 }
 
 #[cfg(test)]

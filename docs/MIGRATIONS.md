@@ -2,6 +2,14 @@
 
 What an operator must do, or must know, when a change refuses a configuration that loaded before, or changes what a file means. Newest first. Each note names its issue and its ADR.
 
+## 2026-12-29: `zenvoyd doctor` judges every account of the operator's uid in OPER-02
+
+**What changed.** OPER-02 judges the agents group membership of every account that carries the operator's uid, not of one. It judges the account the lookup by uid answers and every listed one, and one of them whose groups, as read, contain the agents group is FAIL. When the accounts cannot be listed (it then judges only the first), the list does not carry the account the lookup answers, or the groups of one of them cannot be read, OPER-02 does not pass: it is NOT CHECKED unless one of its other findings is FAIL (ADR-0028, decision 71).
+
+**What to do.** `{ getent passwd; getent passwd <operator uid>; cat /etc/passwd; } | awk -F: '$3 == <operator uid>' | sort -u` shows the accounts, and `id -G -- <name>` the groups of each. Remove the extra account, or take it out of the agents group. When neither `getent passwd` nor `/etc/passwd` lists the account that `getent passwd <operator uid>` prints (a directory service with enumeration turned off), OPER-02 does not pass.
+
+**Configurations that reached exit 0 before and may now give exit 1 or 3:** a host with a second account for the operator's uid that is in the agents group or whose groups `id` cannot read; with the checks that were already NOT CHECKED there in `--allowed-not-checked` (OPER-03 and AGNT-01 among them), a host where neither `getent passwd` nor `/etc/passwd` lists the account that `getent passwd <operator uid>` prints.
+
 ## 2026-12-26: `zenvoyd doctor` judges every account that carries an agent's uid
 
 **What changed.** The agent set of the account checks holds, beside the accounts named with `--agent-user` and the members of the agents group, every other account that the account database gives the same uid. Each is judged by its own groups and its own sudo and doas rules. When the accounts of an agent's uid cannot be listed, or the list does not carry the agent's own account, ACCT-01 to ACCT-04, ACCT-06, ACCT-12 and OPER-02 do not pass, nor ACCT-05 where sudo is installed. ACCT-12 is NOT CHECKED, where it was FAIL, for a process that holds a group only the added account has. The members of a second group entry with the agents group's gid are agents too, and ACCT-03 counts a second gid of a listed group name. An account or group name made only of digits that is also another account's uid, or another group's gid, is not resolved, and the checks that would use it are NOT CHECKED. ACCT-07 fails on a polkit rule path owned by polkit's account when an agent account carries that uid (ADR-0028, decision 70).
