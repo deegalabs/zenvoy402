@@ -1577,43 +1577,96 @@ fn oper02_judges_every_account_of_the_operators_uid() {
     }
 }
 
-/// The operator's account comes from a source that does not list it: another account of the
-/// uid could be there too, so OPER-02 does not pass, and still fails on what it did see.
-#[test]
-fn oper02_does_not_pass_when_the_accounts_of_the_operators_uid_are_not_all_known() {
+/// A host whose operator account (primary gid `gid`) comes from a source that answers a lookup
+/// and does not list it. `extra` is added to what `getent passwd` lists; `id` is the exit code
+/// and answer of `id -G` for the operator's account.
+fn unlisted_operator(gid: u32, id: (i32, &str), extra: &str) -> (FakeSys, Options) {
     let listed: String = PASSWD
         .lines()
         .filter(|l| !l.starts_with("opuser:"))
         .map(|l| format!("{l}\n"))
         .collect();
-    let operator = PASSWD
-        .lines()
-        .find(|l| l.starts_with("opuser:"))
-        .map(|l| format!("{l}\n"))
-        .unwrap();
+    let (mut s, o) = reference();
+    accounts(&mut s, &listed, GROUP);
+    s.file(
+        "/etc/nsswitch.conf",
+        0,
+        0,
+        0o644,
+        "passwd: files ldap\ngroup: files ldap\n",
+    );
+    s.run_ok("/usr/bin/getent passwd", 0, &format!("{listed}{extra}"));
+    let operator = format!("opuser:x:1000:{gid}::/home/opuser:/bin/bash\n");
+    s.run_ok("/usr/bin/getent passwd -- 1000", 0, &operator);
+    s.run_ok("/usr/bin/id -G -- opuser", id.0, id.1);
+    (s, o)
+}
+
+const SECOND: &str = "opuser2:x:1000:1000::/home/opuser:/bin/sh\n";
+
+/// The operator's account is not in the list: another account of the uid could be missing too,
+/// so OPER-02 does not pass, and still fails when the operator's account is in the group.
+#[test]
+fn oper02_does_not_pass_when_the_accounts_of_the_operators_uid_are_not_all_known() {
     for (gids, want) in [
         ("1000\n", "NC:lookup_failed"),
         ("1000 1500\n", "FAIL:operator_in_agents_group"),
     ] {
-        let (mut s, o) = reference();
-        accounts(&mut s, &listed, GROUP);
-        s.file(
-            "/etc/nsswitch.conf",
-            0,
-            0,
-            0o644,
-            "passwd: files ldap\ngroup: files ldap\n",
-        );
-        s.run_ok("/usr/bin/getent passwd -- 1000", 0, &operator);
-        s.run_ok("/usr/bin/id -G -- opuser", 0, gids);
+        let (s, o) = unlisted_operator(1000, (0, gids), "");
         let r = go(&s, &o);
-        assert_eq!(
-            code_of(&r, "OPER-02"),
-            want,
-            "{}",
-            by_id(&r, "OPER-02").reason
-        );
+        let c = by_id(&r, "OPER-02");
+        assert_eq!(code_of(&r, "OPER-02"), want, "{}", c.reason);
+        assert!(c.reason.contains("account opuser "), "{}", c.reason);
     }
+}
+
+/// The list lacks the operator's own account and carries another one of the uid: that one is
+/// judged all the same.
+#[test]
+fn oper02_judges_a_listed_account_when_the_list_lacks_the_operators_own() {
+    for (gids, want) in [
+        ("1000 1500\n", "FAIL:operator_in_agents_group"),
+        ("1000\n", "NC:lookup_failed"),
+    ] {
+        let (mut s, o) = unlisted_operator(1000, (0, "1000\n"), SECOND);
+        s.run_ok("/usr/bin/id -G -- opuser2", 0, gids);
+        let r = go(&s, &o);
+        let c = by_id(&r, "OPER-02");
+        assert_eq!(code_of(&r, "OPER-02"), want, "{}", c.reason);
+        let named = c.reason.contains("account opuser2 is a member");
+        assert_eq!(named, c.status == Status::Fail, "{}", c.reason);
+    }
+}
+
+/// The account entry itself gives the agents group as the primary one: OPER-02 fails also when
+/// `id` does not answer.
+#[test]
+fn oper02_fails_on_the_primary_group_when_id_does_not_answer() {
+    let (s, o) = unlisted_operator(1500, (1, ""), "");
+    let r = go(&s, &o);
+    let c = by_id(&r, "OPER-02");
+    assert_eq!(
+        code_of(&r, "OPER-02"),
+        "FAIL:operator_in_agents_group",
+        "{}",
+        c.reason
+    );
+}
+
+/// One account of the operator's uid in the agents group fails OPER-02 also when the groups of
+/// another one cannot be read.
+#[test]
+fn oper02_fails_on_one_account_when_the_groups_of_another_cannot_be_read() {
+    let (mut s, o) = reference();
+    let passwd = format!(
+        "{PASSWD}opuser2:x:1000:1000::/home/opuser:/bin/sh\nopuser3:x:1000:1000::/home/opuser:/bin/sh\n"
+    );
+    accounts(&mut s, &passwd, GROUP);
+    s.run_ok("/usr/bin/id -G -- opuser2", 1, "");
+    s.run_ok("/usr/bin/id -G -- opuser3", 0, "1000 1500\n");
+    let r = go(&s, &o);
+    assert_eq!(code_of(&r, "OPER-02"), "FAIL:operator_in_agents_group");
+    assert!(by_id(&r, "OPER-02").reason.contains("opuser3"));
 }
 
 // ---- ACCT-05 ----

@@ -6,7 +6,7 @@ What an operator must do, or must know, when a change refuses a configuration th
 
 **What changed.** OPER-02 judges the agents group membership of every account that carries the operator's uid, not of one. An account of that uid in the agents group is FAIL. When the accounts cannot be listed, the list does not carry the operator's own account, or the groups of one of them cannot be read, OPER-02 does not pass (ADR-0028, decision 71).
 
-**What to do.** `getent passwd | awk -F: '$3 == <operator uid>'` shows the accounts, and `id -G -- <name>` the groups of each. Remove the extra account, or take it out of the agents group. When neither `getent passwd` nor `/etc/passwd` lists the operator's account (a directory service with enumeration turned off), OPER-02 does not pass.
+**What to do.** `{ getent passwd; getent passwd <operator uid>; cat /etc/passwd; } | awk -F: '$3 == <operator uid>' | sort -u` shows the accounts, and `id -G -- <name>` the groups of each. Remove the extra account, or take it out of the agents group. When neither `getent passwd` nor `/etc/passwd` lists the operator's account (a directory service with enumeration turned off), OPER-02 does not pass.
 
 **Configurations that reached exit 0 before and may now give exit 1 or 3:** a host with a second account for the operator's uid that is in the agents group or whose groups `id` cannot read; with OPER-03 in `--allowed-not-checked`, a host where neither `getent passwd` nor `/etc/passwd` lists the operator's account.
 

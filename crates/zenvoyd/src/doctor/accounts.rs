@@ -630,19 +630,34 @@ impl<'a> AccountDb<'a> {
     /// Two accounts may share a uid; the caller gets all of them. `pw` is an account the caller
     /// already knows to carry it: a list without `pw` is not the whole set and is an error.
     pub fn accounts_of_uid(&self, uid: u32, pw: &Pw) -> Result<Vec<Pw>, String> {
+        match self.known_accounts_of_uid(uid, pw) {
+            (all, None) => Ok(all),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
+    /// The accounts of `uid` that are known, `pw` and every listed one, each entry once, and why
+    /// they may not be the whole set. For a caller that reports on what it did see.
+    pub fn known_accounts_of_uid(&self, uid: u32, pw: &Pw) -> (Vec<Pw>, Option<String>) {
+        let all = match self.all_users() {
+            Ok(all) => all,
+            Err(e) => return (vec![pw.clone()], Some(e)),
+        };
         let mut found: Vec<Pw> = Vec::new();
-        for p in self.all_users()? {
+        for p in all {
             if p.uid == uid && !found.contains(&p) {
                 found.push(p);
             }
         }
-        if !found.contains(pw) {
-            return Err(format!(
-                "the list of accounts does not carry the account {} (uid {uid})",
-                pw.name
-            ));
+        if found.contains(pw) {
+            return (found, None);
         }
-        Ok(found)
+        found.push(pw.clone());
+        let e = format!(
+            "the list of accounts does not carry the account {} (uid {uid})",
+            pw.name
+        );
+        (found, Some(e))
     }
 
     /// Group name for a gid, or the number when it has none.
